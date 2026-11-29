@@ -102,7 +102,7 @@ template's comments and fields, and adds the fitted `event_cycles` and the facts
 
 ## What a profile does not close: the pipe row
 
-`pipe` (two processes passing a byte back and forth through a pipe on one CPU) stays 18 % (genoa) and 24 %
+`pipe` (two processes passing a byte back and forth through a pipe on one CPU) stays 21 % (genoa) and 26 %
 (sapphirerapids) below the native time. The difference is kernel work the native machine does and the guest kernel does not do.
 Measured with `perf` on an AMD EPYC 9654 under the same Ubuntu 6.8 kernel as the anchors, a native round trip runs
 about 30,100 kernel instructions; the guest kernel runs about 10,700. Most of the extra work is in putting a process

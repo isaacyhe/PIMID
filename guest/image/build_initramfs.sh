@@ -55,6 +55,12 @@
 # sources built with MPICH's mpicxx: their ranks are processes that MPICH's
 # mpiexec starts in the guest.
 #
+# The image does not carry PIMID's version number. The MPI library's
+# component stamp in the guest's programs is "guest-" and 16 hex digits of a
+# SHA-256 of its two source files (pimid_mpi.cpp, pimid_mpi.h), and the
+# record names that stamp, so the same sources give the same image whatever
+# the version.
+#
 # Every file in the cpio carries the same time stamp (SOURCE_DATE_EPOCH,
 # default 2024-05-30), owner 0:0, and the cpio is compressed with gzip -n, so
 # the same sources and toolchain give the same image.
@@ -79,7 +85,7 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2;;
     --llvm) LLVM="$2"; shift 2;;
     --mpich) MPICH="$2"; shift 2;;
-    -h|--help) sed -n '2,56p' "$0"; exit 0;;
+    -h|--help) sed -n '2,62p' "$0"; exit 0;;
     *) echo "build_initramfs.sh: unknown option $1" >&2; exit 2;;
   esac
 done
@@ -124,15 +130,25 @@ cp "$BB/.config" "$OUT/busybox.config"
 # ---- PIMID's kernels and the guest tools, static
 HOOKS="$ROOT/external/zsim/misc/hooks"
 KDIR="$ROOT/benchmarks/pim_kernels"
-VER="$(sed -nE 's/^project\(PIMID VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")"
 CXXFLAGS=(-std=c++11 -O2 -Wall -I"$HOOKS")      # benchmarks/pim_kernels/Makefile
 LDSTATIC=(-static -Wl,-z,now -lpthread)
-# PIMID's MPI library, as scripts/build_guest_shim.sh compiles it, without -fPIC
-"$CXX" -DPIMID_VERSION="\"$VER\"" -I"$ROOT/include" -I"$ROOT/src" \
+# PIMID's MPI library, as scripts/build_guest_shim.sh compiles it, without -fPIC. Its component stamp (PIMID_VERSION
+# in pimid_mpi.cpp) is a hash of its sources, not the project's version, so the programs, and the image, are the same
+# bytes for the same sources whatever the version number. Nothing reads the stamp inside the guest; the host-side shim
+# (guest-shim/libpimid_mpi.so) keeps the version, and pimid checks it there.
+MPI_SRC=(include/parallel_abstraction/pimid_mpi.h src/parallel_abstraction/pimid_mpi.cpp)   # sorted
+MPI_DEPS="$(cd "$ROOT" && "$CXX" -MM -Iinclude -Isrc -DPIMID_VERSION='"x"' -std=c++17 src/parallel_abstraction/pimid_mpi.cpp \
+            | tr -d '\\\n' | tr -s ' ' '\n' | grep -v ':$' | sort | tr '\n' ' ')"
+[ "$MPI_DEPS" = "${MPI_SRC[*]} " ] || {
+  echo "build_initramfs.sh: pimid_mpi.cpp now includes PIMID sources other than ${MPI_SRC[*]} ($MPI_DEPS): add them to MPI_SRC" >&2
+  exit 1; }
+MPI_SUMS="$(cd "$ROOT" && for f in "${MPI_SRC[@]}"; do echo "$(sha256sum < "$f" | cut -d' ' -f1) $f"; done)"
+STAMP="guest-$(printf '%s\n' "$MPI_SUMS" | sha256sum | cut -c1-16)"
+"$CXX" -DPIMID_VERSION="\"$STAMP\"" -I"$ROOT/include" -I"$ROOT/src" \
     -Wall -Wextra -O3 -DNDEBUG -std=c++17 -fvisibility=default -Wall -Wextra -O2 -Wno-unused-parameter \
     -D__libc_start_main=pimid_mpi_libc_start_main \
     -c "$ROOT/src/parallel_abstraction/pimid_mpi.cpp" -o "$WORK/pimid_mpi.o"
-"$CXX" -DPIMID_VERSION="\"$VER\"" -I"$ROOT/include" -I"$ROOT/src" \
+"$CXX" -DPIMID_VERSION="\"$STAMP\"" -I"$ROOT/include" -I"$ROOT/src" \
     -Wall -Wextra -O3 -DNDEBUG -std=c++17 -fvisibility=default -Wall -Wextra -O2 -Wno-unused-parameter \
     -D__libc_start_main=pimid_mpi_libc_start_main -DPIMID_FULL_SYSTEM \
     -c "$ROOT/src/parallel_abstraction/pimid_mpi.cpp" -o "$WORK/pimid_mpi_fs.o"
@@ -332,7 +348,7 @@ awk '$1=="dir"||$1=="file"||$1=="slink"||$1=="nod"{print $2}' "$L" | sort > "$OU
   echo "image initramfs.cpio.gz sha256 $(sha256sum < "$OUT/initramfs.cpio.gz" | cut -d' ' -f1)"
   echo "linux_tarball_sha256 $LINUX_SHA256 (usr/gen_init_cpio.c)"
   echo "busybox $BBVER tarball_sha256 $BB_SHA256 config_sha256 $(sha256sum < "$OUT/busybox.config" | cut -d' ' -f1)"
-  echo "pimid_version $VER"
+  echo "mpi_library_stamp $STAMP (sha256 of the lines: $(printf '%s' "$MPI_SUMS" | tr '\n' ';' | sed 's/;/; /g'))"
   echo "cc $("$CC" --version | head -1)"
   echo "cxx $("$CXX" --version | head -1)"
   echo "ld $(ld --version | head -1)"

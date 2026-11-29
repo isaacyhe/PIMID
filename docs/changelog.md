@@ -6,6 +6,134 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.13.1 -- a device network priced from its statistics, a slow SE-mode syscall kept on its core, a version-free image
+
+Two fixes on 1.13.0, a root image that no longer carries PIMID's version number, the two calibration profiles refitted on
+it, and a correction to the 1.13.0 notes. The two fixes change no run time on an unloaded host; OS-mode results move
+with the new root image and the refitted profiles (Data impact).
+
+**(1) A co-simulation prices its device network from the network's statistics, not from a placeholder.**
+- **The problem.** A co-simulation priced its device's in-memory network from a placeholder, a router grid and a bus
+  at zero activity, instead of the network the run built, in two cases, printing `[NoC] device: WARNING no usable
+  Garnet stats -- falling back to the placeholder duty cycle (NoC power is NOT measured)`:
+  - the network carried no packet in the region. Every SE-mode co-simulation cell of the mode comparison where one
+    PE runs (one PE, or a serial program on more PEs) is such a run: its accesses do not cross the network;
+  - the network is a flat ring, crossbar or bus that Garnet built (an SRAM or NVM device with `noc.topology: RING`,
+    `CROSSBAR` or `BUS` on the detailed model), even with its traffic measured.
+
+  It has been so since 1.12. A device run priced both cases from the statistics.
+- **The root cause.** The co-simulation's power path built the network from its statistics only when they counted
+  at least one packet and the network gave at least two McPAT network instances. The statistics file of an idle run
+  exists and describes the network as built, with zero traffic; a flat ring, crossbar or bus is one instance (a mesh
+  adds its links as a second).
+- **The fix.** The co-simulation prices the network from its statistics in both cases, as a device run does: the
+  routers, links and network interfaces as built, with the same models and process-node rules.
+  - An idle network has zero accesses. Its traffic energy is 0; its leakage and its clock network are charged over
+    the region, and so is each die's clock trunk, which now reaches the network's routers on that die
+    ([power.md](power.md), "An idle network"). The run log says `the in-memory network carried no traffic in the
+    region (0 packets): priced as an idle network`.
+  - A flat ring, crossbar or bus is priced from its measured traffic as one instance, with the leakage a device run
+    gives the same fabric.
+  - The placeholder and its warning remain only for a run without a statistics file (an analytical network; a
+    detailed one is refused, as before), and the warning says so. Timing is unchanged.
+
+**(2) In SE mode, a system call that is slow on the host keeps its core.**
+- **The problem.** In SE mode a thread in a system call that usually returns at once (a read or write, a sleep, a
+  futex call that does not sleep) keeps its core, and the phase waits for the call. A watchdog on host time guards
+  against a call that waits for another simulated thread: after about 0.2 s of host time with no phase end, it took
+  the call off its core and, from then on, made every later call at the same place in the program leave its core and
+  rejoin it. On a heavily loaded host it did this to a write to the run's log. The threads then rejoined at points
+  the host's timing chose, which moved their interleaving: the MPI runtime's polling counts and the data its traffic
+  carried (DQ data-bit counts, network wire transitions, TSV crossings) changed, and with longer host delays the run
+  time and energy too. Seen twice, on one heavily loaded node: in one SE-mode cell of the mode comparison only the
+  watchdog's own lines differed; in one cell of the 1.12.300 design-space runs the run time and energy were the same
+  and the data-dependent counts were not.
+- **The root cause.** The watchdog took every slow call for one that might wait for another thread.
+- **The fix.** The watchdog leaves on its core a call that returns by itself: a read or write on a regular file, a
+  terminal or another character or block device; a sleep on the host's clock; a futex call that does not sleep. The
+  phase waits for such a call as for a slow instruction, so the run is the one an unloaded host gives. A call that can
+  wait for another thread (a read, poll or accept on a pipe or socket) is let go as before. A write to a pipe, FIFO or
+  socket, which waits only while its reader cannot run, is let go after 120 s with no phase end, with a warning.
+
+**(3) The root image carries no version number.**
+- **The problem.** `guest/image/build_initramfs.sh` compiled PIMID's MPI library into the root image's ten PIMID MPI
+  programs (`<kernel>_mpi`, `<kernel>_mpi_pe`) with PIMID's version as the library's component stamp, and wrote the
+  version into `initramfs.record`. A version bump alone changed the image, and with it OS-mode results: the 1.13.0
+  image was built before its version number was set and names 1.12.300, and the 1.13.0 sources rebuild it with other
+  bytes in those ten programs.
+- **The fix.** The stamp is `guest-` and 16 hex digits of a SHA-256 of the library's two source files
+  (`pimid_mpi.cpp`, `pimid_mpi.h`), and the record names the stamp and the two files' hashes instead of the version;
+  the script stops if the library comes to include another PIMID source. The same sources give the same image under
+  any version. Nothing reads the stamp inside the guest. The host-side MPI shim (`guest-shim/libpimid_mpi.so`) still
+  carries the version, and PIMID still checks it when it loads it.
+- **The image.** This release's root image (`initramfs.cpio.gz` sha256 20a33f8d...) differs from 1.13.0's
+  (13a87543...) only in those ten programs, at the same sizes, and in the record's stamp line. The kernels, libpimid,
+  the OpenMP target toolchain, MPICH and the file list are 1.13.0's. Two builds, from two checkouts on two file
+  systems, on an AMD and an Intel node, one at version 1.13.0 and one at 1.13.1, give the same image bit for bit.
+
+**(4) A correction to the 1.13.0 notes.** The 1.13.0 image (`ghcr.io/isaacyhe/pimid:1.13.0`) measures 1.82 GB; the
+1.13.0 notes, (11), estimated about 1.56 GB.
+
+**(5) The two calibration profiles are refitted on this root image.** With the 1.13.0 profiles on this image, the
+calibration suite's closed loop (fresh deterministic snapshots; the same results on an AMD and an Intel node) keeps
+every fitted `genoa` row within 1 % of its fit and its `pipex` within 0.2 % of native, but puts `sapphirerapids`'
+`pipex`, the row its wake cost is fitted on, 6.1 % below native: the image's new bytes change the guest's initial
+state, and with it when each side of a pipe between two CPUs halts. Both profiles are refitted as in 1.13.0 (its (5):
+the same program, the same clock-held native anchors, the same method):
+- **`genoa`:** exception 1149 -> 1150, context switch 1543 -> 1292, wake-up 5153 -> 5109 cycles; the other costs
+  unchanged. Fitted rows median 2.9 %, largest 16.4 % (the signal row); `pipex` 0.0 %; pipe 0.79 of native.
+- **`sapphirerapids`:** exception 944 -> 945, INVLPG 303 -> 304, context switch 101 -> 108, wake-up 2812 -> 3125
+  cycles; the other costs unchanged. Fitted rows median 2.3 %, largest 4.5 % (the system call row); `pipex` +2.1 %;
+  pipe 0.74 of native.
+- On this image `sapphirerapids`' `pipex` does not follow the wake cost smoothly: over wake costs from 2935 to 3147
+  cycles it lands in modes about 9, 7, 3 and 1.3 % below native and 2 % above, while the native round's own runs
+  spread over 2.8 %. From 3100 to 3147 cycles, 15 of the 18 costs tried land in the mode 2.0 to 2.4 % above native;
+  the profile takes 3125 from the middle of that band (2.1 % above native, inside the range the native spread
+  allows), so that a small change of the guest's initial state is likely to leave it in that mode. The closest single
+  value, 3130 (1.3 % below native), is a dip between costs of the +2 % mode; `PIMID_SYS_WAKE_CYCLES=3130` selects it
+  for a run.
+- Every value lies inside its leave-one-row-out range, and the committed profiles reproduce the fit's closed loop row
+  for row on an AMD and an Intel node.
+
+**Data impact.** Every SE-mode run time on an unloaded host is unchanged, bit for bit; OS-mode run times move with the
+new root image ((3), below).
+- (1) changes power only, in co-simulation runs whose device network carries no packet. Of the 138 SE-mode cells of
+  the mode comparison (`scripts/mode_compare`: DDR5 and HBM3, 1 and 8 PEs, OpenMP, serial and MPI programs on the PEs,
+  five kernels, the region started cold and warm, and MPI on the host), the 84 where one PE runs: total energy +0.038
+  to +0.040 % on DDR5 with 1 PE, +0.22 % on DDR5 with a serial program on 8 PEs, +0.26 % on HBM3 (1 PE, and serial on
+  8 PEs). The network's own energy goes from 0.0003-3 uJ to 0.01-122 uJ, 0.008-0.066 % of the total; the rest of the
+  rise, three quarters or more of it, is the device's die clock trunks, which now reach the built routers as in a run
+  whose network carries traffic. No other ledger entry of those cells moves.
+- (1) also changes co-simulations of an SRAM or NVM device on a flat ring, crossbar or bus. No shipped example,
+  reproduction cell or cell of the comparisons here is one (the `topo_*` examples are device runs). For a 4-PE SRAM
+  device with a 1-core host, the network's power moves from the placeholder's 5.9 mW to 13.9 mW (ring), 33.2 mW
+  (crossbar) and 4.8 mW (bus), and the die clock trunk with it; the total by +0.045 %, +0.15 % and -0.007 %.
+- (2) changes only a run in which the watchdog acted on a call that returns by itself, which takes a slow host. Such
+  a run now gives the unloaded host's result: the design-space cell above, run 19 times on a loaded host (busy loops on
+  its CPUs), with host delays of up to 1 s added to its system calls (14 runs) or of up to 20 ms at the simulator's
+  synchronization points (5 runs), gave its unloaded run time, energy and run log every time.
+- Unchanged, bit for bit: the other 54 of the 138 cells; the SE-mode reproduction cells (11 of 11); 22 cells sampled
+  from the 1.12.300 design-space runs (device runs, co-simulations and host-only runs on HBM3, DDR5, LPDDR5, GDDR6,
+  PCM and SRAM; run time, energy and run log, 22 of 22). (1) and (2) change no OS-mode result (103 of 103 cells: run
+  time, statistics and log, on two node types, on the same root image).
+- (3) and (5) change no SE-mode result. OS-mode results move with the root image's bytes, as with every image change,
+  and with the refitted profiles: against 1.13.0 (its image and its profiles), 96 of the 103 OS-mode cells of the gate
+  change their run time. The median absolute change is 0.3-0.6 % for the calibration suite, two memory nodes and the
+  PE cells, 0.9 % for a host on 1 CPU, and 5.5-6.2 % for hosts on 4 and 16 CPUs and for the OpenMP target programs;
+  the largest moves, -56 % to +62 %, are short MPI regions.
+  Every checksum and check is unchanged (103 of 103), and the 103 cells give the same results on an AMD and an Intel
+  node.
+- The mode comparison ([mode_comparison.md](mode_comparison.md#how-close-they-are)), its OS-mode side rerun on
+  this root image with the refitted profiles: the OS/SE factors of run time and PE time are unchanged within 0.02.
+  Of the 120 OS-mode cells of the PIM kernels on the PEs, 110 move by under 1 % and the others by at most 11 %
+  (OpenMP on 8 PEs). The short regions move more: the empty OpenMP region on 8 PEs is now 7.3-22 times SE mode's
+  (7.2-33 in 1.13.0), MPI between host ranks 1.4-10.3 times with PIMID's MPI (1.5-10.4) and 1.7-6.9 times with
+  MPICH (1.7-6.6). Every checksum is unchanged, and the 148 OS-mode cells give the same results on an AMD and an
+  Intel node.
+- The version number reaches SE-mode results only through the host-side MPI shim, which carries it: in 18 of the
+  SE-mode MPI cells of the mode comparison the data-bit counters of the line writebacks move by 5 bits in 2 to 6 x
+  10^5, as at the 1.13.0 version bump; their run time is unchanged, and their energy apart from (1).
+
 ## 1.13.0 -- OS mode: a host's program runs inside Linux 6.8.12, and the PEs are a device the guest kernel drives
 
 A host's program can now run in one of two modes. **SE mode** (`os: none`, the default; syscall emulation) is the 1.12

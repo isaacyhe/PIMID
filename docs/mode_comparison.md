@@ -50,38 +50,38 @@ core's busy time in the ROI in OS mode; SE mode's host is idle while its threads
 
 | Kernels | Run time, 1 PE | Run time, 8 PEs | PE time, 1 PE | PE time, 8 PEs | Host time in the region (OS mode) |
 |---|---|---|---|---|---|
-| serial (a continuation) | 1.00-1.09 | 1.00-1.09 | 1.00-1.09 | 1.00-1.09 | 0.05-0.16 ms |
-| PIMID's MPI (one rank per PE) | 0.97-1.05 | 0.83-1.31 | - | - | 0.03-0.19 ms |
-| OpenMP (launches), started cold | 1.03-1.35 | 1.06-1.96 | 0.99-1.26 | 0.78-1.04 | 0.20-0.85 ms |
-| OpenMP, started warm | 1.04-1.34 | 0.99-1.65 | 1.02-1.31 | 0.78-1.50 | 0.13-0.59 ms |
-| an empty OpenMP region | 7.0-24 | 7.2-33 | - | - | 0.05-0.25 ms |
+| serial (a continuation) | 1.00-1.09 | 1.00-1.09 | 1.00-1.09 | 1.00-1.09 | 0.04-0.14 ms |
+| PIMID's MPI (one rank per PE) | 0.97-1.05 | 0.83-1.30 | - | - | 0.03-0.16 ms |
+| OpenMP (launches), started cold | 1.03-1.35 | 1.06-1.97 | 1.00-1.26 | 0.78-1.04 | 0.20-0.82 ms |
+| OpenMP, started warm | 1.04-1.34 | 1.00-1.65 | 1.02-1.31 | 0.78-1.48 | 0.13-0.59 ms |
+| an empty OpenMP region | 7.0-24 | 7.3-22 | - | - | 0.05-0.17 ms |
 
 For an MPI kernel, SE mode's PE cycles also hold each rank's protocol after its ROI end, so the PE time is not
 compared there.
 
 - **Serial kernels.** The PEs run the same instructions (within 3 %), scratchpad transfers and memory path (mean PE
-  memory latency 0.96-1.24 times SE mode's). What is left is the continuation's host part, the run time's 5 us grain,
+  memory latency 0.94-1.24 times SE mode's). What is left is the continuation's host part, the run time's 5 us grain,
   and for the 2-D stencil with HBM3 a higher PE memory latency.
 - **PIMID's MPI.** On one PE the two modes agree within 5 %, and on 8 PEs STREAM triad, GEMV and histogram are
-  0.83-1.02. The 2-D stencil and BFS on 8 PEs take 1.16-1.31 times as long. The ranks' DRAM charges are not reconciled
+  0.83-1.02. The 2-D stencil and BFS on 8 PEs take 1.17-1.30 times as long. The ranks' DRAM charges are not reconciled
   in OS mode (the table above), so a PE memory access costs 24-25 cycles, against 14-18 in SE mode. This is a known
   difference of OS mode, to be fixed in a later release. The MPI library's instructions inside its windows take no
   time in either mode.
 - **OpenMP.** Started cold on 8 PEs, the busiest PE takes SE mode's time or less (0.78-1.04). The difference in run
   time is the host's launch path inside the region: the driver call, the completion interrupt and the wake of the
-  waiting thread, 0.2-0.85 ms per program for one to ten launches. That is a real cost of a device that the host
+  waiting thread, 0.2-0.82 ms per program for one to ten launches. That is a real cost of a device that the host
   drives through a driver; SE mode models PE threads that stay resident (the OpenMP runtime row above). The largest
   factors are the shortest regions: STREAM triad and histogram on 8 PEs take 0.25-0.47 ms in SE mode. On one PE, BFS's
   PE time is 1.26 times SE mode's, with more PE memory accesses and DRAM row misses in OS mode. Started warm, each
   launch's coherence flush writes the setup's dirty lines back, and the PEs' accesses then wait longer in OS mode than
-  in SE mode. With DDR5 on 8 PEs, STREAM triad's and histogram's mean PE memory latency is 110 cycles against 33-37
-  started cold, while SE mode's is 41-42. Their busiest PE takes up to 1.5 times SE mode's time.
-- **An empty region** is the launch alone: 0.05-0.25 ms against SE mode's 7-8 us.
+  in SE mode. With DDR5 on 8 PEs, STREAM triad's and histogram's mean PE memory latency is 102-104 cycles against
+  33-37 started cold, while SE mode's is 41-42. Their busiest PE takes up to 1.5 times SE mode's time.
+- **An empty region** is the launch alone: 0.05-0.17 ms against SE mode's 7-8 us.
 
 `simulation.roi_start` cold and warm give the same factors for the serial and MPI kernels. Checksums are the same in
 every cell, and every cell gives the same results on two host types. MPI between host ranks (PIMID's MPI in both
-modes, or MPICH processes bound to cores in OS mode, the ranks on one more CPU than there are ranks) is 1.5-10.4 times
-SE mode in OS mode with PIMID's MPI and 1.7-6.6 times with MPICH: the waits of thread ranks are system calls and
+modes, or MPICH processes bound to cores in OS mode, the ranks on one more CPU than there are ranks) is 1.4-10.3 times
+SE mode in OS mode with PIMID's MPI and 1.7-6.9 times with MPICH: the waits of thread ranks are system calls and
 wake-up interrupts under the guest kernel, and MPICH's ranks poll.
 
 ## Speed

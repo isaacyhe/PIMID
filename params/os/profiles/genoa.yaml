@@ -4,8 +4,8 @@
 # model, and the fallback for a CPU model without a profile of its own. It was fitted on the host preset named below;
 # the costs are core cycles, so they also apply to another host configuration, at that host's clock.
 # Fitted 2026-11-29 (target cycles) against the AMD EPYC 9684X 96-Core Processor under Linux 6.8.0-151-generic (spectre_v2: Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; STIBP: always-on; PBRSB-eIBRS: Not affected; BHI: Not affected; spec_rstack_overflow: Mitigation: Safe RET), on the host
-# preset zen4-epyc-9684x at 3700 MHz with the guest CPU model EPYC-Genoa. Fitted rows: mprot1, sig, syscall, syscall_ni, wpfault, yield, zfault; median error 3.0 %, largest 16.4 %.
-# Wake cost fitted in a closed loop on pipex (native with the clocks held): converged after 3 runs, error +0.3 %.
+# preset zen4-epyc-9684x at 3700 MHz with the guest CPU model EPYC-Genoa. Fitted rows: mprot1, sig, syscall, syscall_ni, wpfault, yield, zfault; median error 3.0 %, largest 16.5 %.
+# Wake cost fitted in a closed loop on pipex (native with the clocks held): converged after 3 runs, error -0.0 %.
 # Native anchor: the suite on the AMD EPYC 9684X (microcode 0xa101253) under its distribution kernel, Linux
 # 6.8.0-151-generic, 7 runs of every row, with the clocks of the CPUs it runs on held at their highest (a utilization
 # clamp, so a CPU woken from idle does not run at a low clock). That kernel mitigates the Transient Scheduler Attacks:
@@ -17,8 +17,8 @@
 # weak priors (the CR3 write 100 cycles, the interrupt 690 cycles; IRET, XSAVE and the kernel return from the
 # processor's own hardware rows); every value lies inside its leave-one-row-out range. The wake cost in a closed loop
 # on pipex (a pipe round trip between two CPUs), against this clock-held round: 2.00 wake-ups per round trip.
-# Residuals, the suite rerun with these costs (simulated against native): fitted rows median 2.7 %, largest 16.2 %
-# (the signal row); pipex +0.3 %; pipe (two processes on one CPU, a check row) 0.82 of native.
+# Residuals, the suite rerun with these costs (simulated against native): fitted rows median 2.9 %, largest 16.4 %
+# (the signal row); pipex -0.0 %; pipe (two processes on one CPU, a check row) 0.79 of native.
 profile: genoa
 cpu_models: [EPYC-Genoa]
 fallback: true
@@ -31,7 +31,7 @@ event_cycles:
   syscall: 586
   sysret: 586
   iret: 138
-  exception: 1149
+  exception: 1150
   interrupt: 690
   kernel_ret: 40
   kernel_indirect: 0
@@ -41,5 +41,5 @@ event_cycles:
   xsave: 411
   wrmsr: 0
   verw: 0
-  context_switch: 1543
-  wake: 5153
+  context_switch: 1292
+  wake: 5109

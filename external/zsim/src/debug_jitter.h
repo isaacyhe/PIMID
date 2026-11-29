@@ -5,13 +5,14 @@
  * between two threads' steps at random; this widens them on purpose, at the places where threads hand work to each
  * other: the untimed schedule's turns and its start barrier, idle, resume and wake, the hand-over to the timed phase,
  * the wake gate, a join and its settle, a halt's leave, the phase barrier's waits, a wakeup of a waiting thread, and
- * a PE's launch, stop and end.
+ * a PE's launch, stop and end; in app mode also a syscall that keeps its core (a fake leave), as if the host ran it slowly.
  *
  * Unset (the default), each site is one relaxed load and a predicted branch, and nothing is printed: a run is the
  * same as one without this file. Set:
  *   PIMID_DEBUG_JITTER=<seed>      on, with this seed (a nonzero integer; 0: off)
  *   PIMID_DEBUG_JITTER_PCT=<p>     the share of site visits that sleep, in percent (default 20)
  *   PIMID_DEBUG_JITTER_MAX_US=<u>  the longest sleep in microseconds (default 2000); lengths are log-uniform from 1 us
+ *   PIMID_DEBUG_JITTER_SITES=<a,b> only these sites sleep (names as in siteName; default: every site)
  * The seed fixes each thread's draws by the order of its own visits. The host still decides how the threads
  * interleave, so two runs with one seed are two different schedules, and both must give the run's one result.
  * The run's end prints one line with the sleeps per site (debugReport). */
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <time.h>
 
 namespace pimid_jitter {
@@ -46,16 +48,17 @@ enum Site : unsigned {
     PE_LAUNCH,   // a PE launch (the doorbell)
     PE_STOP,     // a PE stop request
     PE_EXIT,     // a PE's end
+    SYSCALL,     // app mode: a guest syscall entered (read, write, poll, a wait ...), after the scheduler's leave decision
     NSITES
 };
 inline const char* siteName(unsigned s) {
     static const char* const n[NSITES] = {"turn", "seen", "idle", "resume", "wake", "handover", "gate", "join", "joined",
                                           "settle", "halt", "leave", "barrier", "yield", "wakeup", "context", "pe_launch",
-                                          "pe_stop", "pe_exit"};
+                                          "pe_stop", "pe_exit", "syscall"};
     return s < NSITES ? n[s] : "?";
 }
 
-struct Cfg { uint64_t seed = 0; uint32_t pct = 20; uint32_t maxUs = 2000; };
+struct Cfg { uint64_t seed = 0; uint32_t pct = 20; uint32_t maxUs = 2000; uint64_t sites = ~0ull; };
 inline Cfg g_cfg;
 inline std::atomic<int> g_state{-1};   // -1 not read yet, 0 off, 1 on
 inline std::atomic<uint64_t> g_sleeps[NSITES];
@@ -70,6 +73,14 @@ inline int initSlow() {
         g_cfg.seed = seed;
         if (const char* p = getenv("PIMID_DEBUG_JITTER_PCT")) g_cfg.pct = (uint32_t)std::min<unsigned long>(100, strtoul(p, nullptr, 0));
         if (const char* m = getenv("PIMID_DEBUG_JITTER_MAX_US")) g_cfg.maxUs = (uint32_t)std::max<unsigned long>(1, strtoul(m, nullptr, 0));
+        if (const char* l = getenv("PIMID_DEBUG_JITTER_SITES")) {
+            g_cfg.sites = 0;
+            for (unsigned k = 0; k < NSITES; k++) {
+                const char* n = siteName(k); const size_t len = strlen(n);
+                for (const char* q = l; (q = strstr(q, n)) != nullptr; q += len)
+                    if ((q == l || q[-1] == ',') && (q[len] == 0 || q[len] == ',')) { g_cfg.sites |= 1ull << k; break; }
+            }
+        }
         fprintf(stderr, "[debug] PIMID_DEBUG_JITTER=%lu: random host sleeps at the scheduler's sync points (%u%% of the visits, "
                 "1 to %u us); a debug run: its results must equal the run's without it\n",
                 (unsigned long)seed, g_cfg.pct, g_cfg.maxUs);
@@ -89,6 +100,7 @@ inline void hit(unsigned site) {
         x = (g_cfg.seed * 0x9E3779B97F4A7C15ull) ^ (t * 0xD1B54A32D192ED03ull) ^ 0x2545F4914F6CDD1Dull;
         if (!x) x = 1;
     }
+    if (site < 64 && !(g_cfg.sites >> site & 1)) return;
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;   // xorshift64
     g_visits.fetch_add(1, std::memory_order_relaxed);
     if ((uint32_t)(x % 100) >= g_cfg.pct) return;

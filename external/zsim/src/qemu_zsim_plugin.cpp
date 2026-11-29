@@ -10329,6 +10329,7 @@ static void syscall_cb(unsigned int vcpu_index,
                                        std::memory_order_release);
             zinfo->sched->syscallLeave(procIdx, tid, cid, synth_pc,
                                        (int)num, a1, a2);
+            PIMID_JITTER(SYSCALL);   // debug only: the call takes long on the host (a fake leave keeps its core meanwhile)
             /* Whether fake or real leave occurred, set joinPtrs so the
              * next execution callback triggers Join(), which handles
              * both cases: fakeLeave fast-path or full bar.join(). */

@@ -466,6 +466,26 @@ receiving buffer holds its credit round trip ([network.md](network.md)), and
 each level's router instances take the mean depth of the level's router input
 buffers, so the area and leakage of the deeper buffers are charged.
 
+**An idle network.** A device whose in-memory network carries no packet in the
+region (one PE whose accesses all stay off the network, say) still has the
+network it built, and its statistics file says so: the routers by level, their
+buffers, the clock and the widths, with zero traffic. It is priced as built, in
+a device run and in a co-simulation alike: the same routers, links and network
+interfaces at their port counts and process nodes as in any other run, with
+zero accesses. Its traffic energy is 0. Its leakage and its clock network are
+charged over the region (McPAT's clock network charges its global part every
+cycle; the local part is gated by the duty, here 0), and each die's clock trunk
+reaches the network's routers on that die, as in a run with traffic.
+`noc.pg: true` gates the leakage by the network's measured idle residency, as
+for any network. The run log says "the in-memory network carried no traffic in
+the region (0 packets): priced as an idle network". A fabric Garnet built flat
+as a ring, a crossbar or a bus is one McPAT network instance (a mesh adds its
+links as a second one); it is priced from its statistics in a co-simulation as
+in a device run, with the same structure. A co-simulation prices its device
+network from a placeholder fabric (a router grid and a bus at zero activity)
+only when the statistics file is missing (a detailed network without one is
+refused); its log line says so, and that the NoC power is not measured.
+
 **Wire activity (measured).** Every NoC link, bus
 and TSV wire is charged C V^2 per 0->1 transition (the DSENT / ORION 2.0
 physical convention), on the measured data: zsim reads each fabric packet's

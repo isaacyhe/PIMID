@@ -5,7 +5,7 @@
 # cycles, so they also apply to another host configuration, at that host's clock.
 # Fitted 2026-11-29 (target cycles) against the Intel(R) Xeon(R) w9-3575X under Linux 6.8.0-151-generic (spectre_v2: Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; PBRSB-eIBRS: SW sequence; BHI: BHI_DIS_S; spec_rstack_overflow: Not affected), on the host
 # preset sapphirerapids-w9-3575x at 2200 MHz with the guest CPU model SapphireRapids. Fitted rows: mprot1, sig, syscall, syscall_ni, wpfault, yield, zfault; median error 3.1 %, largest 3.8 %.
-# Wake cost fitted in a closed loop on pipex (native with the clocks held): converged after 4 runs, error -0.9 %.
+# Wake cost fitted in a closed loop on pipex (native with the clocks held): converged after 30 runs, error +2.1 %.
 # Native anchor: the suite on the Intel Xeon w9-3575X (turbo off; microcode 0x2b000661) under its distribution kernel,
 # Linux 6.8.0-151-generic, 7 runs of every row, with the clocks of the CPUs it runs on held at their highest (a
 # utilization clamp, so a CPU woken from idle does not run at a low clock). The processor is not affected by the
@@ -18,8 +18,8 @@
 # weak priors (the CR3 write 100 cycles, the interrupt 690 cycles; IRET, XSAVE and the kernel return from the
 # processor's own hardware rows); every value lies inside its leave-one-row-out range. The wake cost in a closed loop
 # on pipex (a pipe round trip between two CPUs), against this clock-held round: 2.01 wake-ups per round trip.
-# Residuals, the suite rerun with these costs (simulated against native): fitted rows median 3.3 %, largest 4.5 % (the
-# system call row); pipex -0.9 %; pipe (two processes on one CPU, a check row) 0.76 of native.
+# Residuals, the suite rerun with these costs (simulated against native): fitted rows median 2.3 %, largest 4.5 % (the
+# system call row); pipex +2.1 %; pipe (two processes on one CPU, a check row) 0.74 of native.
 profile: sapphirerapids
 cpu_models: [SapphireRapids]
 fallback: false
@@ -32,15 +32,15 @@ event_cycles:
   syscall: 79
   sysret: 79
   iret: 345
-  exception: 944
+  exception: 945
   interrupt: 690
   kernel_ret: 4
   kernel_indirect: 0
   cr3_write: 100
-  invlpg: 303
+  invlpg: 304
   swapgs: 0
   xsave: 422
   wrmsr: 0
   verw: 0
-  context_switch: 101
-  wake: 2812
+  context_switch: 108
+  wake: 3125

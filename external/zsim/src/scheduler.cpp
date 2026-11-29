@@ -107,8 +107,35 @@ bool IsSleepingInFutex(uint32_t linuxPid, uint32_t linuxTid, uintptr_t futexAddr
 }
 
 
+/* App mode: a call that a fake leave keeps on its core (syscallLeave) and that returns by itself. The host may run it
+ * slowly, as a write to a log file on a loaded node, but no simulated thread has to act before it returns. The stall
+ * detector below used to force such a call off its core after about 0.2 s of wall time without a phase end, and
+ * blacklisted its PC. From then on the thread left and rejoined around every such call at phases the host's timing
+ * chose, which moved the program's interleaving: the MPI runtime's polling counts and the data its traffic carried
+ * changed, on a loaded host only. Such a call now keeps its core until it returns; the phase waits for it as for a
+ * slow instruction, and the run is the one an idle host gives. The detector still acts, as before, on a call that can
+ * wait for another thread: a read or poll on a pipe or socket, an accept, a sleeping futex not marked blocking. A
+ * write to a pipe, FIFO or socket can wait for its reader; it is let go after kSelfReturnBackstopNs with no phase end
+ * (a reader that cannot run), with a warning. */
+static const uint64_t kSelfReturnBackstopNs = 120ull * 1000 * 1000 * 1000;
+enum SelfReturn { SR_NO = 0, SR_YES, SR_UNLESS_STUCK };
+static SelfReturn returnsByItself(int nr, uint64_t pc, uint64_t arg0) {
+    switch (nr) {
+        case 35: case 230: return SR_YES;                      // nanosleep, clock_nanosleep on the host's clock
+        case 202: return pc == 0x1000 + 202 ? SR_YES : SR_NO;  // a futex call that does not sleep (a wake, a changed word)
+        case 0: case 1: {                                      // read, write
+            struct stat st;
+            if (fstat((int)arg0, &st) != 0) return SR_NO;
+            if (S_ISREG(st.st_mode) || S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) return SR_YES;
+            return nr == 1 ? SR_UNLESS_STUCK : SR_NO;
+        }
+        default: return SR_NO;
+    }
+}
+
 void Scheduler::watchdogThreadFunc() {
     uint64_t lastPhase = 0;
+    uint64_t selfStallNs = 0;   // when the fake leaves that return by themselves began holding the phase (0: none)
     int multiplier = 1;
     uint64_t lastMs = 0;
     uint64_t fakeLeaveStalls = 0;
@@ -134,6 +161,7 @@ void Scheduler::watchdogThreadFunc() {
         if (lastPhase != curPhase && pendingPidCleanups.size() == 0) {
             lastPhase = curPhase;
             fakeLeaveStalls = 0;
+            selfStallNs = 0;
             if (multiplier < WATCHDOG_MAX_MULTIPLER) multiplier++;
             continue;
         }
@@ -162,7 +190,27 @@ void Scheduler::watchdogThreadFunc() {
 
         if (!skipStallEscalation &&
             lastPhase == curPhase && !fakeLeaves.empty() && (fakeLeaves.front()->th->futexJoin.action != FJA_WAKE)) {
+            /* the first fake leave that may wait for another thread is the one let go; one that returns by itself
+             * keeps its core (returnsByItself) */
+            FakeLeaveInfo* act = nullptr;
             if (++fakeLeaveStalls >= stallThreshold) {
+                const uint64_t nowNs = getNs();
+                if (!selfStallNs) selfStallNs = nowNs;
+                for (FakeLeaveInfo* q = fakeLeaves.front(); q && !act; q = q->next) {
+                    const SelfReturn r = returnsByItself(q->syscallNumber, q->pc, q->arg0);
+                    if (r == SR_NO) act = q;
+                    else if (r == SR_UNLESS_STUCK && nowNs - selfStallNs > kSelfReturnBackstopNs) {
+                        warn("[zsim] a write to a pipe, FIFO or socket (fd %ld) has kept its core %lu s without a phase end: "
+                             "its reader may be a simulated thread that cannot run; it leaves its core",
+                             (long)q->arg0, (unsigned long)((nowNs - selfStallNs) / 1000000000ull));
+                        act = q;
+                    }
+                }
+                if (!act) fakeLeaveStalls = 0;   // every one returns by itself: the phase waits for them
+                else if (act != fakeLeaves.front()) { fakeLeaves.remove(act); fakeLeaves.push_front(act); }
+            }
+            if (act) {
+                selfStallNs = 0;
                 info("Detected possible stall due to fake leaves (%ld current)", fakeLeaves.size());
                 // Uncomment to print all leaves
                 FakeLeaveInfo* pfl = fakeLeaves.front();
@@ -218,6 +266,7 @@ void Scheduler::watchdogThreadFunc() {
             }
         } else {
             fakeLeaveStalls = 0;
+            selfStallNs = 0;
         }
 
         if (lastPhase == curPhase && scheduledThreads == outQueue.size() && !sleepQueue.empty()) {

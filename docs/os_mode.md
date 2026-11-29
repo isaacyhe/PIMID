@@ -242,7 +242,7 @@ fitted by non-negative least squares on the rows dominated by kernel entries and
 `sched_yield` between two processes, page faults, `mprotect`), with weak priors for the CR3 write and the interrupt
 from published hardware measurements, and checked by rerunning the suite with them. Each profile's header names the
 processor, its kernel and mitigations, the host preset, the fitted rows and the fit's median and largest error. A pipe
-between two processes on one CPU, a check row, stays 18 % (genoa) and 24 % (sapphirerapids) below the native time: the
+between two processes on one CPU, a check row, stays 21 % (genoa) and 26 % (sapphirerapids) below the native time: the
 native kernel also accounts each sleep and wake-up in the control groups the program runs in (pressure-stall
 information, group scheduling, memory cgroups) and runs AppArmor's checks, which the guest kernel does not do
 ([guest/calib/README.md](../guest/calib/README.md#what-a-profile-does-not-close-the-pipe-row)). The wake of a halted
@@ -367,9 +367,10 @@ two ways, chosen by the host's `os_config.mpi_runtime`:
   0.5 ms, and its next balancing pass can be milliseconds away, while every rank keeps polling. Natively, 16 unbound
   MPICH ranks of the histogram took a median 15 ms on 16, 17 or 32 cores, against 0.17 ms bound one per core. In the
   guest, the same kernel with 16 ranks on 16 CPUs took 0.32 to 13.99 million cycles over four initial states
-  (`perturb_seed` 0 to 3) unbound and without the warm-up below, and 0.31 to 0.32 million bound and warmed (0.30 to
-  0.35 million warmed but unbound). With the warm-up, the 4-rank histogram on 4 CPUs took 0.21 to 0.24 million bound
-  and 0.17 to 0.27 million unbound (`perturb_seed` 1 to 3): binding narrows the spread over the initial states.
+  (`perturb_seed` 0 to 3) unbound and built without the warm-up below, and 0.29 to 0.34 million bound and warmed
+  (0.31 to 0.36 million warmed but unbound). With the warm-up, the 4-rank histogram on 4 CPUs took 0.17 to 0.22
+  million bound and 0.18 to 0.25 million unbound (`perturb_seed` 1 to 3): binding narrows the spread over the
+  initial states.
   `mpi_bind: none` leaves the ranks to the guest kernel's scheduler.
 - **The request pool is grown before the region.** MPICH preallocates 8 requests; the first time a rank has more
   alive at once it allocates 4 096 more and touches them all (4.5 MB, about 1 100 page faults: about 2 ms, natively
@@ -382,10 +383,10 @@ two ways, chosen by the host's `os_config.mpi_runtime`:
   guest kernel (futex): their CPUs halt and are woken by interrupts, one after another. Both measure the same region,
   from the barrier's release to the last rank's arrival at its end. Measured on a host alone with 4 guest CPUs (ROI
   cycles, MPICH bound and warmed against threads, the default untimed turn, over four initial states,
-  `perturb_seed` 0 to 3): histogram 177 to 236 thousand against 685 to 757 thousand, BFS 338 to 434 thousand against
-  1.28 to 1.36 million and 2-D stencil 204 to 258 thousand against 516 to 580 thousand, where the threads' sleeps
-  and wakes in the barriers, the reduction and the exchanges cost 2.5 to 3.5 times MPICH's polling (by the means);
-  STREAM triad 104 to 120 thousand against 116 to 133 thousand and GEMV 109 to 178 thousand against 140 to 144
+  `perturb_seed` 0 to 3): histogram 172 to 219 thousand against 689 to 713 thousand, BFS 397 to 447 thousand against
+  1.25 to 1.35 million and 2-D stencil 197 to 216 thousand against 517 to 657 thousand, where the threads' sleeps
+  and wakes in the barriers, the reduction and the exchanges cost 2.8 to 3.4 times MPICH's polling (by the means);
+  STREAM triad 109 to 141 thousand against 124 to 142 thousand and GEMV 108 to 178 thousand against 140 to 145
   thousand, where the region holds mostly computation and the two runtimes lie within or near each other's spread.
   An MPICH run also takes longer to simulate: mpiexec, its proxy and the N processes
   start before the ROI, one CPU at a time (about 110 million guest instructions at 4 ranks and several hundred million
@@ -640,7 +641,7 @@ alone, a host with the device's memory as node 1, and a launch on the PEs, each 
   until the driver resolves it; at most 2 048 guest CPUs and PEs together, and 1 024 contexts.
 - MPI ranks on several PEs: their DRAM charges are not yet reconciled with the replayed controller at their
   rendezvous as in SE mode (no over-charge refunded, no delay applied), so a 2-D stencil or BFS on 8 PEs takes
-  1.16-1.31 times its SE-mode time ([mode_comparison.md](mode_comparison.md#how-close-they-are)). A later release
+  1.17-1.30 times its SE-mode time ([mode_comparison.md](mode_comparison.md#how-close-they-are)). A later release
   reconciles them as SE mode does.
 - MPI on the host: with `mpi_runtime: pimid` the ranks are threads of one process and PIMID's MPI model does not
   price their messages; with `mpich` they are processes of one guest machine, exchanging messages through shared

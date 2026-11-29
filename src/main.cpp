@@ -19390,10 +19390,12 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
             }
             }
 
-            // Avoid McPAT's homogeneous_NoCs=1 code path (number_of_NoCs == 1),
-            // which CACTI 6.5-P routes through a configuration that crashes on
-            // "Must have at least one port" regardless of the per-bank ports
-            // emitted in the XML. So we must always emit >= 2 NoC levels.
+            // The placeholder below always emits two NoC levels: McPAT's
+            // homogeneous_NoCs=1 code path (number_of_NoCs == 1) was once seen to
+            // crash CACTI 6.5-P on "Must have at least one port" for that
+            // placeholder. A device fabric built from its statistics is passed
+            // as built, one instance or more, as device scope passes it (a flat
+            // ring, crossbar or bus fabric is one instance there too).
             //
             // 1.9.22: for DEVICE nodes, source those levels from the MEASURED
             // Garnet traffic the run already wrote to garnet_stats.txt, via the
@@ -19418,7 +19420,28 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                                  " device fabric from a placeholder." << std::endl;
                     std::exit(3);
                 }
-                if (g.total_packets > 0) {
+                /* AN IDLE NETWORK IS MEASURED, NOT MISSING. A device whose
+                 * in-memory network carried no packet in the region (one PE
+                 * whose accesses all stay off the fabric, a device the host
+                 * never offloads to) still writes its statistics file, and
+                 * the file describes the network the run built: its routers
+                 * by level, their buffers, its clock and widths, with zero
+                 * traffic. It is priced as device scope prices it, through
+                 * the same levels (routers, links and network interfaces as
+                 * built, the same process-node rules) with zero accesses: no
+                 * traffic energy, and the leakage and clock network of the
+                 * built fabric over the region. Such a file used to fall to
+                 * the placeholder below, a router grid and a bus that are not
+                 * the built fabric, under a warning that the NoC power was not
+                 * measured. A built fabric that is one McPAT instance (a flat
+                 * ring, crossbar or bus: no links instance of its own) is
+                 * priced from its statistics as well, as device scope prices
+                 * it; it used to take the placeholder, measured traffic and
+                 * all, because this path asked for two. The placeholder now
+                 * serves only a run with no statistics file, or a fabric that
+                 * gives no McPAT instance at all, and says which. */
+                size_t measured_levels = 0;
+                if (g.file_found) {
                     uint64_t dev_cycles = (zsim_stats.dev_wall_cycles > 0)
                                         ? zsim_stats.dev_wall_cycles
                                         : (g.total_cycles > 0 ? g.total_cycles : total_cycles);
@@ -19426,27 +19449,40 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                         dev_cycles = static_cast<uint64_t>(wall_seconds * node.frequency_mhz * 1e6);
                     auto measured = buildNoCLevelsForMcPAT(config, g, dev_cycles, overrides, node.name,
                                                            zsim_stats.pemi_remote_acc, gpath);
-                    if (measured.size() >= 2) {
+                    measured_levels = measured.size();
+                    if (!measured.empty()) {
                         mcpat.setNoCLevels(measured);
                         noc_from_measurement = true;
-                        pimid::debugStream(std::cout) << "  [NoC] " << node.name << ": priced from measured Garnet"
-                                  << " (" << measured.size() << " levels, "
-                                  << g.total_packets << " packets, "
-                                  << g.total_flits << " flits, "
-                                  << g.total_hops << " link hops, "
-                                  << g.total_router_traversals << " router flit traversals)"
-                                  << std::endl;
+                        if (g.total_packets == 0) {
+                            std::cout << "  [NoC] " << node.name << ": the in-memory network carried no traffic"
+                                         " in the region (0 packets): priced as an idle network, the network as"
+                                         " built (" << measured.size() << " instances: its routers, links and"
+                                         " network interfaces) with no traffic energy, its leakage and clock"
+                                         " network over the region" << std::endl;
+                        } else {
+                            pimid::debugStream(std::cout) << "  [NoC] " << node.name << ": priced from measured Garnet"
+                                      << " (" << measured.size() << " levels, "
+                                      << g.total_packets << " packets, "
+                                      << g.total_flits << " flits, "
+                                      << g.total_hops << " link hops, "
+                                      << g.total_router_traversals << " router flit traversals)"
+                                      << std::endl;
+                        }
                     }
                 }
                 if (!noc_from_measurement) {
-                    std::cout << "  [NoC] " << node.name
-                              << ": WARNING no usable Garnet stats -- falling back to the"
-                                 " placeholder duty cycle (NoC power is NOT measured)."
-                              << " path=" << gpath
-                              << " exists=" << (access(gpath.c_str(), R_OK) == 0 ? "yes" : "no")
-                              << " packets=" << g.total_packets
-                              << " hops=" << g.total_hops
-                              << std::endl;
+                    if (!g.file_found)
+                        std::cout << "  [NoC] " << node.name << ": WARNING the network statistics file " << gpath
+                                  << " does not exist: the in-memory network is priced from a placeholder fabric"
+                                     " (a router grid and a bus at zero activity), not from the network the run"
+                                     " built (NoC power is NOT measured)" << std::endl;
+                    else
+                        std::cout << "  [NoC] " << node.name << ": WARNING the network the run built gives "
+                                  << measured_levels << " McPAT NoC instances: it is priced from a placeholder"
+                                     " fabric (a router grid and a bus at zero activity), not from its statistics ("
+                                  << g.total_packets
+                                  << " packets, " << g.total_hops << " link hops in " << gpath
+                                  << "; NoC power is NOT measured)" << std::endl;
                 }
             }
             /* 1.12.23: THE HOST CPU'S ON-CHIP NETWORK, priced (plan item B3; * rule: the published ring by default, the crossbar and a

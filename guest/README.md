@@ -96,7 +96,10 @@ MPICH's `mpiexec` and its proxy in `/usr/bin`, and `libmpi.so.12` in
 `/usr/lib/x86_64-linux-gnu`. The cpio is written by the
 kernel's `gen_init_cpio` with one time stamp and owner 0:0 and compressed with
 `gzip -n`, so it is reproducible; `DIR/initramfs.record` lists every file's
-hash.
+hash. The image does not carry PIMID's version number: in the MPI programs,
+the component stamp of PIMID's MPI library is `guest-` and 16 hex digits of a
+SHA-256 of its two source files (`pimid_mpi.cpp`, `pimid_mpi.h`), which the
+record names, so the same sources give the same image under any version.
 
 `build_rootfs.sh` adds layers to the small image (the kernel unpacks
 concatenated archives in order). A recipe names its source tarballs with their
