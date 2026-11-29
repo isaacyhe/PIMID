@@ -346,6 +346,18 @@ changes power and area only, never the timing. Another cache above 64 MB (a proc
 as the cache record's 2 MB slices. The processing elements' caches, and a host whose configuration gives its own cache block,
 keep CACTI's array time as their latency, which is far below a load-to-use (1 cycle for a 256 KB array at 22 nm and 2 GHz).
 
+**Host presets.** `system.hosts[].preset` names a processor in `params/host/<name>.yaml`: its clock, its L3 size and its
+caches in the record's `host` format, which replace the record's host core for that host (the configuration's keys still
+win). `zen4-epyc-9684x` is an AMD EPYC 9684X core (Zen 4 with 3D V-Cache) at its 3.7 GHz boost clock: 32 KB 8-way L1D at
+4 cycles, 32 KB 8-way L1I, 1 MB 8-way L2 at 14 cycles, the 96 MB L3 of its core complex at 14.6 ns load-to-use, filled by
+the L2's evictions (non-inclusive). `sapphirerapids-w9-3575x` is an Intel Xeon w9-3575X core at its 2.2 GHz base clock
+(turbo off) with the record's Golden Cove caches and a 96 MB L3 (the processor has 97.5 MB, which no power-of-two set
+count builds). Both 96 MB L3s are built 12-way for the same reason, and the run says so. Each file gives the sources of
+its values. The out-of-order core is the core record's for every host. With `os: linux` a preset also gives the
+OS-mode TLB (Zen 4: a 72-entry fully associative first level and a 3072-entry 24-way second level; Sapphire
+Rapids: 96 entries 6-way and 2048 entries 16-way) and the cost of user-mode IRET, XSAVE, XRSTOR and VERW, measured on
+the processor (`system_mode` in the file).
+
 The old host (32 KB 8-way L1D, 32 KB 4-way L1I, 256 KB 8-way L2, a 32 MB 16-way L3, CACTI's array times of 1, 1, 1 and 6 cycles
 as latencies) is the cache block `l1d_kb: 32`, `l1d_ways: 8`, `l1d_latency_ns: 0.5`, `l1i_kb: 32`, `l1i_ways: 4`,
 `l1i_latency_ns: 0.5`, `l2_kb: 256`, `l2_ways: 8`, `l2_latency_ns: 0.5`, `l3_kb: 32768`, `l3_ways: 16`, `l3_latency_ns: 3.0`,
@@ -390,7 +402,7 @@ as latencies) is the cache block `l1d_kb: 32`, `l1d_ways: 8`, `l1d_latency_ns: 0
   `mispredStallCycles`, `indirBranches`, `indirMispreds`, `rasReturns`,
   `rasMispreds`, `directBranches`, `btbMisses`, `roiBpHistWrites`,
   `roiBpPhtWrites`, `repDrainedLoads/Stores`, `memMismatchLoads/Stores`.
-- Under QEMU user-mode execution the plugin decodes each guest x86 instruction
+- In either mode the plugin decodes each guest x86 instruction
   into ZSim `DynUop`s (register read/write sets, latency class, functional-unit
   port, load/store markers) with a minimal in-tree x86-64 decoder
   (`external/zsim/src/x86_decoder.h`). This drives the out-of-order core's

@@ -25,6 +25,13 @@
 
 #include "memory_hierarchy.h"
 
+/* the registry of every memory object (memory_hierarchy.h); function-local static: safe before other static initialisers */
+g_vector<MemObject*>& zsimAllMemObjects() {
+    static g_vector<MemObject*> objs;
+    return objs;
+}
+thread_local bool t_pimidWarm = false;
+
 static const char* accessTypeNames[] = {"GETS", "GETX", "PUTS", "PUTX"};
 static const char* invTypeNames[] = {"INV", "INVX"};
 static const char* mesiStateNames[] = {"I", "S", "E", "M"};

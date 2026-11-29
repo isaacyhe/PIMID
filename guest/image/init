@@ -1,0 +1,90 @@
+#!/bin/sh
+# PIMID guest init (busybox sh). Runs one program per boot, then powers off.
+#
+# Protocol (the host side is guest/run/pimid-guest):
+#  1. Mount the pseudo file systems and print PIMID_GUEST_READY, the CPU
+#     flags the kernel set (PIMID_GUEST_CPU_FLAGS: the runner warns when
+#     rep_good is missing) and the memory nodes (PIMID_GUEST_NODE,
+#     PIMID_GUEST_SRAT: the runner checks them against the layout it gave).
+#     Issue the snapshot point (pimid-roi snapshot): the boot of a
+#     deterministic snapshot stops the guest there; anywhere else it does
+#     nothing.
+#  2. Wait for a run request: the QEMU firmware configuration file
+#     opt/pimid/run starts with "PIMID_RUN 1". The QEMU that boots the guest
+#     for a snapshot gives "PIMID_WAIT" there, so a guest booted for a
+#     snapshot never reaches step 3: the snapshot is always taken before the
+#     workload starts. The request is read only after the run's QEMU resumes
+#     the snapshot (or, for a run without a snapshot, at once).
+#  3. If the request carries a program file, copy it from opt/pimid/run.prog
+#     (a slot of fixed size) to /pimid-guest, in one pass through the fw_cfg
+#     I/O ports (pimid-fwcopy); through the sysfs file only if the ports are
+#     not available (its reads restart at the item's first byte, so that copy
+#     takes time quadratic in the program's size).
+#  4. Run the request with pimid-run: the program's own environment and
+#     arguments, its output into files, between the ROI markers when the
+#     program has none of its own. Print PIMID_WORKLOAD_EXIT <status>, the
+#     program's output, PIMID_GUEST_DONE, and power off.
+# Nothing here reads the kernel command line: every run of one snapshot has
+# the same command line, whatever it runs.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/pimid/bin
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/shm /tmp /pimid-guest
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=0755 tmpfs /pimid-guest
+exec </dev/console >/dev/console 2>&1
+ifconfig lo 127.0.0.1 up 2>/dev/null
+hostname pimid                                    # a name the guest resolves (MPICH's channel looks its own up)
+printf '127.0.0.1 localhost pimid\n' > /etc/hosts
+
+FW=/sys/firmware/qemu_fw_cfg/by_name/opt/pimid
+echo "PIMID_GUEST_READY kernel=$(uname -r) cpus=$(grep -c ^processor /proc/cpuinfo) nodes=$(cat /sys/devices/system/node/online 2>/dev/null)"
+echo "PIMID_GUEST_CPU_FLAGS $(sed -n 's/^flags[[:space:]]*: //p' /proc/cpuinfo | head -1)"
+# the memory nodes: each node's CPUs and memory, and the ranges the kernel read from the ACPI SRAT (the runner checks
+# them against the layout it gave QEMU: node 0 the host's memory with every CPU, node 1 the device's memory without)
+for n in /sys/devices/system/node/node[0-9]*; do
+  [ -d "$n" ] || continue
+  echo "PIMID_GUEST_NODE ${n##*/node} cpus=$(cat $n/cpulist) mem_kb=$(sed -n 's/.*MemTotal: *\([0-9]*\) kB.*/\1/p' $n/meminfo)"
+done
+dmesg | sed -n 's/.*SRAT: Node \([0-9]*\) PXM [0-9]* \[mem \(0x[0-9a-f]*\)-\(0x[0-9a-f]*\)\]\(.*\)$/PIMID_GUEST_SRAT \1 \2 \3\4/p'
+
+pimid-roi snapshot 2>/dev/null
+
+if [ ! -r $FW/run/raw ]; then
+  echo "PIMID_GUEST_ERROR no run request file (QEMU -fw_cfg name=opt/pimid/run)"
+  poweroff -f
+fi
+echo PIMID_GUEST_WAITING
+while :; do
+  read -r head < $FW/run/raw
+  [ "$head" = "PIMID_RUN 1" ] && break
+  usleep 10000
+done
+# the request is padded to a fixed size; keep the lines up to "end"
+sed '/^end$/q' $FW/run/raw > /tmp/pimid.request
+
+if grep -q '^prog_file ' /tmp/pimid.request; then
+  # the program's bytes lead opt/pimid/run.prog, a slot of fixed size (the
+  # sysfs file keeps the size the boot saw, so the size never changes)
+  set -- $(sed -n 's/^prog_file //p' /tmp/pimid.request)
+  if ! pimid-fwcopy opt/pimid/run.prog "$2" "/pimid-guest/$1"; then
+    echo "PIMID_GUEST_NOTE the program was copied through the sysfs file (slow)"
+    head -c "$2" $FW/run.prog/raw > "/pimid-guest/$1"
+  fi
+  chmod 0755 "/pimid-guest/$1"
+fi
+
+echo PIMID_WORKLOAD_START
+pimid-run /tmp/pimid.request
+rc=$?
+echo "PIMID_WORKLOAD_EXIT $rc"
+echo PIMID_STDOUT_BEGIN
+cat /tmp/pimid.stdout 2>/dev/null
+echo PIMID_STDOUT_END
+echo PIMID_STDERR_BEGIN
+cat /tmp/pimid.stderr 2>/dev/null
+echo PIMID_STDERR_END
+echo PIMID_GUEST_DONE
+poweroff -f

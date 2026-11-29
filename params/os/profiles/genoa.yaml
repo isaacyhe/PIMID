@@ -1,0 +1,45 @@
+# PIMID kernel event-cost profile `genoa`: the host-core cycles OS mode adds to each kernel event (the event_cycles
+# of the os record, params/os/default.yaml), fitted with guest/calib against an AMD EPYC 9684X running its distribution
+# kernel as it is (the native kernel's mitigations are inside the costs). It is the profile of the EPYC-Genoa guest CPU
+# model, and the fallback for a CPU model without a profile of its own. It was fitted on the host preset named below;
+# the costs are core cycles, so they also apply to another host configuration, at that host's clock.
+# Fitted 2026-11-29 (target cycles) against the AMD EPYC 9684X 96-Core Processor under Linux 6.8.0-151-generic (spectre_v2: Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; STIBP: always-on; PBRSB-eIBRS: Not affected; BHI: Not affected; spec_rstack_overflow: Mitigation: Safe RET), on the host
+# preset zen4-epyc-9684x at 3700 MHz with the guest CPU model EPYC-Genoa. Fitted rows: mprot1, sig, syscall, syscall_ni, wpfault, yield, zfault; median error 3.0 %, largest 16.4 %.
+# Wake cost fitted in a closed loop on pipex (native with the clocks held): converged after 3 runs, error +0.3 %.
+# Native anchor: the suite on the AMD EPYC 9684X (microcode 0xa101253) under its distribution kernel, Linux
+# 6.8.0-151-generic, 7 runs of every row, with the clocks of the CPUs it runs on held at their highest (a utilization
+# clamp, so a CPU woken from idle does not run at a low clock). That kernel mitigates the Transient Scheduler Attacks:
+# it clears the CPU buffers (VERW) on every return to user space. The guest kernel (Linux 6.8.12) does not do this
+# itself, so the fitted entry and exit costs include it.
+# Simulated side: a host alone with 8 guest CPUs on the host preset, the stock Linux 6.8.12 guest kernel and the
+# release guest image, resumed from a deterministic snapshot, untimed turns at their default (adaptive).
+# Method: every class but the wake cost by non-negative least squares on the relative error of the fitted rows, with
+# weak priors (the CR3 write 100 cycles, the interrupt 690 cycles; IRET, XSAVE and the kernel return from the
+# processor's own hardware rows); every value lies inside its leave-one-row-out range. The wake cost in a closed loop
+# on pipex (a pipe round trip between two CPUs), against this clock-held round: 2.00 wake-ups per round trip.
+# Residuals, the suite rerun with these costs (simulated against native): fitted rows median 2.7 %, largest 16.2 %
+# (the signal row); pipex +0.3 %; pipe (two processes on one CPU, a check row) 0.82 of native.
+profile: genoa
+cpu_models: [EPYC-Genoa]
+fallback: true
+# wake-ups of a halted guest CPU are counted and priced (event_cycles.wake)
+wake:
+  enabled: true
+host_preset: zen4-epyc-9684x
+event_cycles:
+  lock: 0
+  syscall: 586
+  sysret: 586
+  iret: 138
+  exception: 1149
+  interrupt: 690
+  kernel_ret: 40
+  kernel_indirect: 0
+  cr3_write: 100
+  invlpg: 0
+  swapgs: 0
+  xsave: 411
+  wrmsr: 0
+  verw: 0
+  context_switch: 1543
+  wake: 5153

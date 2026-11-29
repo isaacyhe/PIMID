@@ -98,6 +98,9 @@ class CoreRecorder {
 
         //Stats (called fully synchronized)
         uint64_t getUnhaltedCycles(uint64_t curCycle) const;
+        /* OS mode (InOrderCore::pimidElapsed): the clock with its halted time in, which keeps up with the phase clock
+         * while the core is out (ooo_core_recorder.h, getElapsedCycles) */
+        uint64_t getElapsedCycles(uint64_t curCycle) const;
         /* 1.12.21: a clock jump to a waker's or a
          * lock releaser's release is waiting, not activity (as on the ALU PE):
          * it is counted with the halted cycles, out of the unhalted clock. */

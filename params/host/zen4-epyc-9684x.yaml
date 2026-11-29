@@ -1,0 +1,41 @@
+# PIMID host preset: an AMD EPYC 9684X core (Zen 4 with 3D V-Cache, "Genoa-X"). A host with `preset: zen4-epyc-9684x`
+# takes the clock, the L3 size and the caches below for every key its configuration does not give
+# (docs/yaml_reference.md, system.hosts[].preset). The caches are in the cache record's `host` format
+# (params/cache/default.yaml): size, associativity and the load-to-use latency a load measures when it hits that level.
+# The out-of-order core itself stays the core record's (params/core/default.yaml).
+#
+# frequency_mhz 3700: the processor's maximum boost clock (AMD product page for the EPYC 9684X: base 2.55 GHz, boost up
+#   to 3.7 GHz); one busy core runs there (Chips and Cheese, "Genoa-X: Server V-Cache Round 2": "a very stable clock
+#   speed of 3.7GHz").
+# l3_kb 98304: the L3 one core shares, that of its core complex: 32 MB plus 64 MB of stacked 3D V-Cache per die, 96 MB
+#   (AMD product page: 1152 MB of L3 over 12 dies). The simulator builds a power-of-two number of sets: at 96 MB that
+#   is 12 or 24 ways, and the run builds 12 (the nearest to the 16 below) and says so.
+# l1d 32 KB, 8-way, 4 cycles: AMD, "AMD Ryzen Processor Software Optimization", GDC 2024 (Zen 4: 32 KB 8-way data
+#   cache); Chips and Cheese, "AMD's Zen 4, Part 2: Memory Subsystem and Conclusion" ("Zen 4's 4 cycles").
+# l1i 32 KB, 8-way: AMD, GDC 2024, same slide.
+# l2 1 MB, 8-way, 14 cycles: AMD, GDC 2024 (1024 KB 8-way L2); Chips and Cheese, Zen 4 Part 2 ("AMD's 1024 KB, at 14
+#   cycles").
+# l3 16-way, 14.6 ns, non-inclusive: 16-way (AMD, GDC 2024: the 32 MB L3 is 16-way); a Zen 4 L3 hit averages 50
+#   cycles (WikiChip, Zen 4: average load-to-use up from 46 to 50 cycles) and the stacked cache adds 4 (AMD at ISSCC
+#   2023, as reported by Chips and Cheese, Genoa-X article): 54 cycles at 3.7 GHz = 14.6 ns. AMD fills the L3 only with
+#   lines evicted from the L2 (Chips and Cheese, Zen 4 Part 2: a victim cache), which is the record's non-inclusive L3.
+#   slice_kb 12288 is the 96 MB shared by the complex's 8 cores, per core; it applies only when a configuration builds
+#   the L3 per core (this preset gives the total).
+# system_mode (read only with os: linux; handed to the plugin's os record fields as PIMID_SYS_* variables):
+#   tlb: the L1 data TLB has 72 entries, fully associative (1 set x 72 ways), and the L2 TLB 3072, 24-way (128 sets x 24
+#     ways) (Chips and Cheese, Zen 4 Part 2: "Zen 4 increases the L1 DTLB's size from 64 entries to 72", "The L2 TLB sees
+#     its entry count increased from 2048 to 3072"; associativity: WikiChip, Zen 4). The model's first level serves data
+#     and instructions with one geometry; it takes the data TLB's.
+#   user_instruction_cycles: measured with guest/calib (group hw) on an EPYC 9684X at 3.7 GHz: iretq 136, xsave 192,
+#     xrstor 446, verw 11 cycles, less the 4, 3, 3 and 3 the core model charges for them.
+record: pimid host zen4-epyc-9684x
+frequency_mhz: 3700
+l3_kb: 98304
+host:
+  l1d: { kb: 32,   ways: 8,  load_to_use_cycles: 4 }
+  l1i: { kb: 32,   ways: 8 }
+  l2:  { kb: 1024, ways: 8,  load_to_use_cycles: 14 }
+  l3:  { slice_kb: 12288, ways: 16, load_to_use_ns: 14.6, inclusion: non-inclusive }
+system_mode:
+  tlb: { l1_sets: 1, l1_ways: 72, l2_sets: 128, l2_ways: 24 }
+  user_instruction_cycles: { iret: 132, xsave: 189, xrstor: 443, verw: 8 }

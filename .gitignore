@@ -45,6 +45,12 @@ external/pin-*
 external/hdf5-sysv/
 external/zsim/lib/
 external/zsim/.sconsign.dblite
+# The full-system QEMU and its firmware, installed by scripts/build_qemu.sh
+external/qemu-system/
+# the OpenMP target toolchain (guest/omptarget/build_llvm.sh)
+external/llvm/
+# MPICH for OS mode (guest/mpich/build_mpich.sh)
+external/mpich/
 
 # Compiled workload binaries
 workloads/hybrid_mpi_omp
@@ -126,3 +132,6 @@ cache/*
 
 # PIMID's pinned guest libraries (scripts/fetch_guest_sysroot.sh)
 guest-sysroot/
+
+# guest kernel and image builds (guest/kernel/build.sh, guest/image/build_*.sh)
+guest/out/

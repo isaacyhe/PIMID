@@ -72,6 +72,21 @@ void NonInclusiveCache::setChildren(const g_vector<BaseCache*>& _children, Netwo
     uint64_t cap = 1024;
     while (cap < 2ull * numLines) cap *= 2;
     sfAlloc(cap);
+    sfCap0 = cap;
+}
+
+/* the region's cold start (MemObject::coldReset): every data-array line dropped (a dirty one is written back
+ * untimed), the LRU clock and the snoop filter as built; returns the lines dirty with respect to memory */
+uint64_t NonInclusiveCache::coldReset() {
+    futex_lock(&ccLock);
+    uint64_t dirty = 0;
+    for (uint32_t i = 0; i < numLines; i++) { if (dState[i] == M) dirty++; dDrop(i); }
+    dClock = 0;
+    gm_free(sfTab); gm_free(sfBits);
+    sfTab = nullptr; sfBits = nullptr; sfCap = 0;
+    if (sfCap0) sfAlloc(sfCap0);
+    futex_unlock(&ccLock);
+    return dirty;
 }
 
 void NonInclusiveCache::initStats(AggregateStat* parentStat) {
@@ -138,7 +153,7 @@ void NonInclusiveCache::dFill(Address lineAddr, MESIState st, uint64_t cycle, ui
             profDataWB.inc();
             MESIState wbState = M;
             MemReq wb = {vAddr, PUTX, selfId, &wbState, cycle, &ccLock, wbState, srcId, 0 /*no flags*/};
-            parents[getParentId(vAddr)]->access(wb);
+            pimidParentAccess(parents[getParentId(vAddr)], wb);
         }
         dDrop(victim);
     }
@@ -233,7 +248,7 @@ uint64_t NonInclusiveCache::access(MemReq& req) {
         size_t p = name.rfind('_');
         const char* base = (p != g_string::npos && p + 2 < name.size()) ? name.c_str() + p + 1 : name.c_str();
         const bool shared = (base[0] == 'l') && (base[1] == '2' || base[1] == '3' || (base[1] == 'l' && base[2] == 'c'));
-        if (shared) zinfo->pgres.sharedCache.touch(zinfo->numPhases);
+        if (shared && !t_pimidWarm) zinfo->pgres.sharedCache.touch(zinfo->numPhases);   // functional warming is not activity
     }
     // hand-over-hand locking, as the MESI controllers: release the child, then take this cache
     if (req.childLock) futex_unlock(req.childLock);
@@ -292,7 +307,7 @@ uint64_t NonInclusiveCache::access(MemReq& req) {
             MESIState ns = mem;
             const uint32_t p = getParentId(addr);
             MemReq mreq = {addr, req.type, selfId, &ns, respCycle, &ccLock, ns, req.srcId, req.flags};
-            const uint64_t nextLevelResp = parents[p]->access(mreq);
+            const uint64_t nextLevelResp = pimidParentAccess(parents[p], mreq);
             const uint32_t nextLevelLat = nextLevelResp - respCycle;
             const uint32_t netLat = parentRTTs[p];
             profGETNextLevelLat.inc(nextLevelLat);

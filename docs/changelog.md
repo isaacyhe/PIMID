@@ -6,6 +6,423 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.13.0 -- OS mode: a host's program runs inside Linux 6.8.12, and the PEs are a device the guest kernel drives
+
+A host's program can now run in one of two modes. **SE mode** (`os: none`, the default; syscall emulation) is the 1.12
+path: the program runs alone under `qemu-x86_64`, and its system calls are served by the host's kernel. **OS mode**
+(`os: linux`) boots a stock Linux 6.8.12 under `qemu-system-x86_64` and runs the program inside it, so the guest
+kernel's page tables, system calls, exceptions, interrupts and scheduling are simulated with the program. "Full system"
+remains PIMID's scope, a host and its device, in either mode. A configuration without the new keys runs in SE mode as
+in 1.12.300, with two changes to its results (Data impact): the region of interest now starts cold by default
+(`simulation.roi_start: warm` gives 1.12.300's results), and the host row-fold fix.
+
+**(1) The `os` switch.** `system.hosts[].os: none | linux`; `--os none|linux` on the command line sets it for every host
+and overrides the YAML. OS mode needs `--method exec`, one host and one workload binary. Refused at load (rc 2): any
+other word, `os_config` under `os: none` (it would change nothing), and `--os linux` on a device run (no host).
+- **How a run proceeds.** The guest boots untimed and its machine is saved (a snapshot) while `/init` waits for a run
+  request. The run resumes the snapshot with the PIMID plugin; the program, its arguments and its environment reach
+  the guest through a QEMU firmware configuration file, never the kernel command line, so one snapshot serves every
+  program. The program's ROI markers start and end the measured region; a program without markers is measured whole.
+  The program must be static, or the image must hold its loader and libraries (an image built with the OpenMP target
+  toolchain holds the loader, the C and C++ runtime and the OpenMP libraries, (8)); otherwise it is refused by name.
+- **QEMU.** The same QEMU 11.1.2 tree as SE mode, built a second time as `qemu-system-x86_64` with the TCG and plugin
+  features only (`scripts/build_qemu.sh system`; docs/build.md). Six patches serve OS mode only: 0009 (the plugin
+  drives the guest clock), 0010 (repeatable guest events), 0011 (the PE device), 0012 (up to 1 024 contexts on shared
+  interrupt vectors, the layout of the device's memory node, and a started PE's AVX state taken from the launching
+  CPU), 0013 (a launch's declared memory, its end at the first fault, replayable page faults) and 0015 (a device
+  register access reads the clock at the accessing CPU's own time, so the guest's timers agree with its time-stamp
+  counter). There is no 0014. `qemu-x86_64` has the same code and
+  data with or without them. The release ships the system binary stripped (about 28 MB) with the four
+  firmware files it loads, in `external/qemu-system/`. The guest has no network card (`-nic none`) and no disk.
+- **The guest.** Stock Linux 6.8.12 with no patches, built by `guest/kernel/build.sh` in two profiles: `default`
+  (`x86_64_defconfig` plus the options PIMID needs) and `trimmed` (the same without graphics, sound and USB drivers;
+  a smaller kernel and a shorter boot). The root image (`guest/image/build_initramfs.sh`) holds busybox 1.36.1 and
+  PIMID's kernels (stream triad, GEMV, BFS, 2-D stencil and histogram; serial, OpenMP and MPI), all static, and
+  with MPICH (9) its `mpiexec`, its library and the MPI kernels built with it; `guest/image/build_rootfs.sh` adds
+  layers for larger images (a Redis recipe ships). The kernels and the image rebuild byte for byte from the recorded
+  toolchain, in any directory.
+- **What OS mode times.** One simulated host core per guest CPU; data and instruction fetches at guest-physical
+  addresses through the caches and the memory models; a two-level TLB and page walkers per guest CPU, kept by the
+  guest's CR3 writes and INVLPG; REP string instructions retired per cache line; kernel events (system call entry and
+  exit, exceptions, interrupts, IRET, CR3 writes, INVLPG, SWAPGS, XSAVE, context switches) priced by a profile (5);
+  user-mode IRET, XSAVE, XRSTOR and VERW at their hardware cost; wrong-path instruction fetches at the guest-physical
+  address of their target. A guest CPU halted in HLT does not hold up simulated time.
+- **CPU model.** `os_config.cpu_model` (default `EPYC-Genoa`) takes any model `qemu-system-x86_64 -cpu help` lists,
+  checked at load. Under EPYC-Genoa, EPYC-Milan, EPYC-Turin, SapphireRapids and GraniteRapids the stock kernel clears
+  and copies pages with its string-instruction routines; a model without `rep_good` gets one warning.
+
+**(2) `os_config`.** Every key is optional: `kernel_profile` (`default`, `trimmed`), `kernel`, `initrd`, `cmdline` (the
+fixed line in `guest/run/cmdline`, 114 characters, plus `pti=off mds=off` for SapphireRapids and GraniteRapids, whose
+native parts are not affected), `cpus` (default `num_cores`), `memory` (default `1G`, the first memory node),
+`cpu_model`, `profile` (5), `snapshot` (`auto`: made once per guest machine and kept in `PIMID_GUEST_CACHE`; a file;
+`none`: the boot is timed), `snapshot_deterministic` (default `true`, (4)), `untimed_turn_insns` and `perturb_seed` (4),
+`mpi_runtime` (9) and `phase_ns` (the simulator's phase in ns of guest time;
+a guest timer fires up to one phase after its deadline: 1 000 ns instead of the default 5 000 ns cost 2 to 27 % more
+host time in the ROI and brought the median timer lateness from 6.1-6.5 to 4.1-4.8 us). `system.hosts[].preset` names
+a host preset, `params/host/<name>.yaml` (`zen4-epyc-9684x`, `sapphirerapids-w9-3575x`): the processor's clock and
+caches and, in OS mode, its TLB geometry and user-mode instruction costs, for every key the host does not give.
+
+**(3) A host alone.** In OS mode a host with no device and no `system.memories[]` entry runs as a Linux machine with
+one memory node, `os_config.memory`, on the host's own replayed memory controller (`hosts[].memory`); the new example
+`examples/host_only_linux.yaml` is one. This is the host-only Linux baseline, and the machine the calibration (5) runs
+on. In SE mode a host alone stays refused, as in 1.12; a host with only `system.memories[]` stays refused in both
+modes.
+
+**(4) Repeatable runs.** Every run of one snapshot with one configuration and one program repeats bit for bit, for any
+number of guest CPUs (tested at 1, 4, 8, 16 and 64), whatever the host and its load: `zsim.out` and every ROI-scoped
+line of the run log. The guest CPUs run in PIMID's fixed order (one at a time in turns of instructions before the ROI;
+the simulator's own order inside it). **The untimed turn** is `os_config.untimed_turn_insns`. By default (0, or the word
+`adaptive`) a turn is 1 000 instructions whenever a program runs, and 100 000 only while Linux boots under the simulator
+without a snapshot; a number N > 0 gives turns of N instructions throughout, so 100 000 keeps long turns for the whole
+run. Short turns stop the threads or ranks that a barrier releases just before the ROI begin marker from finishing part
+of their region untimed, before measurement starts. With 100 000-instruction turns a multi-CPU region could be measured
+short and move with a few KiB of guest image (a 16-rank MPI histogram measured a third of its region and moved by up to
+3x; MPICH's BFS at 4 ranks spread by 110 % over two guest images, and STREAM triad on 16 OpenMP threads by 49 % over
+three); with 1 000-instruction turns the threads advance nearly together and the whole region is measured (the same
+spreads: 10 % and 13 %; the MPI histogram 2 %). Single-threaded regions are not affected, and snapshots do not change,
+since a snapshot's boot keeps its own 100 000. PIMID drives the guest clock from the moment the snapshot resumes, and a
+CPU's time-stamp counter reads its own simulated time; QEMU runs with `-seed 0` and a fixed `-rtc` start; the
+translation-cache size no longer changes any result. **Deterministic snapshots** (the default,
+`os_config.snapshot_deterministic: true`): the boot runs under the same fixed schedule and instruction-count clock and
+the machine is saved at a fixed point of `/init`, so the snapshot is the same file bit for bit wherever it is made.
+`snapshot_deterministic: false` keeps the faster host-timed boot, on QEMU's own clock, whose snapshots differ from one
+making to the next; the setting is part of the snapshot key. Runs from such a snapshot repeat across hosts: the test
+cells (a host alone and two memory nodes; OpenMP, MPI with both runtimes and multi-process programs at 1, 4 and 16 guest
+CPUs; the calibration suite; and on the PEs OpenMP, serial and MPI kernels, OpenMP `target` regions and replayed page
+faults, at up to 64 PEs) gave identical results on AMD EPYC 9554, 9654 and 9684X and Intel Xeon Platinum 8470 and 8592+,
+Silver 4410T, w9-3575X and 6767P hosts, with the snapshots identical too. **The guest's initial state.** A different
+initial state (another image, another snapshot) can move a multi-CPU OS-mode result, as a machine's run time varies from
+run to run, and a result on the PEs, whose pages the guest places. `os_config.perturb_seed: k` (default 0, the image as
+built) pads the image by k times 4 KiB, a repeatable change of the guest's initial state with its own snapshot, and
+`scripts/perturb_seeds.py` runs one configuration over several seeds (5 by default) and prints the mean and the spread
+of its run time and energy. For multi-CPU and PE results in a paper, report the mean and the spread over 5 or more
+seeds; gates, regressions and the reproduction set stay on seed 0. This follows common full-system simulation practice:
+runs are deterministic by default, and perturbed runs are averaged. Measured spreads over seeds at the default turn: a
+CV of 0.5 % for the calibration rows and 2-5 % for 4- and 16-CPU OpenMP and MPI kernels over 9 seeds; for an OpenMP
+`target` STREAM triad on 64 PEs over 5 seeds, a largest run time 31 % above the smallest. The run log says which lines
+repeat: lines marked `(ROI)` and the statistics cover the region of interest; lines marked `(whole run)` also count the
+unsimulated runs before and after it. A run that
+makes no progress for `PIMID_SYS_WATCHDOG_S` seconds of wall time (default 1800; 0: off) ends with a message naming the
+phase and each guest CPU's state, instead of waiting forever. A signal to pimid (SIGTERM, SIGINT or SIGHUP: a job's time
+limit, a timeout, Ctrl-C) ends the run and the guest's QEMU within seconds (`PIMID_TERM_GRACE_S`, default 15, before
+the processes left are killed), with rc 128 plus the signal; a run stopped inside the region writes no statistics.
+
+**(5) Calibration profiles.** The cycles OS mode adds to each kernel event come from a profile,
+`params/os/profiles/<name>.yaml`: `genoa` for the EPYC-Genoa model (and any model without a profile of its own) and
+`sapphirerapids` for SapphireRapids; `lean` (hardware costs only) and `mitigated` (a server with page-table
+isolation, IBRS and buffer clearing) are named options; `os_config.profile` picks one.
+- **Method.** One static microbenchmark program (`guest/calib`) runs natively and in the guest; its markers are no-ops
+  on a real processor. The native anchors are an AMD EPYC 9684X (`genoa`) and an Intel Xeon w9-3575X with turbo off
+  (`sapphirerapids`, cross-checked on a Xeon Silver 4410T), each under its distribution's 6.8 kernel with its own
+  mitigations, which the costs therefore include, and each measured with the clocks of the CPUs the suite runs on held
+  at their highest. The EPYC 9684X's kernel (6.8.0-151, microcode 0xa101253) mitigates the Transient Scheduler
+  Attacks by clearing the CPU buffers on every return to user space; the guest kernel does not, so `genoa`'s entry
+  and exit costs include it. The w9-3575X (6.8.0-151, microcode 0x2b000661) is not affected. The simulated side is a
+  host alone with 8 guest CPUs on the processor's host preset, the release guest image, resumed from a deterministic
+  snapshot at the default (adaptive) untimed turns. Each event class's cost (core cycles) is fitted by non-negative
+  least squares on the rows dominated by kernel entries and exits (`syscall`, `syscall_ni`, `sig`, `yield`,
+  `zfault`, `wpfault`, `mprot1`), with weak priors: the CR3 write about a hundred cycles (Linux kernel
+  documentation, x86 page table isolation), the interrupt 690 cycles (the hardware part of an interrupt delivery on
+  Sapphire Rapids, Aydogmus et al., "Extended User Interrupts (xUI)", ASPLOS 2025), and IRET, XSAVE and the kernel
+  return from the native processor's own hardware rows. Every value has a leave-one-row-out range, and the suite is
+  rerun with the fitted costs (the closed loop).
+- **Values (cycles).** genoa: system call entry and exit 586 each, IRET 138, exception 1149, interrupt 690, kernel
+  return 40, CR3 write 100, INVLPG 0, XSAVE 411, context switch 1543, wake-up 5153. sapphirerapids: 79 each, 345, 944,
+  690, 4, 100, 303, 422, 101, 2812. Every value lies inside its leave-one-row-out range.
+- **Residuals** (simulated against native on the fitted rows, the suite rerun with the profile): genoa median 2.7 %,
+  largest 16.2 % (the signal row); sapphirerapids median 3.3 %, largest 4.5 % (the system call row). Known gaps: a
+  pipe round trip on one CPU, a check row, runs at 0.82 (genoa) and 0.76 (sapphirerapids) of the native time: the
+  native kernel also accounts each sleep and wake-up in the control groups the program runs in (pressure-stall
+  information, group scheduling, memory cgroups) and runs AppArmor's checks, about 30,100 kernel instructions per
+  round trip against the guest kernel's 10,700 (measured on an EPYC 9654), work the guest kernel does not do and no
+  per-event cost can carry. A pipe between two CPUs (`pipex`) is the fitted row
+  of the wake class (below), against a native round measured with both CPUs' clocks held.
+- **Wake-ups** are an event class of their own: a guest CPU that halted in the timed phase and is woken by an
+  interrupt waits `event_cycles.wake` cycles more before it runs (the exit from the idle state and the interrupt
+  delivery). `wake.enabled` in the os record turns it on; `genoa` and `sapphirerapids` turn it on, `lean` and
+  `mitigated` leave it off. The cost counts as waiting, not busy time. The wake cost is fitted in a closed loop on
+  `pipex` against the anchor measured with both CPUs' clocks held at their highest (a utilization clamp, no root
+  needed), since the simulator has no frequency governor: 2.00 (genoa) and 2.01 (sapphirerapids) wake-ups per round
+  trip, `pipex` within 1 % of native (genoa +0.3 %, sapphirerapids -0.9 %).
+- **Context switches** are an event class of their own: a CR3 write that loads another page-table root than the same
+  CPU's previous one. `context_switch.enabled` in the os record turns its detection and charge on or off; the
+  profile gives its cost.
+
+**(6) The OS-mode run time.** The run time is the elapsed simulated time from ROI begin to ROI end on the global clock.
+A halted guest CPU's clock and time-stamp counter keep running, as an invariant TSC does; a CPU woken by an interrupt
+resumes at the time the interrupt was raised; time during which every guest CPU is halted counts too. The `cycles`
+statistic stays each core's busy (unhalted) count. This holds for out-of-order and in-order guest cores alike. The
+exit from an idle state and the interrupt delivery are the wake class's (5).
+
+**(7) Device memory as a CPU-less NUMA node.** With a device, the guest has two memory nodes: node 0 is the host's
+memory with every guest CPU (`os_config.memory`), node 1 the device's memory without CPUs. The guest kernel places
+pages itself (first touch, `mbind`, `set_mempolicy`, `move_pages`), and every access is priced by the node its
+guest-physical address lands in. The layout follows from the two sizes alone, and the runner checks the guest's ACPI
+SRAT against it.
+- **The device as the host's memory** (no `system.memories[]` entry, the co-simulation default): node 0 is the host's
+  share of the device's array (the lowest pages of every placement unit, spread by the host's interleave) and node 1
+  the rest of every unit, laid out by the device's address map, so the host keeps the 1.12 semantics.
+- **A declared host memory**: node 0 is that memory on its own controller; node 1 is the whole device, reached over the
+  host-device link. A node-1 load or store pays the host's memory path, the link class's load/store latency and the
+  device's replayed controller. The latency per class is in `params/link/load_store.yaml`, with its source:
+  `pcie_gen3` 766 ns, `pcie_gen4` and `pcie_gen5` 1026 ns, `cxl_2_0` and `cxl_3_0` 100 ns, `nvlink_3_0` and
+  `nvlink_4_0` 679 ns, `nvlink_c2c` 608 ns, `ualink_1_0` 1000 ns, `interposer` 4 ns, `dram_channel` 0;
+  `power.link.load_store_ns` replaces it for one run. Measured load-to-use over the `dram_channel` node at 2 GHz:
+  `cxl_2_0` +191 cycles (+200 expected), `pcie_gen5` +1993 (+2052), 250 ns given +492 (+500).
+- **`pimid-numa`** in the guest image lists the nodes, places one buffer by first touch and one on node 1 and sweeps
+  both (`probe`), or measures each node's load-to-use latency (`chase`).
+
+**(8) The PE device, `/dev/pimid0` and libpimid.** With a device and OS mode, the device's PEs are an accelerator the
+guest drives through a driver, and several processes can use it at once.
+- **Device.** A QEMU PCI device, `pimid-pe` (patch 0011): a context table, launch descriptors, doorbells, status and
+  fault registers, and one MSI-X vector per context. The PEs are processors the guest does not see as CPUs; each runs
+  on one of the device's PE cores, the guest CPUs on the host's cores. Guest CPUs and PEs together number at most
+  2 048. A launch's start costs each PE the doorbell plus the bridge's command and acknowledgement.
+- **Driver.** Built into both guest kernels (`CONFIG_PIMID_PE=y`; GPL-2.0, like PIMID): `/dev/pimid0` with `QUERY`,
+  `CREATE_CONTEXT` / `DESTROY_CONTEXT` (a fixed share of the PEs per context), `LAUNCH` (with the ranges to pin) and
+  `WAIT` (on the completion interrupt, or polling).
+- **Execution.** PEs run the launching process's own code in its address space, translating through its page table.
+  The driver pins the declared pages for the duration of a launch; a system call, a page fault or an interrupt
+  instruction on a PE ends the launch with the fault, its address and instruction reported.
+- **libpimid** (`guest/libpimid/libpimid.h`, built as `guest/out/lib/libpimid.a`): `pimid_open`, `pimid_query`,
+  `pimid_alloc` (memory on the device's node), `pimid_pin`, `pimid_launch`, `pimid_wait`, `pimid_close`; on a PE
+  `pimid_pe_index`, `pimid_pe_count` and `pimid_pe_barrier`. A second launch on a context whose launch is still
+  running is refused (`-EBUSY`); each context has its own PE stacks, so several contexts can be open in one process.
+  `pimid-pe-test` and `pimid-lib-test` check the device and the library from inside the guest.
+- **OpenMP offload.** A program built with `-DPIMID_FULL_SYSTEM`, `libpimid.a` and the OpenMP wraps
+  (`@libpimid.wrap`) runs the OpenMP constructs of its PIM region (`zsim_roi_begin` / `zsim_roi_end`, or
+  `PIMID_BEGIN_PIM_REGION` / `PIMID_END_PIM_REGION`) on the PEs, one OpenMP thread per PE: parallel regions, loops of
+  every schedule, `sections`, `single`, `master`, barriers, `critical` and the atomic updates and reductions. A
+  construct the PEs do not run (tasks, `ordered`, `copyprivate`, cancellation, a nested parallel region) stops the
+  program with a message naming it; it never runs on the host's threads instead. Without the device the region runs
+  on the host. A PE's `malloc` takes memory from the context's PE heap (`PIMID_PE_HEAP_KB`, 1 MiB by default), made
+  when the region opens. The image holds these builds of the OpenMP kernels as `/pimid/bin/<kernel>_omp_pe`, and
+  Rodinia's lavaMD as `lavamd_omp_pe`, with `pimid-omp-pe-test`; the SE-mode builds are unchanged.
+- **Tested:** 1 to 1 024 PEs, two processes with two PEs each, and the fault cases, with the right checksums and the
+  same results on three host types. Against SE-mode co-simulation, the same kernels and system
+  ([mode_comparison.md](mode_comparison.md#how-close-they-are)): the PEs run the kernels' own code alike (its
+  instructions, scratchpad transfers and memory path), and the checksums agree. OS mode's run time is 1.00-1.09 times
+  SE mode's for the serial kernels, 0.97-1.05 for PIMID's MPI kernels on one PE and 0.83-1.31 on eight, 1.03-1.35 for
+  the OpenMP kernels on one PE and 0.99-1.96 on eight. On eight PEs with a cold start, an OpenMP kernel's busiest PE
+  takes 0.78-1.04 times SE mode's time; the rest is the host's launch path inside the region (the driver call, the
+  completion interrupt and the wake, 0.2-0.85 ms per program), a real cost of a device the host drives, where SE mode
+  models PE threads that stay resident. With a warm start, the PEs' accesses wait longer behind the launch's coherence
+  flush (the busiest PE up to 1.5 times SE mode's time). The 2-D stencil and BFS on eight MPI ranks take 1.16-1.31
+  times SE mode's time: OS mode does not yet reconcile the DRAM charges of ranks on several PEs (10).
+- **OpenMP `target` offload** (docs/openmp_target.md). A program's standard `target` regions, built with `clang -fopenmp
+  -fopenmp-targets=x86_64-pc-linux-gnu`, run on the PEs: LLVM 20.1.8's offload runtime (libomptarget) has a plugin for
+  the PE device, and a PE runtime linked into every target image runs teams, parallel regions, worksharing, barriers and
+  reductions on the PEs, one thread per PE. Mapped data is shared with the host by default (no copies);
+  `PIMID_TARGET_MAP=device` allocates it on the device's memory node and copies it. `guest/omptarget/build_llvm.sh`
+  builds the toolchain from the LLVM release, the same bit for bit wherever it is built and installed (the build runs at
+  one fixed path); an image built with it holds target versions of STREAM triad, GEMV and histogram, a check program
+  (`pimid-omptarget-test`), and the shared libraries they load. The toolchain carries one patch to clang: each target
+  region is named after a hash of its source file's name and contents, not after the file's device and inode numbers
+  as in stock clang, so the target programs, and the image, are the same bytes from any checkout and on any machine
+  (with stock clang a second checkout gave the target programs other names and moved their OS-mode results by up to
+  26 %). Tested: STREAM triad, GEMV and histogram at 8 and 64
+  PEs, the copied mapping at 8 and 64 PEs, and the 12 checks of `pimid-omptarget-test`, with the right results and
+  identical runs on AMD EPYC 9554 and 9684X and Intel Xeon Silver 4410T hosts.
+- **Page faults on the PEs** (`system.devices[].faults: pin | replay`, default `pin`; OS mode only). A launch's PEs
+  reach only the memory its descriptor declares. With `pin` the driver pins the declared pages present at the launch,
+  and a PE that touches a declared page that is not present ends the launch with a page fault. With `replay` the PE
+  stalls on the access, as on a GPU with replayable faults: the device reports the fault to the driver, the driver
+  resolves it in the launching process's address space (`fault_config.migrate: on_fault` places the page on the
+  device's memory node), and the PE runs the access again while the others keep running; the report and replay
+  latencies come from the link model or `fault_config`. In both modes a fault no mapping allows ends the launch at its
+  first fault, and the other PEs stop at the same point on every host. The driver keeps the pinned pages of repeated
+  launches (a pin cache) and drops them when the process changes its mappings. PE-local memory and the PE heap are
+  pinned before the region (`PIN`, as a GPU driver registers memory at setup: when they are made, and PE-local memory
+  again when a region opens, with the pages the program touched), so a region's first launch finds them in the cache;
+  a page a launch declares twice (a declared range inside a private mapping) is pinned once. An MPI rank's context
+  pins only its own rank's PE-local memory and declares the other ranks' without pins (`PIMID_RANGE_NOPIN`). That is
+  safe: the PEs translate through the process's page table, and the driver's MMU notifier drops their translations
+  before a frame is freed or reused. With n ranks the region's setup pins n PE-local mappings instead of n x n, while
+  the ranks already on their PEs wait. `PIMID_PIN_CACHE` in the simulator's environment now reaches the guest, as the
+  other variables libpimid reads do; a run that does not set it is unchanged. `PIMID_PIN_CACHE=0` now also makes a
+  continuation pin its ranges afresh, as it did a region's launches; before, a continuation reused cached ranges.
+- **Serial and MPI kernels on the PEs.** A thread continues on a PE (`pimid_continue` / `pimid_return`): the PE takes
+  over its registers and vector state and runs on from the call on the thread's own stack. Serial kernels
+  (`<kernel>_pe`) run their region of interest on one PE; in PIMID's MPI kernels (`<kernel>_mpi_pe`,
+  `PIMID_MPI_ROI_BEGIN` / `PIMID_MPI_ROI_END` in the nine `*_mpi.c` kernels) every rank continues on the PE of its
+  number, and the library is priced as in SE mode. A message costs its latency over the device's in-memory network (the
+  same function as in SE mode, charged in the PE's own cycles) and the two copies of the user's buffers. The library's
+  transport memory, its waits and its bookkeeping are not priced (the PIM runtime's primitives instead), an
+  `MPI_Barrier` costs a barrier among the ranks' PEs, and a rank's accesses to the program's own data and to its other
+  data on the host's memory node are placed in its PE's own memory (`workload.mpi_image_data: per_rank`, and SE mode's
+  first touch). The ranks' meet at the region's ends polls each rank's own PE
+  memory. A kernel's scratchpad follows its thread onto the PE, with SE mode's semantics and costs. On a PE the
+  allocation functions take memory from a per-context PE heap (`PIMID_PE_HEAP_KB`, 1 MiB by default).
+- **PE-local memory.** The driver keeps pools of pages for each placement unit of the device's memory node;
+  `pimid_alloc_pe`, `pimid_alloc_spread` and `pimid_map_local` place memory in a PE's own units, and the kernels'
+  device layout and `pimid_malloc` use it. Up to 1 024 contexts, one per PE, share at most 32 interrupt vectors.
+  Tested: serial kernels continued on a PE (devices of 1, 8 and 64 PEs), PIMID's MPI kernels on 1, 8 and 64 PEs,
+  OpenMP kernels on PE-local memory at 8 and 64 PEs, the polled wait, and the 12 checks of `pimid-pe-test`
+  (continuations, abort, polled wait and local memory among them), with the right results and identical runs on AMD
+  EPYC 9554 and 9684X and Intel Xeon Silver 4410T hosts.
+- **A PE's memory is its own, as in SE mode.** In SE mode a PE's data lives in the PE's own memory unit, at no network
+  hop, and only its accesses to other units cross the in-memory network. OS mode now places the memory the same way
+  (the network's rule and the statistics are the same in both modes; on the detailed network an access to the PE's own
+  unit is a zero-hop access with no packet):
+  - the driver fills a PE's local memory from the PE's own unit first, then its next units; it went round the PE's
+    units, so most pages sat one or more hops away;
+  - before a region (untimed, as the rest of its setup), memory the PEs will use moves into their units (the driver's
+    `PLACE`, the kernel's page migration from the units' pools): a region on one PE (a serial kernel, one MPI rank, an
+    OpenMP program on one PE) takes the process's private memory along, made present where a continuation pins a
+    mapping whole; a rank of several takes its stack; an OpenMP program on several PEs places each PE's stack in that
+    PE and its launch record in the first; the PE heap is made in its context's first PE. Shared and pinned pages stay
+    where they are;
+  - a continuation pins the part of its PE-local memory it uses whole (from the start of the slot of its first present
+    page to its last present page), its missing pages faulted in from their PE's units, as it pins a private mapping
+    whole (`PIMID_PE_LOCAL_WHOLE=0`: the present pages only). Before, only the pages present at the continuation were
+    pinned, and in pin mode a PE that wrote one of the others ended the run: PIMID's MPI STREAM triad on 8 PEs (its
+    result, which the region's scratchpad transfers write first) and BFS on 8 PEs (its buffers in the slot);
+  - with the device's memory node the guest kernel's command line adds `hashdist=0`: its boot-time hash tables,
+    interleaved over the nodes, took the device node's lowest frames (all of the first PE's own unit at HBM3 BANK
+    placement), so that PE's memory came from its next unit;
+  - the `[pe]` summary gives the region's PE accesses in the PE's own unit and through the network, by memory node.
+- **A scratchpad transfer into memory not present** (memory nothing touched before, such as PE-local memory beyond
+  the part a continuation pins) now brings the page in: the DMA engine answers that the page is missing, and the PE
+  takes the page fault itself (replay mode, or a launch's PE: the driver gives the page, from the PE's units for
+  PE-local memory, and the PE runs on) or, on a continuation in pin mode, goes back to the host for it and continues
+  on its PE again; both are timed. Before, the transfer was refused and the kernel's error message was a system call
+  on the PE, which ended the run. The SE-mode builds of the kernels are unchanged.
+- **A thread's malloc arena** is pinned whole by a continuation, as the C library's main heap is: an arena whose
+  mapping lay just above another arena's unused reserve was taken for a thread stack, so only its present pages were
+  pinned. A continuation that ends on a page fault in PE-local memory now says so.
+- **The first OpenMP launch of a region** no longer pins inside the region: the region's start makes its pins
+  (`PIMID_LAUNCH_PIN_ONLY`, the same request as a launch, no PE started), as the continuations pin before their
+  region and a GPU driver registers memory at setup, so the first launch costs what a later one does.
+
+**(9) Message passing on the host.** In OS mode an MPI program's ranks on the host run in one of two ways,
+`os_config.mpi_runtime`:
+- **`pimid`** (the default): PIMID's MPI library makes them threads of one process, as in SE mode (the image's `_mpi`
+  programs); under the guest kernel PIMID's MPI model does not price their messages.
+- **`mpich`**: the ranks are processes of the guest, started by MPICH's `mpiexec`. `guest/mpich/build_mpich.sh` builds
+  MPICH 4.3.2 from its release tarball (the ch3 device and its shared-memory nemesis channel, Hydra's `mpiexec` with
+  fork launching; no network card needed), reproducibly; the image holds `mpiexec`, `libmpi.so.12` and the MPI kernels
+  built with it (`<kernel>_mpich`, from the same sources as the `_mpi` programs), and programs are built with its
+  `mpicc` and `mpicxx` (`external/mpich/bin`, outside the guest, which has no compiler). The guest is named `pimid`
+  (`/init` writes its `/etc/hosts`), so MPICH's channel resolves it. The ranks' start-up, polling and shared-memory
+  messages are timed as the guest's own execution. A program built for the other runtime is refused before the run.
+  The ranks are bound one per guest CPU (`-bind-to core`; `os_config.mpi_bind: none` leaves them unbound), and the
+  `_mpich` kernels grow MPICH's request pool before their region (16 receives and 16 sends to themselves, then a
+  barrier): unbound, two polling ranks could share a CPU for milliseconds, and the pool's first growth (4.5 MB,
+  about 1 100 page faults) could fall inside the region, both as on a native machine. Over four initial states
+  (`perturb_seed` 0 to 3), the 16-rank histogram on 16 guest CPUs took 0.31 to 0.32 million cycles with both (0.32 to
+  13.99 million before), and BFS with 4 ranks on 4 CPUs 0.34 to 0.43 million (0.32 to 4.70 million).
+- **The region of an MPI program** in OS mode, with either runtime: each rank may mark its region, and the run has
+  one, from the first `roi_begin` to the `roi_end` that closes the last open one. PIMID's MPI kernels in the guest
+  image mark it on every rank, after a barrier at the begin and another at the end (`PIMID_MPI_ROI_BEGIN` /
+  `PIMID_MPI_ROI_END`): MPICH processes, thread ranks and PE ranks measure the same region, from the barrier's release
+  to the last rank's arrival at the end, the region PIMID's MPI ROI rule gives in SE mode.
+  Tested: STREAM triad and histogram at 4 and 16 ranks, on a host alone and with two memory nodes, and GEMV, BFS
+  and 2-D stencil at 4 ranks, each under MPICH and as thread ranks (22 cells), with the right results and identical
+  runs on AMD EPYC 9554 and 9684X and Intel Xeon Silver 4410T hosts.
+- **On the PEs** MPI ranks use PIMID's MPI library and the part of MPI it implements; MPICH does not run on a PE,
+  which makes no system calls.
+The run log says which once (`[system] message passing:`).
+
+**(10) Limits.** One host and at most one device, as in 1.12. Kernel 6.8.12 only. The guest CPU has no PCID (QEMU's
+TCG does not offer it), so every switch of address space flushes the simulated TLB's non-global entries (about 6 % of
+a pipe round trip). The Zen 4 host preset keeps the out-of-order core record's Golden Cove-class core. A guest timer
+fires up to one phase after its deadline. Speed: an OS-mode run costs a fixed host time on top of its ROI, about
+8 s for a small static kernel (the snapshot's restore, the program's copy into the guest in one pass and its start,
+all untimed), plus the snapshot's boot once per guest machine (10-17 s, deterministic); the ROI itself takes about the
+same host time in both modes (0.4-1.6 times, PIMID's OpenMP kernels on 1, 8 and 64 PEs, measured on one host). On a
+deterministic boot the guest kernel calibrates its time-stamp counter at 1000 MHz, the rate it counts (patch 0015).
+MPI ranks on several PEs: their DRAM charges are not reconciled with the replayed controller at their rendezvous as in
+SE mode (no over-charge refunded, no delay applied), so a PE memory access of the 2-D stencil
+or BFS on eight PEs costs 24-25 cycles against SE mode's 14-18, and the kernel takes 1.16-1.31 times SE mode's time
+([mode_comparison.md](mode_comparison.md#how-close-they-are)); a later release reconciles them as SE mode does.
+
+**(11) The image.** `ghcr.io/isaacyhe/pimid:1.13.0` ships `qemu-system-x86_64` with its firmware, both guest kernels,
+the root image and its programs (static, and the OpenMP target and MPICH programs with their shared libraries),
+libpimid, and the guest's build scripts and sources. It also ships the two toolchains that build programs for the
+guest: the OpenMP target toolchain's part that compiles and links target programs (clang, lld, libomp, libomptarget
+with the PE plugin, the PE runtime), in `/opt/pimid/external/llvm/`, and MPICH (its compiler wrappers, headers and
+library), in `/opt/pimid/external/mpich/`. The reproduction set
+(`pimid_smoke --repro`) keeps its SE-mode cells and adds three OS-mode cells: a host alone, two memory nodes, and a
+launch on the PE device, each from its own deterministic snapshot. The root image is the one every OS-mode figure in
+this entry was measured on (`initramfs.cpio.gz` sha256 13a87543...): it was built from this release's sources before the
+version number was set, so its record names version 1.12.300 and its ten PIMID MPI programs (`<kernel>_mpi`,
+`<kernel>_mpi_pe`) carry that number in their component stamp; `guest/image/build_initramfs.sh` on this release's
+sources gives the same image except for those ten programs and that line. The image is about 1.56 GB (about 490 MB
+compressed) against 1.13 GB (284 MB compressed) for 1.12.300; the OpenMP target toolchain is about 287 MB of it (115 MB
+compressed), MPICH 8.5 MB (3 MB compressed). The 1.12.300 image stays in the registry.
+
+**(12) Docs.** `docs/modes.md` (new) compares the two modes, and `docs/mode_comparison.md` (new) what differs between
+an SE-mode and an OS-mode run of one configuration. `docs/openmp_target.md` (new) is the guide to OpenMP
+`target` offload on the PEs. `docs/os_mode.md` (new) is the OS-mode guide: building the guest and the OS-mode QEMU,
+writing a configuration, running a program (MPI programs included), offloading to the PEs, repeatable runs and
+snapshots, the limits, and when to use SE mode or OS mode. `docs/yaml_reference.md` documents every new key;
+`guest/README.md` the guest, its runner, the memory nodes and the PE device; `guest/calib/README.md` the calibration
+suite.
+
+**(13) The region's start: `simulation.roi_start: cold | warm`, `--roi-start`.** What the caches, TLBs, branch
+predictors, prefetchers, DRAM row buffers and controller queues hold when the ROI begins, with one meaning in both
+modes. Both modes default to `cold`: at `roi_begin` every cache is empty (its dirty lines written back untimed, the
+memory's contents unchanged), every TLB empty, the predictors and prefetchers as built, every DRAM bank closed after
+the requests made before the region are served, and the controllers, the PE memory interfaces, the host fabric and the
+network without queued work or measured load. `warm` keeps what the run before the region left: in SE mode the
+program's own run from its first instruction (the 1.12 behavior, bit for bit), in OS mode the untimed run's
+instruction fetches, data accesses and branches, fed into the caches, TLBs and predictors functionally
+(`simulation.warm_instructions: N` keeps the last N instructions). docs/yaml_reference.md lists what is reset and what
+is not.
+
+**Data impact.**
+- **The region's start** (13): every run now starts its region cold unless it asks for `warm`. SE-mode runs with
+  `--roi-start warm` (or `simulation.roi_start: warm`) give the results of the 1.12 path, bit for bit (the
+  reproduction set's SE-mode cells, power included); the bullets below compare runs in that setting. Cold against
+  warm: the reproduction set's device-only, non-volatile-memory and MPI cells are unchanged, and its two OpenMP
+  co-simulation cells run 3.8 % and 12.9 % shorter cold (energy 9.6 % and 13.8 % lower), since the first launch no
+  longer flushes the setup's dirty lines. On 22 cells of the 1.12.300 reference sweep at full size (five kernels;
+  HBM3, DDR5, LPDDR5, GDDR6, PCM and SRAM; device-only, co-simulation and host-only), run time moves by -0.25 % to
+  +1.04 % and energy by -0.46 % to +0.86 %, seven (MPI) cells not at all; with `warm` all 22 give their 1.12.300
+  values. The sweep's two long BFS co-simulations on HBM3 move by 0 (MPI) and -0.01 % (OpenMP) cold. Kernels whose
+  data fits in the caches move far more: a four-core OpenMP STREAM triad of 16,384 elements takes 4.3 times as long
+  cold.
+- **SE mode** with `warm` is unchanged bit for bit, except the runs the host row-fold fix reaches (below). Of the
+  release's reproduction cells, four change: two co-simulation cells on a DDR4 device (OpenMP: run time unchanged, the
+  host's row counters move; MPI: -0.025 %) and the two DDR5 host-only baselines (OpenMP +0.13 %, MPI +0.32 %).
+- **Host rows on the shared DRAM array (the row-fold fix).** When the device is the host's main memory and the PEs sit
+  at the chip level or below (subarray, bank, bank group, chip) on DDR3, DDR4 or DDR5, a host request is replayed on
+  every chip of a rank in lock step. Up to 1.12.300 the host's row number was folded onto a bank's rows before it was
+  divided over the chips, so host requests reached a quarter (DDR5) or an eighth (DDR3, DDR4) of each bank's rows, and
+  host addresses one fold period apart shared a row (4 GiB instead of 16 GiB on the default 16 GiB DDR5 device). The
+  row is now folded once, after the division. Device-only runs; HBM2, HBM3, GDDR6, LPDDR5, SRAM and the non-volatile
+  memories; rank, channel, logic-die and memory-controller placements; a separately declared host memory; and runs
+  with the host replay off give the same results as before, bit for bit.
+- **On the DDR5 reference runs** (all 96: the default grade and 3200, 60 co-simulation runs and 36 host-only
+  baselines, five kernels, OpenMP and MPI, 1, 4 and 16 host cores):
+  - one-core host-only baselines: all 12 unchanged, bit for bit;
+  - one-core co-simulation: 14 of 20 unchanged in run time, the other six within 0.16 % (-0.15 % to +0.06 %);
+  - four- and sixteen-core co-simulation: 35 of 40 within 0.5 %; five sixteen-core runs move more: MPI 2-D stencil at
+    3200 +5.4 %, MPI STREAM triad at 3200 +5.2 % and at the default grade -4.1 %, and OpenMP BFS -0.66 % and at 3200
+    +0.64 %;
+  - four- and sixteen-core host-only baselines: -0.67 % to +1.97 % on one stack layout (three pointer-chase runs
+    unchanged), and -0.20 % to +2.35 % on the mean of five stack layouts, 15 of the 24 within 0.5 % (the largest,
+    the sixteen-core MPI 2-D stencil, has one layout at +10.3 %);
+  - energy follows run time; host row-hit rates fall by up to 3.2 points, as false row hits between distant host
+    addresses are gone; PE row-hit rates move by at most 0.19 points.
+- **A read of freed memory in the DRAM replay.** A price read of an epoch still in flight could read the entry of a
+  small cache that the same call had just removed, so that read's latency depended on the heap and could differ
+  between two runs of the same input. It is fixed. The same code is in 1.12 (since 1.12.145). Checked on the 1.12.300
+  reference runs: 286 cells (every cell of up to 20 minutes, and the two long BFS co-simulations) and the reproduction
+  set's 11 SE-mode cells. Two cells (MPI 2-D stencil co-simulations on DDR5) read the removed entry, and none of
+  their reads returned a different value; every checked cell gives its 1.12.300 run time, energy and checksum (the
+  DDR5 system cells as the row-fold fix gives them). It changes OS-mode runs with several PE launches (an 8-PE 2-D
+  stencil with ten launches, started warm: +0.65 %).
+- **OS mode** is new: no earlier results. What its modelling choices weigh: the run time on the global clock (6),
+  against the latest CPU's own clock, makes a blocking four-process program on 16 guest CPUs 72 % longer (4 % on 4
+  CPUs; unchanged on 1), measured when it was added. At the `genoa` profile on the release image, the wake class
+  (5153 cycles, 2.6 us at 2 GHz) lengthens 4- and 16-rank MPI regions by 13 % and 6 %, a 16-CPU OpenMP region by 3 %
+  and the calibration suite's entry and tick groups by 11-12 %, moves a 2-PE launch by 1.2 % and the multi-process
+  cells by at most 0.2 %, and leaves 4-CPU OpenMP regions unchanged; the context-switch class (1543 cycles) adds 5-6 %
+  to the context-switch-heavy calibration cell. Counting a switch only when the address space changes, under
+  page-table isolation, cuts a Skylake-Server guest's counted switches from 67,191 to 5,051 (its region 216 M to
+  117 M cycles), measured when it was added.
+
 ## 1.12.300 -- the data-impact note of 1.12.291 gives the ooo_core GEMV, STREAM triad and histogram runs as they are
 
 - **The problem.** The note of 1.12.291 said that the `ooo_core` message-passing GEMV and STREAM triad runs move by

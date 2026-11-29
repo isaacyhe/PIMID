@@ -404,6 +404,10 @@ uint64_t OOOCoreRecorder::getUnhaltedCycles(uint64_t curCycle) const {
     return cycle - haltedCycles;
 }
 
+uint64_t OOOCoreRecorder::getElapsedCycles(uint64_t curCycle) const {
+    return MAX(curCycle, ownClock ? pimidHostToDev(zinfo->globPhaseCycles) : zinfo->globPhaseCycles);
+}
+
 uint64_t OOOCoreRecorder::getContentionCycles() const {
     return totalGapCycles + gapCycles;
 }

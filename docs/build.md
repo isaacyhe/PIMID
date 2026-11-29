@@ -24,11 +24,20 @@ git apply ../qemu-patches/0005-linux-user-seeded-getrandom.patch
 git apply ../qemu-patches/0006-linux-user-fixed-guest-stat-block-size.patch
 git apply ../qemu-patches/0007-linux-user-guest-stdio-never-a-terminal.patch
 git apply ../qemu-patches/0008-linux-user-fixed-guest-identity.patch
+git apply ../qemu-patches/0009-system-plugin-driven-guest-clock.patch
+git apply ../qemu-patches/0010-system-repeatable-guest-events.patch
+git apply ../qemu-patches/0011-system-pimid-pe-device.patch
+git apply ../qemu-patches/0012-system-pimid-pe-many-contexts.patch
+git apply ../qemu-patches/0013-system-pimid-pe-replayable-faults.patch
+git apply ../qemu-patches/0015-system-device-clocks-at-the-vcpus-own-time.patch
 mkdir build && cd build
 ../configure --target-list=x86_64-linux-user --enable-plugins --enable-tcg \
              --disable-docs --disable-werror
 ninja -j$(nproc) qemu-x86_64
 ```
+
+`scripts/build_qemu.sh` runs these steps in one command and builds the OS-mode QEMU
+([below](#os-mode-qemu)) from the same tree; `scripts/build_qemu.sh user` builds `qemu-x86_64` only.
 
 > **QEMU 11.1.2 is required (since PIMID 1.12.16).** The ZSim and trace plugins are built
 > against its plugin API (version 7; QEMU 9.2 refuses them), and from 10.2.0 QEMU flushes its
@@ -37,7 +46,8 @@ ninja -j$(nproc) qemu-x86_64
 > cores. Its plugin header includes `<glib.h>`, so building PIMID's plugins needs the glib
 > development headers (found through `pkg-config glib-2.0`), which building QEMU needs anyway.
 >
-> **All eight patches in `external/qemu-patches/` are required.** 0001: QEMU 10 and later run a `REP`
+> **Every patch in `external/qemu-patches/` is applied to the one source tree.** 0001-0008 are required by
+> `qemu-x86_64`; 0009 to 0013 and 0015 change only the OS-mode binary ([below](#os-mode-qemu)). 0001: QEMU 10 and later run a `REP`
 > string instruction (`memset`, `memcpy`) for up to 65535 iterations inside one block execution;
 > ZSim ends a phase only at a block boundary, so a long one piled its timing events into one phase
 > and overflowed ZSim's global heap. With a plugin loaded the patch runs one iteration per block
@@ -57,11 +67,128 @@ ninja -j$(nproc) qemu-x86_64
 > following the host's; a QEMU without it stops at once with `qemu: unknown option 'tsc-step'`. 0005
 > (since 1.12.157): with `-seed` the guest's `getrandom()` is answered from QEMU's seeded generator, as
 > `AT_RANDOM` already was (without it the host answered; a QEMU without 0005 runs, but the guest's heap
-> contents then depend on the host's random source). 0006: PIMID launches the guest with `-st-blksize 4096`: the guest's `stat` calls report a 4096-byte block size instead of the host file system's, so the guest's output buffers no longer follow the file system the run's log is written to; a QEMU without it stops at once with `qemu: unknown option 'st-blksize'`. 0007: PIMID launches the guest with `-stdio-notty`: the guest's standard input, output and error are never a terminal (terminal ioctls on them fail with `ENOTTY`, and `fstat` reports a pipe owned by the process's own user and group, with device, inode and times 0), so a run started at a terminal does the same work, and leaves the same data in the guest's memory, as one whose output goes to a file or a pipe; a QEMU without it stops at once with `qemu: unknown option 'stdio-notty'`. 0008: PIMID launches the guest with `-guest-ids 1000:1000 -rlimit-stack 8388608 -0 /pimid-guest/<program> -execfn /pimid-guest/<program>`: the guest sees one fixed identity (user and group 1000, one group; the files of the user running PIMID owned by 1000:1000 with permissions 0755 or 0644; `uname` node `pimid`, release 6.8.0), an 8 MiB stack limit and its program as `/pimid-guest/<file name>`, whoever runs PIMID, wherever it is installed and whatever `ulimit -s` says; a QEMU without it stops at once with `qemu: unknown option 'guest-ids'`. PIMID's `qemu-x86_64`, built from QEMU 11.1.2 with the eight patches as above, has md5 `a7b17fbc4dff095e18f1d8c6d6f74c01`.
+> contents then depend on the host's random source). 0006: PIMID launches the guest with `-st-blksize 4096`: the guest's `stat` calls report a 4096-byte block size instead of the host file system's, so the guest's output buffers no longer follow the file system the run's log is written to; a QEMU without it stops at once with `qemu: unknown option 'st-blksize'`. 0007: PIMID launches the guest with `-stdio-notty`: the guest's standard input, output and error are never a terminal (terminal ioctls on them fail with `ENOTTY`, and `fstat` reports a pipe owned by the process's own user and group, with device, inode and times 0), so a run started at a terminal does the same work, and leaves the same data in the guest's memory, as one whose output goes to a file or a pipe; a QEMU without it stops at once with `qemu: unknown option 'stdio-notty'`. 0008: PIMID launches the guest with `-guest-ids 1000:1000 -rlimit-stack 8388608 -0 /pimid-guest/<program> -execfn /pimid-guest/<program>`: the guest sees one fixed identity (user and group 1000, one group; the files of the user running PIMID owned by 1000:1000 with permissions 0755 or 0644; `uname` node `pimid`, release 6.8.0), an 8 MiB stack limit and its program as `/pimid-guest/<file name>`, whoever runs PIMID, wherever it is installed and whatever `ulimit -s` says; a QEMU without it stops at once with `qemu: unknown option 'guest-ids'`. PIMID's `qemu-x86_64`, built from QEMU 11.1.2 with the patches as above, has md5 `a7b17fbc4dff095e18f1d8c6d6f74c01`; with or without 0009 and 0010 it is the same binary, byte for byte. The binary also embeds its source path and, built in a git checkout, the checkout's description (`11.1.2 (v11.1.2-dirty)`), so a build in another directory has another md5 and runs the same.
+
+### OS-mode QEMU
+
+OS-mode runs (a Linux guest that boots; [modes.md](modes.md)) use `qemu-system-x86_64`, built from the same patched tree in a second
+build directory with a pinned feature set, and installed with the firmware it loads:
+
+```bash
+cd external/qemu                  # the tree above, every patch applied
+mkdir build-system && cd build-system
+../configure --target-list=x86_64-softmmu --enable-plugins --enable-tcg \
+             --disable-docs --disable-werror \
+             --without-default-features --enable-attr --enable-virtfs
+ninja -j$(nproc) qemu-system-x86_64
+mkdir -p ../../qemu-system/bin ../../qemu-system/share/qemu
+strip --strip-all -o ../../qemu-system/bin/qemu-system-x86_64 qemu-system-x86_64
+cp ../pc-bios/{bios-256k.bin,linuxboot_dma.bin,kvmvapic.bin,vgabios-stdvga.bin} ../../qemu-system/share/qemu/
+```
+
+`scripts/build_qemu.sh system` does the same.
+
+- **Stripped.** The installed binary, which the release and the image ship, is stripped: about 28 MB instead of
+  about 74 MB with its debugging information. Stripping keeps the dynamic symbol table, through which plugins reach
+  the functions QEMU exports to them. The unstripped binary stays in `external/qemu/build-system/`, for a debugger.
+
+- **Pinned features.** `--without-default-features` turns every optional feature off, so the binary links zlib,
+  glib (with gmodule and pcre2) and the C library only, whatever else the build machine has installed (a default
+  configure picks up dozens of optional libraries). `--enable-tcg --enable-plugins` give the TCG accelerator and the
+  plugin interface, and `--enable-attr --enable-virtfs` give 9p file sharing between host and guest (`-virtfs`).
+  The binary has no KVM, no display and no user-mode network back end.
+- **Dependencies.** Beyond the SE-mode build's (`qemu-x86_64`): zlib (`zlib1g-dev`; at run time `libz.so.1`), and two QEMU
+  subprojects that configure downloads, `dtc` (libfdt, linked in) and `keycodemapdb` (build time only).
+- **No network on the build machine.** Configure downloads the subprojects it needs from gitlab.com:
+  `berkeley-softfloat-3` and `berkeley-testfloat-3` for both builds, `dtc` and `keycodemapdb` for the OS-mode
+  build. Fetch them beforehand on a machine with network, in `external/qemu` after a first configure:
+  `build/pyvenv/bin/meson subprojects download dtc keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3`.
+  Then copy the tree and configure with `--disable-download` (`QEMU_OFFLINE=1 scripts/build_qemu.sh`).
+- **Network: `-nic none`.** PIMID starts the OS-mode QEMU with `-nic none`: the guest has no network card
+  (files reach it in its initramfs or by 9p). Without `-nic none` QEMU adds its default network card, whose option ROM
+  (`efi-e1000.rom`) is not installed, and stops with `failed to find romfile "efi-e1000.rom"`.
+- **Firmware.** The binary loads four files at start: the BIOS (`bios-256k.bin`), the `-kernel` loader
+  (`linuxboot_dma.bin`), the VAPIC option ROM (`kvmvapic.bin`) and the VGA BIOS (`vgabios-stdvga.bin`), 0.3 MB from
+  QEMU's `pc-bios/`. QEMU looks for them in `share/qemu` beside the `bin` directory that holds it, so
+  `external/qemu-system/` works wherever it is copied, without `-L`; `qemu-system-x86_64 -L help` lists the
+  directories it searches. Without them it stops with `could not load PC BIOS 'bios-256k.bin'`.
+- **Patch 0009** lets a plugin drive the guest's clock with simulated time: the clock moves only when the plugin
+  advances it, and skips ahead to the next timer while every guest CPU is idle. With `PIMID_SYS_VCLOCK` set to any
+  value other than an empty one or `0`, the guest's time stamp counter counts that clock, one tick per nanosecond (the
+  patch's description has the details); the guest runner sets `PIMID_SYS_VCLOCK=1` unless the environment already
+  sets it. Until a plugin takes the clock over, QEMU runs as without the patch.
+- **Patch 0010** makes an OS-mode run repeat bit for bit (see
+  [Repeatable runs](yaml_reference.md#guest-operating-system-os-os_config)). A plugin that takes the clock over
+  owns it from the moment the machine starts or resumes (its value is saved in a snapshot): the main loop never runs
+  the guest clock's timers, a guest CPU thread does, after the plugin advances the clock; the time stamp counter a
+  CPU reads comes from the plugin (its own simulated time); an interrupt that wakes a halted guest CPU is reported to
+  the plugin in the thread that raised it (the wake hook), and the plugin's idle and resume callbacks run without the
+  global lock, so a woken CPU waits for its turn before it takes the interrupt. A plugin waiting for a
+  CPU's turn can leave the CPU's execution section (`qemu_plugin_pimid_vcpu_park`), so a translation-cache flush, an
+  atomic instruction QEMU runs alone or other work that stops every CPU proceeds while CPUs wait; a block whose code
+  was flushed meanwhile is left, translated again (with no more instructions than it had) and run before any
+  interrupt that arrived meanwhile, as without the flush; a block whose translation overflows the cache keeps its own cflags (an I/O instruction run alone, a
+  block left after a flush) for the lookup after the flush, so where the cache fills up does not change what runs.
+  A halted CPU runs work queued by another thread without leaving its idle wait. The
+  plugin can also stop the machine at a guest-chosen point (a deterministic snapshot), and a stopped machine is saved
+  in one pass, so the file does not depend on the host's speed. Interrupts raised outside a guest CPU and work queued
+  by another thread are counted. Without a plugin that takes the clock, QEMU runs as with 0009 alone.
+- **Patch 0011** adds `pimid-pe`, the PE device a Linux guest drives (`guest/README.md`, "The PE device"): a PCI
+  device whose PEs are CPUs the guest does not see (no APIC, not in the ACPI tables), each started by a launch on the
+  calling process's page table and timed by the plugin on one of the device's PE cores. `os: linux` adds
+  `-device pimid-pe,pes=N` for a configuration with PEs. The patch's description has the registers and the launch
+  descriptor. It changes only code of the OS-mode binary: `qemu-x86_64` built with it has the same code and data.
+- **Patch 0012** lets the PE device hold up to 1024 contexts (one per PE: each process, or each MPI rank that
+  continues on its own PE, has its own), with at most 32 MSI-X vectors that the contexts share; the device's interface
+  version is 2. A started PE has AVX enabled as on its launching CPU (before, every AVX instruction on a PE raised an
+  invalid-opcode fault, glibc's `memcpy` among them), and the property `unit-pages` gives the device the layout of
+  its memory node (PE-local memory). It changes only the device's files; `qemu-x86_64` is unchanged.
+- **Patch 0013** adds to `pimid-pe`, in both of its page-fault modes, declared ranges (a launch's PEs reach only
+  the memory its descriptor lists; an access outside it is a page fault that ends the launch), the end of a launch at
+  its first fault (the other PEs stop; with the timing plugin loaded, the plugin stops each from its own thread at its
+  first block of the next phase, so where a PE stops does not depend on host thread timing), and FLUSH (the running PEs drop their translations; the driver's
+  MMU notifier uses it). It adds replayable page faults (device property `faults=replay`; the default, `faults=pin`,
+  ends a PE at its page fault as in 0011): a PE that faults stalls on the faulting instruction; the device writes a
+  record into the context's fault ring in guest memory and raises the context's interrupt; the driver resolves the
+  fault and writes REPLAY, and the PE executes the instruction again. `migrate=on_fault` asks the driver to place the
+  pages it faults in on the device's memory node. The patch's description has the registers and the record. It
+  touches only files of the OS-mode binary.
+- There is no patch 0014: the AVX enable of a started PE is part of 0012.
+- **Patch 0015** makes the guest's device clocks agree with its time stamp counter: a device register access by a
+  guest CPU (a port or memory-mapped read or write: the PIT, the HPET, the ACPI PM timer, the local APIC timer)
+  reads the clock at that CPU's own simulated time, the value its time stamp counter reads there. The clock a plugin
+  owns moves in steps, and the device counters stood still between steps while the time stamp counter ran on: a
+  guest kernel that calibrated its counter against the PIT on a deterministic boot found 932 MHz for 1000, and every
+  duration it measured was 7 % long. A timer a CPU arms counts from the time of its write; timers fire as the clock
+  passes their deadlines. Without a plugin-owned clock and time source, nothing changes.
+
+### OpenMP target toolchain
+
+OpenMP `target` programs for OS mode ([openmp_target.md](openmp_target.md)) are built with LLVM 20.1.8 and the OpenMP
+offload runtime with PIMID's PE-device plugin:
+
+```bash
+guest/omptarget/build_llvm.sh --jobs 32        # clang, lld, libomp, libomptarget into external/llvm
+guest/image/build_initramfs.sh                 # with external/llvm: the image gets the target programs and libraries
+```
+
+The toolchain is optional: without it the guest image is built as before, without target programs.
+
+### MPICH for OS mode
+
+MPI programs whose ranks are processes of the guest (`os_config.mpi_runtime: mpich`, [os_mode.md](os_mode.md)) are
+built with MPICH 4.3.2, which the guest image also carries:
+
+```bash
+guest/mpich/build_mpich.sh --jobs 32           # MPICH from its release tarball into external/mpich (about 3 minutes)
+guest/image/build_initramfs.sh                 # with external/mpich: the image gets mpiexec, libmpi.so.12 and the _mpich kernels
+```
+
+MPICH is optional: without it the image has no MPICH, and MPI programs run with PIMID's MPI library only.
 
 ## Guest libraries (since 1.12.135)
 
-The guest program runs under QEMU user mode, which by default gives it the host's own C library, C++
+In SE mode the program runs under `qemu-x86_64`, which by default gives it the host's own C library, C++
 library and OpenMP runtime. Their code runs inside the simulated region, so a host with another
 distribution gives other results for the same program (measured: glibc 2.43 instead of 2.39 moved
 serial cells by up to 0.25% and small OpenMP cells by tens of percent). PIMID therefore runs every
@@ -170,13 +297,17 @@ docker run --rm -v "$PWD:/work" ghcr.io/isaacyhe/pimid:latest \
 ```
 
 The image ships the prebuilt simulator, PIMID's QEMU (11.1.2 with every patch in
-`external/qemu-patches/`), the plugins, the prebuilt guest MPI shim and the
+`external/qemu-patches/`: `qemu-x86_64`, and `qemu-system-x86_64`, stripped, with its firmware), the guest Linux
+of `os: linux` runs (`guest/`: the runner, the default and the trimmed stock 6.8.12 kernel, the busybox root image
+and its programs in `guest/out/`), the toolchains that build programs for the guest (the OpenMP target toolchain's
+part in `external/llvm/`, MPICH in `external/mpich/`), the plugins, the prebuilt guest MPI shim and the
 pinned guest sysroot (both checked before every launch, as in a built tree), the
 part records, the examples, the benchmark workloads, the characterization cache
 warehouse (it fills at run time; set `PIMID_CACHE_DIR` to keep it outside the
 container), and the tools `pimid-cache` and `pimid-migrate-config`. The feature
 sweep covers every example family, the co-simulation examples (including the
-addressed one), the refusal of multi-node configurations, the tools and the CLI.
+addressed one), the refusal of multi-node configurations, the tools, the OS-mode QEMU's start
+with its firmware and the CLI.
 
 **The image reproduces a built tree bit for bit.** The guest sees one fixed
 identity, file block size, stack limit, program path and non-terminal standard
@@ -184,7 +315,9 @@ streams whoever runs it and wherever it runs (the launch options in
 [architecture.md](architecture.md)), so the image gives the same results as a
 tree built from the same release. `pimid_smoke --repro` runs a short reference
 set (device serial, OpenMP and message-passing cells; co-simulation and
-host-only cells; a non-volatile memory); the same set runs from a built tree with
+host-only cells; a non-volatile memory), then three OS-mode cells (a host alone,
+the device's memory as a second guest memory node, a launch on the PEs), each
+from its own deterministic snapshot; the same set runs from a built tree with
 `PIMID_ROOT=<tree>/pimid PIMID_BIN=<tree>/pimid/build/pimid pimid_smoke --repro`,
 and the two sets of logs are equal once paths and host timers are set aside. Run
 the image as root (the default): the files under `/opt/pimid` are then the

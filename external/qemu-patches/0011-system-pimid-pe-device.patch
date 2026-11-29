@@ -1,0 +1,1150 @@
+PIMID: full-system mode: pimid-pe, the PIM processing elements as a PCI device
+
+PIMID's PEs become a device the guest's operating system sees and drives:
+a PCI device (vendor 0x1234, device 0x5049, class co-processor) with
+- BAR 0: the device's identity and PE count, and per context a launch
+  descriptor address, a doorbell, a status, the context's PEs (a static
+  partition the guest's driver sets) and the first fault of its launch;
+- BAR 2: MSI-X, one vector per context (INTx without MSI-X).
+include/hw/i386/pimid-pe.h has the registers and the launch descriptor.
+
+The PEs are CPUs the guest never sees: the device creates "pes" CPUs of the
+machine's CPU model, outside the machine's possible CPUs (the machine's
+hotplug handler leaves them alone, so they are in neither the ACPI tables
+nor the firmware's CPU count), without a local APIC (no interrupt, INIT or
+startup IPI reaches them; the PIC's interrupt and the VAPIC's TPR reporting
+skip them) and parked (halted) by every reset. Each is a vCPU of QEMU's
+CPU list, so TCG, MTTCG and TCG plugins run it as any other. With a
+pimid-pe device (the accelerator reads its PE count from the -device
+options, as the device is created after it):
+- every CPU translates for parallel execution (CF_PARALLEL), also with one
+  guest CPU: the PEs run beside it (atomic instructions stay atomic, and a
+  plugin callback reads the CPU's index at run time, not from the block);
+- each PE gets a TCG context, and with more than 64 vCPUs the translation
+  cache is cut into up to 4 regions per vCPU (at least 64 KiB each), so a
+  parked PE's region does not leave the others without one;
+- the vCPU tables of patch 0010 hold 4096 vCPUs (they held 1024).
+
+A doorbell write (in the launching vCPU's thread) reads the descriptor and
+raises a startup interrupt (CPU_INTERRUPT_SIPI) on each PE of the launch.
+The PE takes it in its own thread: it loads the launching CPU's paging mode
+(CR0, CR4 without PCIDE, EFER without SCE, XCR0, PAT), the descriptor's
+page-table root, 64-bit user segments (CPL 3), RIP = entry, RDI = arg,
+RSI = its index in the launch, RDX = the PE count, its stack pointer and FS
+base, a fresh x87/SSE/AVX state, and flushes its TLB. A PE ends when it
+executes the instruction at the descriptor's exit address (a UD2 there);
+any other exception (a fault, a system call: SYSCALL raises #UD with EFER.SCE
+clear, an interrupt instruction) ends that PE and fails the launch, with
+the fault recorded. A PE takes no interrupt besides its start. When every
+PE of a launch has ended, the context's MSI-X vector fires; the context
+then waits for the driver's acknowledgement. An abort doorbell ends a
+launch's PEs. A machine with a running launch cannot be saved.
+
+A TCG plugin finds (plugins/pimid-pe.symbols):
+- qemu_plugin_pimid_pe_index(vcpu): the PE a vCPU index runs, -1 for a
+  guest CPU;
+- qemu_plugin_pimid_pe_count();
+- qemu_plugin_pimid_pe_hooks(launch, exit): launch(vcpu, ctx, first_pe,
+  n_pes, cr3) at the doorbell in the launching vCPU's thread, and
+  exit(vcpu, pe, status, rip) as a PE ends, in its thread; both with the
+  BQL held.
+
+Device properties: pes (1-4000, default 4), contexts (1-16, default 8),
+placement, units, pes-per-unit (reported to the driver).
+
+The changes to files the user-mode target also compiles (accel/tcg/
+tcg-all.c, tcg/region.c, target/i386/cpu.c, target/i386/cpu.h) are inside
+their system-only sections, on the lines they replace, or declarations
+only: qemu-x86_64 built with this patch has the same code and data as one
+built without it.
+
+Applies to QEMU v11.1.2 after 0001-0010. Apply inside external/qemu:
+    git apply ../qemu-patches/0011-system-pimid-pe-device.patch
+
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 69560fd..57d2050 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -127,7 +127,7 @@ void mttcg_start_vcpu_thread(CPUState *cpu)
+     char thread_name[VCPU_THREAD_NAME_SIZE];
+ 
+     g_assert(tcg_enabled());
+-    tcg_cpu_init_cflags(cpu, current_machine->smp.max_cpus > 1);
++    tcg_cpu_init_cflags(cpu, current_machine->smp.max_cpus > 1 || pimid_pe_tcg_threads() > 0);   /* PIMID 0011: PE CPUs run in parallel */
+ 
+     /* create a thread per vCPU with TCG (MTTCG) */
+     snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "CPU %d/TCG",
+diff --git a/accel/tcg/tcg-accel-ops.c b/accel/tcg/tcg-accel-ops.c
+index a4dec52..9daa3ee 100644
+--- a/accel/tcg/tcg-accel-ops.c
++++ b/accel/tcg/tcg-accel-ops.c
+@@ -267,7 +267,7 @@ type_init(tcg_accel_ops_register_types);
+  * again has no more, so a block QEMU had cut short (one instruction run again
+  * after a store to its own code) is replaced by its like.
+  */
+-#define PIMID_PARK_VCPUS 1024
++#define PIMID_PARK_VCPUS 4096   /* PIMID 0011: a PE device adds vCPUs */
+ static unsigned pimid_park_gen[PIMID_PARK_VCPUS];
+ static bool pimid_parked[PIMID_PARK_VCPUS];
+ static uint64_t pimid_parks, pimid_park_restarts;
+diff --git a/accel/tcg/tcg-all.c b/accel/tcg/tcg-all.c
+index 7186c10..7734639 100644
+--- a/accel/tcg/tcg-all.c
++++ b/accel/tcg/tcg-all.c
+@@ -126,7 +126,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
+          */
+         if (mttcg_supported && !icount_enabled()) {
+             s->mttcg_enabled = ON_OFF_AUTO_ON;
+-            max_threads = ms->smp.max_cpus;
++            max_threads = ms->smp.max_cpus + pimid_pe_tcg_threads();   /* PIMID 0011: and the PE CPUs */
+         } else {
+             s->mttcg_enabled = ON_OFF_AUTO_OFF;
+         }
+@@ -136,7 +136,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
+             warn_report("Guest not yet converted to MTTCG - "
+                         "you may get unexpected results");
+         }
+-        max_threads = ms->smp.max_cpus;
++        max_threads = ms->smp.max_cpus + pimid_pe_tcg_threads();   /* PIMID 0011: and the PE CPUs */
+         break;
+     case ON_OFF_AUTO_OFF:
+         break;
+@@ -303,3 +303,36 @@ static void register_accel_types(void)
+ }
+ 
+ type_init(register_accel_types);
++
++#ifndef CONFIG_USER_ONLY
++/*
++ * PIMID patch 0011: the PE CPUs of a pimid-pe device (hw/i386/pimid-pe.c) are
++ * vCPUs outside the machine's CPUs (-smp); under MTTCG each needs a TCG
++ * context of its own. The device is created after the accelerator, so its
++ * PE count is read from the -device options here.
++ */
++#include "qemu/option.h"
++#include "qemu/config-file.h"
++
++static int pimid_pe_count_opt(void *opaque, QemuOpts *opts, Error **errp)
++{
++    const char *drv = qemu_opt_get(opts, "driver");
++    const char *pes = qemu_opt_get(opts, "pes");
++
++    if (drv && !strcmp(drv, "pimid-pe")) {
++        *(unsigned *)opaque += pes ? (unsigned)strtoul(pes, NULL, 0) : 4;   /* 4: the device's default */
++    }
++    return 0;
++}
++
++unsigned pimid_pe_tcg_threads(void)
++{
++    QemuOptsList *list = qemu_find_opts_err("device", NULL);
++    unsigned n = 0;
++
++    if (list) {
++        qemu_opts_foreach(list, pimid_pe_count_opt, &n, NULL);
++    }
++    return n;
++}
++#endif
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index b611fbb..9da5332 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -27,6 +27,8 @@ i386_ss.add(when: 'CONFIG_SGX', if_true: files('sgx-epc.c','sgx.c'),
+ stub_ss.add(files('sgx-hmp-stub.c'))
+ 
+ i386_ss.add(when: 'CONFIG_ACPI', if_true: files('acpi-common.c'))
++# PIMID patch 0011: the PE device
++i386_ss.add(when: 'CONFIG_PC', if_true: files('pimid-pe.c'))
+ i386_ss.add(when: 'CONFIG_PC', if_true: files(
+   'x86-common.c',
+   'pc.c',
+diff --git a/hw/i386/pc.c b/hw/i386/pc.c
+index f064aa2..425d768 100644
+--- a/hw/i386/pc.c
++++ b/hw/i386/pc.c
+@@ -26,6 +26,7 @@
+ #include "qemu/units.h"
+ #include "exec/target_page.h"
+ #include "hw/i386/pc.h"
++#include "hw/i386/pimid-pe.h"
+ #include "hw/char/serial-isa.h"
+ #include "hw/char/parallel.h"
+ #include "hw/hyperv/hv-balloon.h"
+@@ -1403,6 +1404,9 @@ static void pc_machine_device_unplug_cb(HotplugHandler *hotplug_dev,
+ static HotplugHandler *pc_get_hotplug_handler(MachineState *machine,
+                                              DeviceState *dev)
+ {
++    if (x86_pimid_pe_dev(dev)) {
++        return NULL;   /* PIMID patch 0011: a PE CPU is not one of the machine's CPUs */
++    }
+     if (object_dynamic_cast(OBJECT(dev), TYPE_PC_DIMM) ||
+         object_dynamic_cast(OBJECT(dev), TYPE_SP_MEM) ||
+         object_dynamic_cast(OBJECT(dev), TYPE_CPU) ||
+diff --git a/hw/i386/pimid-pe.c b/hw/i386/pimid-pe.c
+new file mode 100644
+index 0000000..814c3d8
+--- /dev/null
++++ b/hw/i386/pimid-pe.c
+@@ -0,0 +1,699 @@
++/*
++ * PIMID patch 0011: pimid-pe, PIMID's PIM processing elements as a PCI device
++ *
++ * The device owns "pes" PE CPUs: vCPUs in QEMU's CPU list that the guest never
++ * sees. They have no local APIC (no interrupt, INIT or startup IPI reaches
++ * them), the machine's hotplug handler skips them (they are not among the
++ * machine's possible CPUs, so not in the ACPI tables or the firmware's CPU
++ * count), and reset parks them (halted). A launch starts n of them in 64-bit
++ * user mode (CPL 3) on the caller's page table, as the launch descriptor says
++ * (include/hw/i386/pimid-pe.h); the launching CPU's paging mode (CR0, CR4,
++ * EFER, XCR0, PAT) is copied. A PE ends when it executes the instruction at
++ * the descriptor's exit address; any other exception (a fault, a system call:
++ * EFER.SCE is clear on a PE, an interrupt instruction) ends that PE and fails
++ * the launch, with the fault recorded in the context's registers. When every
++ * PE of a launch has ended, the context's MSI-X vector fires (INTx without
++ * MSI-X).
++ *
++ * The start reaches a PE as a startup interrupt (CPU_INTERRUPT_SIPI), raised
++ * by the doorbell write in the launching vCPU's thread: the PE sets up its
++ * own state in its own thread, and a plugin that schedules the vCPUs sees the
++ * start as an interrupt raised by that vCPU.
++ *
++ * A TCG plugin finds, by dlsym (plugins/pimid-pe.symbols):
++ *   int qemu_plugin_pimid_pe_index(unsigned vcpu): the PE a vCPU index runs,
++ *       -1 for a guest CPU;
++ *   int qemu_plugin_pimid_pe_count(void);
++ *   void qemu_plugin_pimid_pe_hooks(launch, exit): launch(vcpu, ctx, first_pe,
++ *       n_pes, cr3) is called in the launching vCPU's thread at the doorbell, and
++ *       exit(vcpu, pe, status, rip) in the PE's thread as it ends, both with
++ *       the BQL held.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "qemu/bitmap.h"
++#include "qapi/error.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/msix.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "hw/core/boards.h"
++#include "exec/cputlb.h"
++#include "accel/tcg/cpu-loop.h"
++#include "migration/vmstate.h"
++#include "cpu.h"
++#include "hw/i386/pimid-pe.h"
++
++#define TYPE_PIMID_PE "pimid-pe"
++OBJECT_DECLARE_SIMPLE_TYPE(PimidPeState, PIMID_PE)
++
++#define PIMID_PE_APIC_ID_BASE 0x100000u   /* PE CPUs have no APIC; the id only has to be unique */
++#define PIMID_PE_VCPUS        4096         /* cpu_index range of the lookup table */
++
++typedef struct PimidPeCpu {
++    X86CPU *cpu;
++    int ctx;              /* the context of its launch, -1 while parked */
++    uint32_t index;       /* its index in the launch */
++    bool started;
++    bool abort;
++} PimidPeCpu;
++
++struct PimidPeState {
++    PCIDevice pdev;
++    MemoryRegion mmio;
++    uint32_t pes, contexts;
++    uint32_t placement, units, pes_per_unit;
++    uint32_t launches;
++    /* per context (migrated) */
++    uint64_t desc_addr[PIMID_PE_MAX_CONTEXTS];
++    uint32_t status[PIMID_PE_MAX_CONTEXTS];
++    uint32_t pe_first[PIMID_PE_MAX_CONTEXTS];
++    uint32_t pe_count[PIMID_PE_MAX_CONTEXTS];
++    uint32_t seq[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_pe[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_vector[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_error[PIMID_PE_MAX_CONTEXTS];
++    uint64_t fault_addr[PIMID_PE_MAX_CONTEXTS];
++    uint64_t fault_rip[PIMID_PE_MAX_CONTEXTS];
++    /* per context, the launch in progress (never migrated: a running launch refuses a save) */
++    uint32_t running[PIMID_PE_MAX_CONTEXTS];
++    bool faulted[PIMID_PE_MAX_CONTEXTS];
++    bool aborted[PIMID_PE_MAX_CONTEXTS];
++    bool irq_pending[PIMID_PE_MAX_CONTEXTS];
++    PimidPeDesc desc[PIMID_PE_MAX_CONTEXTS];
++    uint64_t cr0[PIMID_PE_MAX_CONTEXTS], cr4[PIMID_PE_MAX_CONTEXTS], efer[PIMID_PE_MAX_CONTEXTS];
++    uint64_t xcr0[PIMID_PE_MAX_CONTEXTS], pat[PIMID_PE_MAX_CONTEXTS];
++    PimidPeCpu *pe;
++};
++
++static PimidPeState *pimid_pe_dev_state;
++static X86CPU *pimid_pe_realizing;          /* the PE CPU being realized */
++static int pimid_pe_realizing_k;
++static int pimid_pe_of[PIMID_PE_VCPUS];     /* cpu_index -> PE + 1, 0 for a guest CPU */
++static void (*pimid_pe_launch_hook)(int vcpu, unsigned ctx, unsigned first_pe, unsigned n_pes, uint64_t cr3);
++static void (*pimid_pe_exit_hook)(unsigned vcpu, unsigned pe, unsigned status, uint64_t rip);
++
++/* ---- the target hooks (target/i386/cpu.c, target/i386/tcg/system/seg_helper.c, hw/i386/pc.c) ---- */
++
++static int pimid_pe_k(X86CPU *cpu)
++{
++    int i = CPU(cpu)->cpu_index;
++
++    if (cpu == qatomic_read(&pimid_pe_realizing)) {
++        return pimid_pe_realizing_k;
++    }
++    if (i >= 0 && i < PIMID_PE_VCPUS && qatomic_read(&pimid_pe_of[i])) {
++        return qatomic_read(&pimid_pe_of[i]) - 1;
++    }
++    return -1;
++}
++
++bool x86_pimid_pe_cpu(X86CPU *cpu)
++{
++    return pimid_pe_k(cpu) >= 0;
++}
++
++bool x86_pimid_pe_dev(DeviceState *dev)
++{
++    X86CPU *r = qatomic_read(&pimid_pe_realizing);
++
++    return r && dev == DEVICE(r);
++}
++
++/* ---- plugin interface ---- */
++
++int qemu_plugin_pimid_pe_index(unsigned int vcpu_index);
++int qemu_plugin_pimid_pe_index(unsigned int vcpu_index)
++{
++    CPUState *cs;
++
++    if (vcpu_index < PIMID_PE_VCPUS && qatomic_read(&pimid_pe_of[vcpu_index])) {
++        return qatomic_read(&pimid_pe_of[vcpu_index]) - 1;
++    }
++    cs = qemu_get_cpu(vcpu_index);
++    return cs ? pimid_pe_k(X86_CPU(cs)) : -1;
++}
++
++int qemu_plugin_pimid_pe_count(void);
++int qemu_plugin_pimid_pe_count(void)
++{
++    return pimid_pe_dev_state ? (int)pimid_pe_dev_state->pes : 0;
++}
++
++void qemu_plugin_pimid_pe_hooks(void (*launch)(int, unsigned, unsigned, unsigned, uint64_t),
++                                void (*exit_fn)(unsigned, unsigned, unsigned, uint64_t));
++void qemu_plugin_pimid_pe_hooks(void (*launch)(int, unsigned, unsigned, unsigned, uint64_t),
++                                void (*exit_fn)(unsigned, unsigned, unsigned, uint64_t))
++{
++    pimid_pe_launch_hook = launch;
++    pimid_pe_exit_hook = exit_fn;
++}
++
++/* ---- interrupts ---- */
++
++static void pimid_pe_update_intx(PimidPeState *s)
++{
++    bool level = false;
++
++    for (uint32_t c = 0; c < s->contexts; c++) {
++        level |= s->irq_pending[c];
++    }
++    pci_set_irq(&s->pdev, level);
++}
++
++static void pimid_pe_notify(PimidPeState *s, uint32_t c)
++{
++    if (msix_enabled(&s->pdev)) {
++        msix_notify(&s->pdev, c);
++    } else {
++        s->irq_pending[c] = true;
++        pimid_pe_update_intx(s);
++    }
++}
++
++/* ---- PE end (BQL held) ---- */
++
++static void pimid_pe_end(PimidPeState *s, int k, unsigned st, unsigned vector, uint32_t error,
++                         uint64_t addr, uint64_t rip)
++{
++    PimidPeCpu *p = &s->pe[k];
++    int c = p->ctx;
++
++    if (c < 0) {
++        return;
++    }
++    if (st == PIMID_PE_ST_FAULT && !s->faulted[c]) {
++        s->faulted[c] = true;
++        s->fault_pe[c] = p->index;
++        s->fault_vector[c] = vector;
++        s->fault_error[c] = error;
++        s->fault_addr[c] = addr;
++        s->fault_rip[c] = rip;
++    }
++    if (st == PIMID_PE_ST_ABORTED) {
++        s->aborted[c] = true;
++    }
++    p->ctx = -1;
++    p->started = false;
++    p->abort = false;
++    if (pimid_pe_exit_hook) {
++        pimid_pe_exit_hook(CPU(p->cpu)->cpu_index, k, st, rip);
++    }
++    if (--s->running[c] == 0) {
++        s->status[c] = s->faulted[c] ? PIMID_PE_ST_FAULT
++                     : s->aborted[c] ? PIMID_PE_ST_ABORTED : PIMID_PE_ST_DONE;
++        s->seq[c]++;
++        pimid_pe_notify(s, c);
++    }
++}
++
++/* the PE stops: halted, out of the CPU loop (never returns) */
++static G_NORETURN void pimid_pe_park(CPUState *cs)
++{
++    X86_CPU(cs)->env.old_exception = -1;
++    cs->halted = 1;
++    cs->exception_index = EXCP_HLT;
++    cpu_loop_exit(cs);
++}
++
++/* x86_cpu_do_interrupt on a PE CPU: an exception ends the PE (its thread; the BQL is held) */
++G_NORETURN void x86_pimid_pe_exception(X86CPU *cpu)
++{
++    CPUState *cs = CPU(cpu);
++    CPUX86State *env = &cpu->env;
++    PimidPeState *s = pimid_pe_dev_state;
++    int k = pimid_pe_k(cpu);
++    unsigned vector = cs->exception_index;
++    uint64_t rip = env->eip;
++
++    if (s && k >= 0 && s->pe[k].ctx >= 0) {
++        const bool normal = vector == EXCP06_ILLOP && !env->exception_is_int &&
++                            rip == s->desc[s->pe[k].ctx].exit_rip;
++        pimid_pe_end(s, k, normal ? PIMID_PE_ST_DONE : PIMID_PE_ST_FAULT, vector,
++                     env->error_code, env->cr[2], rip);
++    }
++    pimid_pe_park(cs);
++}
++
++/* x86_cpu_exec_interrupt on a PE CPU, CPU_INTERRUPT_SIPI: start (or abort) (its thread; the BQL is held) */
++void x86_pimid_pe_start(X86CPU *cpu)
++{
++    CPUState *cs = CPU(cpu);
++    CPUX86State *env = &cpu->env;
++    PimidPeState *s = pimid_pe_dev_state;
++    int k = pimid_pe_k(cpu);
++    PimidPeDesc d;
++    uint64_t cr0, cr4, efer, xcr0, pat;
++    uint32_t i;
++    int c;
++
++    if (!s || k < 0) {
++        pimid_pe_park(cs);
++    }
++    c = s->pe[k].ctx;
++    if (c < 0 || s->pe[k].abort) {
++        if (c >= 0) {
++            pimid_pe_end(s, k, PIMID_PE_ST_ABORTED, 0, 0, 0, env->eip);
++        }
++        pimid_pe_park(cs);
++    }
++    if (s->pe[k].started) {   /* a running PE: nothing to do */
++        return;
++    }
++    s->pe[k].started = true;
++    d = s->desc[c];
++    i = s->pe[k].index;
++    cr0 = s->cr0[c];
++    cr4 = s->cr4[c];
++    efer = s->efer[c];
++    xcr0 = s->xcr0[c];
++    pat = s->pat[c];
++
++    /* paging and mode: the caller's; no SYSCALL (EFER.SCE clear), no PCID */
++    env->efer = efer & ~(uint64_t)MSR_EFER_SCE;
++    env->cr[4] = cr4 & ~(uint64_t)CR4_PCIDE_MASK;
++    env->cr[3] = d.cr3;
++    env->cr[0] = cr0;
++    env->cr[2] = 0;
++    env->xcr0 = xcr0;
++    env->pat = pat;
++    env->pkru = 0;
++    /* flags: IF and the reserved bit; the arithmetic flags clear */
++    env->eflags = 0x202;
++    env->cc_src = 0;
++    env->cc_op = CC_OP_EFLAGS;
++    env->df = 1;
++    /* 64-bit user segments, as Linux sets them (__USER_CS 0x33, __USER_DS 0x2b) */
++    cpu_x86_load_seg_cache(env, R_CS, 0x33, 0, 0xffffffff,
++                           DESC_G_MASK | DESC_P_MASK | DESC_S_MASK | DESC_CS_MASK |
++                           DESC_R_MASK | DESC_A_MASK | DESC_L_MASK | (3 << DESC_DPL_SHIFT));
++    cpu_x86_load_seg_cache(env, R_SS, 0x2b, 0, 0xffffffff,
++                           DESC_G_MASK | DESC_B_MASK | DESC_P_MASK | DESC_S_MASK |
++                           DESC_W_MASK | DESC_A_MASK | (3 << DESC_DPL_SHIFT));
++    cpu_x86_load_seg_cache(env, R_DS, 0, 0, 0, 0);
++    cpu_x86_load_seg_cache(env, R_ES, 0, 0, 0, 0);
++    cpu_x86_load_seg_cache(env, R_FS, 0, d.fs_base +
++                           ((d.flags & PIMID_PE_DESC_PER_PE_FS) ? i * d.fs_stride : 0), 0, 0);
++    cpu_x86_load_seg_cache(env, R_GS, 0, d.gs_base, 0, 0);
++    env->kernelgsbase = 0;
++    /* registers: the entry's arguments (arg, PE index, PE count) and the PE's stack */
++    memset(env->regs, 0, sizeof(env->regs));
++    env->regs[R_EDI] = d.arg;
++    env->regs[R_ESI] = i;
++    env->regs[R_EDX] = d.n_pes;
++    env->regs[R_ESP] = d.stack_base + (uint64_t)(i + 1) * d.stack_stride - d.stack_pad;
++    env->eip = d.entry;
++    /* the x87, SSE and AVX state as after FNINIT and a fresh MXCSR */
++    memset(env->xmm_regs, 0, sizeof(env->xmm_regs));
++    memset(env->fpregs, 0, sizeof(env->fpregs));
++    memset(env->opmask_regs, 0, sizeof(env->opmask_regs));
++    env->fpstt = 0;
++    env->fpus = 0;
++    for (int t = 0; t < 8; t++) {
++        env->fptags[t] = 1;
++    }
++    cpu_set_fpuc(env, 0x37f);
++    cpu_set_mxcsr(env, 0x1f80);
++    x86_update_hflags(env);
++    tlb_flush(cs);   /* the caller's page table */
++    cs->halted = 0;
++}
++
++/* ---- the doorbell (the launching vCPU's thread, BQL held) ---- */
++
++static bool pimid_pe_user_addr(uint64_t a)
++{
++    return a < (1ull << 56) && (a >> 47 == 0 || a >> 56 == 0);
++}
++
++static void pimid_pe_refuse(PimidPeState *s, uint32_t c, unsigned reason)
++{
++    s->status[c] = PIMID_PE_ST_REFUSED | (reason << 8);
++    pimid_pe_notify(s, c);
++}
++
++static void pimid_pe_launch(PimidPeState *s, uint32_t c)
++{
++    PimidPeDesc d;
++    X86CPU *src;
++    uint32_t i;
++
++    if ((s->status[c] & 0xff) == PIMID_PE_ST_RUNNING) {
++        return;   /* a second doorbell while running: no effect */
++    }
++    if (pci_dma_read(&s->pdev, s->desc_addr[c], &d, sizeof(d)) != MEMTX_OK) {
++        pimid_pe_refuse(s, c, PIMID_PE_RF_DMA);
++        return;
++    }
++    d.magic = le32_to_cpu(d.magic);
++    d.version = le32_to_cpu(d.version);
++    d.n_pes = le32_to_cpu(d.n_pes);
++    d.flags = le32_to_cpu(d.flags);
++    d.cr3 = le64_to_cpu(d.cr3);
++    d.entry = le64_to_cpu(d.entry);
++    d.arg = le64_to_cpu(d.arg);
++    d.exit_rip = le64_to_cpu(d.exit_rip);
++    d.stack_base = le64_to_cpu(d.stack_base);
++    d.stack_stride = le64_to_cpu(d.stack_stride);
++    d.stack_pad = le64_to_cpu(d.stack_pad);
++    d.fs_base = le64_to_cpu(d.fs_base);
++    d.fs_stride = le64_to_cpu(d.fs_stride);
++    d.gs_base = le64_to_cpu(d.gs_base);
++    if (d.magic != PIMID_PE_DESC_MAGIC || d.version != PIMID_PE_VERSION) {
++        pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
++        return;
++    }
++    if (d.n_pes == 0 || d.n_pes > s->pe_count[c] ||
++        (uint64_t)s->pe_first[c] + s->pe_count[c] > s->pes) {
++        pimid_pe_refuse(s, c, PIMID_PE_RF_PES);
++        return;
++    }
++    if (!pimid_pe_user_addr(d.entry) || !pimid_pe_user_addr(d.exit_rip) ||
++        !pimid_pe_user_addr(d.stack_base) || d.stack_stride == 0) {
++        pimid_pe_refuse(s, c, PIMID_PE_RF_ADDR);
++        return;
++    }
++    for (i = 0; i < d.n_pes; i++) {
++        if (s->pe[s->pe_first[c] + i].ctx >= 0) {
++            pimid_pe_refuse(s, c, PIMID_PE_RF_BUSY);
++            return;
++        }
++    }
++    src = X86_CPU(current_cpu ? current_cpu : first_cpu);
++    s->cr0[c] = src->env.cr[0];
++    s->cr4[c] = src->env.cr[4];
++    s->efer[c] = src->env.efer;
++    s->xcr0[c] = src->env.xcr0;
++    s->pat[c] = src->env.pat;
++    s->desc[c] = d;
++    s->running[c] = d.n_pes;
++    s->faulted[c] = false;
++    s->aborted[c] = false;
++    s->fault_pe[c] = s->fault_vector[c] = s->fault_error[c] = 0;
++    s->fault_addr[c] = s->fault_rip[c] = 0;
++    s->status[c] = PIMID_PE_ST_RUNNING;
++    s->launches++;
++    for (i = 0; i < d.n_pes; i++) {
++        PimidPeCpu *p = &s->pe[s->pe_first[c] + i];
++        p->ctx = c;
++        p->index = i;
++        p->started = false;
++        p->abort = false;
++    }
++    if (pimid_pe_launch_hook) {
++        pimid_pe_launch_hook(current_cpu ? current_cpu->cpu_index : -1, c, s->pe_first[c], d.n_pes, d.cr3);
++    }
++    for (i = 0; i < d.n_pes; i++) {
++        cpu_interrupt(CPU(s->pe[s->pe_first[c] + i].cpu), CPU_INTERRUPT_SIPI);
++    }
++}
++
++static void pimid_pe_abort(PimidPeState *s, uint32_t c)
++{
++    for (uint32_t k = 0; k < s->pes; k++) {
++        if (s->pe[k].ctx == (int)c) {
++            s->pe[k].abort = true;
++            cpu_interrupt(CPU(s->pe[k].cpu), CPU_INTERRUPT_SIPI);
++        }
++    }
++}
++
++/* ---- BAR 0 ---- */
++
++static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PimidPeState *s = opaque;
++    uint64_t v = 0;
++    hwaddr a = addr & ~7ull;
++
++    if (addr < PIMID_PE_CTX_BASE) {
++        switch (addr) {
++        case PIMID_PE_REG_ID:           return PIMID_PE_ID;
++        case PIMID_PE_REG_VERSION:      return PIMID_PE_VERSION;
++        case PIMID_PE_REG_NUM_PES:      return s->pes;
++        case PIMID_PE_REG_NUM_CTX:      return s->contexts;
++        case PIMID_PE_REG_PLACEMENT:    return s->placement;
++        case PIMID_PE_REG_UNITS:        return s->units;
++        case PIMID_PE_REG_PES_PER_UNIT: return s->pes_per_unit;
++        case PIMID_PE_REG_FEATURES:
++            return PIMID_PE_FEAT_MSIX | PIMID_PE_FEAT_ABORT | PIMID_PE_FEAT_PER_PE_FS;
++        case PIMID_PE_REG_LAUNCHES:     return s->launches;
++        default:                        return 0;
++        }
++    }
++    {
++        uint32_t c = (addr - PIMID_PE_CTX_BASE) / PIMID_PE_CTX_STRIDE;
++        hwaddr r = (addr - PIMID_PE_CTX_BASE) % PIMID_PE_CTX_STRIDE;
++        hwaddr r8 = (a - PIMID_PE_CTX_BASE) % PIMID_PE_CTX_STRIDE;
++
++        if (c >= s->contexts) {
++            return 0;
++        }
++        /* 64-bit registers, read whole or by halves */
++        if (r8 == PIMID_PE_CTX_DESC || r8 == PIMID_PE_CTX_FAULT_ADDR || r8 == PIMID_PE_CTX_FAULT_RIP) {
++            v = r8 == PIMID_PE_CTX_DESC ? s->desc_addr[c]
++              : r8 == PIMID_PE_CTX_FAULT_ADDR ? s->fault_addr[c] : s->fault_rip[c];
++            return size == 8 ? v : (r & 4) ? v >> 32 : (uint32_t)v;
++        }
++        switch (r) {
++        case PIMID_PE_CTX_STATUS:       return s->status[c];
++        case PIMID_PE_CTX_PE_FIRST:     return s->pe_first[c];
++        case PIMID_PE_CTX_PE_COUNT:     return s->pe_count[c];
++        case PIMID_PE_CTX_SEQ:          return s->seq[c];
++        case PIMID_PE_CTX_FAULT_PE:     return s->fault_pe[c];
++        case PIMID_PE_CTX_FAULT_VECTOR: return s->fault_vector[c];
++        case PIMID_PE_CTX_FAULT_ERROR:  return s->fault_error[c];
++        default:                        return 0;
++        }
++    }
++}
++
++static void pimid_pe_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    PimidPeState *s = opaque;
++    uint32_t c;
++    hwaddr r;
++
++    if (addr < PIMID_PE_CTX_BASE) {
++        return;
++    }
++    c = (addr - PIMID_PE_CTX_BASE) / PIMID_PE_CTX_STRIDE;
++    r = (addr - PIMID_PE_CTX_BASE) % PIMID_PE_CTX_STRIDE;
++    if (c >= s->contexts) {
++        return;
++    }
++    switch (r) {
++    case PIMID_PE_CTX_DESC:
++        if (size == 8) {
++            s->desc_addr[c] = val;
++        } else {
++            s->desc_addr[c] = (s->desc_addr[c] & ~0xffffffffull) | (uint32_t)val;
++        }
++        break;
++    case PIMID_PE_CTX_DESC + 4:
++        s->desc_addr[c] = (s->desc_addr[c] & 0xffffffffull) | (val << 32);
++        break;
++    case PIMID_PE_CTX_DOORBELL:
++        if (val == PIMID_PE_DB_LAUNCH) {
++            pimid_pe_launch(s, c);
++        } else if (val == PIMID_PE_DB_ABORT) {
++            pimid_pe_abort(s, c);
++        }
++        break;
++    case PIMID_PE_CTX_PE_FIRST:
++        if ((s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->pe_first[c] = MIN((uint32_t)val, s->pes);
++        }
++        break;
++    case PIMID_PE_CTX_PE_COUNT:
++        if ((s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->pe_count[c] = MIN((uint32_t)val, s->pes);
++        }
++        break;
++    case PIMID_PE_CTX_ACK:
++        if (val == 1 && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->status[c] = PIMID_PE_ST_IDLE;
++            if (s->irq_pending[c]) {
++                s->irq_pending[c] = false;
++                pimid_pe_update_intx(s);
++            }
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps pimid_pe_mmio_ops = {
++    .read = pimid_pe_read,
++    .write = pimid_pe_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 8 },
++    .impl = { .min_access_size = 4, .max_access_size = 8 },
++};
++
++/* ---- device ---- */
++
++static void pimid_pe_realize(PCIDevice *pdev, Error **errp)
++{
++    PimidPeState *s = PIMID_PE(pdev);
++    MachineState *ms = MACHINE(qdev_get_machine());
++    X86CPU *ref = X86_CPU(first_cpu);
++
++    if (pimid_pe_dev_state) {
++        error_setg(errp, "pimid-pe: only one device per machine");
++        return;
++    }
++    if (s->pes < 1 || s->pes > PIMID_PE_MAX_PES) {
++        error_setg(errp, "pimid-pe: pes must be 1..%d", PIMID_PE_MAX_PES);
++        return;
++    }
++    if (s->contexts < 1 || s->contexts > PIMID_PE_MAX_CONTEXTS) {
++        error_setg(errp, "pimid-pe: contexts must be 1..%d", PIMID_PE_MAX_CONTEXTS);
++        return;
++    }
++    pci_config_set_interrupt_pin(pdev->config, 1);
++    memory_region_init_io(&s->mmio, OBJECT(s), &pimid_pe_mmio_ops, s, "pimid-pe-mmio",
++                          PIMID_PE_BAR0_SIZE);
++    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64,
++                     &s->mmio);
++    if (msix_init_exclusive_bar(pdev, s->contexts, 2, errp)) {
++        return;
++    }
++    for (uint32_t c = 0; c < s->contexts; c++) {
++        msix_vector_use(pdev, c);
++    }
++    s->pe = g_new0(PimidPeCpu, s->pes);
++    for (uint32_t k = 0; k < s->pes; k++) {
++        Object *o = object_new(ms->cpu_type);
++        X86CPU *cpu = X86_CPU(o);
++        bool ok;
++
++        /* the guest CPUs already report the features TCG lacks; the PE CPUs have the same model */
++        if (!object_property_set_bool(o, "check", false, errp) ||
++            !object_property_set_uint(o, "apic-id", PIMID_PE_APIC_ID_BASE + k, errp)) {
++            object_unref(o);
++            return;
++        }
++        cpu->env.topo_info = ref->env.topo_info;
++        bitmap_copy(cpu->env.avail_cpu_topo, ref->env.avail_cpu_topo, CPU_TOPOLOGY_LEVEL__MAX);
++        pimid_pe_realizing_k = k;
++        qatomic_set(&pimid_pe_realizing, cpu);
++        ok = qdev_realize(DEVICE(o), NULL, errp);
++        if (ok && CPU(cpu)->cpu_index >= 0 && CPU(cpu)->cpu_index < PIMID_PE_VCPUS) {
++            qatomic_set(&pimid_pe_of[CPU(cpu)->cpu_index], k + 1);
++        } else if (ok) {
++            error_setg(errp, "pimid-pe: PE CPU index %d beyond %d", CPU(cpu)->cpu_index, PIMID_PE_VCPUS);
++            ok = false;
++        }
++        qatomic_set(&pimid_pe_realizing, NULL);
++        object_unref(o);
++        if (!ok) {
++            return;
++        }
++        s->pe[k].cpu = cpu;
++        s->pe[k].ctx = -1;
++    }
++    pimid_pe_dev_state = s;
++}
++
++static void pimid_pe_reset(DeviceState *dev)
++{
++    PimidPeState *s = PIMID_PE(dev);
++
++    for (uint32_t c = 0; c < PIMID_PE_MAX_CONTEXTS; c++) {
++        s->desc_addr[c] = 0;
++        s->status[c] = PIMID_PE_ST_IDLE;
++        s->pe_first[c] = s->pe_count[c] = s->seq[c] = 0;
++        s->running[c] = 0;
++        s->irq_pending[c] = false;
++    }
++    for (uint32_t k = 0; s->pe && k < s->pes; k++) {
++        s->pe[k].ctx = -1;
++        s->pe[k].started = s->pe[k].abort = false;
++    }
++}
++
++static int pimid_pe_pre_save(void *opaque)
++{
++    PimidPeState *s = opaque;
++
++    for (uint32_t c = 0; c < s->contexts; c++) {
++        if ((s->status[c] & 0xff) == PIMID_PE_ST_RUNNING) {
++            error_report("pimid-pe: a launch is running in context %u; the machine cannot be saved now", c);
++            return -EBUSY;
++        }
++    }
++    return 0;
++}
++
++static const VMStateDescription vmstate_pimid_pe = {
++    .name = "pimid-pe",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .pre_save = pimid_pe_pre_save,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(pdev, PimidPeState),
++        VMSTATE_MSIX(pdev, PimidPeState),
++        VMSTATE_UINT32(launches, PimidPeState),
++        VMSTATE_UINT64_ARRAY(desc_addr, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(status, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(pe_first, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(pe_count, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(seq, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_pe, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_vector, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_error, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT64_ARRAY(fault_addr, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT64_ARRAY(fault_rip, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property pimid_pe_properties[] = {
++    DEFINE_PROP_UINT32("pes", PimidPeState, pes, 4),
++    DEFINE_PROP_UINT32("contexts", PimidPeState, contexts, 8),
++    DEFINE_PROP_UINT32("placement", PimidPeState, placement, 0),
++    DEFINE_PROP_UINT32("units", PimidPeState, units, 0),
++    DEFINE_PROP_UINT32("pes-per-unit", PimidPeState, pes_per_unit, 0),
++};
++
++static void pimid_pe_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize = pimid_pe_realize;
++    k->vendor_id = PIMID_PE_VENDOR_ID;
++    k->device_id = PIMID_PE_DEVICE_ID;
++    k->revision = PIMID_PE_VERSION;
++    k->class_id = PCI_CLASS_PROCESSOR_CO;
++    dc->desc = "PIMID PIM processing elements";
++    dc->vmsd = &vmstate_pimid_pe;
++    dc->hotpluggable = false;
++    device_class_set_legacy_reset(dc, pimid_pe_reset);
++    device_class_set_props(dc, pimid_pe_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo pimid_pe_types[] = {
++    {
++        .name          = TYPE_PIMID_PE,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(PimidPeState),
++        .class_init    = pimid_pe_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    }
++};
++
++DEFINE_TYPES(pimid_pe_types)
+diff --git a/hw/i386/vapic.c b/hw/i386/vapic.c
+index 5c3911c..845e80f 100644
+--- a/hw/i386/vapic.c
++++ b/hw/i386/vapic.c
+@@ -520,7 +520,7 @@ static void vapic_enable_tpr_reporting(bool enable)
+     CPU_FOREACH(cs) {
+         cpu = X86_CPU(cs);
+         info.apic = cpu->apic_state;
+-        run_on_cpu(cs, vapic_do_enable_tpr_reporting, RUN_ON_CPU_HOST_PTR(&info));
++        if (info.apic) { run_on_cpu(cs, vapic_do_enable_tpr_reporting, RUN_ON_CPU_HOST_PTR(&info)); }   /* PIMID 0011 */
+     }
+ }
+ 
+diff --git a/hw/i386/x86-cpu.c b/hw/i386/x86-cpu.c
+index 95e08e3..4390b11 100644
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -48,7 +48,7 @@ static void pic_irq_request(void *opaque, int irq, int level)
+         !whpx_irqchip_in_kernel()) {
+         CPU_FOREACH(cs) {
+             cpu = X86_CPU(cs);
+-            if (apic_accept_pic_intr(cpu->apic_state)) {
++            if (cpu->apic_state && apic_accept_pic_intr(cpu->apic_state)) {   /* PIMID 0011: PE CPUs have no APIC */
+                 apic_deliver_pic_intr(cpu->apic_state, level);
+             }
+         }
+diff --git a/include/hw/core/boards.h b/include/hw/core/boards.h
+index 29c6893..6f4110d 100644
+--- a/include/hw/core/boards.h
++++ b/include/hw/core/boards.h
+@@ -878,4 +878,7 @@ extern const size_t hw_compat_4_2_len;
+ extern GlobalProperty hw_compat_4_1[];
+ extern const size_t hw_compat_4_1_len;
+ 
++/* PIMID patch 0011: TCG contexts the PE CPUs of a pimid-pe device need (accel/tcg/tcg-all.c) */
++unsigned pimid_pe_tcg_threads(void);
++
+ #endif
+diff --git a/include/hw/i386/pimid-pe.h b/include/hw/i386/pimid-pe.h
+new file mode 100644
+index 0000000..cf4587b
+--- /dev/null
++++ b/include/hw/i386/pimid-pe.h
+@@ -0,0 +1,100 @@
++/*
++ * PIMID patch 0011: pimid-pe, PIMID's PIM processing elements as a PCI device
++ *
++ * The guest-visible interface (BAR 0 registers and the launch descriptor). The
++ * guest driver, pimid/guest/driver/pimid_pe_regs.h in PIMID, carries the same
++ * definitions; PIMID_PE_VERSION changes when either side changes.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_I386_PIMID_PE_H
++#define HW_I386_PIMID_PE_H
++
++#define PIMID_PE_VENDOR_ID      0x1234      /* PCI_VENDOR_ID_QEMU */
++#define PIMID_PE_DEVICE_ID      0x5049
++#define PIMID_PE_ID             0x44494d50  /* "PMID" */
++#define PIMID_PE_VERSION        1
++#define PIMID_PE_MAX_PES        4000
++#define PIMID_PE_MAX_CONTEXTS   16
++#define PIMID_PE_BAR0_SIZE      0x10000
++
++/* BAR 0: device registers (32-bit unless noted) */
++#define PIMID_PE_REG_ID           0x00
++#define PIMID_PE_REG_VERSION      0x04
++#define PIMID_PE_REG_NUM_PES      0x08
++#define PIMID_PE_REG_NUM_CTX      0x0c
++#define PIMID_PE_REG_PLACEMENT    0x10
++#define PIMID_PE_REG_UNITS        0x14
++#define PIMID_PE_REG_PES_PER_UNIT 0x18
++#define PIMID_PE_REG_FEATURES     0x1c
++#define PIMID_PE_REG_LAUNCHES     0x20
++#define PIMID_PE_FEAT_MSIX        (1u << 0)
++#define PIMID_PE_FEAT_ABORT       (1u << 1)
++#define PIMID_PE_FEAT_PER_PE_FS   (1u << 2)
++
++/* BAR 0: context c at PIMID_PE_CTX_BASE + c * PIMID_PE_CTX_STRIDE */
++#define PIMID_PE_CTX_BASE         0x1000
++#define PIMID_PE_CTX_STRIDE       0x100
++#define PIMID_PE_CTX_DESC         0x00  /* 64-bit, RW: guest-physical address of the descriptor */
++#define PIMID_PE_CTX_DOORBELL     0x08  /* WO: PIMID_PE_DB_LAUNCH or PIMID_PE_DB_ABORT */
++#define PIMID_PE_CTX_STATUS       0x0c  /* RO: state in bits 7:0, refusal reason in bits 15:8 */
++#define PIMID_PE_CTX_PE_FIRST     0x10  /* RW: the context's PEs (static partition, set by the driver) */
++#define PIMID_PE_CTX_PE_COUNT     0x14  /* RW */
++#define PIMID_PE_CTX_SEQ          0x18  /* RO: launches ended in this context */
++#define PIMID_PE_CTX_FAULT_PE     0x1c  /* RO: the first PE that faulted (index in the launch) */
++#define PIMID_PE_CTX_FAULT_VECTOR 0x20  /* RO: its exception vector */
++#define PIMID_PE_CTX_FAULT_ERROR  0x24  /* RO: its error code */
++#define PIMID_PE_CTX_FAULT_ADDR   0x28  /* 64-bit, RO: CR2 of a page fault */
++#define PIMID_PE_CTX_FAULT_RIP    0x30  /* 64-bit, RO: the instruction */
++#define PIMID_PE_CTX_ACK          0x38  /* WO: 1 = an ended launch is read, the context is idle again */
++
++#define PIMID_PE_DB_LAUNCH        1
++#define PIMID_PE_DB_ABORT         2
++
++#define PIMID_PE_ST_IDLE          0
++#define PIMID_PE_ST_RUNNING       1
++#define PIMID_PE_ST_DONE          2
++#define PIMID_PE_ST_FAULT         3
++#define PIMID_PE_ST_ABORTED       4
++#define PIMID_PE_ST_REFUSED       5
++
++#define PIMID_PE_RF_BUSY          1     /* the context, or one of its PEs, is running */
++#define PIMID_PE_RF_DMA           2     /* the descriptor cannot be read */
++#define PIMID_PE_RF_DESC          3     /* bad magic or version */
++#define PIMID_PE_RF_PES           4     /* PE count 0 or beyond the context's PEs */
++#define PIMID_PE_RF_ADDR          5     /* a non-canonical or kernel address */
++
++#define PIMID_PE_DESC_MAGIC       0x4c4d4950  /* "PIML" */
++#define PIMID_PE_DESC_PER_PE_FS   (1u << 0)
++
++/*
++ * The launch descriptor, in guest memory, little endian. PE i of a launch of
++ * n starts in 64-bit user mode on the page table at cr3 with
++ *   RIP = entry, RDI = arg, RSI = i, RDX = n, every other register 0,
++ *   RSP = stack_base + (i + 1) * stack_stride - stack_pad,
++ *   FS base = fs_base (+ i * fs_stride with PIMID_PE_DESC_PER_PE_FS),
++ *   GS base = gs_base,
++ * and ends when it executes the instruction at exit_rip (a UD2 there).
++ */
++typedef struct PimidPeDesc {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t n_pes;
++    uint32_t flags;
++    uint64_t cr3;
++    uint64_t entry;
++    uint64_t arg;
++    uint64_t exit_rip;
++    uint64_t stack_base;
++    uint64_t stack_stride;
++    uint64_t stack_pad;
++    uint64_t fs_base;
++    uint64_t fs_stride;
++    uint64_t gs_base;
++    uint64_t reserved[3];
++} PimidPeDesc;
++
++/* the machine's hotplug handler leaves a PE CPU alone (hw/i386/pc.c) */
++bool x86_pimid_pe_dev(DeviceState *dev);
++
++#endif
+diff --git a/plugins/meson.build b/plugins/meson.build
+index 0638364..e86d7f8 100644
+--- a/plugins/meson.build
++++ b/plugins/meson.build
+@@ -28,6 +28,8 @@ if not enable_modules
+     emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-random.symbols']
+     # PIMID patch 0009: the plugin-driven guest clock (system mode)
+     emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-clock.symbols']
++    # PIMID patch 0011: the PE device (system mode)
++    emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-pe.symbols']
+   endif
+ endif
+ 
+diff --git a/plugins/pimid-pe.symbols b/plugins/pimid-pe.symbols
+new file mode 100644
+index 0000000..68e3a41
+--- /dev/null
++++ b/plugins/pimid-pe.symbols
+@@ -0,0 +1,5 @@
++{
++  qemu_plugin_pimid_pe_index;
++  qemu_plugin_pimid_pe_count;
++  qemu_plugin_pimid_pe_hooks;
++};
+diff --git a/system/cpus.c b/system/cpus.c
+index 146cd7e..ca2ad8d 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -328,7 +328,7 @@ int64_t qemu_plugin_pimid_clock_stat(int which)
+  * - A stopped VM keeps the clock it owned (cpu_disable_ticks): a snapshot
+  *   saves the simulated time, not the host's.
+  */
+-#define PIMID_MAX_VCPUS 1024
++#define PIMID_MAX_VCPUS 4096   /* PIMID 0011: a PE device adds vCPUs */
+ static void (*pimid_wake_hook)(unsigned int vcpu_index);
+ static uint8_t pimid_idle_state[PIMID_MAX_VCPUS];   /* 0 running, 1 idle, 2 woken (told) */
+ static uint64_t pimid_det_wakes;      /* wakes the plugin was told of */
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 5805d33..e48e9c7 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -9525,7 +9525,7 @@ static void x86_cpu_reset_hold(Object *obj, ResetType type)
+     /* We hard-wire the BSP to the first CPU. */
+     apic_designate_bsp(cpu->apic_state, cs->cpu_index == 0);
+ 
+-    cs->halted = !cpu_is_bsp(cpu);
++    cs->halted = !cpu_is_bsp(cpu) || x86_pimid_pe_cpu(cpu);   /* PIMID 0011: a PE CPU is parked */
+ 
+ #if defined(CONFIG_IGVM)
+     if (cpu_is_bsp(cpu)) {
+@@ -10316,7 +10316,7 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+ 
+     qemu_register_reset(x86_cpu_machine_reset_cb, cpu);
+ 
+-    if (cpu->env.features[FEAT_1_EDX] & CPUID_APIC || ms->smp.cpus > 1) {
++    if ((cpu->env.features[FEAT_1_EDX] & CPUID_APIC || ms->smp.cpus > 1) && !x86_pimid_pe_cpu(cpu)) {   /* PIMID 0011: a PE CPU has no APIC */
+         x86_cpu_apic_create(cpu, &local_err);
+         if (local_err != NULL) {
+             goto out;
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index e6a1976..327fbee 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -3130,4 +3130,9 @@ static inline bool x86_cpu_interrupts_enabled(CPUX86State *env)
+ #define SUB_COUT_VEC(op1, op2, result) \
+    MAJ_INV1(op1, op2, result)
+ 
++/* PIMID patch 0011: the CPUs of the pimid-pe device (hw/i386/pimid-pe.c, full-system mode) */
++bool x86_pimid_pe_cpu(X86CPU *cpu);
++void x86_pimid_pe_start(X86CPU *cpu);
++G_NORETURN void x86_pimid_pe_exception(X86CPU *cpu);
++
+ #endif /* I386_CPU_H */
+diff --git a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
+index 8c7856b..be0f88a 100644
+--- a/target/i386/tcg/system/seg_helper.c
++++ b/target/i386/tcg/system/seg_helper.c
+@@ -115,6 +115,9 @@ void x86_cpu_do_interrupt(CPUState *cs)
+     X86CPU *cpu = X86_CPU(cs);
+     CPUX86State *env = &cpu->env;
+ 
++    if (x86_pimid_pe_cpu(cpu)) {
++        x86_pimid_pe_exception(cpu);   /* PIMID patch 0011: an exception ends a PE */
++    }
+     if (cs->exception_index == EXCP_VMEXIT) {
+         assert(env->old_exception == -1);
+         do_vmexit(env);
+@@ -168,6 +171,17 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     CPUX86State *env = &cpu->env;
+     int intno;
+ 
++    if (x86_pimid_pe_cpu(cpu)) {
++        /* PIMID patch 0011: a PE CPU takes only its start (a launch or an abort); it has no APIC */
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_POLL | CPU_INTERRUPT_SMI | CPU_INTERRUPT_NMI |
++                                CPU_INTERRUPT_MCE | CPU_INTERRUPT_HARD | CPU_INTERRUPT_VIRQ);
++        if (interrupt_request & CPU_INTERRUPT_SIPI) {
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_SIPI);
++            x86_pimid_pe_start(cpu);
++            return true;
++        }
++        return false;
++    }
+     interrupt_request = x86_cpu_pending_interrupt(cs, interrupt_request);
+     if (!interrupt_request) {
+         return false;
+diff --git a/tcg/region.c b/tcg/region.c
+index 1145f35..69b2c30 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -467,7 +467,7 @@ static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
+      */
+     n_regions = tb_size / (2 * MiB);
+     if (n_regions <= max_threads) {
+-        return max_threads;
++        return max_threads > 64 ? MAX(max_threads, MIN(max_threads * 4, tb_size / (64 * KiB))) : max_threads;   /* PIMID 0011: many PE CPUs: spare regions */
+     }
+     return MIN(n_regions, max_threads * 8);
+ #endif

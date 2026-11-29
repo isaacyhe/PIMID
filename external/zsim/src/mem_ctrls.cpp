@@ -79,6 +79,13 @@ void SimpleMemory::flushWriteback(Address lineAddr, uint64_t cycle, uint32_t src
     zinfo->pgres.hostMC.touch(zinfo->numPhases); zinfo->pgres.hostUnion.touch(zinfo->numPhases);
 }
 
+uint64_t SimpleMemory::coldReset() {
+    futex_lock(&updateLock);
+    lastPhase = 0; smoothedPhaseAccesses = 0.0; curPhaseAccesses = 0; curLatency = zeroLoadLatency;
+    futex_unlock(&updateLock);
+    return 0;
+}
+
 uint64_t SimpleMemory::access(MemReq& req) {
     return accessPriced(req, nullptr);
 }
@@ -161,4 +168,26 @@ uint64_t SimpleMemory::accessPriced(MemReq& req, bool* byReplay) {
         default: panic("!?");
     }
     return req.cycle + ((req.type == PUTS)? 0 /*PUTS is not a real access*/ : lat);
+}
+
+/* System mode: the host's memory request goes to the node its guest-physical line lands in (mem_ctrls.h) */
+uint64_t GuestNodeRouter::access(MemReq& req) {
+    auto& g = zinfo->guestMem;
+    const int node = guestNodeOf((uint64_t)req.lineAddr << lineBits, nullptr);
+    if (node < 0) {
+        profOutside.atomicInc();
+        const uint64_t n = __sync_fetch_and_add(&g.outside, 1);
+        static const bool dbg = getenv("PIMID_DEBUG_GUESTMEM") != nullptr;   // the first requests outside both nodes
+        if (dbg && n < 16) info("[guest-mem] request outside both nodes: line address 0x%lx (byte 0x%lx), type %d, source %u",
+                                (unsigned long)req.lineAddr, (unsigned long)((uint64_t)req.lineAddr << lineBits), (int)req.type, req.srcId);
+    }
+    const int k = (node == 1) ? 1 : 0;
+    const uint64_t resp = (k == 1 ? node1 : node0)->access(req);
+    if (req.type == PUTX) { profWr[k].atomicInc(); __sync_fetch_and_add(&g.wr[k], 1); }
+    else if (req.type == GETS || req.type == GETX) {
+        const uint64_t lat = resp - req.cycle;
+        profRd[k].atomicInc(); profRdLat[k].atomicInc(lat);
+        __sync_fetch_and_add(&g.rd[k], 1); __sync_fetch_and_add(&g.rdLat[k], lat);
+    }
+    return resp;
 }

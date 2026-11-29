@@ -43,6 +43,8 @@
 #include <elf.h>      // 1.12.18: libgomp .dynsym (PIM runtime primitives)
 #include <string>
 #include <vector>
+#include <thread>   // the OS-mode stall watchdog (sysWatchdogStart)
+#include <chrono>
 
 /* QEMU plugin API (C interface) */
 extern "C" {
@@ -75,7 +77,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "pe_memory_interface.h"  // 1.12.18: singleProcCut / cutRoiRel
 #include "mem_ctrls.h"           // 1.12.18 (bug 7): SimpleMemory::flushWriteback
 #include "ooo_core.h"     // CtrlFlowKind codes for the branch/indirect feed
+#include "filter_cache.h"   // the region's start (simulation.roi_start): functional warming, the filter's settle
 #include "x86_decoder.h"  // minimal x86-64 decoder -> DynUops for the real OOO path
+#include "sys_mode.h"     // system mode: a guest kernel runs under qemu-system
+#include "det_sched.h"    // system mode: the deterministic schedule of the untimed phase
+#include "debug_jitter.h"   // debug only: PIMID_DEBUG_JITTER, random host sleeps at the sync points
 
 /* ---- Globals (equivalent to zsim.cpp globals) ---- */
 
@@ -87,6 +93,7 @@ bool dqDataReadable = false;   // measured DQ data: set at init (measured termin
 /* (1.12.137): guest line reads for the measured data statistics through QEMU's guest page table
  * (dq_data_stats.h), on vCPU threads (QEMU's read needs the calling thread's vCPU); elsewhere process_vm_readv. */
 static thread_local bool t_pimidVcpu = false;
+static thread_local int t_sysVcpu = -1;   // system mode: the guest CPU this thread runs (the raiser of a wake)
 static int pimidPluginGuestRead(uint64_t addr, uint8_t* dst, uint32_t n) {
     if (!t_pimidVcpu) return -1;
     static thread_local GByteArray* buf = nullptr;
@@ -188,9 +195,61 @@ static std::unordered_map<uint64_t, std::pair<uint16_t*, uint32_t>> g_tbApproxCa
  * OOO predictor (per-core mispredicts live in the OOO stats / zsim.out). */
 static std::atomic<uint64_t> g_brDynCount{0};
 
-/* Per-vcpu -> ZSim THREADID mapping */
-#define MAX_VCPUS 256
-static uint32_t vcpuToTid[MAX_VCPUS];
+/* Per-vcpu -> ZSim THREADID mapping. The per-vCPU tables have one slot per ZSim thread (a vCPU's tid is its index).
+ * MAX_VCPUS is the bound the code checks: 256 guest threads in user mode, as always; in system mode every slot (the
+ * guest's CPUs and the PE device's CPUs), set at install. */
+#define MAX_VCPU_SLOTS MAX_THREADS
+static uint32_t g_maxVcpus = 256;
+#define MAX_VCPUS g_maxVcpus
+static uint32_t vcpuToTid[MAX_VCPU_SLOTS];
+
+/* ---- system mode (sys_mode.h): the plugin is loaded by qemu-system and a guest kernel runs in the simulation ----
+ * Every system-mode path below tests g_sysMode; a user-mode run (qemu-x86_64) executes none of them. A guest CPU is a
+ * vCPU (tid = its index), each on one simulated core. */
+static bool g_sysMode = false;                // qemu_info_t.system_emulation, set at install
+static SysParams g_sys;                       // the os record, read at install in system mode only
+static std::atomic<bool> g_sysTimed{true};    // false while the guest is untimed (before its first ROI begin)
+static inline bool sysUntimed() { return g_sysMode && !g_sysTimed.load(std::memory_order_relaxed); }
+/* Pending cycles: host cycles charged to a thread outside its instruction stream (kernel events, a TLB miss the core
+ * does not take on an access), applied to its core as idle time (Core::addDelay) before its next block. Each entry
+ * is written and drained only on its own vCPU's thread. */
+static uint64_t g_sysPendCycles[MAX_THREADS];
+static inline void sysCharge(uint32_t tid, uint64_t c) { if (c && tid < MAX_THREADS) g_sysPendCycles[tid] += c; }
+/* The PE device (QEMU patch 0011, pimid-pe): its PE CPUs are vCPUs the guest never sees. A launch starts them on the
+ * launching process's page table; each runs on a device core (its home: device core PE % device cores), the guest
+ * CPUs on host cores. The ROI markers move no thread in system mode: the guest's driver launches the PEs. */
+static int (*g_sysPeIndexFn)(unsigned int) = nullptr;   // qemu_plugin_pimid_pe_index
+static std::atomic<int> g_sysPeN{0};                     // PE CPUs seen (highest PE index + 1)
+static int g_sysPeOfVcpu[MAX_VCPU_SLOTS];                     // PE index + 1 of a vCPU, 0 for a guest CPU
+static uint32_t g_sysPeVcpu[MAX_VCPU_SLOTS];                  // the vCPU of a PE
+static int g_sysPeHome[MAX_VCPU_SLOTS];                       // the device core a PE runs on (for the report)
+/* the guest's registers the system-mode callbacks read (handles found with rcx's, resolveRcxHandle) */
+static std::atomic<struct qemu_plugin_register*> g_sysGpr[16];   // general registers, in x86 encoding order
+static std::atomic<struct qemu_plugin_register*> g_sysCr3Reg{nullptr}, g_sysCr4Reg{nullptr}, g_sysRipReg{nullptr};
+static std::atomic<struct qemu_plugin_register*> g_sysFsBaseReg{nullptr};
+static void sysRegNote(const char* name, struct qemu_plugin_register* h) {
+    static const char* const n[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                      "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    for (int i = 0; i < 16; i++) if (!strcmp(name, n[i])) g_sysGpr[i].store(h, std::memory_order_release);
+    if (!strcmp(name, "cr3")) g_sysCr3Reg.store(h, std::memory_order_release);
+    if (!strcmp(name, "cr4")) g_sysCr4Reg.store(h, std::memory_order_release);
+    if (!strcmp(name, "rip")) g_sysRipReg.store(h, std::memory_order_release);
+    if (!strcmp(name, "fs_base")) g_sysFsBaseReg.store(h, std::memory_order_release);
+}
+/* a halted CPU that left the consistent cut (per thread): its next join re-bases its clock (Join) */
+static std::atomic<uint8_t> g_sysHaltLeft[MAX_THREADS];
+static std::atomic<uint64_t> g_sysHaltCutN{0}, g_sysHaltJoinN{0}, g_sysRebaseN{0}, g_sysRebaseCyc{0};
+/* system mode: a halted guest CPU's clock catches up on its wake. g_sysWakeAt[tid]: the time of the latest interrupt that
+ * woke the CPU (the waker's clock when a guest CPU raised it, else the phase clock: a timer, or the skip while every
+ * CPU was halted), applied at its join (syncToWaker); 0 = none pending */
+static std::atomic<uint64_t> g_sysWakeAt[MAX_THREADS];
+static std::atomic<uint64_t> g_sysWakeCatchN{0}, g_sysWakeCatchCyc{0};
+/* the wake class (os record wake): g_sysHaltWake[tid] = the CPU halted in the timed phase (sysIdle) and its next join
+ * ends that halt; sysWakeExit counts the wake and returns its cost, added to the wake time as waiting */
+static std::atomic<uint8_t> g_sysHaltWake[MAX_THREADS];
+static uint64_t sysWakeExit(uint32_t tid);
+static void sysClockPush();
+static void sysClockRelease();
 /* 1.9.26: detect whether ANOTHER thread used this core during a comm window.
  * A plain bind COUNT is wrong: a rank parks at a barrier and rebinds to its OWN
  * core on wake, which bumps the count and makes every rank look like it shares.
@@ -202,12 +261,12 @@ static const uint64_t kFutexWaitSynthPc = 0x2000 + 202;   // (1.12.76): futex WA
 static const uint64_t kTimedWaitSynthPc = 0x3000;         // (1.12.284): the other timed waits on simulated time (see twArm)
 /* (1.12.76): a new thread's domain is read by its parent at the clone (the guest's
  * own order), not by the new thread when QEMU first runs it. */
-static int g_cloneDomPending[MAX_VCPUS];
+static int g_cloneDomPending[MAX_VCPU_SLOTS];
 static std::mutex g_cloneMu;
 static std::map<int, int> g_cloneDom;   // child OS tid -> domain read at the parent's clone
 /* (1.12.172): each thread's exit-clear word (CLONE_CHILD_CLEARTID at its clone, or its set_tid_address), by OS tid */
 static std::map<int, uint64_t> g_clearTidByHost;
-static uint64_t g_cloneClearPending[MAX_VCPUS];
+static uint64_t g_cloneClearPending[MAX_VCPU_SLOTS];
 static std::mutex tidMutex;
 
 /* 1.9.20 (defect #15): deterministic device-PE homes.
@@ -249,12 +308,12 @@ static bool useSharedMem = false;
 /* Internal thread filtering -- vCPUs created during SimInit() are ZSim's
  * own threads (watchdog, contention sim) and must NOT be instrumented. */
 static std::atomic<bool> sim_initialized{false};
-static bool vcpu_is_internal[MAX_VCPUS];  // initialized to false in qemu_plugin_install
+static bool vcpu_is_internal[MAX_VCPU_SLOTS];  // initialized to false in qemu_plugin_install
 
 /* Guard flag: true while executing ZSim code (bblPtr/loadPtr/storePtr).
  * Prevents reentrant syscall_cb from corrupting scheduler/barrier state
  * if QEMU ever delivers a callback during ZSim function pointer dispatch. */
-static bool in_zsim[MAX_VCPUS];
+static bool in_zsim[MAX_VCPU_SLOTS];
 
 /* ROI state -- set by mov $op, %rcx + xchg %rcx, %rcx (zsim_hooks.h magic ops) */
 static std::atomic<bool> in_roi{true};              /* true = record; default on for non-ROI workloads */
@@ -297,6 +356,10 @@ static std::atomic<uint64_t> roi_transition_count{0};
  * receive whose message has not been posted, a barrier whose last rank has not
  * arrived): its core becomes WAITING (state 4) until COMM_END. */
 #define ZSIM_MAGIC_OP_MPI_WAIT_PEER  2068
+/* system mode: a guest marker, op | id << 32; the plugin prints the running kernel-event totals (sysMark) */
+#define ZSIM_MAGIC_OP_SYS_MARK       3099
+#define ZSIM_MAGIC_OP_SYS_SNAPSHOT   3098   // the guest's snapshot point (a deterministic snapshot boot stops there)
+#define ZSIM_MAGIC_OP_SYS_ROI_CLOSE  3097   // the guest runner, at the program's exit: closes a region the program left open
 
 /* Per-thread MPI comm-window flag. While set (bracketed by COMM_BEGIN/END from
  * libpimid_mpi), the rank's blocking transport sleeps do NOT trigger a
@@ -400,11 +463,49 @@ static inline void snapshotRoiBaseCyc() {
  * array-init traffic was priced over the kernel's wall clock. Idempotent
  * like markRoiBegin (re-snapshots the current instant). Prints what it
  * dropped, once per call, so a log shows the window it reports. */
+/* ---- the region's start: cold or warm (simulation.roi_start, PIMID_ROI_START) ----
+ * cold (the default, both modes): at the ROI baseline (the first roi_begin, or the first MPI barrier's synthesized
+ * baseline) the timing models' state is as if nothing had run before the region: every cache empties (dirty lines
+ * written back untimed; the memory's contents are the program's and do not change), the L2 prefetchers forget their
+ * streams, the cores' branch predictors (history, counters, target buffer, return stack) and the TLBs (OS mode) are as
+ * built, the memory controllers serve the requests made before the region first and then close every bank, and the
+ * controllers, the PE memory interfaces, the host fabric and the NoC forget their queues and measured latencies.
+ * Not reset: memory and scratchpad contents (the program's data), page placement and page tables, the clocks and the
+ * DRAM refresh schedule (time, not state the program left), the activity counters (rebased at roi_begin as always).
+ * warm: SE mode simulates the program from its first instruction (the state at roi_begin is what that left); OS mode
+ * feeds the untimed phase's instruction fetches, data accesses and branches into the caches, TLBs and predictors
+ * functionally (sysWarm*), optionally only its last simulation.warm_instructions instructions. */
+static bool g_roiCold = true;
+static uint64_t g_warmInsns = 0;      // OS mode, warm: 0 = the whole untimed phase, else its last N instructions
+static bool g_roiStartDone = false;   // applied at the first ROI baseline
+static void sysColdTlbs();            // system mode: defined with the TLBs
+static void sysWarmFinish();          // system mode, warm: defined with the warming
+static void roiRegionStart() {
+    if (g_roiStartDone || !zinfo) return;
+    g_roiStartDone = true;
+    if (!g_roiCold) { if (g_sysMode) sysWarmFinish(); return; }   // SE mode, warm: nothing changes (as before)
+    uint64_t objs = 0, dirty = 0;
+    for (MemObject* m : zsimAllMemObjects()) { dirty += m->coldReset(); objs++; }
+    uint32_t nc = 0;
+    for (uint32_t c = 0; c < zinfo->numCores; c++) if (zinfo->cores[c]) { zinfo->cores[c]->coldReset(); nc++; }
+    if (g_sysMode) sysColdTlbs();
+    if (zinfo->dramReplay) zinfo->dramReplay->setColdStart(true);
+    if (zinfo->hostDramReplay) zinfo->hostDramReplay->setColdStart(true);
+    info("[roi] cold start (simulation.roi_start: cold): at the ROI baseline %lu memory objects are as built (caches empty, "
+         "%lu dirty lines written back untimed, summed over the levels; prefetchers, controllers' queues and measured load "
+         "cleared), the branch predictors of %u cores reset%s; the DRAM banks are closed and the NoC's measured latencies "
+         "cleared once the requests made before the region are served",
+         (unsigned long)objs, (unsigned long)dirty, nc, g_sysMode ? ", every TLB emptied" : "");
+}
+
 static void roiRebaseTrafficCounters(const char* where) {
+    const bool regionStart = !g_roiStartDone;
+    roiRegionStart();   // simulation.roi_start: before anything of the region is counted or priced
     rtRoiSnapshot();   // 1.12.18: the PIM runtime statistics window opens with the traffic counters'
     if (zinfo && zinfo->dramReplay) zinfo->dramReplay->markRoi();   // 1.11.98: the replay's statistics window opens with the traffic counters'
     if (zinfo && zinfo->hostDramReplay) zinfo->hostDramReplay->markRoi();   // 1.12.18: the host memory's replay, same window
     if (!zinfo) return;
+    if (zinfo->guestMem.on) PEMemoryInterface::sysPathReset();   // system mode: the [pe] path counts start with the region
     uint64_t pre_mem = 0;
     uint32_t groups = 0;
     if (zinfo->roiRebaseStats) {
@@ -444,6 +545,10 @@ static void roiRebaseTrafficCounters(const char* where) {
     if (zinfo->systemGarnetNetwork) {
         pre_flits += zinfo->systemGarnetNetwork->markRoiBegin();
         pre_pkts  += zinfo->systemGarnetNetwork->roiDroppedPackets();
+    }
+    if (regionStart && g_roiCold) {   // the region's cold start: the NoC's measured latencies, once the records before it are replayed
+        if (zinfo->garnetNetwork) zinfo->garnetNetwork->coldReset();
+        if (zinfo->systemGarnetNetwork) zinfo->systemGarnetNetwork->coldReset();
     }
     info("[roi] traffic counters rebased at roi_begin (%s): %u stat groups, "
          "pre-ROI memory-controller accesses dropped: %lu, pre-ROI NoC flits dropped: %lu "
@@ -735,7 +840,11 @@ static bool g_cosim_no_offload = false;
 static inline bool hostRankLastRankRule() {
     return g_mpi_thread_mode && g_cosim_mode && g_cosim_no_offload && g_mpi_rank_count > 1;
 }
-static inline bool lastRankRule() { return devScopeLastRankRule() || hostRankLastRankRule(); }
+/* System mode: the guest kernel runs the ranks, and the message-passing runtime's ops are not handled under it, so the
+ * last rank's barrier arrival that ends the ROI under these rules is never seen; the ROI then ran on to the dump at the
+ * guest's power-off, whose instruction count follows the host's timing of the shutdown. There the ROI ends at rank 0's
+ * roi_end, the program's own marker (the kernels call it after their last collective). */
+static inline bool lastRankRule() { return !g_sysMode && (devScopeLastRankRule() || hostRankLastRankRule()); }
 
 /* 1.12.18 (run time = elapsed wall clock): the
  * ROI's elapsed time on the global clock (zinfo->roiWall, see zsim.h). A
@@ -745,6 +854,10 @@ static inline bool lastRankRule() { return devScopeLastRankRule() || hostRankLas
  * blocked shared-memory thread's wait is inside it. */
 static inline uint64_t roiWallStamp(uint32_t tid) {
     const uint64_t pl = zinfo->phaseLength > 0 ? zinfo->phaseLength : 10000;
+    /* system mode: the stamping CPU's own clock, its elapsed time (OOOCore::pimidElapsed), which never lies before the
+     * phase clock and may run past the phase's end */
+    if (g_sysMode && tid < MAX_THREADS && thread_initialized[tid] && cids[tid] < zinfo->numCores && zinfo->cores[cids[tid]])
+        return std::max<uint64_t>((uint64_t)zinfo->numPhases * pl, zinfo->cores[cids[tid]]->getCycles());
     uint64_t off = 0;
     if (tid < MAX_THREADS && thread_initialized[tid]) {
         uint32_t cid = cids[tid];
@@ -1098,7 +1211,12 @@ static uint64_t roiWallLinkFloor(uint64_t cur, const char* what) {
     return cur;
 }
 
+/* system mode: the guest clock's skips while every CPU was halted (ns, whole run; QEMU patch 0009), and their total
+ * at the ROI begin */
+static int64_t sysIdleSkipNs();
+static int64_t g_sysRoiSkipNs = 0;
 static void roiWallBegin(uint32_t tid) {   // non-thread-MPI roi_begin (re-opens on a repeat)
+    if (g_sysMode) g_sysRoiSkipNs = sysIdleSkipNs();
     if (tid < MAX_THREADS && thread_initialized[tid] && cids[tid] < zinfo->numCores && zinfo->cores[cids[tid]]) {
         g_roiTlCid = cids[tid]; g_roiTlBegin = zinfo->cores[cids[tid]]->getCycles();
     } else g_roiTlCid = ~0u;
@@ -1144,11 +1262,23 @@ static void roiWallEnd(uint32_t tid, const char* how) {
                      : (uint64_t)zinfo->numPhases * (zinfo->phaseLength > 0 ? zinfo->phaseLength : 10000);
     zinfo->roiWall.endStamp = (e > zinfo->roiWall.beginStamp) ? e : zinfo->roiWall.beginStamp;
     if (!g_spCut) zinfo->roiWall.endStamp = zinfo->roiWall.beginStamp + roiWallLinkFloor(zinfo->roiWall.endStamp - zinfo->roiWall.beginStamp, how);   // (1.12.171)
+    /* system mode: the time the guest clock skipped while every guest CPU was halted (nothing ran, so no core's clock
+     * moved) is elapsed time too */
+    uint64_t skipCyc = 0;
+    if (g_sysMode && zinfo->freqMHz) {
+        const int64_t w = sysIdleSkipNs() - g_sysRoiSkipNs;
+        if (w > 0) skipCyc = (uint64_t)((unsigned __int128)w * zinfo->freqMHz / 1000u);
+        zinfo->roiWall.endStamp += skipCyc;
+    }
     zinfo->roiWall.ended = true;
     repRoiMark(1);   // (1.12.289)
     info("[roi] run time: ROI elapsed %lu cycles on the global phase clock (stamps %lu -> %lu, %s) [1.12.18]",
          (unsigned long)zinfo->roiWall.cycles(), (unsigned long)zinfo->roiWall.beginStamp,
          (unsigned long)zinfo->roiWall.endStamp, how);
+    if (g_sysMode)
+        info("[roi] OS mode: the run time is the simulated time from roi_begin to roi_end on the global clock, halted"
+             " guest CPUs included (%lu cycles of it while every guest CPU was halted and the guest clock skipped to its"
+             " next timer)", (unsigned long)skipCyc);
     {   /* 1.12.18 (sync to waker): the wake syncs of the ROI */
         uint64_t tl = 0; bool tlOk = false;
         if (tid < MAX_THREADS && thread_initialized[tid] && cids[tid] == g_roiTlCid && g_roiTlCid < zinfo->numCores) {
@@ -1199,6 +1329,12 @@ static void roiWallEnd(uint32_t tid, const char* how) {
         if (endCore != ~0u && !zinfo->cores[endCore]->wakeStampable() && !zinfo->cores[endCore]->pimidCacheDevice)   // (1.12.287): a device element is on the device's clock
             for (uint32_t nd = 0; nd < zinfo->nodeMap.numNodes && nd < 16; nd++)
                 if (endCore >= zinfo->nodeMap.nodes[nd].coreStart && endCore < zinfo->nodeMap.nodes[nd].coreEnd) f = zinfo->nodeMap.nodes[nd].freqMHz;
+        if (g_sysMode) {   /* the run time stays the global clock's (above); the DRAM settles at the cores' ends */
+            recMarkRunEnd();
+            info("[roi] OS mode: the latest core's ROI end on its own clock: %lu cycles (core %d of %lu)",
+                 (unsigned long)mx, (int)endCore, (unsigned long)n);
+            return;
+        }
         zinfo->roiWall.mpiEndFreqMHz = f;   // 0 = the device PEs' (the replay's own) clock
         if (f == 0) mx = roiWallLinkFloor(mx, how);   // (1.12.171)
         zinfo->roiWall.mpiEnd = mx;
@@ -1377,6 +1513,7 @@ static void resolveRcxHandle() {
         for (unsigned int i = 0; i < regs->len; i++) {
             pimid_qemu_plugin_reg_descriptor* d =
                 &PIMID_GARRAY_INDEX(regs, pimid_qemu_plugin_reg_descriptor, i);
+            if (g_sysMode && d->name) sysRegNote(d->name, d->handle);
             if (d->name && strcmp(d->name, "rcx") == 0) {
                 rcx_handle.store(d->handle, std::memory_order_release);
             } else if (d->name && strcmp(d->name, "rdx") == 0) {
@@ -2456,7 +2593,8 @@ static bool detAsleep(uint32_t t) {
 }
 static void detSettle(int64_t own = 0) {   // wait until every thread this turn woke, created, moved or put to sleep is settled
     /* own: the caller's own re-join, counted already (it cannot settle before the caller leaves) */
-    for (int i = 0; g_detPending.load() > own; i++) {
+    PIMID_JITTER(SETTLE);
+    for (int64_t i = 0; g_detPending.load() > own; i++) {
         if (g_detSleepers.load() > 0) {
             const uint32_t top = std::min<uint32_t>(g_detSleepTop.load(), MAX_THREADS);
             for (uint32_t t = 0; t < top; t++)
@@ -2468,8 +2606,15 @@ static void detSettle(int64_t own = 0) {   // wait until every thread this turn 
         }
         if (!detActive()) break;   // the statistics are written: nothing is ordered any more
         usleep(5);
-        if (i == 4000000) {
-            warn("[zsim] fixed thread order: %ld joins did not register in 20 s; continuing", (long)g_detPending.load());
+        if (i == 4000000 && g_sysMode) {
+            /* OS mode: the order is kept. A guest CPU's join always comes (a woken CPU resumes; a loaded host only
+             * delays it), and giving up on it left its wake credit behind, so a later wake gate waited for that CPU
+             * forever (two host-alone cells on a loaded node). A run that stops for good ends at the stall watchdog
+             * (sysWatchdogStart). */
+            warn("[system] fixed thread order: %ld joins did not register in 20 s of wall time; waiting for them (a run that makes "
+                 "no progress ends at the stall watchdog, PIMID_SYS_WATCHDOG_S)", (long)g_detPending.load());
+        } else if (i == 4000000) {
+            warn("[zsim] fixed thread order: %ld joins did not register in 20 s of wall time; continuing", (long)g_detPending.load());
             for (uint32_t t = 0; t < MAX_THREADS; t++) if (g_detSleepWatch[t].exchange(0)) g_detSleepers.fetch_sub(1);
             g_detPending.store(0);
         }
@@ -2494,7 +2639,295 @@ static inline void detTurnBegin(uint32_t tid, uint32_t cid) {
         g_detTurnEnd[tid] = zinfo->cores[cid]->lockClock() + detQFor(zinfo->cores[cid]);
 }
 
+/* ---- system mode: the guest clock ----
+ * QEMU patch 0009 exports three functions to the plugin. The guest's virtual clock (and its TSC, with
+ * PIMID_SYS_VCLOCK set for QEMU) then advances only when the plugin hands it simulated time: at each phase end the simulated ns
+ * elapsed since the last hand-over (the global phase clock at the host frequency). When every guest CPU is idle,
+ * QEMU moves the clock to the next timer deadline itself. After the ROI the guest runs unsimulated and its clock goes
+ * back to host time, continuous with the simulated time it reached. Without the patch the guest clock stays on host
+ * time (reported at install). */
+static void (*g_sysClockAdvance)(int64_t) = nullptr;
+static void (*g_sysClockRelease)() = nullptr;
+static int64_t (*g_sysClockStat)(int) = nullptr;   // 0: ns skipped while every CPU was idle, 1: ns advanced, else the clock
+static int64_t sysIdleSkipNs() { return g_sysClockStat ? std::max<int64_t>(0, g_sysClockStat(0)) : 0; }
+static std::atomic<uint64_t> g_sysClockNs{0};      // simulated ns already handed to the guest clock
+static std::atomic<uint64_t> g_sysClockPushes{0};
+static std::atomic<int> g_sysClockReleased{0};
+
+/* ---- system mode: repeatable runs (QEMU patch 0010) ----
+ * The plugin owns the guest clock from the VM start (seeded with the snapshot's value), so no guest instruction sees
+ * host time. Before the timed phase, the untimed phase runs under det_sched.h's schedule: one vCPU at a time, turns
+ * of a fixed number of instructions, the guest clock advanced by instruction count. In the timed phase the fixed
+ * thread order schedules the cores; QEMU's wake hook tells it, at the waker's instruction, which halted guest CPU an
+ * interrupt woke: that CPU's next join is awaited like that of a thread a futex call woke (g_detCredit), so the
+ * waking turn ends only after the woken CPU took its place, and CPUs woken while no turn is held join one at a time,
+ * lowest index first (sysDetGate). A vCPU inside a plugin callback is parked: work QEMU must do with every vCPU out
+ * of guest code (a translation-cache flush, an atomic instruction executed alone) runs meanwhile, and a block whose
+ * code such a flush removed is left before it runs and looked up again (its callback is not repeated). */
+static bool g_sysDet = false;                         // QEMU has patch 0010: the plugin owns the clock from the VM start
+static void (*g_sysClockOwn)() = nullptr;
+static void (*g_sysWakeHook)(void (*)(unsigned int)) = nullptr;
+static int (*g_sysPark)(int) = nullptr;
+static void (*g_sysRestart)(int) = nullptr;   // the instructions of the block left (patch 0010)
+static int (*g_sysStopping)() = nullptr;
+static int (*g_sysExclusive)() = nullptr;
+static int64_t (*g_sysDetStat)(int) = nullptr;
+static void (*g_sysTimeSource)(int64_t (*)(unsigned int)) = nullptr;
+static std::atomic<uint8_t> g_sysOut[MAX_THREADS];    // a guest CPU off its core (halted, or not joined yet)
+static std::atomic<uint8_t> g_sysGateHere[MAX_THREADS];
+static uint8_t g_sysReplayTb[MAX_VCPU_SLOTS];              // a block left before it ran, its callback done: skip the next one
+static uint8_t g_sysStartLine[MAX_THREADS];           // a thread's start line, printed at its first join
+static std::atomic<uint64_t> g_sysWakeCredits{0}, g_sysWakeReturned{0}, g_sysGatePasses{0}, g_sysReplaySkips{0},
+    g_sysRestartsEarly{0}, g_sysExclSkips{0}, g_sysHandoverCpus{0}, g_sysSnapshotOps{0};
+static std::atomic<int> g_sysDetInit{0};
+static std::atomic<int64_t> g_sysHandoverNs{-1};
+static void sysWatchdogStart();
+/* the untimed phase's schedule starts at the first callback: by then QEMU knows every vCPU */
+static void sysDetLazyInit() {
+    if (!g_sysDet || g_sysDetInit.load(std::memory_order_acquire) == 2) return;
+    int z = 0;
+    if (g_sysDetInit.compare_exchange_strong(z, 1)) {
+        detsched::Hooks h{};
+        h.clockAdvance = g_sysClockAdvance;
+        h.clockNow = []() -> int64_t { return g_sysClockStat ? g_sysClockStat(2) : 0; };
+        h.park = g_sysPark;        // a vCPU waiting for its turn does not count as running
+        h.stopping = g_sysStopping;
+        h.warn = [](const char* m) { char b[1200]; snprintf(b, sizeof(b), "[system] WARNING: untimed phase: %s\n", m); qemu_plugin_outs(b); };
+        const unsigned n = (unsigned)std::max<int64_t>(1, g_sysDetStat(7));
+        /* adaptive turns (run.untimed_turn_insns 0, the default): the long boot turn (untimed_turn_boot) until the guest's
+         * ready point, then the short one (untimed_turn_run); a run that resumes a snapshot starts after that point (the
+         * guest runner says so: PIMID_GUEST_RESUMED), so it takes the short turn at once. A number N > 0: turns of N
+         * instructions for the whole run. */
+        const bool adaptive = g_sys.untimedTurnInsns == 0;
+        const bool resumed = getenv("PIMID_GUEST_RESUMED") != nullptr;
+        const uint64_t turn = !adaptive ? g_sys.untimedTurnInsns : resumed ? g_sys.untimedTurnRun : g_sys.untimedTurnBoot;
+        detsched::init(n, turn, g_sys.untimedPsPerInsn, h);
+        if (adaptive && resumed) {
+            char m[256];
+            snprintf(m, sizeof(m), "[system] untimed turns of %lu instructions from the start: the run resumes a snapshot taken at "
+                     "the guest's ready point (adaptive turns)\n", (unsigned long)turn);
+            qemu_plugin_outs(m);
+        }
+        g_sysDetInit.store(2, std::memory_order_release);
+        sysWatchdogStart();
+    } else {
+        while (g_sysDetInit.load(std::memory_order_acquire) != 2) usleep(1);
+    }
+}
+/* the PE device's replay mode (QEMU patch 0013): set by a PE's fault, in its thread, for the wake its interrupt gives:
+ * the fault's time on the host's axis plus the device's report latency */
+static thread_local uint64_t t_sysPeFaultWake = 0;
+/* QEMU's wake hook: an interrupt gave work to a halted guest CPU (the BQL is held; in the waker's thread) */
+static void sysWake(unsigned int vcpu) {
+    if (vcpu >= MAX_VCPUS) return;
+    PIMID_JITTER(WAKE);
+    sysDetLazyInit();
+    if (detsched::active()) { detsched::wake(vcpu); return; }
+    if (!g_detOrder || !detActive() || pimidPostRoiFree()) return;
+    const uint32_t tid = vcpuToTid[vcpu];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS || !g_sysOut[tid].load()) return;   // on its core: no join to await
+    if (!g_sysPeOfVcpu[vcpu]) {   /* the time of this wake: the raising CPU's clock (an inter-processor interrupt, a timer it
+         * ran, a PE's end interrupt), else the phase clock (a timer due at a phase boundary or at the skip while every CPU
+         * was halted: the raiser is out). A PE's start is the launch's (sysPeLaunch), not a wake time; a PE's clock runs
+         * on the device's grid and is taken to the host's axis. */
+        uint64_t at = zinfo->globPhaseCycles;
+        if (t_sysVcpu >= 0 && t_sysVcpu < (int)MAX_VCPUS) {
+            const uint32_t rt = vcpuToTid[t_sysVcpu];
+            if (rt < MAX_THREADS && cores[rt]) {
+                const uint64_t rc = cores[rt]->getCycles();
+                at = std::max<uint64_t>(at, cores[rt]->pimidDeviceGrid() ? pimidDevToHost(rc) : rc);
+            }
+        }
+        if (t_sysPeFaultWake) at = std::max<uint64_t>(at, t_sysPeFaultWake);   // a PE's fault: after the report latency
+        uint64_t o = g_sysWakeAt[tid].load(std::memory_order_relaxed);
+        while (at > o && !g_sysWakeAt[tid].compare_exchange_weak(o, at, std::memory_order_relaxed)) {}
+    }
+    PIMID_JITTER(WAKE);
+    if (!g_detCredit[tid].exchange(1)) { g_detPending.fetch_add(1); g_sysWakeCredits.fetch_add(1, std::memory_order_relaxed); }
+}
+/* a credited (woken) guest CPU joins once every credited CPU has reached its join, lowest index first */
+static void sysDetGate(uint32_t tid) {
+    if (!g_sysDet || !g_detOrder || tid >= MAX_THREADS || !g_detCredit[tid].load()) return;
+    PIMID_JITTER(GATE);
+    g_sysGateHere[tid].store(1);
+    g_sysGatePasses.fetch_add(1, std::memory_order_relaxed);
+    for (uint64_t i = 0;; i++) {
+        uint32_t cred = 0, here = 0, first = MAX_THREADS;
+        for (uint32_t t = 0; t < MAX_VCPUS && t < MAX_THREADS; t++) {
+            if (!g_detCredit[t].load()) continue;
+            cred++;
+            if (g_sysGateHere[t].load()) { here++; if (first == MAX_THREADS) first = t; }
+        }
+        if ((cred == here && first == tid) || !detActive() || pimidPostRoiFree()) break;
+        usleep(2);
+        if (i == 10000000) warn("[system] wake gate: thread %u waited 20 s of wall time (%u credited, %u here, first %u)", tid, cred, here, first);
+    }
+    g_sysGateHere[tid].store(0);
+}
+/* the timed phase begins on the turn holder me: every guest CPU that runs gets a join credit (all of them join in
+ * index order, then the fixed thread order takes over) */
+static uint8_t g_sysHandoverTook[MAX_VCPU_SLOTS];   // credited by the hand-over (for its line)
+/* a guest CPU the hand-over lists: its join credit, given before the untimed schedule lets it go (det_sched.h) */
+static void sysHandoverTake(unsigned v) {
+    if (v >= MAX_VCPUS) return;
+    const uint32_t tid = vcpuToTid[v];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS || !g_sysOut[tid].load()) return;   // on its core already
+    if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1);
+    g_sysHandoverTook[v] = 1;
+}
+static void sysDetHandover(unsigned me) {
+    static unsigned list[MAX_VCPU_SLOTS];
+    const unsigned k = detsched::handover(me, list, MAX_VCPUS, sysHandoverTake);
+    unsigned credited = 0;
+    std::string who;
+    for (unsigned i = 0; i < k; i++) {
+        if (list[i] >= MAX_VCPUS || !g_sysHandoverTook[list[i]]) continue;
+        credited++;
+        who += (who.empty() ? "" : " ") + std::to_string(list[i]);
+    }
+    g_sysHandoverCpus.store(credited);
+    g_sysHandoverNs.store(g_sysClockStat ? g_sysClockStat(2) : -1);
+    char m[512];
+    snprintf(m, sizeof(m), "[system] the timed phase begins on CPU %u at guest time %ld ns; CPUs taking their first turns in"
+             " index order: %s\n", me, (long)g_sysHandoverNs.load(), who.empty() ? "none" : who.c_str());
+    qemu_plugin_outs(m);
+}
+/* the guest's time stamp counter at an instruction (QEMU's time source, on the reading vCPU's thread): its own time.
+ * Untimed: its instruction count. Timed: the guest clock of the last hand-over plus how far the CPU's core has run
+ * past the phase it handed over (cycles at the host's clock). QEMU keeps the counter from moving back. */
+static std::atomic<uint64_t> g_sysPushGpc{0};      // global phase cycles at the last hand-over of simulated time
+static std::atomic<int64_t> g_sysPushClock{-1};    // the guest clock that hand-over set (ns)
+static int64_t sysOwnNs(unsigned int vcpu) {
+    if (vcpu >= MAX_VCPUS || g_sysDetInit.load(std::memory_order_acquire) != 2) return 0;
+    if (detsched::active()) return detsched::ownNs(vcpu);
+    if (pimidPostRoiFree() || sysUntimed() || !in_roi.load(std::memory_order_relaxed)) return 0;
+    const int64_t base = g_sysPushClock.load(std::memory_order_acquire);
+    if (base < 0 || !zinfo || !zinfo->freqMHz) return 0;
+    const uint32_t tid = vcpuToTid[vcpu];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS || !thread_initialized[tid]) return 0;
+    const uint32_t cid = cids[tid];
+    if (cid >= zinfo->numCores || !zinfo->cores[cid]) return 0;
+    /* the counter is one, shared and invariant: a core on the device's clock (a PE) reads it on the host's axis */
+    const uint64_t raw = zinfo->cores[cid]->pimidRawCycle();
+    const uint64_t cyc = zinfo->cores[cid]->pimidDeviceGrid() ? pimidDevToHost(raw) : raw, gpc = g_sysPushGpc.load(std::memory_order_acquire);
+    if (cyc <= gpc) return base;
+    return base + (int64_t)((unsigned __int128)(cyc - gpc) * 1000u / zinfo->freqMHz);
+}
+/* a wrong-path instruction fetch of the out-of-order core (OOOCore::wrongPathXlate): the target's guest-physical
+ * address under the running CPU's page tables, as the block's own fetch uses; none (an unmapped target): not fetched */
+static std::atomic<uint64_t> g_sysWpLines{0}, g_sysWpDropped{0};
+static bool sysWrongPathXlate(Address va, Address* pa) {
+    uint64_t p = 0;
+    if (!qemu_plugin_translate_vaddr(va, &p)) { g_sysWpDropped.fetch_add(1, std::memory_order_relaxed); return false; }
+    *pa = p;
+    g_sysWpLines.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+/* PAUSE, the spin-wait hint: in the untimed phase the CPU's turn ends there, counted in full (det_sched.h) */
+static void sysPauseCb(unsigned int vcpu_index, void*) {
+    if (detsched::active()) detsched::pause(vcpu_index);
+}
+/* the untimed phase's schedule at a block's start; true: leave the block before it runs (the VM is stopping) */
+static bool sysDetBlock(unsigned vcpu, uint32_t n) {
+    sysDetLazyInit();
+    if (!detsched::active()) return false;
+    if (in_roi.load(std::memory_order_relaxed) && !sysUntimed()) { sysDetHandover(vcpu); return false; }
+    return detsched::block(vcpu, n);
+}
+static void sysClockPush() {
+    if (!g_sysClockAdvance || g_sysClockReleased.load(std::memory_order_relaxed)) return;
+    const uint64_t ns = (uint64_t)((unsigned __int128)zinfo->globPhaseCycles * 1000u / zinfo->freqMHz);
+    uint64_t last = g_sysClockNs.load(std::memory_order_relaxed);
+    while (ns > last) {   // monotone: the first thread past a phase end hands the step over
+        if (g_sysClockNs.compare_exchange_weak(last, ns)) {
+            g_sysClockAdvance((int64_t)(ns - last));
+            g_sysClockPushes.fetch_add(1, std::memory_order_relaxed);
+            if (g_sysDet && g_sysClockStat) {   // the guest clock now stands at the phase handed over (patch 0010: at once)
+                g_sysPushGpc.store(zinfo->globPhaseCycles, std::memory_order_release);
+                g_sysPushClock.store(g_sysClockStat(2), std::memory_order_release);
+            }
+            break;
+        }
+    }
+}
+static void sysClockRelease() {
+    if (g_sysDet) return;   // QEMU patch 0010: the clock stays the simulation's to the end (sysPostRoiBegin)
+    if (g_sysClockRelease && !g_sysClockReleased.exchange(1)) g_sysClockRelease();
+}
+/* a guest CPU is halted (between its idle and its resume callbacks), for the schedule after the ROI */
+static std::atomic<uint8_t> g_sysHaltedV[MAX_VCPU_SLOTS];
+/* OS mode: the stall watchdog. The run's progress is the timed phase's phase count and the untimed schedule's counts
+ * (instructions, turns, idles, wakes, resumes). When it stands still for PIMID_SYS_WATCHDOG_S seconds of wall time
+ * (default 1800; 0: none), the run ends with an error that names what each guest CPU is waiting for, instead of
+ * hanging: in a deadlock QEMU itself cannot stop either (a signal's shutdown waits for guest CPUs that never leave the
+ * simulator's waits). It only reads counters: no simulated value depends on it. */
+static std::atomic<int> g_sysWdStop{0};
+/* where each guest CPU's thread is in the plugin, for the stall watchdog's report: 1 a block's callback, 2 past the
+ * untimed schedule, 3 in the timed body, 4 past it, 5 in Join, 6 past the wake gate, 7 joined, 8 resume callback,
+ * 9 past the untimed resume, 10 idle callback, 11 settling the fixed order */
+static std::atomic<uint8_t> g_sysWhere[MAX_VCPU_SLOTS];
+static inline void sysAt(unsigned v, int w) { if (v < MAX_VCPU_SLOTS) g_sysWhere[v].store((uint8_t)w, std::memory_order_relaxed); }
+static void sysWatchdogFire(long secs) {
+    static char m[16384];
+    const bool roi = in_roi.load(std::memory_order_relaxed);
+    int k = snprintf(m, sizeof(m), "[system] FATAL: the simulation made no progress for %ld s of wall time (no phase ended and no guest "
+                     "instruction ran under the untimed schedule): a deadlock. Phase %lu, %s, fixed-thread-order joins "
+                     "pending %ld. Guest CPUs (vCPU:thread/credited wake/at the wake gate/off its core/halted):", secs,
+                     (unsigned long)(zinfo ? zinfo->numPhases : 0), roi ? (sysUntimed() ? "untimed ROI" : "timed ROI") : "before the ROI",
+                     (long)g_detPending.load());
+    for (unsigned v = 0; v < MAX_VCPUS && v < 64 && k > 0 && (size_t)k < sizeof(m) - 256; v++) {
+        const uint32_t t = vcpuToTid[v];
+        if (t == UNINITIALIZED_CID || t >= MAX_THREADS) continue;
+        k += snprintf(m + k, sizeof(m) - k, " %u:%u/%d/%d/%d/%d", v, t, (int)g_detCredit[t].load(), (int)g_sysGateHere[t].load(),
+                      (int)g_sysOut[t].load(), (int)g_sysHaltedV[v].load());
+    }
+    if (k > 0 && (size_t)k < sizeof(m) - 256) k += snprintf(m + k, sizeof(m) - k, ". Where (vCPU:plugin/schedule):");
+    for (unsigned v = 0; v < MAX_VCPUS && v < 64 && k > 0 && (size_t)k < sizeof(m) - 256; v++) {
+        if (vcpuToTid[v] == UNINITIALIZED_CID || vcpuToTid[v] >= MAX_THREADS) continue;
+        k += snprintf(m + k, sizeof(m) - k, " %u:%d/%d", v, (int)g_sysWhere[v].load(), detsched::where(v));
+    }
+    if (detsched::active() && k > 0 && (size_t)k < sizeof(m) - 256) {
+        k += snprintf(m + k, sizeof(m) - k, ". Untimed schedule: ");
+        detsched::dumpState(m + k, sizeof(m) - k);
+    }
+    panic("%s. (PIMID_SYS_WATCHDOG_S sets the bound in seconds; 0: no watchdog)", m);
+}
+static void sysWatchdogStart() {
+    static std::atomic<int> started{0};
+    if (started.exchange(1)) return;
+    const char* e = getenv("PIMID_SYS_WATCHDOG_S");
+    const long bound = e ? atol(e) : 1800;
+    if (bound <= 0) return;
+    std::thread([bound]() {
+        uint64_t last = ~0ull;
+        auto t0 = std::chrono::steady_clock::now();
+        while (!g_sysWdStop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            const uint64_t p = detsched::progress() + (zinfo ? zinfo->numPhases : 0);
+            const auto now = std::chrono::steady_clock::now();
+            if (p != last) { last = p; t0 = now; continue; }
+            const long s = (long)std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
+            if (s >= bound && !g_sysWdStop.load()) sysWatchdogFire(s);
+        }
+    }).detach();
+}
+static std::atomic<int> g_sysPostRoiDet{0};
+/* system mode, the ROI has ended on `me` (its thread holds the order's turn; every other CPU waits in the simulator or is
+ * halted): the guest runs on unsimulated to its power-off. With QEMU patch 0010 it does so under the untimed schedule
+ * again (one CPU at a time, the clock by instruction count: det_sched.h), so the run repeats to its end; without it,
+ * free on host time. */
+static void sysDetLazyInit();
+static void sysPostRoiBegin(unsigned me) {
+    if (!g_sysDet) { sysClockRelease(); return; }
+    sysDetLazyInit();
+    static bool halted[MAX_VCPU_SLOTS];
+    for (unsigned v = 0; v < MAX_VCPUS; v++) halted[v] = g_sysHaltedV[v].load() != 0;
+    detsched::rearm(me, halted);
+    g_sysPostRoiDet.store(1);
+}
+
 uint32_t TakeBarrier(uint32_t tid, uint32_t cid) {
+    if (g_sysMode && pimidPostRoiFree()) sysClockRelease();
     if (pimidPostRoiFree()) {   // 1.12.18: after the ROI, leave and run free
         zinfo->sched->leave(procIdx, tid, cid);
         clearCid(tid);
@@ -2528,6 +2961,7 @@ uint32_t TakeBarrier(uint32_t tid, uint32_t cid) {
     } else {
         fPtrs[tid] = cores[tid]->GetFuncPtrs();
     }
+    if (g_sysMode) sysClockPush();
 
     return newCid;
 }
@@ -2714,7 +3148,8 @@ static uint64_t postRoiWallSec() {
     return (uint64_t)ts.tv_sec;
 }
 bool pimidPostRoiFree() {
-    return g_postRoiFree && g_termStatsDumped && postRoiWallSec() < g_postRoiSince + kPostRoiWaitSec;
+    const uint64_t wait = g_sysMode ? g_sys.postRoiWaitSec : kPostRoiWaitSec;   // system mode: os record run.post_roi_wait_s
+    return g_postRoiFree && g_termStatsDumped && postRoiWallSec() < g_postRoiSince + wait;
 }
 /* 1.12.189: the balance no barrier could apply (reads settled after a core's last barrier, or a
  * core parked or exited when they settled) extends that core's end: the replays are settled (what is pending replayed,
@@ -3045,6 +3480,7 @@ static const g_vector<bool>& deviceMaskFor(uint32_t tid) {
 
     std::lock_guard<std::mutex> lock(pinMutex);
     uint32_t idx = vcpu % (uint32_t)device_core_list.size();
+    if (g_sysMode && vcpu < MAX_VCPUS && g_sysPeOfVcpu[vcpu]) idx = (uint32_t)(g_sysPeOfVcpu[vcpu] - 1) % (uint32_t)device_core_list.size();
     /* Collision guard: a non-bijective vcpu set (more device threads than PEs,
      * or non-contiguous vcpu indices aliasing under the modulo) would pin two
      * ranks to one PE, and two ranks that must run concurrently -- across an MPI
@@ -3111,8 +3547,9 @@ static void ensureThreadInit(uint32_t tid) {
         (thread_domain[tid].load() == DOMAIN_DEVICE) ? deviceMaskFor(tid)
                                                      : hostMaskFor(tid);   // (1.12.76): pinned host home
 
-    info("Thread %d starting (domain=%s)", tid,
-         thread_domain[tid].load() == DOMAIN_DEVICE ? "DEVICE" : "HOST");
+    if (g_sysDet && tid < MAX_THREADS) g_sysStartLine[tid] = 1;   // system mode: printed at its first join, in turn order
+    else info("Thread %d starting (domain=%s)", tid,
+              thread_domain[tid].load() == DOMAIN_DEVICE ? "DEVICE" : "HOST");
 
     if (tid >= MAX_THREADS) {
         panic("tid >= MAX_THREADS");
@@ -3131,17 +3568,56 @@ static std::atomic<uint32_t> trace_join_count[MAX_THREADS];
 
 static void twSyncApply(uint32_t tid, uint32_t cid);   // (1.12.284): see "a timed wait expires on simulated time"
 static void Join(uint32_t tid) {
+    if (g_sysMode && pimidPostRoiFree()) sysClockRelease();
     if (pimidPostRoiFree()) { fPtrs[tid] = nopPtrs; return; }   // 1.12.18: after the ROI, run free
     /* trace only each thread's first few joins -- the startup hang window */
     bool tr = g_cosim_trace && tid < MAX_THREADS && trace_join_count[tid]++ < 6;
     if (tr) COSIMTRACE("tid=%u sched->join enter", tid);
+    const int jv = (tid < MAX_THREADS) ? (int)tidToVcpu[tid] : -1;
+    if (jv >= 0) sysAt((unsigned)jv, 5);
+    if (g_sysDet) sysDetGate(tid);   // system mode: woken CPUs join in index order
+    if (jv >= 0) sysAt((unsigned)jv, 6);
+    PIMID_JITTER(JOIN);
     uint32_t cid = zinfo->sched->join(procIdx, tid);
+    if (jv >= 0) sysAt((unsigned)jv, 7);
+    PIMID_JITTER(JOINED);
+    if (g_sysDet && tid < MAX_THREADS) {
+        g_sysOut[tid].store(0);
+        if (g_sysStartLine[tid]) {   // the guest CPUs' threads start together: their lines follow the turn order
+            g_sysStartLine[tid] = 0;
+            info("Thread %d starting (domain=%s)", tid, thread_domain[tid].load() == DOMAIN_DEVICE ? "DEVICE" : "HOST");
+        }
+    }
     if (tr) COSIMTRACE("tid=%u sched->join done cid=%u", tid, cid);
     setCid(tid, cid);
     if (unlikely(g_spmPendAny.load(std::memory_order_relaxed))) spmApplyPending(tid);   // (1.12.164)
+    /* system mode: the join that ends a halt resumes the CPU's clock at its wake (g_sysWakeAt), not at the start of the
+     * phase or where it left: the time it was halted is in its clock and in the time stamp counter it reads, and it
+     * takes the interrupt no earlier than it was raised */
+    if (g_sysMode && tid < MAX_THREADS && cores[tid]) {
+        const uint64_t at = g_sysWakeAt[tid].exchange(0, std::memory_order_relaxed);
+        const bool halted = g_sysHaltWake[tid].exchange(0, std::memory_order_relaxed);
+        if (at) {   // the wake class: a CPU that halted runs again after its idle state's exit
+            const uint64_t sk = cores[tid]->syncToWaker(at + (halted && g_sys.wakeOn ? sysWakeExit(tid) : 0));
+            if (sk) { g_sysWakeCatchN.fetch_add(1, std::memory_order_relaxed); g_sysWakeCatchCyc.fetch_add(sk, std::memory_order_relaxed); }
+        }
+    }
     wakeSyncApply(tid, cid);   // 1.12.18 (sync to waker)
     twSyncApply(tid, cid);     // (1.12.284): a timed wait that expired resumes at its deadline
     detTurnBegin(tid, cid);
+    /* system mode: the join that ends a halt during which the CPU left the cut (sysIdle). Its clock did not advance
+     * while it was halted, so records stamped on it would fall behind the DRAM cut folded meanwhile and hold the cut
+     * (it never moves back) until the core caught up: its record axis is re-based to that cut, the rule a woken
+     * futex sleeper of a user-mode run takes from its waker. */
+    if (g_sysMode && g_spCut && tid < MAX_THREADS && cid < zinfo->numCores && zinfo->cores[cid] && g_sysHaltLeft[tid].exchange(0)) {
+        g_sysHaltJoinN.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t cur = PEMemoryInterface::cutRoiRel(cid, zinfo->cores[cid]->pimidRawCycle());
+        if (g_cutDramFolded > cur) {
+            PEMemoryInterface::clkAdoptRel(cid, g_cutDramFolded);
+            g_sysRebaseN.fetch_add(1, std::memory_order_relaxed);
+            g_sysRebaseCyc.fetch_add(g_cutDramFolded - cur, std::memory_order_relaxed);
+        }
+    }
     if (g_spCut && cid < MAX_THREADS) {   // 1.12.18: awake again -> ACTIVE (after the wake sync)
         uint32_t q = 1;
         g_coreRoiState[cid].compare_exchange_strong(q, 0);
@@ -3180,11 +3656,29 @@ static void JoinBbl(THREADID tid, ADDRINT addr, BblInfo* bbl) {
 
 /* ---- BblInfo cache ---- */
 
+/* system mode: the decoded-block cache key. Under a kernel one virtual address holds different code in different
+ * processes, and kernel text is patched at run time, so a block is keyed by its guest-physical address, an FNV-1a hash
+ * of its code bytes and its instruction count. */
+static uint64_t sysBblKey(uint64_t tbAddr, uint32_t numInsns, struct qemu_plugin_tb* tb) {
+    uint64_t pa = tbAddr, h = 1469598103934665603ull;
+    (void)qemu_plugin_translate_vaddr(tbAddr, &pa);
+    for (uint32_t k = 0; k < numInsns; k++) {
+        uint8_t b[16];
+        struct qemu_plugin_insn* insn = qemu_plugin_tb_get_insn(tb, k);
+        size_t sz = qemu_plugin_insn_size(insn);
+        if (sz > 16) sz = 16;
+        qemu_plugin_insn_data(insn, b, 16);
+        for (size_t j = 0; j < sz; j++) { h ^= b[j]; h *= 1099511628211ull; }
+    }
+    return (pa * 0x9E3779B97F4A7C15ull) ^ h ^ ((uint64_t)numInsns << 48);
+}
+
 static BblInfo* getOrCreateBblInfo(uint64_t tbAddr, uint32_t numInsns, uint32_t tbBytes,
                                    struct qemu_plugin_tb* tb) {
+    const uint64_t bblKey = (g_sysMode && tb) ? sysBblKey(tbAddr, numInsns, tb) : tbAddr;
     std::lock_guard<std::mutex> lock(bblCacheMutex);
 
-    auto it = bblCache.find(tbAddr);
+    auto it = bblCache.find(bblKey);
     if (it != bblCache.end()) {
         return it->second;
     }
@@ -3226,7 +3720,7 @@ static BblInfo* getOrCreateBblInfo(uint64_t tbAddr, uint32_t numInsns, uint32_t 
     } else {
         bbl = createSimpleBblInfo(numInsns, tbBytes);
     }
-    bblCache[tbAddr] = bbl;
+    bblCache[bblKey] = bbl;
     return bbl;
 }
 
@@ -3294,6 +3788,13 @@ struct TbUserdata {
      * libgomp entry point its event (bit 15 set; kind | arg << 8). */
     uint8_t   rtRegion;
     uint16_t  rtSym;
+    /* system mode (filled at translation only when g_sysMode) */
+    uint64_t  tbPhys;      // the block's guest-physical address (its instruction fetch); else tbAddr
+    uint8_t   sysKernel;   // the block is at a kernel-half address
+    uint8_t   sysRep;      // the block is one REP string instruction (one iteration per execution, QEMU patch 0001)
+    uint8_t   sysEvAny;    // any counted instruction below
+    uint8_t   sysEv[SYS_EV_N];   // instructions of each kernel-event class in the block (exceptions / interrupts: 0)
+    uint32_t  sysCost;     // host cycles its priced instructions add per execution
 };
 
 /* Per-thread pending conditional branch awaiting direction resolution (set when
@@ -3974,7 +4475,7 @@ static void handleRtMagicOp(uint64_t op, uint32_t tid) {
  * every iteration is its own block execution (as in QEMU 9.2): at most two memory accesses (MOVS,
  * CMPS) between block callbacks. More than that means the patch is missing, and the run stops. */
 static int rep_string_tag;
-static uint32_t rep_mem_since_bbl[MAX_VCPUS];
+static uint32_t rep_mem_since_bbl[MAX_VCPU_SLOTS];
 /* (1.12.279): A REP STRING INSTRUCTION IS PRICED AS A BLOCK COPY, ONE ACCESS PER LINE.
  * Under patch 0001 every iteration is its own block execution, so a REP MOVS/STOS/LODS/SCAS/CMPS reaches the core
  * models one element (1 to 8 bytes) at a time. Each access was priced on its own: a byte-wise REP MOVSB, which
@@ -3987,8 +4488,8 @@ static uint32_t rep_mem_since_bbl[MAX_VCPUS];
  * is. The iterations still execute and retire as instructions. Counted: g_repLinePriced / g_repLineHeld, split at the
  * region of interest in the report ((1.12.289): repRoiMark). The pricing applies to every recorded access, before the
  * region of interest as well. */
-static uint64_t g_repTb[MAX_VCPUS];          // the block address whose REP lines are held below (0 = none)
-static uint64_t g_repLine[MAX_VCPUS][2];     // the line + 1 of the last priced REP load [0] / store [1], 0 = none
+static uint64_t g_repTb[MAX_VCPU_SLOTS];          // the block address whose REP lines are held below (0 = none)
+static uint64_t g_repLine[MAX_VCPU_SLOTS][2];     // the line + 1 of the last priced REP load [0] / store [1], 0 = none
 static bool isRepString(const uint8_t* b, size_t n) {
     bool rep = false;
     for (size_t i = 0; i < n; i++) {
@@ -4006,7 +4507,7 @@ static bool isRepString(const uint8_t* b, size_t n) {
  * device's elements, 1.12.76), as a device run's elements claim the pages they touch before the ROI. The host's
  * pre-ROI requests do not reach the device's memory interfaces (the replay opens at the ROI), so the claim is
  * made here, at the access. */
-static uint64_t g_ppLastPage[MAX_VCPUS];
+static uint64_t g_ppLastPage[MAX_VCPU_SLOTS];
 static void pagePlaceClaim(unsigned int vcpu, uint64_t vaddr) {
     if (!g_cosim_mode || g_cosim_no_offload || vcpu >= MAX_VCPUS || vcpu_is_internal[vcpu] || device_core_list.empty()) return;
     const uint64_t pg = (vaddr >> 12) + 1;
@@ -4017,14 +4518,1034 @@ static void pagePlaceClaim(unsigned int vcpu, uint64_t vaddr) {
     if (mi) mi->claimForPlacement(vaddr);
 }
 
+/* ==== system mode: guest-physical addresses, the TLB, REP strings, kernel events, counters ====
+ * State per guest CPU is indexed by vCPU and touched only on that vCPU's thread (QEMU runs a vCPU's callbacks on its
+ * own thread), except the end-of-run report, which reads it after the vCPUs stopped. */
+enum { SYS_CNT_BLOCKS = SYS_EV_N, SYS_CNT_KINSN, SYS_CNT_UINSN, SYS_CNT_CHARGED, SYS_CNT_N };
+struct SysCpu {
+    uint64_t n[SYS_CNT_N];      // events (SysEvent), blocks, kernel / user instructions, event cycles charged
+    uint64_t repSeen;           // the REP block being iterated (0 = none)
+    uint8_t repHeld;            // its last iteration touched no new line
+    uint8_t excPending;         // an exception was raised and not delivered yet
+    uint8_t la57;               // 0 / 1 = 4- / 5-level paging; 0xff = not known yet
+    uint64_t cr3;               // the page-table root (0 = not seen yet)
+    uint64_t repRetired, repSkipped;           // REP iterations retired / inside a priced line
+    uint64_t pcRead, pcMoved, pcFail;          // user blocks whose instruction pointer was read / ran elsewhere / unread
+    uint64_t walkTimed, walkLeaf, walkSerial;  // data-TLB misses delayed on their access (leaf entry read) / charged as idle
+    uint64_t leafNoRoot, leafUnmapped;         // walks whose leaf entry was not read: root (CR3 / paging depth) not known yet, not mapped
+    uint64_t excDeliveries;                    // deliveries of raised exceptions, not counted as interrupts
+    uint64_t phys, untranslated, io;           // timed accesses at guest-physical addresses / not translated / MMIO
+    uint64_t idleLeaves;                       // halts that left the core
+    uint32_t walkLat; uint8_t walkIs; uint64_t walkPte;   // a data-TLB miss whose access has not reached the core yet
+} __attribute__((aligned(64)));
+static SysCpu g_sysCpu[MAX_VCPU_SLOTS];
+/* inside the measured region: timed, and the ROI has not ended (the counters below count only this) */
+static inline bool sysTimedNow() { return in_roi.load(std::memory_order_relaxed) && !sysUntimed() && !g_postRoiFree; }
+static SysTlb* g_sysTlb = nullptr;   // [MAX_VCPU_SLOTS] when the TLB is on
+static std::atomic<uint64_t> g_sysPreRoiDropped{0}, g_sysPreRoiDropN{0};
+
+static bool sysReadPhys64(uint64_t pa, uint64_t* v) {
+    static thread_local GByteArray* b = nullptr;
+    if (!b) b = g_byte_array_sized_new(16);
+    g_byte_array_set_size(b, 0);
+    if (qemu_plugin_read_memory_hwaddr(pa, b, 8) != QEMU_PLUGIN_HWADDR_OPERATION_OK || b->len < 8) return false;
+    memcpy(v, b->data, 8);
+    return true;
+}
+/* the guest-physical address of the leaf page-table entry that maps va on this CPU (0: no CR3 seen yet, not mapped) */
+static uint64_t sysPteAddr(unsigned vcpu, uint64_t va) {
+    SysCpu& C = g_sysCpu[vcpu];
+    if (!C.cr3 || C.la57 > 1) { C.leafNoRoot++; return 0; }
+    uint64_t tbl = C.cr3 & 0x000ffffffffff000ull;
+    for (int lvl = C.la57 ? 5 : 4; lvl >= 1; lvl--) {
+        const uint64_t ea = tbl + (((va >> (12 + 9 * (lvl - 1))) & 0x1ff) << 3);
+        if (lvl == 1) return ea;
+        uint64_t e = 0;
+        if (!sysReadPhys64(ea, &e) || !(e & 1)) { C.leafUnmapped++; return 0; }
+        if (lvl <= 3 && (e & 0x80)) return ea;   // a 1 GB or 2 MB page: this entry is the leaf
+        tbl = e & 0x000ffffffffff000ull;
+    }
+    return 0;
+}
+/* the measured data statistics read guest lines at the addresses the caches see: guest-physical in system mode */
+static int sysPluginGuestRead(uint64_t addr, uint8_t* dst, uint32_t n) {
+    if (!t_pimidVcpu) return -1;
+    static thread_local GByteArray* buf = nullptr;
+    if (!buf) buf = g_byte_array_sized_new(256);
+    g_byte_array_set_size(buf, 0);
+    if (qemu_plugin_read_memory_hwaddr(addr, buf, n) != QEMU_PLUGIN_HWADDR_OPERATION_OK || buf->len != n) return 0;
+    memcpy(dst, buf->data, n);
+    return 1;
+}
+/* the guest-physical address of an access; false: not translated, or a device (MMIO) access */
+static bool sysPhysOf(qemu_plugin_meminfo_t info, uint64_t vaddr, uint64_t* pa) {
+    struct qemu_plugin_hwaddr* hw = qemu_plugin_get_hwaddr(info, vaddr);
+    if (!hw || qemu_plugin_hwaddr_is_io(hw)) return false;
+    *pa = qemu_plugin_hwaddr_phys_addr(hw);
+    return true;
+}
+/* A timed memory access: the data TLB on its virtual address, then the address becomes the guest-physical frame the
+ * kernel mapped. false: a device (MMIO) access, not timed. A TLB miss is handed to the core with the access
+ * (sysWalkHandOff); one whose access never reached a core is charged as idle time at the next access. */
+struct SysSpmBind { uint64_t lo, hi, bytes, cmd; uint8_t onCore; };   // a PE's scratchpad (guest-virtual RAM + command
+static SysSpmBind g_sysSpmBind[MAX_VCPU_SLOTS];                         // block), and whether its core holds it yet
+static const uint64_t kSysSpmWin = 1ull << 50;   // where the core sees a bound scratchpad (no guest-physical memory there)
+/* ---- OS mode: PIMID's MPI library on the PEs, priced as in SE mode ----
+ * The library (src/parallel_abstraction/pimid_mpi.cpp, its full-system build) runs every rank as a thread of one guest
+ * process, each rank on its PE (guest/libpimid). SE mode prices a message as one read of the sender's buffer, its latency
+ * over the device's in-memory network (mpiMessageLatency) and one write of the receiver's buffer; the library's own work
+ * is not PE traffic. OS mode applies the same rules, per guest process (its page-table root):
+ *  - its transport memory (op 2060: the mailboxes and the staging arena) is not priced: a PE's access there goes to the
+ *    core at a window outside guest-physical memory (kSysMpiWin), registered as transport memory, where the memory
+ *    interface answers it in one cycle, uncounted (PEMemoryInterface::mpiTransportAccess, as in SE mode);
+ *  - a comm window (2055/2056) and a runtime window (2064/2065) cost nothing: their memory accesses are not fed to the
+ *    core (no data TLB, no memory, no lock clock), the core is parked, and its cycles are rewound at the window's end,
+ *    the timing ops' charges inside it kept (SE mode rewinds a comm window and does not feed a runtime window to the
+ *    core; a PE that spins keeps feeding its instructions here, so the phases go on, and the rewind takes their cycles
+ *    back);
+ *  - a runtime event (2066) is charged its PIM primitive, an MPI barrier (2051) its barrier among the ranks' PEs over the
+ *    in-memory network, as in SE mode;
+ *  - a rank's access to the program's own data (its loaded segments and the argument area, registered by libpimid with
+ *    op 3096 when a program runs more than one rank) is placed in the rank's PE's own memory, at its offset in the range:
+ *    workload.mpi_image_data per_rank, as in SE mode; and its other accesses to the host's memory node (its data
+ *    allocated on the host before the region) go to the same unit, as SE mode's first touch places a rank's pages. */
+static const uint64_t kSysMpiWin = 1ull << 51;
+static const uint32_t kSysMpiProcs = 8, kSysMpiTr = 8, kSysMpiImg = 16;
+struct SysMpiProc { uint64_t root; uint32_t ranks, nTr, nImg; uint64_t trLo[kSysMpiTr], trHi[kSysMpiTr], imgLo[kSysMpiImg], imgHi[kSysMpiImg]; };
+static SysMpiProc g_sysMpiProc[kSysMpiProcs];   // written under g_sysMpiMu, before the region
+static std::atomic<uint32_t> g_sysMpiProcN{0};
+static std::mutex g_sysMpiMu;
+struct SysMpiCpu {   // a PE's rank
+    int32_t proc;                 // its process (g_sysMpiProc index), -1 none
+    uint32_t seenN, cid;
+    uint64_t root;
+    uint8_t win, rt, unpriced, have;
+    uint64_t saved, charged;      // the core's cycles where the unpriced stretch began; the timing ops' charges inside it
+    uint64_t trAcc, imgAcc, hostAcc, wins, rtWins, rewound, rtEv, rtCyc, bars, barCyc, opCyc;
+};
+static SysMpiCpu g_sysMpiCpu[MAX_VCPU_SLOTS];
+static std::atomic<bool> g_sysMpiWinSet{false};
+static inline uint64_t sysRootOf(uint64_t cr3) { return cr3 & 0x000ffffffffff000ull & ~0x1000ull; }
+/* the process a PE runs, if it registered with the MPI library */
+static int sysMpiProcOfPe(unsigned vcpu) {
+    const uint32_t n = g_sysMpiProcN.load(std::memory_order_acquire);
+    if (!n) return -1;
+    SysMpiCpu& M = g_sysMpiCpu[vcpu];
+    const uint64_t r = sysRootOf(g_sysCpu[vcpu].cr3);
+    if (M.root != r || M.seenN != n) {
+        M.root = r; M.seenN = n; M.proc = -1;
+        for (uint32_t i = 0; i < n; i++) if (g_sysMpiProc[i].root == r) { M.proc = (int32_t)i; break; }
+    }
+    return M.proc;
+}
+/* a PE's access in its process's transport memory: true, the address is the transport window's */
+static inline bool sysMpiTransport(unsigned vcpu, uint64_t* addr) {
+    if (!g_sysPeOfVcpu[vcpu] || !g_sysMpiProcN.load(std::memory_order_relaxed)) return false;
+    const int pi = sysMpiProcOfPe(vcpu);
+    if (pi < 0) return false;
+    const SysMpiProc& P = g_sysMpiProc[pi];
+    for (uint32_t i = 0; i < P.nTr; i++)
+        if (*addr - P.trLo[i] < P.trHi[i] - P.trLo[i]) {
+            *addr = kSysMpiWin + ((uint64_t)i << 40) + (*addr - P.trLo[i]);
+            g_sysMpiCpu[vcpu].trAcc++;
+            return true;
+        }
+    return false;
+}
+/* a rank's access to its own data (guest-virtual va, now at guest-physical *pa) goes to its PE's own unit: the program's
+ * own data (its loaded segments and the argument area: SE mode's workload.mpi_image_data per_rank), and any other access
+ * to the host's memory node (the rank's data allocated on the host before the region; the library's transport memory
+ * never comes here), as SE mode's first touch places a rank's pages with its PE. As in SE mode the rule picks the unit
+ * and the access's own address its place in the unit. */
+static inline void sysMpiImage(unsigned vcpu, uint64_t va, uint64_t* pa) {
+    if (!g_sysPeOfVcpu[vcpu] || !g_sysMpiProcN.load(std::memory_order_relaxed) || !zinfo || !zinfo->guestMem.on ||
+        !zinfo->hierarchy.mpiImageDataPerRank)
+        return;
+    const int pi = sysMpiProcOfPe(vcpu);
+    if (pi < 0) return;
+    const SysMpiProc& P = g_sysMpiProc[pi];
+    const uint32_t p1 = zinfo->guestMem.node1PagesPerUnit;
+    if (P.ranks < 2 || !p1) return;
+    const uint32_t pe = (uint32_t)(g_sysPeOfVcpu[vcpu] - 1);
+    const uint64_t unitBase = zinfo->guestMem.node1Base +
+        (uint64_t)peToHomeUnit(pe, zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapOffsets : nullptr,
+                               zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapData : nullptr,
+                               zinfo->hierarchy.peMemMapSize) * p1 * 4096ull;
+    const uint64_t at = unitBase + ((va >> 12) % p1) * 4096ull + (va & 4095ull);
+    for (uint32_t i = 0; i < P.nImg; i++)
+        if (va - P.imgLo[i] < P.imgHi[i] - P.imgLo[i]) { *pa = at; g_sysMpiCpu[vcpu].imgAcc++; return; }
+    if (guestNodeOf(*pa, nullptr) == 0) { *pa = at; g_sysMpiCpu[vcpu].hostAcc++; }
+}
+static bool sysMemAccess(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t* addr) {
+    SysCpu& C = g_sysCpu[vcpu];
+    {   const SysSpmBind& B = g_sysSpmBind[vcpu];   // the PE's scratchpad: its own RAM, not memory
+        if (B.onCore && *addr - B.lo < B.hi - B.lo) { *addr = kSysSpmWin + (*addr - B.lo); return true; } }
+    if (g_sysPeOfVcpu[vcpu] && g_sysMpiCpu[vcpu].unpriced) return false;   // inside an MPI comm or runtime window: not fed
+    if (sysMpiTransport(vcpu, addr)) return true;   // the MPI library's transport memory: not priced (as in SE mode)
+    const uint64_t va = *addr;
+    if (g_sysTlb) {
+        if (C.walkLat) { sysCharge(vcpuToTid[vcpu], C.walkLat); C.walkLat = 0; C.walkSerial++; }
+        bool walk = false;
+        const uint32_t c = g_sysTlb[vcpu].access(*addr, false, &walk);
+        if (c) { C.walkLat = c; C.walkIs = walk ? 1 : 0; C.walkPte = (walk && g_sys.tlbReadLeafEntry) ? sysPteAddr(vcpu, *addr) : 0; }
+    }
+    struct qemu_plugin_hwaddr* hw = qemu_plugin_get_hwaddr(info, *addr);
+    if (hw && qemu_plugin_hwaddr_is_io(hw)) { C.io++; return false; }
+    if (hw) { *addr = qemu_plugin_hwaddr_phys_addr(hw); C.phys++; sysMpiImage(vcpu, va, addr); } else C.untranslated++;
+    return true;
+}
+/* The access goes to the core now: an out-of-order core running analysis starts it late by its TLB miss (a walk takes
+ * a page walker and reads the leaf entry's line, OOOCore::tlbMissStart); otherwise the miss is core idle time. */
+static void sysWalkHandOff(unsigned vcpu, uint32_t tid, qemu_plugin_meminfo_t info) {
+    SysCpu& C = g_sysCpu[vcpu];
+    if (!C.walkLat) return;
+    OOOCore* oc = (cores[tid] && fPtrs[tid].type == FPTR_ANALYSIS) ? cores[tid]->asOOOCore() : nullptr;
+    if (oc) {   // the miss in the core's own cycles (host cycles, or the device's for a core on the device's clock)
+        const uint32_t lat = oc->pimidDeviceGrid() ? (uint32_t)pimidHostToDev(C.walkLat) : C.walkLat;
+        oc->tlbMissNote(qemu_plugin_mem_is_store(info), lat, C.walkIs != 0, C.walkPte, g_sys.tlbWalkers);
+        C.walkTimed++;
+        if (C.walkPte) C.walkLeaf++;
+    } else { sysCharge(tid, C.walkLat); C.walkSerial++; }
+    C.walkLat = 0;
+}
+/* a block about to run: the pending cycles go to the thread's core before it. A thread without a core (back from a
+ * halt) joins first, so the charge lands on the core it runs on; after the ROI nothing is charged. */
+static void sysApplyPending(uint32_t tid) {
+    uint64_t& p = g_sysPendCycles[tid];
+    if (!p) return;
+    if (!cores[tid] && fPtrs[tid].bblPtr == JoinBbl) Join(tid);
+    if (!cores[tid]) return;   // no core (after the ROI): kept until one runs it
+    /* the pending costs are host cycles (the launch latency, the kernel event costs, the TLB latencies): a core on the
+     * device's clock takes the same time in its own cycles */
+    const uint64_t d = cores[tid]->pimidDeviceGrid() ? pimidHostToDev(p) : p;
+    cores[tid]->addDelay((uint32_t)std::min<uint64_t>(d, 0xFFFFFFFFull));
+    p = 0;
+}
+/* the first ROI begin ends the untimed phase; cycles left pending while untimed are not charged in the region */
+/* OS mode: a host signal inside the timed phase (SIGTERM, SIGINT or SIGHUP: a cell's timeout, a job's time limit,
+ * Ctrl-C). QEMU's own handler asks its main loop to shut down, which stops every guest CPU first; but a guest CPU's
+ * thread waiting in the simulator (for the next phase, a core or the fixed order's settle) never gets back to QEMU to
+ * stop, and the shutdown waited for it forever (a run on a loaded host, killed at its time limit, stayed alive 30 min
+ * until the stall watchdog ended it). The plugin chains its handler before QEMU's: the signal ends the simulation at
+ * once, without statistics (a run cut short is not a result), lets every waiting thread go (as after the ROI: the
+ * guest runs on unsimulated), gives the guest clock back to QEMU, and the exit returns 128 + the signal. A run no
+ * signal reaches never takes this path: its results do not change. Before the timed phase the untimed schedule's
+ * waits already leave when QEMU stops the CPUs (det_sched.h, Hooks::stopping). */
+static volatile sig_atomic_t g_sysTermSig = 0;
+static std::atomic<int> g_sysTermStopped{0};
+static const int kSysTermSigs[3] = {SIGTERM, SIGINT, SIGHUP};
+static struct sigaction g_sysTermPrev[3];
+static void sysTermHandler(int sig, siginfo_t* si, void* uc) {
+    if (!g_sysTermSig) g_sysTermSig = sig;
+    for (int i = 0; i < 3; i++) {
+        if (kSysTermSigs[i] != sig) continue;
+        const struct sigaction& pv = g_sysTermPrev[i];
+        if (pv.sa_flags & SA_SIGINFO) { if (pv.sa_sigaction) pv.sa_sigaction(sig, si, uc); }
+        else if (pv.sa_handler == SIG_DFL) { signal(sig, SIG_DFL); raise(sig); }
+        else if (pv.sa_handler != SIG_IGN && pv.sa_handler) pv.sa_handler(sig);
+    }
+}
+static void sysTermStop(int sig) {
+    if (!sig || g_sysTermStopped.exchange(1)) return;
+    if (!in_roi.load() || sysUntimed() || g_termStatsWritten || g_postRoiFree) { g_sysTermStopped.store(0); return; }
+    fprintf(stderr, "[system] signal %d inside the timed ROI: the simulation stops here and writes no statistics (a run "
+            "cut short is not a result); the guest CPUs are let go so that QEMU can stop them\n", sig);
+    fflush(stderr);
+    g_sysWdStop.store(1);
+    g_termStatsDumped = 1;
+    g_termStatsWritten = 1;
+    g_postRoiSince = postRoiWallSec();
+    __sync_synchronize();
+    g_postRoiFree = 1;
+    g_simStopping = 1;
+    in_roi.store(false);
+    if (zinfo) zinfo->terminationConditionMet = true;
+    sysClockRelease();
+    if (zinfo && zinfo->sched) zinfo->sched->releaseForPostRoi();
+}
+/* installed at the ROI begin, after QEMU's own handlers; its thread acts on the signal outside the handler */
+static void sysTermInstall() {
+    static std::atomic<int> done{0};
+    if (done.exchange(1)) return;
+    for (int i = 0; i < 3; i++) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sysTermHandler;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(kSysTermSigs[i], &sa, &g_sysTermPrev[i]);
+    }
+    std::thread([]() {
+        while (!g_sysWdStop.load(std::memory_order_relaxed)) {
+            if (g_sysTermSig) { sysTermStop(g_sysTermSig); if (g_sysTermStopped.load()) return; }
+            usleep(20000);
+        }
+    }).detach();
+}
+
+static void sysRoiBegin() {
+    if (g_sysTimed.exchange(true)) return;
+    sysTermInstall();
+    for (uint32_t t = 0; t < MAX_THREADS; t++)
+        if (g_sysPendCycles[t]) { g_sysPreRoiDropped.fetch_add(g_sysPendCycles[t]); g_sysPreRoiDropN.fetch_add(1); g_sysPendCycles[t] = 0; }
+    qemu_plugin_outs("[system] ROI begin: the guest is timed from here on\n");
+}
+
+/* ---- the region's start in system mode (simulation.roi_start) ----
+ * cold: every guest CPU's and PE's TLB is emptied at the ROI baseline (roiRegionStart), global entries included.
+ * warm: while the guest is untimed, its instruction fetches, data accesses and branches are fed into the models
+ * functionally, without timing: a block's fetch to its core's L1I (guest-physical, the addresses the timed phase uses)
+ * and its address to the instruction TLB, a data access to the data TLB (a walk also reads the leaf page-table entry's
+ * line) and to the L1D, a branch's outcome to the predictors. The caches pass the accesses up to the last level; no
+ * memory controller, network or prefetcher sees them (pimidParentAccess). Nothing is counted in the region's
+ * statistics. A guest CPU warms the core it runs on in the region (its pinned host core); the PEs are not warmed. With
+ * simulation.warm_instructions = N only the untimed phase's last N instructions are fed, at the ROI begin, in the order
+ * they ran. */
+static bool g_sysWarmOn = false;   // system mode and roi_start: warm (set at install)
+struct SysWarmEv { uint64_t a, b, c; uint32_t vcpu; uint8_t kind, sub; };   // kind 0 block, 1 load, 2 store, 3 branch
+static std::deque<SysWarmEv> g_sysWarmQ;   // simulation.warm_instructions: the last N instructions' events
+static uint64_t g_sysWarmQInsns = 0;
+static std::mutex g_sysWarmMu;
+static std::atomic<uint64_t> g_sysWarmBlocks{0}, g_sysWarmInsns{0}, g_sysWarmData{0}, g_sysWarmBr{0};
+static uint64_t g_sysWarmBrPc[MAX_VCPU_SLOTS], g_sysWarmBrT[MAX_VCPU_SLOTS], g_sysWarmBrF[MAX_VCPU_SLOTS];
+static uint64_t g_sysWarmCfPc[MAX_VCPU_SLOTS], g_sysWarmCfRet[MAX_VCPU_SLOTS];
+static uint8_t g_sysWarmBrPend[MAX_VCPU_SLOTS], g_sysWarmCfKind[MAX_VCPU_SLOTS];
+/* the core a guest CPU runs on in the region: its pinned host home (hostMaskFor); none for a PE */
+static Core* sysWarmCore(unsigned v) {
+    if (v >= MAX_VCPUS || g_sysPeOfVcpu[v] || host_core_list.empty()) return nullptr;
+    const uint32_t cid = host_core_list[v % (uint32_t)host_core_list.size()];
+    return (cid < zinfo->numCores) ? zinfo->cores[cid] : nullptr;
+}
+static bool sysWarmBranchFed(Core* c) {
+    if (c->asOOOCore()) return g_ooo_present && !g_ooo_nobranch && !g_ooo_decode_disabled;
+    if (c->asInOrderCore()) return g_inorder_present && !g_inorder_nobranch;
+    return false;
+}
+static inline void sysWarmLine(Core* c, bool insn, uint64_t addr, bool store) {
+    FilterCache* l1 = c->warmL1(insn);
+    if (!l1) return;
+    t_pimidWarm = true;
+    if (store) l1->store(addr, 0); else l1->load(addr, 0);
+    t_pimidWarm = false;
+}
+static void sysWarmApply(const SysWarmEv& e) {
+    Core* c = sysWarmCore(e.vcpu);
+    if (!c) return;
+    switch (e.kind) {
+        case 0: {   // a block: a = its address, b = guest-physical, c = bytes
+            if (g_sysTlb) { bool walk = false; g_sysTlb[e.vcpu].access(e.a, true, &walk); }
+            const uint64_t lineSize = 1ull << lineBits;
+            for (uint64_t f = e.b; f < e.b + e.c; f += lineSize) sysWarmLine(c, true, f, false);
+            break;
+        }
+        case 1: case 2: {   // a data access: a = virtual, b = guest-physical (~0: not translated)
+            if (g_sysTlb) {
+                bool walk = false;
+                g_sysTlb[e.vcpu].access(e.a, false, &walk);
+                if (walk && g_sys.tlbReadLeafEntry) { const uint64_t pte = sysPteAddr(e.vcpu, e.a); if (pte) sysWarmLine(c, false, pte, false); }
+            }
+            if (e.b != ~0ull) sysWarmLine(c, false, e.b, e.kind == 2);
+            break;
+        }
+        case 3: c->warmBranch(e.sub, e.a, e.b, e.c); break;   // sub: CtrlFlowKind
+        default: break;
+    }
+}
+static void sysWarmFeed(const SysWarmEv& e, uint32_t insns) {
+    if (!g_warmInsns) { sysWarmApply(e); return; }
+    std::lock_guard<std::mutex> g(g_sysWarmMu);
+    g_sysWarmQ.push_back(e);
+    g_sysWarmQInsns += insns;
+    while (g_sysWarmQInsns > g_warmInsns && !g_sysWarmQ.empty()) {   // keep the last N instructions' events
+        const SysWarmEv& f = g_sysWarmQ.front();
+        if (f.kind == 0) { if (g_sysWarmQInsns - f.sub < g_warmInsns) break; g_sysWarmQInsns -= f.sub; }
+        g_sysWarmQ.pop_front();
+    }
+}
+static void sysWarmMem(unsigned v, qemu_plugin_meminfo_t info, uint64_t vaddr) {
+    if (v >= MAX_VCPUS || vcpu_is_internal[v] || g_roiStartDone || (g_sysDet && g_sysExclusive())) return;
+    if (!sysWarmCore(v)) return;
+    struct qemu_plugin_hwaddr* hw = qemu_plugin_get_hwaddr(info, vaddr);
+    if (hw && qemu_plugin_hwaddr_is_io(hw)) return;   // a device (MMIO) access: never cached
+    const uint64_t pa = hw ? qemu_plugin_hwaddr_phys_addr(hw) : ~0ull;
+    g_sysWarmData.fetch_add(1, std::memory_order_relaxed);
+    sysWarmFeed(SysWarmEv{vaddr, pa, 0, v, (uint8_t)(qemu_plugin_mem_is_store(info) ? 2 : 1), 0}, 0);
+}
+static void sysWarmBlock(unsigned v, const TbUserdata* tud) {
+    if (v >= MAX_VCPUS || vcpu_is_internal[v] || g_roiStartDone) return;
+    Core* c = sysWarmCore(v);
+    if (!c) return;
+    uint64_t pcD = 0;   // as the timed phase: a user block's addresses move to where it runs (CF_PCREL)
+    if (g_sys.runtimePc && !tud->sysKernel) {
+        uint64_t rip = 0;
+        resolveRcxHandle();
+        if (readGuestReg(g_sysRipReg.load(std::memory_order_acquire), &rip)) pcD = (rip - tud->tbAddr) & ~0xfffull;
+    }
+    const uint64_t tbPc = tud->tbAddr + pcD;
+    if (sysWarmBranchFed(c)) {   // the previous block's terminator resolves at this block's address
+        if (g_sysWarmBrPend[v]) {
+            const bool taken = (tbPc == g_sysWarmBrT[v]);
+            sysWarmFeed(SysWarmEv{g_sysWarmBrPc[v], g_sysWarmBrT[v], g_sysWarmBrF[v], v, 3, (uint8_t)(taken ? CF_COND_T : CF_COND_NT)}, 0);
+            g_sysWarmBr.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (g_sysWarmCfKind[v]) {
+            sysWarmFeed(SysWarmEv{g_sysWarmCfPc[v], tbPc, g_sysWarmCfRet[v], v, 3, g_sysWarmCfKind[v]}, 0);
+            g_sysWarmBr.fetch_add(1, std::memory_order_relaxed);
+            g_sysWarmCfKind[v] = 0;
+        }
+        g_sysWarmBrPend[v] = tud->endsInCondBranch ? 1 : 0;
+        if (tud->endsInCondBranch) {
+            g_sysWarmBrPc[v] = tud->brPc + pcD; g_sysWarmBrT[v] = tud->brTakenTarget + pcD; g_sysWarmBrF[v] = tud->brFallthrough + pcD;
+        }
+        if (tud->termKind) { g_sysWarmCfKind[v] = tud->termKind; g_sysWarmCfPc[v] = tud->termPc + pcD; g_sysWarmCfRet[v] = tud->termRetAddr + pcD; }
+    }
+    const uint32_t n = tud->numInsns;
+    g_sysWarmBlocks.fetch_add(1, std::memory_order_relaxed);
+    g_sysWarmInsns.fetch_add(n, std::memory_order_relaxed);
+    sysWarmFeed(SysWarmEv{tbPc, tud->tbPhys, tud->bblInfo ? tud->bblInfo->bytes : 0, v, 0, (uint8_t)std::min<uint32_t>(n, 255)}, std::min<uint32_t>(n, 255));
+}
+/* the ROI baseline (roiRegionStart), warm: the last N instructions' events are fed now; the warmed lines are there at
+ * the region's first cycle; the TLBs' counts start at the region */
+static void sysWarmFinish() {
+    if (!g_sysWarmOn) return;
+    uint64_t fed = 0;
+    {
+        std::lock_guard<std::mutex> g(g_sysWarmMu);
+        for (const SysWarmEv& e : g_sysWarmQ) { sysWarmApply(e); if (e.kind == 0) fed += e.sub; }
+        g_sysWarmQ.clear(); g_sysWarmQ.shrink_to_fit();
+    }
+    for (uint32_t c = 0; c < zinfo->numCores; c++) {
+        if (!zinfo->cores[c]) continue;
+        for (bool insn : {true, false}) if (FilterCache* l1 = zinfo->cores[c]->warmL1(insn)) l1->warmSettle();
+    }
+    if (g_sysTlb) for (uint32_t v = 0; v < MAX_VCPU_SLOTS; v++) { g_sysTlb[v].clearCounts(); g_sysCpu[v].walkLat = 0; }
+    char m[640];
+    snprintf(m, sizeof(m), "[system] warm start (simulation.roi_start: warm): the untimed phase ran %lu instructions in %lu blocks, "
+             "%lu data accesses and %lu branches; %s fed functionally (no timing) into the caches, TLBs and branch predictors\n",
+             (unsigned long)g_sysWarmInsns.load(), (unsigned long)g_sysWarmBlocks.load(), (unsigned long)g_sysWarmData.load(),
+             (unsigned long)g_sysWarmBr.load(),
+             g_warmInsns ? ("its last " + std::to_string(fed) + " instructions (simulation.warm_instructions " + std::to_string(g_warmInsns) + ")").c_str()
+                         : "all of them");
+    qemu_plugin_outs(m);
+}
+static void sysColdTlbs() {
+    if (!g_sysTlb) return;
+    for (uint32_t v = 0; v < MAX_VCPU_SLOTS; v++) { g_sysTlb[v].coldReset(); g_sysCpu[v].walkLat = 0; }
+}
+
+/* A halted guest CPU (QEMU's idle callback, on its thread) leaves its core: no core is held for a CPU in HLT, and it
+ * rejoins at its next block. It also leaves the consistent cut (QUIESCENT, as a futex sleeper of a user-mode run): a
+ * halted CPU's frozen clock would otherwise hold the DRAM cut, the closed-loop replay would fold nothing while it
+ * sleeps, and the running CPUs' DRAM balance would reach no clock until the end of the region. */
+static void sysIdle(unsigned int vcpu_index, void*) {
+    if (vcpu_index >= MAX_VCPUS) return;
+    sysAt(vcpu_index, 10);
+    PIMID_JITTER(HALT);
+    g_sysHaltedV[vcpu_index].store(1);
+    if (g_sysDet) {
+        sysDetLazyInit();
+        if (detsched::active()) { detsched::idle(vcpu_index); return; }   // the untimed phase's schedule
+    }
+    const uint32_t tid = vcpuToTid[vcpu_index];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS) return;
+    if (g_sysDet && g_sysOut[tid].load() && g_detCredit[tid].exchange(0)) {   // woken, and idle again without running
+        g_detPending.fetch_sub(1);
+        g_sysWakeReturned.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!thread_initialized[tid]) return;
+    if (pimidPostRoiFree()) return;
+    const uint32_t cid = cids[tid];
+    if (cid == INVALID_CID || cid == UNINITIALIZED_CID) return;
+    if (g_sysDet) g_sysOut[tid].store(1);   // before it leaves: a wake from the next turn holder finds it off its core
+    g_sysHaltWake[tid].store(1, std::memory_order_relaxed);
+    g_sysCpu[vcpu_index].idleLeaves++;
+    if (g_sys.haltedCpuLeavesCut && g_spCut && cid < MAX_THREADS) {
+        uint32_t active = 0;
+        if (g_coreRoiState[cid].compare_exchange_strong(active, 1)) {
+            g_sysHaltCutN.fetch_add(1, std::memory_order_relaxed);
+            g_sysHaltLeft[tid].store(1, std::memory_order_release);
+        }
+    }
+    zinfo->sched->leave(procIdx, tid, cid);
+    clearCid(tid);
+    fPtrs[tid] = joinPtrs;
+}
+/* QEMU's resume callback (patch 0010: the BQL is not held, the vCPU is outside guest code): a guest CPU leaves its
+ * idle wait. One that an interrupt woke takes its place in the order here, before it takes the interrupt: until then
+ * nothing it does (the interrupt's delivery to its kernel stack, the page walks of the code it then runs) can touch
+ * guest memory beside the turn holder. Untimed: it waits for its turn (det_sched.h). Timed: the woken CPU (credited by
+ * the wake hook, or by the hand-over) joins its core now, as its next block would. */
+static void sysResume(unsigned int vcpu_index, void*) {
+    if (vcpu_index >= MAX_VCPUS) return;
+    sysAt(vcpu_index, 8);
+    PIMID_JITTER(RESUME);
+    g_sysHaltedV[vcpu_index].store(0);
+    sysDetLazyInit();
+    if (detsched::active()) detsched::resume(vcpu_index);   // returns in its turn, or when the timed phase began
+    sysAt(vcpu_index, 9);
+    if (detsched::active() || !in_roi.load(std::memory_order_relaxed) || sysUntimed() || pimidPostRoiFree() ||
+        !g_detOrder || !detActive())
+        return;
+    const uint32_t tid = getOrAssignTid(vcpu_index);
+    if (tid >= MAX_THREADS || !g_detCredit[tid].load() || !g_sysOut[tid].load()) return;   // not announced: no join
+    ensureThreadInit(tid);
+    if (fPtrs[tid].bblPtr == JoinBbl) Join(tid);
+    if (detsched::active()) detsched::resume(vcpu_index);   // the ROI ended while it joined: its turn after the ROI
+}
+/* ---- the PE device (QEMU patch 0011) ----
+ * A launch (the doorbell, in the launching vCPU's thread, BQL held): each of its PEs gets the launching process's
+ * page-table root for its TLB and walks, and starts after the launch latency, charged before its first block: the
+ * doorbell write, the command packet to the device and its acknowledgement across the host-device bridge (the
+ * launch model's doorbell and bridge terms; its dispatch term is not charged: the guest's runtime and driver are
+ * the dispatch, and run timed). The launching thread pays the coherence flush at its next block. A PE's end (its
+ * thread, BQL held) records its cycles; QEMU then raises the context's interrupt when every PE has ended. */
+static uint32_t getBridgeLatency(uint32_t transfer_bytes);
+struct SysPeLaunchRec { int vcpu; uint32_t ctx, first, n, ended, faulted; uint64_t minCyc, maxCyc; uint32_t pageFaults; uint64_t stallCyc; };
+/* the first launches, for the report (a plain array: the report runs at exit, after the library's static objects with
+ * destructors may be gone) */
+static const uint32_t kSysPeLaunchRecs = 64;
+static SysPeLaunchRec g_sysPeLaunch[kSysPeLaunchRecs];     // under the BQL
+static uint32_t g_sysPeLaunchN = 0;
+static std::atomic<uint64_t> g_sysPeLaunches{0}, g_sysPeRuns{0}, g_sysPeDone{0}, g_sysPeFault{0}, g_sysPeAbort{0};
+static std::atomic<uint64_t> g_sysPeLatCyc{0}, g_sysPeFlushes{0};
+static std::atomic<uint64_t> g_sysSpmBinds{0}, g_sysSpmDmas{0}, g_sysSpmDmaBytes{0}, g_sysSpmRefused{0};   // sysSpmOp
+static std::atomic<uint64_t> g_sysSpmPageIns{0};   // transfers answered "a page is not present" (the PE brings it in)
+static std::atomic<uint64_t> g_sysPeMpiMsgs{0}, g_sysPeMpiRecvs{0}, g_sysPeMpiLat{0}, g_sysPeMpiWait{0}, g_sysPeMpiOps{0};   // sysPeMpiOp
+static uint8_t g_sysPeStart[MAX_VCPU_SLOTS];                    // set at the doorbell, cleared by the PE's first block
+static uint8_t g_sysPeFlushPend[MAX_THREADS];              // set at the doorbell on the launching thread itself
+static uint64_t g_sysPeStartCyc[MAX_VCPU_SLOTS];
+static uint32_t g_sysPeLaunchOf[MAX_VCPU_SLOTS];
+static uint8_t g_sysPeLive[MAX_VCPU_SLOTS];                     // launched and not ended yet (under the BQL)
+static uint64_t g_sysPeStopPhase[MAX_VCPU_SLOTS];  // 0013: stop at the first block once zinfo->numPhases reaches it (0: none)
+static std::atomic<uint32_t> g_sysPeStopsPending{0};
+static uint64_t sysPeLaunchCycles() {
+    if (!zinfo || !zinfo->launch.enabled) return 0;
+    return (uint64_t)zinfo->launch.doorbellCycles + getBridgeLatency(zinfo->launch.cmdBytes) + getBridgeLatency(zinfo->launch.ackBytes);
+}
+static void sysPeLaunch(int vcpu, unsigned ctx, unsigned first, unsigned n, uint64_t cr3) {
+    PIMID_JITTER(PE_LAUNCH);
+    const bool timed = sysTimedNow();
+    const uint64_t lat = timed ? sysPeLaunchCycles() : 0;
+    const uint8_t la57 = (vcpu >= 0 && vcpu < MAX_VCPUS) ? g_sysCpu[vcpu].la57 : 0xff;
+    const uint32_t k = g_sysPeLaunchN++;
+    if (k < kSysPeLaunchRecs) g_sysPeLaunch[k] = SysPeLaunchRec{vcpu, ctx, first, n, 0, 0, UINT64_MAX, 0};
+    g_sysPeLaunches.fetch_add(1);
+    for (unsigned i = 0; i < n; i++) {
+        const unsigned pe = first + i;
+        if (pe >= MAX_VCPUS) continue;
+        const uint32_t v = g_sysPeVcpu[pe];
+        if (v >= MAX_VCPUS || !g_sysPeOfVcpu[v]) continue;
+        g_sysCpu[v].cr3 = cr3;
+        g_sysCpu[v].la57 = la57;
+        {   SysMpiCpu& M = g_sysMpiCpu[v];   // a new run on the PE: no MPI window open
+            M.win = M.rt = M.unpriced = 0;
+            const uint32_t t = vcpuToTid[v];
+            if (t < MAX_THREADS && cores[t]) cores[t]->pimidCommParked = false; }
+        if (g_sysTlb) g_sysTlb[v].flushNonGlobal();
+        g_sysPeLaunchOf[v] = k;
+        g_sysPeLive[v] = 1;
+        if (__atomic_exchange_n(&g_sysPeStopPhase[v], 0, __ATOMIC_ACQ_REL)) g_sysPeStopsPending.fetch_sub(1, std::memory_order_relaxed);
+        g_sysPeStartCyc[v] = 0;
+        g_sysPeStart[v] = 1;
+        if (lat) { sysCharge(v, lat); g_sysPeLatCyc.fetch_add(lat); }
+        /* the start reaches the PE as an interrupt: QEMU's wake hook (patch 0010) credits its join, as any woken CPU's */
+        g_sysPeRuns.fetch_add(1);
+    }
+    if (timed && zinfo && zinfo->launch.enabled) {
+        __sync_fetch_and_add(&zinfo->xing.h2dBytes, (uint64_t)zinfo->launch.cmdBytes);
+        __sync_fetch_and_add(&zinfo->xing.d2hBytes, (uint64_t)zinfo->launch.ackBytes);
+        __sync_fetch_and_add(&zinfo->xing.count, 2);
+        __sync_fetch_and_add(&zinfo->launch.launchCount, 1);
+        __sync_fetch_and_add(&zinfo->launch.launchCyclesCharged, lat);
+    }
+    if (timed && vcpu >= 0 && vcpu < MAX_VCPUS) {
+        const uint32_t tid = vcpuToTid[vcpu];
+        if (tid < MAX_THREADS) g_sysPeFlushPend[tid] = 1;
+    }
+}
+/* ---- a fault ends the launch (QEMU patch 0013): its running PEs stop at a point the simulation fixes ----
+ * The device stops the launch's halted PEs at once. A running PE is stopped by the plugin instead, in its own thread:
+ * at its first block of the phase after the fault's (every thread has passed the phase barrier by then, so the stop
+ * falls where the PE's own timing puts it, not where another thread's interrupt happens to catch it). */
+static void (*g_sysPeStopFn)(unsigned) = nullptr;   // qemu_plugin_pimid_pe_stop
+static std::atomic<uint64_t> g_sysPeStops{0};
+static bool sysPeStopHook(unsigned vcpu, unsigned ctx) {
+    (void)ctx;
+    PIMID_JITTER(PE_STOP);
+    if (!g_sysPeStopFn || !sysTimedNow() || vcpu >= MAX_VCPUS || !zinfo) return false;
+    const uint32_t k = g_sysPeLaunchOf[vcpu];
+    if (k >= kSysPeLaunchRecs || k >= g_sysPeLaunchN) return false;
+    const SysPeLaunchRec& L = g_sysPeLaunch[k];
+    const uint64_t at = zinfo->numPhases + 1;
+    for (uint32_t i = 0; i < L.n; i++) {
+        const uint32_t pe = L.first + i;
+        if (pe >= MAX_VCPUS) continue;
+        const uint32_t v = g_sysPeVcpu[pe];
+        if (v >= MAX_VCPUS || v == vcpu || g_sysPeLaunchOf[v] != k || !g_sysPeLive[v]) continue;
+        __atomic_store_n(&g_sysPeStopPhase[v], at, __ATOMIC_RELEASE);
+        g_sysPeStopsPending.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+}
+static void sysSpmUnbind(unsigned vcpu, uint32_t tid);
+static void sysPeExit(unsigned vcpu, unsigned pe, unsigned status, uint64_t rip) {
+    (void)pe; (void)rip;
+    PIMID_JITTER(PE_EXIT);
+    t_sysPeFaultWake = 0;
+    if (vcpu >= MAX_VCPUS) return;
+    g_sysPeLive[vcpu] = 0;
+    if (__atomic_exchange_n(&g_sysPeStopPhase[vcpu], 0, __ATOMIC_ACQ_REL)) g_sysPeStopsPending.fetch_sub(1, std::memory_order_relaxed);
+    sysSpmUnbind(vcpu, vcpuToTid[vcpu]);
+    const uint32_t k = g_sysPeLaunchOf[vcpu];
+    if (status == 2) g_sysPeDone.fetch_add(1); else if (status == 4) g_sysPeAbort.fetch_add(1); else g_sysPeFault.fetch_add(1);
+    if (k >= kSysPeLaunchRecs || k >= g_sysPeLaunchN) return;
+    SysPeLaunchRec& L = g_sysPeLaunch[k];
+    L.ended++;
+    if (status != 2) L.faulted++;
+    const uint32_t tid = vcpuToTid[vcpu];
+    if (!g_sysPeStart[vcpu] && g_sysPeStartCyc[vcpu] && tid < MAX_THREADS && cores[tid]) {
+        const uint64_t c = cores[tid]->getCycles();
+        const uint64_t d = c > g_sysPeStartCyc[vcpu] ? c - g_sysPeStartCyc[vcpu] : 0;
+        L.minCyc = std::min(L.minCyc, d);
+        L.maxCyc = std::max(L.maxCyc, d);
+    }
+}
+/* ---- the PE device's replayable page faults (QEMU patch 0013, faults: replay) ----
+ * A PE that faults stalls on the faulting instruction and leaves its core. The device's record and interrupt cross
+ * the bridge: a guest CPU the interrupt wakes takes it no earlier than the fault plus the report latency (its wake
+ * time). The driver's service runs on the guest CPU as kernel code, timed. Its REPLAY write starts the PE again at the
+ * writer's clock plus the replay latency: the stalled PE's time runs on to there. Times are on the host's axis; a PE
+ * core on the device's grid converts (pimidHostToDev / pimidDevToHost). The host's exception cost the fault was charged as it was raised is taken
+ * back: a PE enters no kernel, and the device's latencies price its fault. Latencies (sys.peFault): given, or from the
+ * bridge model: the report is a 32-byte fault record and a 4-byte interrupt message crossing to the host, the replay
+ * an 8-byte command crossing to the device. */
+static std::atomic<uint64_t> g_sysPeFaults{0}, g_sysPeReplays{0}, g_sysPeStallCyc{0}, g_sysPeReplayWaitCyc{0},
+    g_sysPeStalls{0};
+static uint64_t g_sysPeFaultCyc[MAX_VCPU_SLOTS];             // a stalled PE's clock at its fault (0: not stalled)
+static std::atomic<uint64_t> g_sysPeResumeAt[MAX_VCPU_SLOTS]; // a replayed PE runs again no earlier (0: none pending)
+static std::atomic<uint8_t> g_sysPeResumed[MAX_VCPU_SLOTS];   // replayed, its first block not run yet
+static uint64_t sysPeReportCycles() {
+    if (!zinfo) return 0;
+    if (zinfo->peFault.reportCycles >= 0) return (uint64_t)zinfo->peFault.reportCycles;
+    return (uint64_t)getBridgeLatency(32) + getBridgeLatency(4);
+}
+static uint64_t sysPeReplayCycles() {
+    if (!zinfo) return 0;
+    if (zinfo->peFault.replayCycles >= 0) return (uint64_t)zinfo->peFault.replayCycles;
+    return (uint64_t)getBridgeLatency(8);
+}
+/* QEMU: a PE stalls on a page fault (its thread, BQL held), before the device's interrupt */
+static void sysPeFault(unsigned vcpu, unsigned pe, uint64_t addr, uint32_t error) {
+    (void)pe; (void)addr; (void)error;
+    g_sysPeFaults.fetch_add(1, std::memory_order_relaxed);
+    t_sysPeFaultWake = 0;
+    if (vcpu >= MAX_VCPUS) return;
+    const uint32_t tid = vcpuToTid[vcpu];
+    SysCpu& C = g_sysCpu[vcpu];
+    if (C.excPending) {   // the exception callback (as the fault was raised) charged a host exception: taken back
+        C.excPending = 0;
+        if (in_roi.load(std::memory_order_relaxed) && !sysUntimed() && !pimidPostRoiFree() && tid < MAX_THREADS) {
+            if (C.n[SYS_EV_EXC]) C.n[SYS_EV_EXC]--;
+            const uint64_t c = g_sys.evCycles[SYS_EV_EXC];
+            if (c && g_sysPendCycles[tid] >= c) { g_sysPendCycles[tid] -= c; C.n[SYS_CNT_CHARGED] -= c; }
+        }
+    }
+    const uint32_t k = g_sysPeLaunchOf[vcpu];
+    if (k < kSysPeLaunchRecs && k < g_sysPeLaunchN) g_sysPeLaunch[k].pageFaults++;
+    if (!sysTimedNow() || tid >= MAX_THREADS || !cores[tid]) { g_sysPeFaultCyc[vcpu] = 0; return; }
+    const uint64_t c0 = cores[tid]->getCycles() + g_sysPendCycles[tid];   // on the PE core's grid
+    const uint64_t t0 = std::max<uint64_t>(cores[tid]->pimidDeviceGrid() ? pimidDevToHost(c0) : c0, 1);   // the host's axis
+    g_sysPeFaultCyc[vcpu] = t0;
+    t_sysPeFaultWake = t0 + sysPeReportCycles();
+}
+/* QEMU: REPLAY resumes the stalled PE pe_vcpu (the writer's thread, BQL held) */
+static void sysPeReplay(int wvcpu, unsigned pevcpu, unsigned pe) {
+    (void)pe;
+    g_sysPeReplays.fetch_add(1, std::memory_order_relaxed);
+    if (pevcpu >= MAX_VCPUS) return;
+    uint64_t now = 0;
+    if (sysTimedNow() && wvcpu >= 0 && (unsigned)wvcpu < MAX_VCPUS) {
+        const uint32_t wt = vcpuToTid[wvcpu];
+        if (wt < MAX_THREADS && cores[wt]) now = cores[wt]->getCycles() + g_sysPendCycles[wt];
+    }
+    g_sysPeResumeAt[pevcpu].store(now ? now + sysPeReplayCycles() : 0, std::memory_order_relaxed);
+    g_sysPeResumed[pevcpu].store(1, std::memory_order_release);
+}
+/* a block about to run (system mode, a PE device present): a replayed PE joins its core and waits there until the
+ * replay reaches it (at, on the host's axis; syncToWaker books the wait as waiting, not activity). A guest CPU woken by
+ * a PE fault's interrupt takes it at the fault plus the report latency: the wake time (sysWake, applied at its join). */
+static void sysPeFaultBlock(unsigned int vcpu_index, uint32_t tid) {
+    if (vcpu_index >= MAX_VCPUS || tid >= MAX_THREADS) return;
+    if (g_sysPeResumed[vcpu_index].load(std::memory_order_acquire)) {
+        g_sysPeResumed[vcpu_index].store(0, std::memory_order_relaxed);
+        t_sysPeFaultWake = 0;
+        const uint64_t at = g_sysPeResumeAt[vcpu_index].exchange(0, std::memory_order_relaxed);
+        const uint64_t t0 = g_sysPeFaultCyc[vcpu_index];
+        g_sysPeFaultCyc[vcpu_index] = 0;
+        if (!sysTimedNow()) return;
+        if (!cores[tid] && fPtrs[tid].bblPtr == JoinBbl) Join(tid);
+        if (!cores[tid]) return;
+        const bool dev = cores[tid]->pimidDeviceGrid();
+        if (at) {
+            const uint64_t atCore = dev ? pimidHostToDev(at) : at, cyc = cores[tid]->getCycles() + g_sysPendCycles[tid];
+            if (atCore > cyc) {
+                const uint64_t sk = cores[tid]->syncToWaker(cores[tid]->pimidRawCycle() + (atCore - cyc));
+                g_sysPeReplayWaitCyc.fetch_add(dev ? pimidDevToHost(sk) : sk, std::memory_order_relaxed);
+            }
+        }
+        if (t0) {
+            const uint64_t cc = cores[tid]->getCycles() + g_sysPendCycles[tid];
+            const uint64_t c = dev ? pimidDevToHost(cc) : cc;
+            const uint64_t d = c > t0 ? c - t0 : 0;
+            g_sysPeStallCyc.fetch_add(d, std::memory_order_relaxed);
+            g_sysPeStalls.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t k = g_sysPeLaunchOf[vcpu_index];
+            if (k < kSysPeLaunchRecs && k < g_sysPeLaunchN) __sync_fetch_and_add(&g_sysPeLaunch[k].stallCyc, d);
+        }
+    }
+}
+/* system mode, before a block's pending cycles go to its core: a PE's first block after a launch records where its
+ * run starts (the launch latency follows, pending); a launching thread pays the coherence flush */
+static void sysSpmApply(unsigned vcpu, uint32_t tid);
+static void sysPeBlock(unsigned int vcpu_index, uint32_t tid) {
+    if (unlikely(g_sysPeFaults.load(std::memory_order_relaxed))) sysPeFaultBlock(vcpu_index, tid);
+    if (unlikely(g_sysPeStopsPending.load(std::memory_order_relaxed)) && vcpu_index < MAX_VCPUS) {
+        const uint64_t at = __atomic_load_n(&g_sysPeStopPhase[vcpu_index], __ATOMIC_ACQUIRE);
+        if (at && zinfo->numPhases >= at) {   // the phase after the fault's: stop here (QEMU ends the PE at its next block)
+            __atomic_store_n(&g_sysPeStopPhase[vcpu_index], 0, __ATOMIC_RELEASE);
+            g_sysPeStopsPending.fetch_sub(1, std::memory_order_relaxed);
+            g_sysPeStops.fetch_add(1, std::memory_order_relaxed);
+            g_sysPeStopFn(vcpu_index);
+        }
+    }
+    if (unlikely(g_sysSpmBind[vcpu_index].hi && !g_sysSpmBind[vcpu_index].onCore)) sysSpmApply(vcpu_index, tid);
+    if (g_sysPeStart[vcpu_index]) {
+        g_sysPeStart[vcpu_index] = 0;
+        g_sysPeStartCyc[vcpu_index] = (tid < MAX_THREADS && cores[tid]) ? std::max<uint64_t>(cores[tid]->getCycles(), 1) : 0;
+    }
+    if (tid < MAX_THREADS && g_sysPeFlushPend[tid]) {
+        g_sysPeFlushPend[tid] = 0;
+        if (cores[tid]) { chargeCoherenceFlush(tid); g_sysPeFlushes.fetch_add(1); }
+    }
+}
+static void sysPeReport(std::vector<std::string>& L) {
+    const int n = g_sysPeN.load();
+    if (!n) return;
+    char b[640];
+    std::string homes;
+    for (int pe = 0; pe < n && pe < (int)MAX_VCPUS && pe < 16; pe++) {   // the first 16 homes
+        char h[48];   // (the core recorded at the PE's start: the report runs at exit, the core list may be gone)
+        snprintf(h, sizeof(h), "%s%d:%d", homes.empty() ? "" : " ", pe, g_sysPeHome[pe]);
+        homes += h;
+    }
+    snprintf(b, sizeof(b), "[pe] PE device: %d PE CPUs (vCPUs %u-%u) on device cores (PE:core %s%s)", n,
+             (unsigned)g_sysPeVcpu[0], (unsigned)g_sysPeVcpu[n - 1], homes.c_str(), n > 16 ? " ..." : "");
+    L.push_back(b);
+    snprintf(b, sizeof(b), "[pe] launches %lu, PE runs %lu: %lu ended at their exit, %lu faulted, %lu aborted; launch latency %lu host"
+             " cycles charged on the PEs (%lu cycles of the device's clock), %lu coherence flushes on the launching cores",
+             (unsigned long)g_sysPeLaunches.load(), (unsigned long)g_sysPeRuns.load(), (unsigned long)g_sysPeDone.load(),
+             (unsigned long)g_sysPeFault.load(), (unsigned long)g_sysPeAbort.load(), (unsigned long)g_sysPeLatCyc.load(),
+             (unsigned long)pimidHostToDev(g_sysPeLatCyc.load()), (unsigned long)g_sysPeFlushes.load());
+    L.push_back(b);
+    for (uint32_t k = 0; k < g_sysPeLaunchN && k < 16; k++) {
+        const SysPeLaunchRec& R = g_sysPeLaunch[k];
+        snprintf(b, sizeof(b), "[pe] launch %u: context %u, PEs %u-%u, from guest CPU %d; %u ended (%u faulted); PE cycles from the"
+                 " first block to the end: %lu-%lu", k, R.ctx, R.first, R.first + R.n - 1, R.vcpu, R.ended, R.faulted,
+                 (unsigned long)(R.minCyc == UINT64_MAX ? 0 : R.minCyc), (unsigned long)R.maxCyc);
+        L.push_back(b);
+    }
+    if (g_sysPeLaunchN > 16) L.push_back("[pe] (later launches not listed)");
+    if (g_sysPeStops.load()) {
+        snprintf(b, sizeof(b), "[pe] %lu running PEs stopped after a fault ended their launch (at their first block of the"
+                 " next phase)", (unsigned long)g_sysPeStops.load());
+        L.push_back(b);
+    }
+    if (zinfo && (zinfo->peFault.replay || g_sysPeFaults.load())) {   // replay mode (QEMU patch 0013)
+        const uint64_t nf = g_sysPeFaults.load(), ns = g_sysPeStalls.load(), st = g_sysPeStallCyc.load();
+        snprintf(b, sizeof(b), "[pe] replayable page faults: %lu (ROI-timed stalls %lu), %lu PE replays; report latency %lu cycles,"
+                 " replay latency %lu cycles%s; PE stall %lu cycles in all, %lu per timed stall (host cycles, from the fault"
+                 " to the PE's next try); replayed PEs waited %lu cycles for their replay",
+                 (unsigned long)nf, (unsigned long)ns, (unsigned long)g_sysPeReplays.load(), (unsigned long)sysPeReportCycles(),
+                 (unsigned long)sysPeReplayCycles(),
+                 (zinfo->peFault.reportCycles < 0 || zinfo->peFault.replayCycles < 0) ? " (from the bridge model)" : "",
+                 (unsigned long)st, (unsigned long)(ns ? st / ns : 0), (unsigned long)g_sysPeReplayWaitCyc.load());
+        L.push_back(b);
+        for (uint32_t k = 0; k < g_sysPeLaunchN && k < 16; k++) {
+            const SysPeLaunchRec& R = g_sysPeLaunch[k];
+            if (!R.pageFaults) continue;
+            snprintf(b, sizeof(b), "[pe] launch %u: %u page faults replayed or cancelled, PE stall cycles %lu", k, R.pageFaults,
+                     (unsigned long)R.stallCyc);
+            L.push_back(b);
+        }
+    }
+    if (g_sysSpmBinds.load() || g_sysSpmRefused.load())
+        L.push_back("[pe] scratchpads bound to PEs " + std::to_string(g_sysSpmBinds.load()) + " (refused " +
+                    std::to_string(g_sysSpmRefused.load()) + "), DMA transfers " + std::to_string(g_sysSpmDmas.load()) + " (" +
+                    std::to_string(g_sysSpmDmaBytes.load()) + " bytes)" +
+                    (g_sysSpmPageIns.load() ? "; " + std::to_string(g_sysSpmPageIns.load()) +
+                     " found a page of memory not present, which the PE brought in" : std::string()));
+    {   const std::string pl = PEMemoryInterface::sysPathLine();   // where the PEs' accesses went (own unit / network)
+        if (!pl.empty()) L.push_back(pl); }
+    {   uint64_t tr = 0, im = 0, ho = 0, w = 0, rw = 0, rtw = 0, ev = 0, evc = 0, br = 0, brc = 0;
+        for (unsigned v = 0; v < MAX_VCPUS; v++) {
+            const SysMpiCpu& M = g_sysMpiCpu[v];
+            tr += M.trAcc; im += M.imgAcc; ho += M.hostAcc; w += M.wins; rw += M.rewound; rtw += M.rtWins; ev += M.rtEv; evc += M.rtCyc; br += M.bars; brc += M.barCyc;
+        }
+        if (tr || im || ho || w || rtw || ev || br) {
+            snprintf(b, sizeof(b), "[pe] MPI library on the PEs, priced as in SE mode: %lu transport accesses not priced; %lu comm windows"
+                     " and %lu runtime windows, %lu cycles of them rewound; %lu runtime events (%lu cycles); %lu barriers among the"
+                     " PEs (%lu cycles); placed in the rank's PE: %lu accesses to the program's own data, %lu to its other data on"
+                     " the host's memory node", (unsigned long)tr,
+                     (unsigned long)w, (unsigned long)rtw, (unsigned long)rw, (unsigned long)ev, (unsigned long)evc,
+                     (unsigned long)br, (unsigned long)brc, (unsigned long)im, (unsigned long)ho);
+            L.push_back(b);
+        }
+    }
+    if (g_sysPeMpiOps.load()) {
+        snprintf(b, sizeof(b), "[pe] MPI on the PEs: %lu library ops, %lu messages sent (latency %lu cycles charged on the"
+                 " senders), %lu received; %lu cycles of arrival and barrier waits charged", (unsigned long)g_sysPeMpiOps.load(),
+                 (unsigned long)g_sysPeMpiMsgs.load(), (unsigned long)g_sysPeMpiLat.load(), (unsigned long)g_sysPeMpiRecvs.load(),
+                 (unsigned long)g_sysPeMpiWait.load());
+        L.push_back(b);
+    }
+}
+
+/* an exception or interrupt is delivered. QEMU reports an exception when it is raised (EXCEPTION) and again when it
+ * is delivered (INTERRUPT); the delivery that follows a raise on the same CPU is not an interrupt. */
+static void sysDiscontinuity(unsigned int vcpu_index, enum qemu_plugin_discon_type type, uint64_t, uint64_t, void*) {
+    if (vcpu_index >= MAX_VCPUS) return;
+    SysCpu& C = g_sysCpu[vcpu_index];
+    const bool irq = (type & QEMU_PLUGIN_DISCON_INTERRUPT) != 0;
+    if (!irq) C.excPending = 1;
+    else if (C.excPending) { C.excPending = 0; if (sysTimedNow()) C.excDeliveries++; return; }
+    if (!in_roi || sysUntimed() || pimidPostRoiFree()) return;
+    const uint32_t tid = vcpuToTid[vcpu_index];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS) return;
+    const int ev = irq ? SYS_EV_INT : SYS_EV_EXC;
+    C.n[ev]++;
+    const uint64_t c = g_sys.evCycles[ev];
+    if (c) { sysCharge(tid, c); C.n[SYS_CNT_CHARGED] += c; }
+}
+/* the CPU's page-table root and paging depth (in a callback registered with QEMU_PLUGIN_CB_R_REGS) */
+static void sysCrRefresh(unsigned vcpu, bool cr3too) {
+    resolveRcxHandle();
+    uint64_t v = 0;
+    SysCpu& C = g_sysCpu[vcpu];
+    if (cr3too && readGuestReg(g_sysCr3Reg.load(std::memory_order_acquire), &v)) C.cr3 = v;
+    if (C.la57 > 1 && readGuestReg(g_sysCr4Reg.load(std::memory_order_acquire), &v)) C.la57 = (uint8_t)((v >> 12) & 1);
+}
+/* SYSCALL / SYSRET / IRET: the CPU's table root, learned once */
+static void sysKernelEntry(unsigned int vcpu_index, void*) {
+    if (vcpu_index < MAX_VCPUS && (!g_sysCpu[vcpu_index].cr3 || g_sysCpu[vcpu_index].la57 > 1)) sysCrRefresh(vcpu_index, true);
+}
+/* a context switch (os record context_switch): counted and charged like a delivered event, on the CPU that switches */
+static SysCswitch g_sysCswitch[MAX_VCPU_SLOTS];   // per guest CPU, touched only on that CPU's thread
+static void sysContextSwitch(unsigned vcpu_index) {
+    if (!in_roi || sysUntimed() || pimidPostRoiFree()) return;
+    const uint32_t tid = vcpuToTid[vcpu_index];
+    if (tid == UNINITIALIZED_CID || tid >= MAX_THREADS) return;
+    SysCpu& C = g_sysCpu[vcpu_index];
+    C.n[SYS_EV_CSWITCH]++;
+    const uint64_t c = g_sys.evCycles[SYS_EV_CSWITCH];
+    if (c) { sysCharge(tid, c); C.n[SYS_CNT_CHARGED] += c; }
+}
+/* a wake-up (os record wake): counted on the woken CPU, its cost (event_cycles.wake) returned to the join that ends the
+ * halt, which adds it to the wake time as waiting (Core::syncToWaker); runs on that CPU's thread */
+static uint64_t sysWakeExit(uint32_t tid) {
+    if (!in_roi || sysUntimed() || pimidPostRoiFree() || tid >= MAX_THREADS) return 0;
+    const uint32_t v = tidToVcpu[tid];
+    if (v >= MAX_VCPUS) return 0;
+    SysCpu& C = g_sysCpu[v];
+    C.n[SYS_EV_WAKE]++;
+    const uint64_t c = g_sys.evCycles[SYS_EV_WAKE];
+    C.n[SYS_CNT_CHARGED] += c;
+    return c;
+}
+/* MOV to CR3: every non-global TLB entry of the CPU goes (the model has no PCID); ud = the source register + 1, whose
+ * value (the new root; the callback runs before the instruction) is read. A new root is a context switch. */
+static void sysCr3Write(unsigned int vcpu_index, void* ud) {
+    if (vcpu_index >= MAX_VCPUS) return;
+    const uintptr_t r = (uintptr_t)ud;
+    uint64_t v = 0;
+    bool got = false;
+    if (r && r <= 16 && ((g_sysTlb && g_sys.tlbReadLeafEntry) || g_sys.cswitchOn)) {
+        resolveRcxHandle();
+        got = readGuestReg(g_sysGpr[r - 1].load(std::memory_order_acquire), &v);
+    }
+    if (g_sysTlb) {
+        g_sysTlb[vcpu_index].flushNonGlobal();
+        if (sysTimedNow()) g_sysTlb[vcpu_index].nCr3++;
+        if (r && g_sys.tlbReadLeafEntry) {
+            g_sysCpu[vcpu_index].cr3 = got ? v : 0;
+            sysCrRefresh(vcpu_index, false);
+        }
+    }
+    if (g_sys.cswitchOn && got && g_sysCswitch[vcpu_index].note(v, g_sys.pti)) sysContextSwitch(vcpu_index);
+}
+/* INVLPG: one page goes; ud = SysInsn::invlpgOperand (base register | displacement << 8, 0xff: every non-global entry) */
+static void sysInvlpg(unsigned int vcpu_index, void* ud) {
+    if (!g_sysTlb || vcpu_index >= MAX_VCPUS) return;
+    const uintptr_t u = (uintptr_t)ud;
+    const unsigned reg = (unsigned)(u & 0xff);
+    uint64_t base = 0;
+    resolveRcxHandle();
+    if (reg < 16 && readGuestReg(g_sysGpr[reg].load(std::memory_order_acquire), &base)) {
+        g_sysTlb[vcpu_index].dropPage(base + (uint64_t)(int64_t)(int32_t)(uint32_t)(u >> 8));
+        if (sysTimedNow()) g_sysTlb[vcpu_index].nInvlpg++;
+    } else {
+        g_sysTlb[vcpu_index].flushNonGlobal();
+        if (sysTimedNow()) g_sysTlb[vcpu_index].nInvAll++;
+    }
+}
+/* The running totals over the guest's CPUs, one line. */
+static std::string sysCountText() {
+    uint64_t s[SYS_CNT_N] = {};
+    uint64_t l1 = 0, wk = 0;
+    for (uint32_t v = 0; v < MAX_VCPUS; v++) {
+        for (int k = 0; k < SYS_CNT_N; k++) s[k] += g_sysCpu[v].n[k];
+        if (g_sysTlb) { l1 += g_sysTlb[v].nL1Miss; wk += g_sysTlb[v].nWalk; }
+    }
+    std::string o;
+    char b[64];
+    for (int k = 0; k < SYS_EV_N; k++) { snprintf(b, sizeof(b), " %s %lu", kSysEventName[k], (unsigned long)s[k]); o += b; }
+    snprintf(b, sizeof(b), " blocks %lu", (unsigned long)s[SYS_CNT_BLOCKS]); o += b;
+    snprintf(b, sizeof(b), " kernel_insns %lu", (unsigned long)s[SYS_CNT_KINSN]); o += b;
+    snprintf(b, sizeof(b), " user_insns %lu", (unsigned long)s[SYS_CNT_UINSN]); o += b;
+    snprintf(b, sizeof(b), " tlb_l1_misses %lu", (unsigned long)l1); o += b;
+    snprintf(b, sizeof(b), " tlb_walks %lu", (unsigned long)wk); o += b;
+    snprintf(b, sizeof(b), " event_cycles %lu", (unsigned long)s[SYS_CNT_CHARGED]); o += b;
+    return o;
+}
+/* the guest's memory requests so far by NUMA node (zsim.h, GlobSimInfo::guestMem; counted at the host's memory side) */
+static std::string sysGuestMemoryText() {
+    const auto& g = zinfo->guestMem;
+    char b[256];
+    snprintf(b, sizeof(b), " node0_reads %lu node0_writes %lu node1_reads %lu node1_writes %lu",
+             (unsigned long)g.rd[0], (unsigned long)g.wr[0], (unsigned long)g.rd[1], (unsigned long)g.wr[1]);
+    return b;
+}
+/* at install: where the guest's two nodes are and what prices them */
+static void sysGuestMemoryLayout() {
+    const auto& g = zinfo->guestMem;
+    char b[768], n0[96];
+    if (g.node0Size > g.node0Low)
+        snprintf(n0, sizeof(n0), "[0x0, 0x%lx) and [0x100000000, 0x%lx)", (unsigned long)g.node0Low,
+                 (unsigned long)((1ull << 32) + g.node0Size - g.node0Low));
+    else
+        snprintf(n0, sizeof(n0), "[0x0, 0x%lx)", (unsigned long)g.node0Low);
+    snprintf(b, sizeof(b), "[system] guest memory: node 0 at %s (%lu MiB) is the host's memory, with the guest CPUs: %s; node 1 at "
+             "[0x%lx, 0x%lx) (%lu MiB) is the device's memory, without CPUs: %s; the guest kernel places the pages\n",
+             n0, (unsigned long)(g.node0Size >> 20),
+             g.shared ? "the host's share of the device's array (the host's interleave, the lowest pages of every unit)"
+                      : "the declared host memory, on its own controller",
+             (unsigned long)g.node1Base, (unsigned long)(g.node1Base + g.node1Size), (unsigned long)(g.node1Size >> 20),
+             g.shared ? "the rest of the device's array (the device's address map: a block of frames in every unit), behind the host's controller"
+                      : "the device's array (the device's address map), over the host-device link on the device's controller");
+    qemu_plugin_outs(b);
+}
+/* the guest marker (magic op ZSIM_MAGIC_OP_SYS_MARK | id << 32): the running totals, to bracket one operation */
+/* OS mode: the guest runner's close at the program's exit (ZSIM_MAGIC_OP_SYS_ROI_CLOSE). A program that exits inside its
+ * region (it failed, or never reached roi_end) has its region closed there, a point of the guest's own instruction
+ * stream, as its roi_end would; otherwise the statistics closed wherever QEMU stopped the guest CPUs at its shutdown, a
+ * host-timed point. true: the region was open (the caller handles the op as roi_end). Nothing for a program that closed
+ * its region or never opened one. */
+static std::atomic<int> g_sysRoiClosedAtExit{0};
+/* adaptive turns (run.untimed_turn_insns 0): the guest's ready point (its snapshot point, which /init passes in every
+ * boot) ends the boot's long turns; the program's threads then advance in short turns, nearly together, until the ROI */
+static void sysTurnAtReady() {
+    static std::atomic<int> done{0};
+    if (g_sys.untimedTurnInsns || !detsched::active() || done.exchange(1)) return;
+    detsched::setTurn(g_sys.untimedTurnRun);
+    char m[200];
+    snprintf(m, sizeof(m), "[system] untimed turns of %lu instructions from the guest's ready point on (adaptive turns)\n",
+             (unsigned long)g_sys.untimedTurnRun);
+    qemu_plugin_outs(m);
+}
+static bool sysRoiCloseAtExit() {
+    if (!in_roi.load() || pimidPostRoiFree()) return false;
+    g_sysRoiClosedAtExit.store(1);
+    qemu_plugin_outs("[system] the program ended inside its region of interest (it exited without roi_end): the region "
+                     "closes at the program's exit, where the guest runner closed it\n");
+    return true;
+}
+static void sysMark(unsigned vcpu, uint32_t tid, uint32_t id) {
+    const uint64_t cyc = (tid < MAX_THREADS && cores[tid]) ? cores[tid]->pimidRawCycle() : 0;
+    const std::string m = "[system] mark " + std::to_string(id) + " cpu " + std::to_string(vcpu) + " cycle " + std::to_string(cyc) + ":" + sysCountText()
+                        + (zinfo->guestMem.on ? sysGuestMemoryText() : std::string()) + "\n";
+    qemu_plugin_outs(m.c_str());
+}
+/* An MPI program whose ranks are processes (MPICH's mpiexec in the guest; the guest runner sets PIMID_SYS_MPI_PROCS):
+ * each rank may mark its own region, and the run has one region across them. It begins at the first roi_begin and ends
+ * at the roi_end that closes the last open region; the markers in between are counted, not acted on, so a later rank's
+ * roi_begin does not restart the region and an earlier rank's roi_end does not end it. A marker after the region ended
+ * is ignored. A program whose rank 0 alone marks has rank 0's region, as one process has; the other ranks run inside
+ * it on their own CPUs. Other runs never reach this (g_sysMpiProcs 0). */
+static uint32_t g_sysMpiProcs = 0;   // PIMID_SYS_MPI_PROCS: the program's processes (0: not a run of MPI processes)
+static std::mutex g_sysRoiSpanMu;
+static uint32_t g_sysRoiOpen = 0, g_sysRoiBegins = 0, g_sysRoiEnds = 0;
+static bool g_sysRoiClosed = false;
+static bool sysRoiSpanAbsorbs(unsigned vcpu, uint32_t opcode) {   // true: the marker is counted, not acted on
+    if (!g_sysMpiProcs || (opcode != ZSIM_MAGIC_OP_ROI_BEGIN && opcode != ZSIM_MAGIC_OP_ROI_END)) return false;
+    std::lock_guard<std::mutex> g(g_sysRoiSpanMu);
+    const bool begin = (opcode == ZSIM_MAGIC_OP_ROI_BEGIN);
+    char m[320];
+    if (g_sysRoiClosed) {
+        snprintf(m, sizeof(m), "[system] MPI ranks: roi_%s on CPU %u after the region ended: ignored\n", begin ? "begin" : "end", vcpu);
+        qemu_plugin_outs(m);
+        return true;
+    }
+    if (begin) {
+        g_sysRoiBegins++;
+        if (g_sysRoiOpen++ == 0) return false;   // the first: the region begins here
+        snprintf(m, sizeof(m), "[system] MPI ranks: roi_begin on CPU %u inside the region (%u open): counted\n", vcpu, g_sysRoiOpen);
+        qemu_plugin_outs(m);
+        return true;
+    }
+    if (g_sysRoiOpen == 0) return false;   // an roi_end with no region open: as in a run of one process
+    g_sysRoiEnds++;
+    if (--g_sysRoiOpen > 0) {
+        snprintf(m, sizeof(m), "[system] MPI ranks: roi_end on CPU %u (%u open): counted\n", vcpu, g_sysRoiOpen);
+        qemu_plugin_outs(m);
+        return true;
+    }
+    g_sysRoiClosed = true;
+    snprintf(m, sizeof(m), "[system] MPI ranks: the region ends at this roi_end (CPU %u): %u roi_begin and %u roi_end markers"
+             " of the program's %u ranks\n", vcpu, g_sysRoiBegins, g_sysRoiEnds, g_sysMpiProcs);
+    qemu_plugin_outs(m);
+    return false;
+}
+/* PIMID's in-guest runtime ops (message passing, scratchpad, runtime primitives: magic ops 2048-2068) hand the plugin
+ * guest pointers that a user-mode run reads as its own addresses. Under a guest kernel they are not handled: the guest's
+ * message keeps the answer it zeroed (no scratchpad, no runtime). Reported once per op. */
+static std::atomic<uint64_t> g_sysRtOpsSeen{0};   // bit k: op 2048 + k reported
+static inline bool isMpiMagicOp(uint64_t op);
+static bool g_sysMpiNotice = false;   // the message-passing line was printed (its ranks are guest threads)
+static void sysRuntimeOpIgnored(uint64_t op) {
+    if (g_sysMpiNotice && isMpiMagicOp(op)) return;   // said once, at the start ([system] message passing)
+    const uint32_t k = (uint32_t)(op & 0xFFFFFFFF) - 2048u;
+    if (k < 64 && !(g_sysRtOpsSeen.fetch_or(1ull << k) & (1ull << k))) {
+        char m[192];
+        snprintf(m, sizeof(m), "[system] magic op %u (PIMID message passing / scratchpad / runtime primitive) is not handled under a guest kernel\n",
+                 k + 2048u);
+        qemu_plugin_outs(m);
+    }
+}
+/* ==== end system mode (models) ==== */
+
 static void mem_cb(unsigned int vcpu_index,
                    qemu_plugin_meminfo_t info,
                    uint64_t vaddr,
                    void *userdata) {
-    if (unlikely(zinfo && zinfo->pagePlacementStandalone) && !zinfo->hierarchy.mpiNocBaselined)
-        pagePlaceClaim(vcpu_index, vaddr);   // (1.12.165)
-    if (!in_roi) return;
+    if (unlikely(zinfo && zinfo->pagePlacementStandalone) && !zinfo->hierarchy.mpiNocBaselined) {
+        uint64_t pa = 0;   // system mode: the page claimed is the guest-physical one
+        if (!g_sysMode) pagePlaceClaim(vcpu_index, vaddr);   // (1.12.165)
+        else if (!zinfo->guestMem.on && sysPhysOf(info, vaddr, &pa)) pagePlaceClaim(vcpu_index, pa);   // a guest kernel's NUMA layout: it placed the page
+    }
+    if (g_sysWarmOn && sysUntimed()) { sysWarmMem(vcpu_index, info, vaddr); return; }   // OS mode, roi_start: warm
+    if (!in_roi || sysUntimed()) return;
     if (vcpu_index < MAX_VCPUS && vcpu_is_internal[vcpu_index]) return;
+    if (g_sysDet && g_sysExclusive()) return;   // system mode: an instruction QEMU runs alone is untimed (see insn_exec_cb)
+    if (g_sysMode && vcpu_index < MAX_VCPUS && !sysMemAccess(vcpu_index, info, &vaddr)) return;
     if (userdata == &rep_string_tag && vcpu_index < MAX_VCPUS && ++rep_mem_since_bbl[vcpu_index] > 2)
         panic("QEMU ran a REP string instruction for several iterations inside one block execution: this QEMU "
               "lacks external/qemu-patches/0001-i386-one-rep-iteration-per-block-with-plugins.patch "
@@ -4045,9 +5566,11 @@ static void mem_cb(unsigned int vcpu_index,
         if (g_repLine[vcpu_index][k] == ln) { g_repLineHeld.fetch_add(1, std::memory_order_relaxed); return; }
         g_repLine[vcpu_index][k] = ln;
         g_repLinePriced.fetch_add(1, std::memory_order_relaxed);
+        if (g_sysMode) g_sysCpu[vcpu_index].repHeld = 0;   // system mode: a new line, the next iteration retires
     }
 
     if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = true;
+    if (g_sysMode && vcpu_index < MAX_VCPUS) sysWalkHandOff(vcpu_index, tid, info);   // the TLB miss of this access
     if (qemu_plugin_mem_is_store(info)) {
         fPtrs[tid].storePtr(tid, vaddr);
     } else {
@@ -4115,17 +5638,61 @@ static void detachThreadForMigration(uint32_t tid, int domain) {
  * Instruction execution callback -- called on first instruction of each TB.
  * Drives the BBL function pointer which triggers phase counting.
  */
+static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata);
+/* system mode with QEMU patch 0010: the block callback parked (see "repeatable runs"), the untimed phase's schedule
+ * before it, a block left before it runs when its code was flushed meanwhile (its callback then not repeated) */
 static void insn_exec_cb(unsigned int vcpu_index, void *userdata) {
+    if (!g_sysDet || vcpu_index >= MAX_VCPUS) { insn_exec_cb_body(vcpu_index, userdata); return; }
+    const TbUserdata* tud = (const TbUserdata*)userdata;
+    if (g_sysReplayTb[vcpu_index]) {
+        /* the block left after a flush runs next (CF_NOIRQ): this callback is its, already done. Not matched by
+         * address: a user block translated again may carry another process's virtual address (CF_PCREL) */
+        g_sysReplayTb[vcpu_index] = 0;
+        g_sysReplaySkips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (g_sysExclusive()) { g_sysExclSkips.fetch_add(1, std::memory_order_relaxed); return; }   // an instruction QEMU runs alone: untimed
+    sysAt(vcpu_index, 1);
+    if (sysDetBlock(vcpu_index, tud->numInsns)) {   // the untimed schedule (it parks while the vCPU waits): leave the block
+        g_sysRestartsEarly.fetch_add(1, std::memory_order_relaxed);
+        g_sysRestart((int)tud->numInsns);
+    }
+    if (!in_roi.load(std::memory_order_relaxed) || sysUntimed() || pimidPostRoiFree()) {   // nothing simulated: no wait below
+        insn_exec_cb_body(vcpu_index, userdata);
+        return;
+    }
+    sysAt(vcpu_index, 2);
+    g_sysPark(1);   // the timed phase: the simulator's waits (its turns, joins and phase barriers) are in the body
+    sysAt(vcpu_index, 3);
+    insn_exec_cb_body(vcpu_index, userdata);
+    sysAt(vcpu_index, 4);
+    if (g_sysPark(0)) { g_sysReplayTb[vcpu_index] = 1; g_sysRestart((int)tud->numInsns); }
+    /* the ROI ended while this CPU waited in the simulator: it runs this block in its turn of the schedule after the
+     * ROI (sysPostRoiBegin), not beside the others */
+    if (g_sysPostRoiDet.load(std::memory_order_relaxed) && detsched::active() && detsched::block(vcpu_index, tud->numInsns))
+        g_sysRestart((int)tud->numInsns);
+}
+static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
     if (unlikely(!g_guest_ran.load(std::memory_order_relaxed))) g_guest_ran.store(true);   // (1.12.115)
     if (vcpu_index < MAX_VCPUS) rep_mem_since_bbl[vcpu_index] = 0;
     if (vcpu_index < MAX_VCPUS) {   // (1.12.279): another block: the REP lines held for the previous one are released
         const uint64_t tb = ((TbUserdata*)userdata)->tbAddr;
         if (tb != g_repTb[vcpu_index]) { g_repTb[vcpu_index] = tb; g_repLine[vcpu_index][0] = g_repLine[vcpu_index][1] = 0; }
     }
-    if (!in_roi) return;
+    if (g_sysWarmOn && sysUntimed()) { sysWarmBlock(vcpu_index, (const TbUserdata*)userdata); return; }   // OS mode, roi_start: warm
+    if (!in_roi || sysUntimed()) return;
     if (vcpu_index < MAX_VCPUS && vcpu_is_internal[vcpu_index]) return;
 
     TbUserdata* tud = (TbUserdata*)userdata;
+    if (g_sysMode && vcpu_index < MAX_VCPUS && g_sys.repPerLine) {
+        /* system mode, fast strings: an iteration of a REP string retires only when the previous one touched a new
+         * cache line (mem_cb clears repHeld), one instruction per line; its accesses are still priced as before */
+        SysCpu& C = g_sysCpu[vcpu_index];
+        if (tud->sysRep) {
+            if (C.repSeen == tud->tbAddr && C.repHeld) { C.repSkipped++; return; }
+            C.repSeen = tud->tbAddr; C.repHeld = 1; C.repRetired++;
+        } else C.repSeen = 0;
+    }
     uint32_t tid = getOrAssignTid(vcpu_index);
     if (tid >= MAX_THREADS) return;
 
@@ -4227,6 +5794,21 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata) {
      * since endsInCondBranch is only ever set when decode ran for the TB, but it
      * keeps OOO's feed provably unchanged in mixed-core configs where the
      * in-order presence alone enables decode. */
+    /* System mode: QEMU translates a user code page once for every virtual mapping of it (CF_PCREL), so tud's
+     * addresses are those of the process that translated the block. A user block reads its instruction pointer
+     * (exact at a block's start) and the addresses it feeds move by the difference, in whole pages: pcD. */
+    uint64_t pcD = 0;
+    if (g_sysMode && g_sys.runtimePc && !tud->sysKernel && vcpu_index < MAX_VCPUS) {
+        SysCpu& C = g_sysCpu[vcpu_index];
+        uint64_t rip = 0;
+        resolveRcxHandle();
+        if (readGuestReg(g_sysRipReg.load(std::memory_order_acquire), &rip)) {
+            pcD = (rip - tud->tbAddr) & ~0xfffull;
+            C.pcRead++;
+            if (pcD) C.pcMoved++;
+        } else C.pcFail++;
+    }
+    const uint64_t tbPc = tud->tbAddr + pcD;
     bool feedBranch = false;
     if (cores[tid]) {
         if (g_ooo_present && !g_ooo_nobranch && !g_ooo_decode_disabled &&
@@ -4236,7 +5818,7 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     }
     if (feedBranch) {
         if (g_brPending[tid]) {
-            bool taken = (tud->tbAddr == g_brTaken[tid]);
+            bool taken = (tbPc == g_brTaken[tid]);
             fPtrs[tid].branchPtr(tid, g_brPc[tid], taken ? 1 : 0,
                                  g_brTaken[tid], g_brFall[tid]);
             g_brDynCount.fetch_add(1, std::memory_order_relaxed);
@@ -4249,25 +5831,40 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata) {
          * conditional feed. */
         if (g_ctrlPending[tid]) {
             fPtrs[tid].branchPtr(tid, g_ctrlPc[tid], g_ctrlPending[tid],
-                                 tud->tbAddr, g_ctrlRet[tid]);
+                                 tbPc, g_ctrlRet[tid]);
             g_ctrlPending[tid] = 0;
         }
         if (tud->endsInCondBranch) {
             g_brPending[tid] = true;
-            g_brPc[tid] = tud->brPc;
-            g_brTaken[tid] = tud->brTakenTarget;
-            g_brFall[tid] = tud->brFallthrough;
+            g_brPc[tid] = tud->brPc + pcD;
+            g_brTaken[tid] = tud->brTakenTarget + pcD;
+            g_brFall[tid] = tud->brFallthrough + pcD;
         } else {
             g_brPending[tid] = false;
         }
         if (tud->termKind) {
             g_ctrlPending[tid] = tud->termKind;
-            g_ctrlPc[tid] = tud->termPc;
-            g_ctrlRet[tid] = tud->termRetAddr;
+            g_ctrlPc[tid] = tud->termPc + pcD;
+            g_ctrlRet[tid] = tud->termRetAddr + pcD;
         }
     }
     const bool roiStartAfter = tid < MAX_THREADS && g_rankRoiStart[tid] == 2 && fPtrs[tid].type != FPTR_NOP;   // (1.12.199): see g_rankRoiStart
-    fPtrs[tid].bblPtr(tid, tud->tbAddr, tud->bblInfo);
+    if (g_sysMode && vcpu_index < MAX_VCPUS) {
+        /* system mode: the instruction TLB (an iTLB miss stalls the front end: core idle time), the counters, the
+         * block's kernel-event cycles, then everything pending goes to the core before the block */
+        SysCpu& C = g_sysCpu[vcpu_index];
+        if (g_sysTlb) {
+            bool walk = false;
+            sysCharge(tid, g_sysTlb[vcpu_index].access(tbPc, true, &walk));
+        }
+        C.n[SYS_CNT_BLOCKS]++;
+        C.n[tud->sysKernel ? SYS_CNT_KINSN : SYS_CNT_UINSN] += tud->numInsns;
+        if (tud->sysEvAny) for (int k = 0; k < SYS_EV_N; k++) C.n[k] += tud->sysEv[k];
+        if (tud->sysCost) { sysCharge(tid, tud->sysCost); C.n[SYS_CNT_CHARGED] += tud->sysCost; }
+        if (unlikely(g_sysPeN.load(std::memory_order_relaxed))) sysPeBlock(vcpu_index, tid);
+        sysApplyPending(tid);
+    }
+    fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address
     if (unlikely(roiStartAfter)) rankRoiStart(tid);
     if (g_detQ && g_detOrder && detActive() && tid < MAX_THREADS) {   // (1.12.123): the turn ends after kDetTurnCycles
         const uint32_t cid = cids[tid];
@@ -4384,6 +5981,140 @@ static int setRecvWait(uint32_t tid, SetMsg* m, uint64_t arrival, uint64_t cur, 
     }
     mv = res - (int64_t)roiRelCycles(tid);
     return 1;
+}
+
+/* An MPI message's latency over the device: the PE-to-PE hierarchy path and the NoC (Garnet, when configured). The
+ * sender's call injects the message's packets; the receiver's prices the same path (see below). Shared by SE mode
+ * (handleMpiMagicOp) and OS mode's ranks on the PEs (sysPeMpiOp). */
+struct MpiMsg { uint32_t src_pe, dst_pe; uint64_t msg_size; };
+static void mpiMessageLatency(uint32_t tid, const MpiMsg& params, bool isRecv, uint32_t& hierLat, uint32_t& nocLat) {
+    /* 1. Hierarchy latency (PE-to-PE LCA routing with M:N mapping) */
+    hierLat = 0;
+    if (zinfo->hierarchy.enabled) {
+        hierLat = (uint32_t)computePEtoPELatency(
+            params.src_pe, params.dst_pe,
+            zinfo->hierarchy.levelLatency, zinfo->hierarchy.bridgeLatency,
+            zinfo->hierarchy.placementLevel, zinfo->hierarchy.subarraysPerBank,
+            zinfo->hierarchy.banksPerBG, zinfo->hierarchy.bgPerChip,
+            zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapOffsets : nullptr,
+            zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapData : nullptr,
+            zinfo->hierarchy.peMemMapSize,
+            zinfo->hierarchy.connectionMode,
+            zinfo->hierarchy.localLinkLatency,
+            zinfo->hierarchy.chipsPerRank,
+            zinfo->hierarchy.ranksPerChannel);
+    }
+
+    /* 2. NoC latency (if Garnet is available)
+     *
+     * 1.11.97: ONE MESSAGE IS INJECTED ONCE,
+     * BY ITS SENDER. Both libpimid_mpi timing ops reach this point for every
+     * message -- MPI_SEND from the sending rank, MPI_RECV from the receiving
+     * rank -- and both used to put the message's ceil(size/64) packets on the
+     * device NoC (thread mode: recordBatchAccess into the batch replay;
+     * process mode: live accessNetwork). Every MPI message was therefore
+     * charged twice: twice the packets, flits, router traversals and NoC
+     * energy. Physically the bytes cross the fabric once, launched by the
+     * sender's NI, so the sender injects; the receiver only PRICES the same
+     * path to place its rendezvous arrival (send_time + contend_wait + hier
+     * + noc) and injects nothing. The shared shm log below was already
+     * sender-only (one publication per message); this makes the device NoC
+     * agree with it.
+     *   thread mode (detailed): the receiver skips recordBatchAccess and
+     *     keeps the deterministic RTT probe, the same pricing the sender
+     *     uses, so its arrival time is unchanged. Its probe is forced
+     *     uncounted; the SENDER's probe still follows the htree-9 knob
+     *     PIMID_NOC_PROBE_UNCOUNTED (counted by default).
+     *   analytic NoC: the receiver reads the sender-cached getRTT value
+     *     through getRTTAnalyticUncounted (same RTT, no packet counted).
+     *   process mode (detailed, live): the receiver prices each packet with
+     *     the uncounted analytic one-way latency instead of a live
+     *     injection; its rank-local network carries only what that rank
+     *     sent. Its arrival is now zero-contention analytic where it used to
+     *     be its own (second) live injection. Process mode is the per-rank
+     *     trace-gen path only; thread mode is the exec-method MPI model. */
+    nocLat = 0;
+    if (zinfo->garnetNetwork) {
+        GarnetNetwork* gn = zinfo->garnetNetwork;
+        /* (1.12.246): on a flat fabric (shared I/O) an element sits at its home unit's node */
+        const bool flatNodes = gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0;
+        auto homeNode = [&](uint32_t pe) -> uint32_t {
+            if (flatNodes && pe < zinfo->hierarchy.peMemMapSize) {
+                const uint32_t off = zinfo->hierarchy.peMemMapOffsets[pe];
+                if (off < 4096) return zinfo->hierarchy.peMemMapData[off];
+            }
+            return pe;
+        };
+        uint32_t srcNode = homeNode(params.src_pe) % gn->getNumNodes();
+        uint32_t dstNode = homeNode(params.dst_pe) % gn->getNumNodes();
+
+        if (gn->isCycleAccurate() && g_mpi_thread_mode) {
+            /* 1.6 thread mode: DETERMINISTIC message path. Live accessNetwork
+             * injection is order-sensitive (persistent garnetTick_/in-flight
+             * state means each RTT depends on the wall interleaving of the 16
+             * rank threads). Instead the message's cache-line packets go into
+             * the SAME phase-sorted batch replay every memory access uses (so
+             * they physically contend, deterministically), and the charged
+             * latency comes from the batch-smoothed RTT -- a pure function of
+             * the deterministic batch history. Same modeling contract as OMP. */
+            uint32_t pl = pimidEpochPl() > 0 ? pimidEpochPl() : 10000;   // (1.12.283): the device's epoch
+            uint64_t coreCyc = cores[tid] ? cores[tid]->getCycles() : 0;
+            uint64_t stamp = (uint64_t)zinfo->numPhases * pl + (coreCyc % pl);
+            uint32_t numPackets = std::max(1u, (uint32_t)((params.msg_size + 63) / 64));
+            if (!isRecv)   // 1.11.97 (plugin-6): sender-side injection only
+                for (uint32_t p = 0; p < numPackets; p++)
+                    gn->recordBatchAccess(srcNode, dstNode, stamp + p);
+            /* Deterministic pricing: static analytic RTT only (the EWMA
+             * read is wall-order-dependent; see pe_memory_interface).
+             * 1.11.94: this is a PROBE -- the
+             * message is already counted by the replay above. getRTTProbe
+             * counts nothing under PIMID_NOC_PROBE_UNCOUNTED=1 and is
+             * getRTT otherwise (the 1.11.93 default). */
+            /* 1.11.97 (plugin-6): the receiver's probe is always uncounted. */
+            uint32_t rtt = gn->getRTTProbe(
+                std::to_string(flatNodes ? srcNode : params.src_pe).c_str(),
+                std::to_string(flatNodes ? dstNode : params.dst_pe).c_str(),
+                /*uncounted=*/isRecv);
+            nocLat = rtt + (uint32_t)((params.msg_size / 64) * 2);
+        } else if (gn->isCycleAccurate()) {
+            /* One shared cycle-accurate Garnet network for all PEs/ranks. */
+            GarnetNetwork* anet = gn;
+            /* Direct Garnet injection -- real traffic with real contention.
+             * Each packet represents a cache-line (64B) transfer.
+             * Large messages inject multiple packets sequentially. */
+            uint64_t issueTime = gem5::curTickRef();
+            uint32_t numPackets = std::max(1u, (uint32_t)((params.msg_size + 63) / 64));
+            uint32_t totalOneWay = 0;
+            for (uint32_t p = 0; p < numPackets; p++) {
+                /* 1.11.97 (plugin-6): the receiver prices, it does not inject. */
+                uint32_t oneWay = isRecv
+                    ? anet->analyticalOneWayUncounted(srcNode, dstNode)
+                    : anet->accessNetwork(srcNode, dstNode,
+                                          issueTime + totalOneWay);
+                totalOneWay += oneWay;
+            }
+            nocLat = 2 * totalOneWay;  /* RTT */
+        } else {
+            /* Simple mode: analytical RTT with message size scaling.
+             * 1.11.97 (plugin-6): getRTT counts one packet per call, so the
+             * receiver reads the sender-cached RTT uncounted instead. */
+            {   /* (1.12.234): the message's packets are priced at the tree levels they cross */
+                static std::once_flag msgWalkOnce;
+                std::call_once(msgWalkOnce, [gn] { gn->setMsgTierWalk(&msgTierWalk); });
+            }
+            nocLat = isRecv
+                ? gn->getRTTAnalyticUncounted(
+                      std::to_string(params.src_pe).c_str(),
+                      std::to_string(params.dst_pe).c_str())
+                : gn->getRTTMessage(   /* (1.12.234): every message's packets counted; the RTT is getRTT's */
+                      std::to_string(params.src_pe).c_str(),
+                      std::to_string(params.dst_pe).c_str(),
+                      std::max(1u, (uint32_t)((params.msg_size + 63) / 64)));
+            if (params.msg_size > 64) {
+                nocLat += (uint32_t)((params.msg_size / 64) * 2);
+            }
+        }
+    }
 }
 
 /**
@@ -4887,6 +6618,7 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
                     g_postRoiSince = postRoiWallSec();
                     __sync_synchronize();
                     g_postRoiFree = 1;
+                    if (g_sysMode) sysPostRoiBegin(tid);   // system mode: the guest runs on unsimulated (see there)
                     if (zinfo->sched) zinfo->sched->releaseForPostRoi();   // (1.12.121): no thread is left waiting in the barrier
                     zinfo->terminationConditionMet = true;
                 }
@@ -5025,133 +6757,8 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
     if (params.src_pe == params.dst_pe) return;
     if (g_mpi_thread_mode && !isRecv) setSend(tid, params.src_pe, params.dst_pe, gp->sim_now);   // (1.12.216): settle at the rendezvous
 
-    /* 1. Hierarchy latency (PE-to-PE LCA routing with M:N mapping) */
-    uint32_t hierLat = 0;
-    if (zinfo->hierarchy.enabled) {
-        hierLat = (uint32_t)computePEtoPELatency(
-            params.src_pe, params.dst_pe,
-            zinfo->hierarchy.levelLatency, zinfo->hierarchy.bridgeLatency,
-            zinfo->hierarchy.placementLevel, zinfo->hierarchy.subarraysPerBank,
-            zinfo->hierarchy.banksPerBG, zinfo->hierarchy.bgPerChip,
-            zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapOffsets : nullptr,
-            zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapData : nullptr,
-            zinfo->hierarchy.peMemMapSize,
-            zinfo->hierarchy.connectionMode,
-            zinfo->hierarchy.localLinkLatency,
-            zinfo->hierarchy.chipsPerRank,
-            zinfo->hierarchy.ranksPerChannel);
-    }
-
-    /* 2. NoC latency (if Garnet is available)
-     *
-     * 1.11.97: ONE MESSAGE IS INJECTED ONCE,
-     * BY ITS SENDER. Both libpimid_mpi timing ops reach this point for every
-     * message -- MPI_SEND from the sending rank, MPI_RECV from the receiving
-     * rank -- and both used to put the message's ceil(size/64) packets on the
-     * device NoC (thread mode: recordBatchAccess into the batch replay;
-     * process mode: live accessNetwork). Every MPI message was therefore
-     * charged twice: twice the packets, flits, router traversals and NoC
-     * energy. Physically the bytes cross the fabric once, launched by the
-     * sender's NI, so the sender injects; the receiver only PRICES the same
-     * path to place its rendezvous arrival (send_time + contend_wait + hier
-     * + noc) and injects nothing. The shared shm log below was already
-     * sender-only (one publication per message); this makes the device NoC
-     * agree with it.
-     *   thread mode (detailed): the receiver skips recordBatchAccess and
-     *     keeps the deterministic RTT probe, the same pricing the sender
-     *     uses, so its arrival time is unchanged. Its probe is forced
-     *     uncounted; the SENDER's probe still follows the htree-9 knob
-     *     PIMID_NOC_PROBE_UNCOUNTED (counted by default).
-     *   analytic NoC: the receiver reads the sender-cached getRTT value
-     *     through getRTTAnalyticUncounted (same RTT, no packet counted).
-     *   process mode (detailed, live): the receiver prices each packet with
-     *     the uncounted analytic one-way latency instead of a live
-     *     injection; its rank-local network carries only what that rank
-     *     sent. Its arrival is now zero-contention analytic where it used to
-     *     be its own (second) live injection. Process mode is the per-rank
-     *     trace-gen path only; thread mode is the exec-method MPI model. */
-    uint32_t nocLat = 0;
-    if (zinfo->garnetNetwork) {
-        GarnetNetwork* gn = zinfo->garnetNetwork;
-        /* (1.12.246): on a flat fabric (shared I/O) an element sits at its home unit's node */
-        const bool flatNodes = gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0;
-        auto homeNode = [&](uint32_t pe) -> uint32_t {
-            if (flatNodes && pe < zinfo->hierarchy.peMemMapSize) {
-                const uint32_t off = zinfo->hierarchy.peMemMapOffsets[pe];
-                if (off < 4096) return zinfo->hierarchy.peMemMapData[off];
-            }
-            return pe;
-        };
-        uint32_t srcNode = homeNode(params.src_pe) % gn->getNumNodes();
-        uint32_t dstNode = homeNode(params.dst_pe) % gn->getNumNodes();
-
-        if (gn->isCycleAccurate() && g_mpi_thread_mode) {
-            /* 1.6 thread mode: DETERMINISTIC message path. Live accessNetwork
-             * injection is order-sensitive (persistent garnetTick_/in-flight
-             * state means each RTT depends on the wall interleaving of the 16
-             * rank threads). Instead the message's cache-line packets go into
-             * the SAME phase-sorted batch replay every memory access uses (so
-             * they physically contend, deterministically), and the charged
-             * latency comes from the batch-smoothed RTT -- a pure function of
-             * the deterministic batch history. Same modeling contract as OMP. */
-            uint32_t pl = pimidEpochPl() > 0 ? pimidEpochPl() : 10000;   // (1.12.283): the device's epoch
-            uint64_t coreCyc = cores[tid] ? cores[tid]->getCycles() : 0;
-            uint64_t stamp = (uint64_t)zinfo->numPhases * pl + (coreCyc % pl);
-            uint32_t numPackets = std::max(1u, (uint32_t)((params.msg_size + 63) / 64));
-            if (!isRecv)   // 1.11.97 (plugin-6): sender-side injection only
-                for (uint32_t p = 0; p < numPackets; p++)
-                    gn->recordBatchAccess(srcNode, dstNode, stamp + p);
-            /* Deterministic pricing: static analytic RTT only (the EWMA
-             * read is wall-order-dependent; see pe_memory_interface).
-             * 1.11.94: this is a PROBE -- the
-             * message is already counted by the replay above. getRTTProbe
-             * counts nothing under PIMID_NOC_PROBE_UNCOUNTED=1 and is
-             * getRTT otherwise (the 1.11.93 default). */
-            /* 1.11.97 (plugin-6): the receiver's probe is always uncounted. */
-            uint32_t rtt = gn->getRTTProbe(
-                std::to_string(flatNodes ? srcNode : params.src_pe).c_str(),
-                std::to_string(flatNodes ? dstNode : params.dst_pe).c_str(),
-                /*uncounted=*/isRecv);
-            nocLat = rtt + (uint32_t)((params.msg_size / 64) * 2);
-        } else if (gn->isCycleAccurate()) {
-            /* One shared cycle-accurate Garnet network for all PEs/ranks. */
-            GarnetNetwork* anet = gn;
-            /* Direct Garnet injection -- real traffic with real contention.
-             * Each packet represents a cache-line (64B) transfer.
-             * Large messages inject multiple packets sequentially. */
-            uint64_t issueTime = gem5::curTickRef();
-            uint32_t numPackets = std::max(1u, (uint32_t)((params.msg_size + 63) / 64));
-            uint32_t totalOneWay = 0;
-            for (uint32_t p = 0; p < numPackets; p++) {
-                /* 1.11.97 (plugin-6): the receiver prices, it does not inject. */
-                uint32_t oneWay = isRecv
-                    ? anet->analyticalOneWayUncounted(srcNode, dstNode)
-                    : anet->accessNetwork(srcNode, dstNode,
-                                          issueTime + totalOneWay);
-                totalOneWay += oneWay;
-            }
-            nocLat = 2 * totalOneWay;  /* RTT */
-        } else {
-            /* Simple mode: analytical RTT with message size scaling.
-             * 1.11.97 (plugin-6): getRTT counts one packet per call, so the
-             * receiver reads the sender-cached RTT uncounted instead. */
-            {   /* (1.12.234): the message's packets are priced at the tree levels they cross */
-                static std::once_flag msgWalkOnce;
-                std::call_once(msgWalkOnce, [gn] { gn->setMsgTierWalk(&msgTierWalk); });
-            }
-            nocLat = isRecv
-                ? gn->getRTTAnalyticUncounted(
-                      std::to_string(params.src_pe).c_str(),
-                      std::to_string(params.dst_pe).c_str())
-                : gn->getRTTMessage(   /* (1.12.234): every message's packets counted; the RTT is getRTT's */
-                      std::to_string(params.src_pe).c_str(),
-                      std::to_string(params.dst_pe).c_str(),
-                      std::max(1u, (uint32_t)((params.msg_size + 63) / 64)));
-            if (params.msg_size > 64) {
-                nocLat += (uint32_t)((params.msg_size / 64) * 2);
-            }
-        }
-    }
+    uint32_t hierLat = 0, nocLat = 0;
+    mpiMessageLatency(tid, MpiMsg{params.src_pe, params.dst_pe, params.msg_size}, isRecv, hierLat, nocLat);
 
     /* SEND: publish the real per-message NoC cost so the guest can use it as the
      * cross-rank occupancy reservation duration (no magic-number flit constant).
@@ -5936,6 +7543,7 @@ static void drainHostCharges(uint32_t tid) {
  * both handler twins now share this one sequence. */
 static void cosimRoiBeginOffload(uint32_t tid) {
     if (!(g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS)) return;
+    if (g_sysMode) return;   // system mode: the thread stays on its host core; the guest's driver launches the PE device
     /* Thread-MPI: this rank already migrated in at the kernel-entry barrier
      * (flush+launch charged there); its roi_begin is just the marker. */
     if (g_mpi_thread_mode && thread_domain[tid].load() == DOMAIN_DEVICE) return;
@@ -5990,6 +7598,377 @@ static void cosimRoiBeginOffload(uint32_t tid) {
     info("Thread %d: ROI offload begin (co-sim)", tid);
 }
 
+/* ---- OS mode: PIMID's MPI library on the PEs (every rank continues on the PE of its number, guest/libpimid) ----
+ * The library's transport lives in guest memory and its waits spin on the PEs, so a waiting rank's time is the
+ * time its PE spins; the comm and runtime windows, the registrations and the barrier are sysMpiOp's (above). The timing ops carry the rank's parameter block in %rdx, read and
+ * written as guest memory of the PE. A message is priced as in SE mode: SEND stamps the send time (the PE core's
+ * clock) and charges the message's latency over the device's in-memory network (mpiMessageLatency) on the sender;
+ * RECV advances the receiver to the arrival (send time + contention wait + latency) when its clock is earlier; TIME
+ * stamps a barrier arrival, ADVANCE moves the core to the barrier's release, CONTEND charges the sender's link
+ * wait. The PIM runtime primitives (RT_*) are not applied: RT_QUERY leaves its answer 0. */
+#define ZSIM_MAGIC_OP_SYS_IMAGE_RANGE 3096   // libpimid: %rdx -> {lo, hi} of the program's own data (more than one rank)
+/* a charge of a timing op on a rank's PE, in the PE core's own cycles (as SE mode charges them); kept by a rewind */
+static void sysMpiCharge(unsigned vcpu, uint32_t tid, uint64_t c) {
+    if (!c) return;
+    Core* core = tid < MAX_THREADS ? cores[tid] : nullptr;
+    if (!core) { sysCharge(tid, pimidDevToHost(c)); return; }   // no core yet: pending, in host cycles (a PE runs on the device clock)
+    core->addDelay((uint32_t)std::min<uint64_t>(c, 0xFFFFFFFFull));
+    if (vcpu < MAX_VCPUS) { g_sysMpiCpu[vcpu].charged += c; g_sysMpiCpu[vcpu].opCyc += c; }
+}
+/* the PE's clock now, in its core's cycles (the pending costs are host cycles) */
+static uint64_t sysMpiNow(uint32_t tid) {
+    Core* c = tid < MAX_THREADS ? cores[tid] : nullptr;
+    const uint64_t pend = tid < MAX_THREADS ? g_sysPendCycles[tid] : 0;
+    if (!c) return pend;
+    return c->getCycles() + (c->pimidDeviceGrid() ? pimidHostToDev(pend) : pend);
+}
+/* a comm or runtime window opened or closed on a PE: parked while one is open; the cycles rewound when the last closes */
+static void sysMpiWindow(unsigned vcpu, uint32_t tid) {
+    SysMpiCpu& M = g_sysMpiCpu[vcpu];
+    Core* c = tid < MAX_THREADS ? cores[tid] : nullptr;
+    const bool unpriced = M.win || M.rt;
+    if (c && g_sysPendCycles[tid]) {   // the costs pending so far belong to the side of the boundary they were incurred on
+        const uint64_t pnd = g_sysPendCycles[tid];
+        c->addDelay((uint32_t)std::min<uint64_t>(c->pimidDeviceGrid() ? pimidHostToDev(pnd) : pnd, 0xFFFFFFFFull));
+        g_sysPendCycles[tid] = 0;
+    }
+    if (c) c->pimidCommParked = unpriced;
+    if (unpriced && !M.unpriced) {
+        M.unpriced = 1; M.have = c ? 1 : 0; M.saved = c ? c->getCycles() : 0; M.charged = 0; M.cid = tid < MAX_THREADS ? cids[tid] : ~0u;
+    } else if (!unpriced && M.unpriced) {
+        M.unpriced = 0;
+        if (c && M.have && tid < MAX_THREADS && cids[tid] == M.cid && sysTimedNow()) {
+            const uint64_t now = c->getCycles();
+            const uint64_t g = now > M.saved ? now - M.saved : 0;
+            const uint64_t rw = g > M.charged ? g - M.charged : 0;
+            if (rw) { c->pimidRewindCycles(rw); M.rewound += rw; }
+        }
+    }
+}
+/* a runtime event's primitive on a PE: rtCostAt's, for a thread on a PE */
+static uint64_t sysMpiRtCost(int kind, uint32_t P) {
+    if (g_rt.table[kind] != RTT_BARRIER || P < 2) return rtCost(kind, P);
+    uint64_t net = 0; uint32_t T = 1;
+    if (!rtNetCost(kind == RTK_OMP_LAUNCH, P, &net, &T)) return rtCost(kind, P);
+    const uint64_t local = rtCost(kind, T);
+    return (kind == RTK_MPI_BARRIER) ? local : local + net;
+}
+static bool sysGuestRead16(uint64_t va, uint64_t r[2]) {
+    GByteArray* b = g_byte_array_sized_new(16);
+    const bool ok = qemu_plugin_read_memory_vaddr(va, b, 16) && b->len == 16;
+    if (ok) memcpy(r, b->data, 16);
+    g_byte_array_free(b, TRUE);
+    return ok;
+}
+static uint64_t sysCurRoot() {
+    uint64_t v = 0;
+    if (!readGuestReg(g_sysCr3Reg.load(std::memory_order_acquire), &v)) return 0;
+    return sysRootOf(v);
+}
+/* the registration ops (any CPU, before the region) and a rank's window, runtime and barrier ops on its PE; true: handled */
+static bool sysMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
+    if (vcpu >= MAX_VCPUS) return false;
+    const uint32_t o = (uint32_t)op;
+    const bool pe = g_sysPeOfVcpu[vcpu] != 0;
+    if (o == ZSIM_MAGIC_OP_MPI_REGISTER || o == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE || o == ZSIM_MAGIC_OP_SYS_IMAGE_RANGE) {
+        uint64_t a = 0, r[2] = {0, 0};
+        if (o != ZSIM_MAGIC_OP_MPI_REGISTER && (!readRdx(&a) || !a || !sysGuestRead16(a, r))) return o != ZSIM_MAGIC_OP_MPI_REGISTER;
+        const uint64_t root = pe ? sysRootOf(g_sysCpu[vcpu].cr3) : sysCurRoot();
+        if (!root) return o != ZSIM_MAGIC_OP_MPI_REGISTER;
+        std::lock_guard<std::mutex> g(g_sysMpiMu);
+        uint32_t n = g_sysMpiProcN.load(std::memory_order_relaxed), i = 0;
+        while (i < n && g_sysMpiProc[i].root != root) i++;
+        if (i == n) {
+            if (n == kSysMpiProcs) return o != ZSIM_MAGIC_OP_MPI_REGISTER;
+            g_sysMpiProc[n] = SysMpiProc{};
+            g_sysMpiProc[n].root = root;
+        }
+        SysMpiProc& P = g_sysMpiProc[i];
+        if (o == ZSIM_MAGIC_OP_MPI_REGISTER) P.ranks++;
+        else if (o == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE && r[1] && P.nTr < kSysMpiTr) {
+            P.trLo[P.nTr] = r[0]; P.trHi[P.nTr] = r[0] + r[1]; P.nTr++;
+            if (!g_sysMpiWinSet.exchange(true) && zinfo) {   // the transport window: transport memory (mpiTransportAccess)
+                const uint32_t k = zinfo->mpiTransportRanges;
+                if (k < GlobSimInfo::kMaxMpiTransportRanges) {
+                    zinfo->mpiTransportLo[k] = kSysMpiWin;
+                    zinfo->mpiTransportHi[k] = kSysMpiWin + (1ull << 48);
+                    __sync_synchronize();
+                    zinfo->mpiTransportRanges = k + 1;
+                }
+            }
+        } else if (o == ZSIM_MAGIC_OP_SYS_IMAGE_RANGE && r[1] > r[0] && P.nImg < kSysMpiImg) {
+            P.imgLo[P.nImg] = r[0]; P.imgHi[P.nImg] = r[1]; P.nImg++;
+        }
+        if (i == n) g_sysMpiProcN.store(n + 1, std::memory_order_release);
+        return o != ZSIM_MAGIC_OP_MPI_REGISTER;   // a registration of the parameter block goes on as before
+    }
+    if (!pe || sysMpiProcOfPe(vcpu) < 0) return false;
+    SysMpiCpu& M = g_sysMpiCpu[vcpu];
+    const bool timed = sysTimedNow();
+    if (o == ZSIM_MAGIC_OP_MPI_COMM_BEGIN || o == ZSIM_MAGIC_OP_MPI_COMM_END) {
+        M.win = (o == ZSIM_MAGIC_OP_MPI_COMM_BEGIN) ? 1 : 0;
+        if (M.win && timed) M.wins++;
+        sysMpiWindow(vcpu, tid);
+        return true;
+    }
+    if (o == ZSIM_MAGIC_OP_MPI_BARRIER) {   // the barrier among the ranks' PEs over the in-memory network (as in SE mode)
+        const SysMpiProc& P = g_sysMpiProc[M.proc];
+        uint64_t net = 0; uint32_t T = 1;
+        if (timed && P.ranks > 1 && rtNetCost(false, P.ranks, &net, &T) && net) {
+            sysMpiCharge(vcpu, tid, net);
+            M.bars++; M.barCyc += net;
+            if (zinfo) { __sync_fetch_and_add(&zinfo->mpiStats.barrierCount, 1); __sync_fetch_and_add(&zinfo->mpiStats.totalLatency, net); }
+        }
+        return true;
+    }
+    if (!isRtMagicOp(op)) return false;
+    uint64_t a = 0;
+    if (o == ZSIM_MAGIC_OP_RT_QUERY) {   // the PIM runtime applies to a PE (simulation.pim_runtime.enabled)
+        if (readRdx(&a) && a) {
+            const uint64_t v = g_rt.enabled ? 1 : 0;
+            GByteArray* gb = g_byte_array_new();
+            g_byte_array_append(gb, (const guint8*)&v, sizeof(v));
+            qemu_plugin_write_memory_vaddr(a, gb);
+            g_byte_array_free(gb, TRUE);
+        }
+        return true;
+    }
+    if (!g_rt.enabled) return true;
+    if (o == ZSIM_MAGIC_OP_RT_BEGIN || o == ZSIM_MAGIC_OP_RT_END) {
+        M.rt = (o == ZSIM_MAGIC_OP_RT_BEGIN) ? 1 : 0;
+        if (M.rt && timed) M.rtWins++;
+        sysMpiWindow(vcpu, tid);
+        return true;
+    }
+    if (o == ZSIM_MAGIC_OP_RT_EVENT && timed && readRdx(&a)) {
+        const int kind = (int)(a & 0xffffffffu);
+        if (kind < RTK_MPI_P2P || kind > RTK_MPI_BARRIER) panic("[pim-runtime] RT_EVENT kind %d is not an MPI event", kind);
+        const uint64_t c = sysMpiRtCost(kind, (uint32_t)(a >> 32));
+        if (tid < MAX_THREADS && cids[tid] < MAX_THREADS) { g_rtCnt[cids[tid]][kind]++; g_rtCyc[cids[tid]][kind] += c; }
+        M.rtEv++; M.rtCyc += c;
+        sysMpiCharge(vcpu, tid, c);
+    }
+    return true;
+}
+struct SysMpiParams {   // = PimidMpiParams (zsim_hooks.h, pimid_mpi.cpp)
+    uint32_t src_pe, dst_pe;
+    uint64_t msg_size, msg_id, sim_now, sim_send_time, sim_contend_wait, noc_lat;
+    uint32_t noc_detailed, sim_now_freq_mhz;
+};
+static_assert(sizeof(SysMpiParams) == 64, "the guest's MPI parameter block");
+static void sysPeMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
+    g_sysPeMpiOps.fetch_add(1, std::memory_order_relaxed);
+    if (op != ZSIM_MAGIC_OP_MPI_SEND && op != ZSIM_MAGIC_OP_MPI_RECV && op != ZSIM_MAGIC_OP_MPI_TIME &&
+        op != ZSIM_MAGIC_OP_MPI_ADVANCE && op != ZSIM_MAGIC_OP_MPI_CONTEND)
+        return;
+    uint64_t addr = 0;
+    if (!zinfo || tid >= MAX_THREADS || !readRdx(&addr) || !addr) return;
+    static thread_local GByteArray* buf = nullptr;
+    if (!buf) buf = g_byte_array_sized_new(sizeof(SysMpiParams));
+    if (!qemu_plugin_read_memory_vaddr(addr, buf, sizeof(SysMpiParams)) || buf->len != sizeof(SysMpiParams)) return;
+    SysMpiParams p;
+    memcpy(&p, buf->data, sizeof(p));
+    const bool timed = sysTimedNow();
+    const uint64_t now = sysMpiNow(tid);   // the PE's own cycles (the pending costs converted)
+    const uint32_t mhz = coreFreqMHzFor(tid);
+    bool write = false;
+    if (op == ZSIM_MAGIC_OP_MPI_SEND) {
+        p.sim_now = now;
+        p.sim_now_freq_mhz = mhz;
+        p.noc_detailed = (zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate()) ? 1u : 0u;
+        p.noc_lat = 0;
+        write = true;
+        if (p.src_pe != p.dst_pe && timed) {
+            uint32_t hierLat = 0, nocLat = 0;
+            mpiMessageLatency(tid, MpiMsg{p.src_pe, p.dst_pe, p.msg_size}, false, hierLat, nocLat);
+            p.noc_lat = nocLat;
+            sysMpiCharge(vcpu, tid, (uint64_t)hierLat + nocLat);
+            g_sysPeMpiMsgs.fetch_add(1, std::memory_order_relaxed);
+            g_sysPeMpiLat.fetch_add((uint64_t)hierLat + nocLat, std::memory_order_relaxed);
+            __sync_fetch_and_add(&zinfo->mpiStats.messages, 1);
+            __sync_fetch_and_add(&zinfo->mpiStats.totalLatency, (uint64_t)hierLat + nocLat);
+        }
+    } else if (op == ZSIM_MAGIC_OP_MPI_RECV) {
+        if (p.src_pe != p.dst_pe && timed) {
+            uint32_t hierLat = 0, nocLat = 0;
+            mpiMessageLatency(tid, MpiMsg{p.src_pe, p.dst_pe, p.msg_size}, true, hierLat, nocLat);
+            const uint64_t sent = cyclesFromDomain(p.sim_send_time, p.sim_now_freq_mhz, mhz);
+            const uint64_t arrival = p.sim_send_time ? sent + p.sim_contend_wait + hierLat + nocLat : now + hierLat + nocLat;
+            const uint64_t d = arrival > now ? arrival - now : 0;
+            sysMpiCharge(vcpu, tid, d);
+            g_sysPeMpiRecvs.fetch_add(1, std::memory_order_relaxed);
+            g_sysPeMpiWait.fetch_add(d, std::memory_order_relaxed);
+        }
+    } else if (op == ZSIM_MAGIC_OP_MPI_TIME) {
+        p.sim_now = now;
+        p.sim_now_freq_mhz = mhz;
+        write = true;
+    } else if (op == ZSIM_MAGIC_OP_MPI_ADVANCE) {
+        const uint64_t target = cyclesFromDomain(p.sim_send_time, p.sim_now_freq_mhz, mhz);
+        if (timed && target > now) { sysMpiCharge(vcpu, tid, target - now); g_sysPeMpiWait.fetch_add(target - now, std::memory_order_relaxed); }
+    } else if (op == ZSIM_MAGIC_OP_MPI_CONTEND) {
+        if (timed && p.sim_contend_wait) { sysMpiCharge(vcpu, tid, p.sim_contend_wait); g_sysPeMpiWait.fetch_add(p.sim_contend_wait, std::memory_order_relaxed); }
+    }
+    if (write) {
+        GByteArray* g = g_byte_array_new();
+        g_byte_array_append(g, (const guint8*)&p, sizeof(p));
+        qemu_plugin_write_memory_vaddr(addr, g);
+        g_byte_array_free(g, TRUE);
+    }
+}
+
+/* ---- OS mode: the PE scratchpad (pimid_spm.h) ----
+ * A kernel opens its scratchpad on the host before its region. There SPM_QUERY answers the device's PE scratchpad,
+ * and SPM_BIND records the thread's RAM and DMA command block, keyed by the thread's page-table root and FS base,
+ * binding no core. When the thread continues on a PE, libpimid issues SPM_QUERY on the PE, which binds the recorded
+ * scratchpad to the PE's core (SPM_BIND on a PE binds directly): the PE's accesses to the RAM and the command block go
+ * to the core at a window outside guest-physical memory (kSysSpmWin), where the core prices them as scratchpad
+ * accesses. SPM_DMA moves its block in guest memory and the core prices it, the memory side at its guest-physical
+ * pages (one transfer per page). The PE's end releases the binding. */
+struct SysSpmRec { uint64_t root, fs, lo, bytes, cmd; };
+static const uint32_t kSysSpmRecs = 4096;
+static SysSpmRec g_sysSpmRec[kSysSpmRecs];     // under g_sysSpmMu; root 0 = free
+static std::mutex g_sysSpmMu;
+static uint64_t sysSpmRoot() {   // the page-table root of the running user thread (the PCID and PTI bits off)
+    uint64_t v = 0;
+    if (!readGuestReg(g_sysCr3Reg.load(std::memory_order_acquire), &v)) return 0;
+    return v & 0x000ffffffffff000ull & ~0x1000ull;
+}
+static uint64_t sysSpmFs() {
+    uint64_t v = 0;
+    return readGuestReg(g_sysFsBaseReg.load(std::memory_order_acquire), &v) ? v : 0;
+}
+static bool sysGuestRead(uint64_t va, void* dst, uint32_t n) {
+    static thread_local GByteArray* b = nullptr;
+    if (!b) b = g_byte_array_sized_new(256);
+    if (!qemu_plugin_read_memory_vaddr(va, b, n) || b->len != n) return false;
+    memcpy(dst, b->data, n);
+    return true;
+}
+static bool sysGuestWrite(uint64_t va, const void* src, uint32_t n) {
+    GByteArray* g = g_byte_array_new();
+    g_byte_array_append(g, (const guint8*)src, n);
+    const bool ok = qemu_plugin_write_memory_vaddr(va, g);
+    g_byte_array_free(g, TRUE);
+    return ok;
+}
+static void sysSpmUnbind(unsigned vcpu, uint32_t tid) {
+    if (vcpu >= MAX_VCPUS || !g_sysSpmBind[vcpu].hi) return;
+    if (g_sysSpmBind[vcpu].onCore && tid < MAX_THREADS && cores[tid]) cores[tid]->spmBind(0, 0, 0);
+    g_sysSpmBind[vcpu] = SysSpmBind{0, 0, 0, 0, 0};
+}
+/* the PE's core takes the scratchpad once the PE holds it (a PE starts before the ROI, untimed and without a core) */
+static void sysSpmApply(unsigned vcpu, uint32_t tid) {
+    SysSpmBind& B = g_sysSpmBind[vcpu];
+    if (!B.hi || B.onCore || tid >= MAX_THREADS || !cores[tid]) return;
+    if (cores[tid]->spmBind(kSysSpmWin, B.bytes, B.cmd ? kSysSpmWin + B.bytes : 0)) { B.onCore = 1; g_sysSpmBinds.fetch_add(1); }
+    else { g_sysSpmRefused.fetch_add(1); B = SysSpmBind{0, 0, 0, 0, 0}; }
+}
+static bool sysSpmBindPe(unsigned vcpu, uint32_t tid, uint64_t lo, uint64_t bytes, uint64_t cmd) {
+    if (vcpu >= MAX_VCPUS) return false;
+    sysSpmUnbind(vcpu, tid);
+    if (!bytes) return true;
+    uint64_t cap = 0, mode = 0;
+    if (Core* d = spmDeviceTemplate()) d->spmQuery(&cap, &mode);
+    if (bytes > cap) { g_sysSpmRefused.fetch_add(1); return false; }
+    const bool adjacent = cmd && cmd == lo + bytes;   // pimid_spm.h: the command block follows the RAM
+    g_sysSpmBind[vcpu] = SysSpmBind{lo, lo + bytes + (adjacent ? 64 : 0), bytes, adjacent ? cmd : 0, 0};
+    sysSpmApply(vcpu, tid);
+    return true;
+}
+static void sysSpmOp(unsigned vcpu, uint32_t tid, uint64_t op, bool onPe) {
+    uint64_t addr = 0, m[6];
+    if (!zinfo || tid >= MAX_THREADS || !readRdx(&addr) || !addr || !sysGuestRead(addr, m, sizeof(m))) return;
+    Core* c = cores[tid];
+    if (op == ZSIM_MAGIC_OP_SPM_QUERY) {
+        uint64_t cap = 0, mode = 0;
+        if (onPe && c) c->spmQuery(&cap, &mode);
+        else if (Core* d = spmDeviceTemplate()) d->spmQuery(&cap, &mode);
+        if (onPe) {   // the thread's scratchpad, opened on the host, follows it onto its PE
+            const uint64_t root = sysSpmRoot(), fs = sysSpmFs();
+            SysSpmRec r{0, 0, 0, 0, 0};
+            {   std::lock_guard<std::mutex> g(g_sysSpmMu);
+                for (uint32_t i = 0; i < kSysSpmRecs; i++)
+                    if (g_sysSpmRec[i].root && g_sysSpmRec[i].root == root && g_sysSpmRec[i].fs == fs) { r = g_sysSpmRec[i]; break; } }
+            if (r.root) sysSpmBindPe(vcpu, tid, r.lo, r.bytes, r.cmd);
+        }
+        uint64_t ans[2] = {cap, mode};
+        sysGuestWrite(addr + 32, ans, sizeof(ans));
+        return;
+    }
+    if (op == ZSIM_MAGIC_OP_SPM_BIND) {
+        uint64_t ok = 0;
+        if (onPe) ok = sysSpmBindPe(vcpu, tid, m[0], m[1], m[2]) ? 1 : 0;
+        else {   // on the host: recorded for the thread's PE
+            uint64_t cap = 0, mode = 0;
+            if (Core* d = spmDeviceTemplate()) d->spmQuery(&cap, &mode);
+            const uint64_t root = sysSpmRoot(), fs = sysSpmFs();
+            std::lock_guard<std::mutex> g(g_sysSpmMu);
+            uint32_t at = kSysSpmRecs;
+            for (uint32_t i = 0; i < kSysSpmRecs; i++) {
+                if (g_sysSpmRec[i].root == root && g_sysSpmRec[i].fs == fs && root) { at = i; break; }
+                if (!g_sysSpmRec[i].root && at == kSysSpmRecs) at = i;
+            }
+            if (!m[1]) {   // release
+                if (at < kSysSpmRecs && g_sysSpmRec[at].root == root && g_sysSpmRec[at].fs == fs) g_sysSpmRec[at] = SysSpmRec{0, 0, 0, 0, 0};
+                ok = 1;
+            } else if (root && at < kSysSpmRecs && cap > 0 && m[1] <= cap) {
+                g_sysSpmRec[at] = SysSpmRec{root, fs, m[0], m[1], m[2]};
+                ok = 1;
+            }
+        }
+        sysGuestWrite(addr + 32, &ok, sizeof(ok));
+        return;
+    }
+    /* SPM_DMA {dst, src, bytes, dir}: dir 1 = to memory. The answer: 1 moved; 0 refused; 2 (OS mode) not yet: a page of
+     * the memory side is not present (its address in the second word), which the PE brings in (libpimid's
+     * pimid_page_in) before it issues the transfer again; nothing of the transfer is priced or moved until every page
+     * of it is there */
+    uint64_t ok = 0, missing = 0;
+    const uint64_t dst = m[0], src = m[1], bytes = m[2];
+    const bool toDram = m[3] == 1;
+    if (onPe && vcpu < MAX_VCPUS && (!g_sysSpmBind[vcpu].hi || g_sysSpmBind[vcpu].cmd != addr)) {
+        /* a PE of a launch uses the scratchpad its OpenMP thread opened on the host: found by its command block (the
+         * message is the block), bound at its first transfer */
+        const uint64_t root = sysSpmRoot();
+        SysSpmRec r{0, 0, 0, 0, 0};
+        {   std::lock_guard<std::mutex> g(g_sysSpmMu);
+            for (uint32_t i = 0; i < kSysSpmRecs; i++)
+                if (g_sysSpmRec[i].root && g_sysSpmRec[i].root == root && g_sysSpmRec[i].cmd == addr) { r = g_sysSpmRec[i]; break; } }
+        if (r.root) sysSpmBindPe(vcpu, tid, r.lo, r.bytes, r.cmd);
+    }
+    if (vcpu < MAX_VCPUS) sysSpmApply(vcpu, tid);
+    const SysSpmBind B = (vcpu < MAX_VCPUS) ? g_sysSpmBind[vcpu] : SysSpmBind{0, 0, 0, 0, 0};
+    const uint64_t spmSide = toDram ? src : dst, memSide = toDram ? dst : src;
+    if (onPe && c && B.onCore && spmSide >= B.lo && spmSide + bytes <= B.hi && bytes <= (1u << 26)) {
+        ok = 1;
+        for (uint64_t off = 0; off < bytes;) {   // every page of the memory side present first
+            const uint64_t va = memSide + off, n = std::min<uint64_t>(bytes - off, 4096 - (va & 4095));
+            uint64_t pa = 0;
+            if (!qemu_plugin_translate_vaddr(va, &pa)) { ok = 2; missing = va & ~4095ull; break; }
+            off += n;
+        }
+        for (uint64_t off = 0; off < bytes && ok == 1;) {   // the memory side page by page, at its guest-physical address
+            const uint64_t va = memSide + off, n = std::min<uint64_t>(bytes - off, 4096 - (va & 4095));
+            uint64_t pa = 0;
+            if (!qemu_plugin_translate_vaddr(va, &pa)) { ok = 0; break; }
+            const uint64_t w = kSysSpmWin + (spmSide + off - B.lo);
+            if (!c->spmDma(toDram ? pa : w, toDram ? w : pa, n, toDram)) ok = 0;
+            off += n;
+        }
+        if (ok == 1) {
+            std::vector<uint8_t> tmp(bytes);
+            ok = (bytes == 0 || (sysGuestRead(src, tmp.data(), (uint32_t)bytes) && sysGuestWrite(dst, tmp.data(), (uint32_t)bytes))) ? 1 : 0;
+            g_sysSpmDmas.fetch_add(1, std::memory_order_relaxed);
+            g_sysSpmDmaBytes.fetch_add(bytes, std::memory_order_relaxed);
+        } else if (ok == 2) {
+            g_sysSpmPageIns.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (ok == 2) { const uint64_t ans[2] = {ok, missing}; sysGuestWrite(addr + 32, ans, sizeof(ans)); }
+    else sysGuestWrite(addr + 32, &ok, sizeof(ok));
+}
+
 /**
  * Magic instruction callback -- dispatches ZSim magic ops detected at
  * translation time.  The opcode (from the preceding mov $imm, %rcx) is
@@ -6010,6 +7989,23 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (readRcx(&rcx) && rcx != 0) {
         op = rcx;
     }
+    if (g_sysMode && (uint32_t)(op & 0xFFFFFFFF) == ZSIM_MAGIC_OP_SYS_MARK) { sysMark(vcpu_index, tid, (uint32_t)(op >> 32)); return; }
+    if (g_sysMode && sysRoiSpanAbsorbs(vcpu_index, (uint32_t)(op & 0xFFFFFFFF))) return;   // MPI processes: one region across the ranks
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_SNAPSHOT) { g_sysSnapshotOps.fetch_add(1); sysTurnAtReady(); return; }   // the snapshot point
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_ROI_CLOSE) { if (!sysRoiCloseAtExit()) return; op = ZSIM_MAGIC_OP_ROI_END; }
+    if (g_sysMode && sysMpiOp(vcpu_index, tid, op)) return;   // PIMID's MPI library: registrations, windows, runtime, barrier
+    if (g_sysMode && isMpiMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) {   // a rank on its PE
+        ensureThreadInit(tid);
+        sysPeMpiOp(vcpu_index, tid, op);
+        return;
+    }
+    if (g_sysMode && isRtMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) return;   // not a library rank's
+    if (g_sysMode && isSpmMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeN.load() > 0) {   // the PE scratchpad
+        ensureThreadInit(tid);
+        sysSpmOp(vcpu_index, tid, op, g_sysPeOfVcpu[vcpu_index] != 0);
+        return;
+    }
+    if (g_sysMode && (isMpiMagicOp(op) || isSpmMagicOp(op) || isRtMagicOp(op))) { sysRuntimeOpIgnored(op); return; }
 
     if (isMpiMagicOp(op)) {
         if (tid < MAX_THREADS) {
@@ -6039,7 +8035,8 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
 
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) g_roi_begin_seen = true;   // (1.12.115): see SimEnd
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) repRoiMark(0);   // (1.12.289): the REP counts at the first roi_begin
-    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysRoiBegin();   // system mode: the untimed phase ends
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
         // OWN roi_begin (the process-mode contract, per-rank deterministic).
@@ -6154,7 +8151,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
         // Co-sim: return the launching thread to a host core BEFORE the
         // termination flag, so the host core rejoin fast-forwards to the
         // global phase clock and host cycles absorb the device execution.
-        if (g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS) {
+        if (g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS && !g_sysMode) {   // system mode: no thread moved
             g_in_device_region.store(false);
             g_roi_offload_window.store(false, std::memory_order_release);   // 1.11.94
             if (g_mpi_thread_mode) {
@@ -6254,6 +8251,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
             g_postRoiSince = postRoiWallSec();
             __sync_synchronize();
             g_postRoiFree = 1;
+            if (g_sysMode) sysPostRoiBegin(tid);   // system mode: the guest runs on unsimulated (see there)
             if (zinfo->sched) zinfo->sched->releaseForPostRoi();   // (1.12.121): no thread is left waiting in the barrier
             zinfo->terminationConditionMet = true;
             return;
@@ -6278,6 +8276,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
             g_postRoiSince = postRoiWallSec();
             __sync_synchronize();
             g_postRoiFree = 1;
+            if (g_sysMode) sysPostRoiBegin(tid);   // system mode: the guest runs on unsimulated (see there)
             if (zinfo->sched) zinfo->sched->releaseForPostRoi();   // (1.12.121): no thread is left waiting in the barrier
             zinfo->terminationConditionMet = true;
         }
@@ -6416,6 +8415,23 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (readRcx(&rcx) && rcx != 0) {
         op = rcx;
     }
+    if (g_sysMode && (uint32_t)(op & 0xFFFFFFFF) == ZSIM_MAGIC_OP_SYS_MARK) { sysMark(vcpu_index, tid, (uint32_t)(op >> 32)); return; }
+    if (g_sysMode && sysRoiSpanAbsorbs(vcpu_index, (uint32_t)(op & 0xFFFFFFFF))) return;   // MPI processes: one region across the ranks
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_SNAPSHOT) { g_sysSnapshotOps.fetch_add(1); sysTurnAtReady(); return; }   // the snapshot point
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_ROI_CLOSE) { if (!sysRoiCloseAtExit()) return; op = ZSIM_MAGIC_OP_ROI_END; }
+    if (g_sysMode && sysMpiOp(vcpu_index, tid, op)) return;   // PIMID's MPI library: registrations, windows, runtime, barrier
+    if (g_sysMode && isMpiMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) {   // a rank on its PE
+        ensureThreadInit(tid);
+        sysPeMpiOp(vcpu_index, tid, op);
+        return;
+    }
+    if (g_sysMode && isRtMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) return;   // not a library rank's
+    if (g_sysMode && isSpmMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeN.load() > 0) {   // the PE scratchpad
+        ensureThreadInit(tid);
+        sysSpmOp(vcpu_index, tid, op, g_sysPeOfVcpu[vcpu_index] != 0);
+        return;
+    }
+    if (g_sysMode && (isMpiMagicOp(op) || isSpmMagicOp(op) || isRtMagicOp(op))) { sysRuntimeOpIgnored(op); return; }
 
     if (isMpiMagicOp(op)) {
         ensureThreadInit(tid);
@@ -6438,7 +8454,8 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
 
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) g_roi_begin_seen = true;   // (1.12.115): see SimEnd
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) repRoiMark(0);   // (1.12.289): the REP counts at the first roi_begin
-    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysRoiBegin();   // system mode: the untimed phase ends
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
         // OWN roi_begin (the process-mode contract, per-rank deterministic).
@@ -6528,7 +8545,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
         cosimRoiBeginOffload(tid);
     } else if (opcode == ZSIM_MAGIC_OP_ROI_END) {
         if (!g_mpi_thread_mode) roiWallEnd(tid, "roi_end");   // 1.12.18: on the core that ran the ROI, before any migration
-        if (g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS) {
+        if (g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS && !g_sysMode) {   // system mode: no thread moved
             g_in_device_region.store(false);
             g_roi_offload_window.store(false, std::memory_order_release);   // 1.11.94
             if (g_mpi_thread_mode) {
@@ -6628,6 +8645,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
             g_postRoiSince = postRoiWallSec();
             __sync_synchronize();
             g_postRoiFree = 1;
+            if (g_sysMode) sysPostRoiBegin(tid);   // system mode: the guest runs on unsimulated (see there)
             if (zinfo->sched) zinfo->sched->releaseForPostRoi();   // (1.12.121): no thread is left waiting in the barrier
             zinfo->terminationConditionMet = true;
             return;
@@ -6652,6 +8670,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
             g_postRoiSince = postRoiWallSec();
             __sync_synchronize();
             g_postRoiFree = 1;
+            if (g_sysMode) sysPostRoiBegin(tid);   // system mode: the guest runs on unsimulated (see there)
             if (zinfo->sched) zinfo->sched->releaseForPostRoi();   // (1.12.121): no thread is left waiting in the barrier
             zinfo->terminationConditionMet = true;
         }
@@ -6761,6 +8780,11 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
     tud->rtRegion = RTR_OTHER;   // 1.12.18: PIM runtime primitives
     tud->rtSym = 0;
     if (g_rt.enabled) rtClassifyTb(tb_addr, &tud->rtRegion, &tud->rtSym);
+    tud->tbPhys = tb_addr;   // system mode: the fields below (read only when g_sysMode)
+    tud->sysKernel = (uint8_t)((tb_addr >> 47) & 1);
+    tud->sysRep = 0; tud->sysEvAny = 0; tud->sysCost = 0;
+    memset(tud->sysEv, 0, sizeof(tud->sysEv));
+    if (g_sysMode) (void)qemu_plugin_translate_vaddr(tb_addr, &tud->tbPhys);
 
     /* Branch-predictor wiring (OOO and decode-enabled in-order): classify this
      * TB's TERMINATOR so its outcome can be resolved from the next TB's start
@@ -6857,6 +8881,21 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         qemu_plugin_insn_data(insn, insn_buf, sizeof(insn_buf));
         const uint8_t *bytes = insn_buf;
 
+        /* system mode (repeatable runs): the block's callback is the first callback of its first instruction, ahead of
+         * that instruction's own (PAUSE, a magic operation). A block the schedule leaves before it runs (a vCPU that
+         * waited for its turn while the translation cache was flushed) is left in that callback, so it has run none
+         * of them, and runs each once when it runs; behind them, a PAUSE that began a block ended the turn only when
+         * the cache was flushed while the vCPU waited, so the size of the cache changed the schedule. */
+        if (g_sysDet && i == 0) {
+            const bool rtRegs = (tud->rtSym & 0x8000) != 0 || (g_sys.runtimePc && !tud->sysKernel);
+            qemu_plugin_register_vcpu_insn_exec_cb(
+                insn, insn_exec_cb, rtRegs ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, tud);
+            bbl_registered = true;
+        }
+        /* system mode (repeatable runs): PAUSE (f3 90), the spin-wait hint, ends an untimed turn */
+        if (g_sysDet && insn_sz == 2 && bytes[0] == 0xf3 && bytes[1] == 0x90)
+            qemu_plugin_register_vcpu_insn_exec_cb(insn, sysPauseCb, QEMU_PLUGIN_CB_NO_REGS, NULL);
+
         /* Detect xchg %rcx, %rcx (48 87 c9) */
         if (insn_sz == 3 && bytes[0] == 0x48 && bytes[1] == 0x87
                 && bytes[2] == 0xc9) {
@@ -6919,11 +8958,31 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
 
         /* Register BBL callback on first non-magic instruction of TB */
         if (!bbl_registered) {
-            /* 1.12.18: a libgomp entry point reads registers (team size, return address) */
-            const bool rtRegs = (tud->rtSym & 0x8000) != 0;
+            /* 1.12.18: a libgomp entry point reads registers (team size, return address); system mode: a user block
+             * reads its instruction pointer (insn_exec_cb, pcD) */
+            const bool rtRegs = (tud->rtSym & 0x8000) != 0 || (g_sysMode && g_sys.runtimePc && !tud->sysKernel);
             qemu_plugin_register_vcpu_insn_exec_cb(
                 insn, insn_exec_cb, rtRegs ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, tud);
             bbl_registered = true;
+        }
+
+        if (g_sysMode) {   /* system mode: what the instruction adds to the block's pricing, and the TLB's upkeep */
+            const SysInsn si = sysDecode(bytes, insn_sz, (qemu_plugin_insn_vaddr(insn) >> 47) & 1, isAtomicRmw(bytes, insn_sz));
+            if (i == 0 && isRepString(bytes, insn_sz)) tud->sysRep = 1;
+            for (int ev : {si.ev, si.kev}) {
+                if (ev < 0) continue;
+                if (tud->sysEv[ev] < 255) tud->sysEv[ev]++;
+                tud->sysEvAny = 1;
+                if (ev < SYS_EV_PRICED) tud->sysCost += g_sys.evCycles[ev];
+            }
+            if (si.cr3Src >= 0 && (g_sys.tlbOn || g_sys.cswitchOn))   // the TLB's upkeep, the context-switch detection
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, sysCr3Write, QEMU_PLUGIN_CB_R_REGS, (void*)(uintptr_t)(si.cr3Src + 1));
+            else if (g_sys.tlbOn) {
+                if (si.invlpg)
+                    qemu_plugin_register_vcpu_insn_exec_cb(insn, sysInvlpg, QEMU_PLUGIN_CB_R_REGS, (void*)(uintptr_t)si.invlpgOperand);
+                else if (si.kernelEntry && g_sys.tlbReadLeafEntry)
+                    qemu_plugin_register_vcpu_insn_exec_cb(insn, sysKernelEntry, QEMU_PLUGIN_CB_R_REGS, NULL);
+            }
         }
 
         /* Register memory callback for every instruction (REP strings tagged for the guard above;
@@ -6950,7 +9009,7 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
  * roi_begin. Guest and host share the address space (guest_base 0), so that
  * mapping is found in /proc/self/maps. */
 static std::mutex g_stackMu;
-static uint64_t g_stackMapLen[MAX_VCPUS];          /* pending mmap(MAP_STACK) length per vCPU */
+static uint64_t g_stackMapLen[MAX_VCPU_SLOTS];          /* pending mmap(MAP_STACK) length per vCPU */
 static const uint32_t kStackMaps = 256;            /* recent MAP_STACK mappings, a ring */
 static uint64_t g_stackMapLo[kStackMaps], g_stackMapHi[kStackMaps];
 static uint32_t g_stackMapNext = 0;
@@ -7126,8 +9185,8 @@ static void stackAtRoiBeginReg() {
              (unsigned long)sp);
 }
 
-static uint32_t g_detFutexOp[MAX_VCPUS];   // (1.12.123): the futex op and nr_wake at entry
-static uint64_t g_detFutexNr[MAX_VCPUS];
+static uint32_t g_detFutexOp[MAX_VCPU_SLOTS];   // (1.12.123): the futex op and nr_wake at entry
+static uint64_t g_detFutexNr[MAX_VCPU_SLOTS];
 /* (1.12.157): THE GUEST'S FILE STATUS CARRIES NO HOST FILE STATE.
  * stat, fstat, lstat, newfstatat and statx answered with the host file's device, inode, times,
  * block size and block count: the dynamic linker stats every library it opens, glibc's stdio
@@ -7143,8 +9202,8 @@ static uint64_t g_detFutexNr[MAX_VCPUS];
  * AT_EMPTY_PATH) reports size 0: the guest's standard streams are the launcher's log files,
  * whose length follows the log. */
 static bool readGuestString(uint64_t addr, std::string* out);   // below
-static uint64_t g_statWant[MAX_VCPUS];   // the guest buffer of the stat call in flight (0: none)
-static int g_statFd[MAX_VCPUS];          // its descriptor when it names one (else -1)
+static uint64_t g_statWant[MAX_VCPU_SLOTS];   // the guest buffer of the stat call in flight (0: none)
+static int g_statFd[MAX_VCPU_SLOTS];          // its descriptor when it names one (else -1)
 static std::mutex g_statMu;
 static std::map<std::pair<uint64_t, uint64_t>, uint64_t> g_statIno;
 static uint64_t statGuestIno(uint64_t dev, uint64_t ino) {
@@ -7275,6 +9334,7 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
  */
 static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
     t_pimidVcpu = true;   // (1.12.137): this thread runs a vCPU (pimidPluginGuestRead)
+    t_sysVcpu = (int)vcpu_index;
     /* vCPUs created during SimInit are ZSim-internal (watchdog, contention sim).
      * They must not participate in the phase barrier. */
     if (!sim_initialized && vcpu_index > 0) {
@@ -7290,7 +9350,7 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
         /* Inherit DEVICE domain if spawned inside an active offload region,
          * so device-worker threads map to device PEs, not host cores. */
         int dom = g_in_device_region.load() ? DOMAIN_DEVICE : DOMAIN_HOST;
-        if (vcpu_index > 0) {   // (1.12.76): the domain its parent read at the clone (the parent records it as the clone returns)
+        if (vcpu_index > 0 && !g_sysMode) {   // (1.12.76): the domain its parent read at the clone (the parent records it as the clone returns); system mode: a guest CPU has no parent
             const int me = (int)syscall(SYS_gettid);
             bool found = false;
             for (int spin = 0; spin < 200000 && !found; spin++) {   // at most ~2 s
@@ -7303,8 +9363,24 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
             }
             if (!found) warn("[ZSim] thread %d: no clone record from its parent; its domain is read now", tid);
         }
+        if (g_sysMode && vcpu_index < MAX_VCPUS && g_sysPeIndexFn) {   // system mode: a PE CPU of the PE device
+            const int pe = g_sysPeIndexFn(vcpu_index);
+            if (pe >= 0 && pe < MAX_VCPUS) {
+                if (device_core_list.empty())
+                    panic("[pe] the PE device's CPU %u (vCPU %u) has no device core to run on: the configuration has no "
+                          "device cores", (unsigned)pe, vcpu_index);
+                g_sysPeOfVcpu[vcpu_index] = pe + 1;
+                g_sysPeVcpu[pe] = vcpu_index;
+                g_sysPeHome[pe] = (int)device_core_list[(uint32_t)pe % (uint32_t)device_core_list.size()];
+                int n = g_sysPeN.load();
+                while (pe + 1 > n && !g_sysPeN.compare_exchange_weak(n, pe + 1)) {}
+                dom = DOMAIN_DEVICE;
+            }
+        }
         thread_domain[tid].store(dom);
-        if (g_detOrder && vcpu_index > 0) g_detCredit[tid].store(1);   // (1.12.123): a new thread's first join
+        if (g_sysDet) g_sysOut[tid].store(1);   // system mode: off its core until its first join (credited by its wake or the hand-over)
+        else if (g_detOrder && vcpu_index > 0 && !(g_sysMode && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]))
+            g_detCredit[tid].store(1);   // (1.12.123): a new thread's first join; a PE CPU joins when a launch starts it
     }
 }
 
@@ -7440,9 +9516,9 @@ static bool guestShimOpen(const std::string& path, uint64_t flags, uint64_t mode
 static const int64_t kGuestRealtimeEpochSec = 1767225600;   // 2026-01-01T00:00:00Z
 static const int64_t kGuestTaiOffsetSec = 37;
 static const int64_t kGuestMonoBaseSec = 1000;
-static uint64_t g_guestClkLast[MAX_VCPUS];                    // per vCPU thread: its latest simulated nanosecond
+static uint64_t g_guestClkLast[MAX_VCPU_SLOTS];                    // per vCPU thread: its latest simulated nanosecond
 struct GuestDeadline { uint64_t addr = 0; uint8_t orig[16]; };
-static GuestDeadline g_guestDl[MAX_VCPUS];                    // a deadline moved for the running call, put back at its return
+static GuestDeadline g_guestDl[MAX_VCPU_SLOTS];                    // a deadline moved for the running call, put back at its return
 /* (1.12.280): the clock of each timerfd and POSIX timer the guest created (timerfd_create / timer_create), so an absolute
  * deadline armed on it (timerfd_settime TFD_TIMER_ABSTIME, timer_settime TIMER_ABSTIME) is moved like a wait's: the
  * value is the guest's simulated time, the timer runs on the host's clock. Before, sd-event (systemd's client
@@ -7450,8 +9526,8 @@ static GuestDeadline g_guestDl[MAX_VCPUS];                    // a deadline move
  * long past, so it fired at once and raced the reply it guarded. */
 static std::mutex g_tmrMu;
 static std::unordered_map<int64_t, int32_t> g_tfdClk, g_ptmClk;   // fd -> clock, timer id -> clock
-static int32_t g_tmrNewClk[MAX_VCPUS];                            // the clock of the create call in flight
-static uint64_t g_tmrNewIdAt[MAX_VCPUS];                          // timer_create: where the guest's timer id is written
+static int32_t g_tmrNewClk[MAX_VCPU_SLOTS];                            // the clock of the create call in flight
+static uint64_t g_tmrNewIdAt[MAX_VCPU_SLOTS];                          // timer_create: where the guest's timer id is written
 /* the calling thread's simulated time in ns: its core's raw clock at the core's own rate */
 static uint64_t guestSimNs(unsigned int vcpu) {
     uint64_t ns = 0;
@@ -8268,8 +10344,120 @@ static void syscall_cb(unsigned int vcpu_index,
 /**
  * Plugin exit -- dump stats and clean up.
  */
+/* system mode: the end-of-run report, one line per subject */
+static void sysReport() {
+    std::vector<std::string> L;
+    char b[1024];
+    uint64_t phys = 0, untr = 0, io = 0, idle = 0, rret = 0, rskip = 0, pcn = 0, pcmov = 0, pcfail = 0, wtim = 0, wleaf = 0, wser = 0, excdup = 0;
+    uint64_t lnoroot = 0, lunmapped = 0;
+    for (uint32_t v = 0; v < MAX_VCPUS; v++) {
+        const SysCpu& C = g_sysCpu[v];
+        phys += C.phys; untr += C.untranslated; io += C.io; idle += C.idleLeaves; rret += C.repRetired; rskip += C.repSkipped;
+        pcn += C.pcRead; pcmov += C.pcMoved; pcfail += C.pcFail; wtim += C.walkTimed; wleaf += C.walkLeaf; wser += C.walkSerial;
+        excdup += C.excDeliveries; lnoroot += C.leafNoRoot; lunmapped += C.leafUnmapped;
+    }
+    snprintf(b, sizeof(b), "[system] guest clock: %lu ns of simulated time handed over in %lu steps, %ld ns skipped while every CPU was idle%s",
+             (unsigned long)g_sysClockNs.load(), (unsigned long)g_sysClockPushes.load(), g_sysClockStat ? (long)g_sysClockStat(0) : -1L,
+             g_sysClockReleased.load() ? "; back on host time after the ROI"
+                                       : (g_sysPostRoiDet.load() ? "; after the ROI by instruction count (the untimed schedule)" : ""));
+    L.push_back(b);
+    snprintf(b, sizeof(b), "[system] timed memory accesses: %lu at guest-physical addresses, %lu not translated, %lu device (MMIO, not timed)",
+             (unsigned long)phys, (unsigned long)untr, (unsigned long)io);
+    L.push_back(b);
+    snprintf(b, sizeof(b), "[system] halted CPUs: %lu halts left a core; %lu left the consistent cut, %lu joins after them, %lu re-based to the"
+             " folded DRAM cut (%lu cycles); %lu wakes moved a CPU's clock to the time of its wake (%lu cycles past where it"
+             " resumed)", (unsigned long)idle, (unsigned long)g_sysHaltCutN.load(), (unsigned long)g_sysHaltJoinN.load(),
+             (unsigned long)g_sysRebaseN.load(), (unsigned long)g_sysRebaseCyc.load(), (unsigned long)g_sysWakeCatchN.load(),
+             (unsigned long)g_sysWakeCatchCyc.load());
+    L.push_back(b);
+    snprintf(b, sizeof(b), "[system] REP strings: %lu iterations retired, %lu inside a priced line", (unsigned long)rret, (unsigned long)rskip);
+    L.push_back(b);
+    if (g_sysTlb) {
+        uint64_t T[6] = {};
+        for (uint32_t v = 0; v < MAX_VCPUS; v++) {
+            const SysTlb& x = g_sysTlb[v];
+            T[0] += x.nL1Miss; T[1] += x.nWalk; T[2] += x.cycles; T[3] += x.nCr3; T[4] += x.nInvlpg; T[5] += x.nInvAll;
+        }
+        snprintf(b, sizeof(b), "[system] TLB: %lu first-level misses, %lu page walks, %lu cycles; %lu CR3 writes, %lu INVLPG (%lu not decoded:"
+                 " every non-global entry); data-TLB misses delayed on their access %lu (leaf entry read %lu; not read: %lu before the"
+                 " CPU's page-table root was known, %lu not mapped), charged as idle time %lu",
+                 (unsigned long)T[0], (unsigned long)T[1], (unsigned long)T[2], (unsigned long)T[3], (unsigned long)T[4], (unsigned long)T[5],
+                 (unsigned long)wtim, (unsigned long)wleaf, (unsigned long)lnoroot, (unsigned long)lunmapped, (unsigned long)wser);
+        L.push_back(b);
+    }
+    L.push_back("[system] kernel events:" + sysCountText());
+    if (zinfo->guestMem.on) {
+        const auto& g = zinfo->guestMem;
+        auto mean = [](uint64_t s, uint64_t n) { return n ? (double)s / (double)n : 0.0; };
+        snprintf(b, sizeof(b), "[system] guest memory requests by node: node 0 (the host's memory%s) %lu reads, %lu writes, mean read "
+                 "latency %.1f host cycles; node 1 (the device's memory%s) %lu reads, %lu writes, mean read latency %.1f host cycles; "
+                 "%lu at no address of either node",
+                 g.shared ? ", a share of the device's array" : "", (unsigned long)g.rd[0], (unsigned long)g.wr[0], mean(g.rdLat[0], g.rd[0]),
+                 g.shared ? ", the device's array behind the host's controller" : ", over the host-device link", (unsigned long)g.rd[1],
+                 (unsigned long)g.wr[1], mean(g.rdLat[1], g.rd[1]), (unsigned long)g.outside);
+        L.push_back(b);
+    }
+    snprintf(b, sizeof(b), "[system] exception deliveries not counted as interrupts %lu; pending cycles dropped at the first ROI begin %lu (%lu threads)",
+             (unsigned long)excdup, (unsigned long)g_sysPreRoiDropped.load(), (unsigned long)g_sysPreRoiDropN.load());
+    L.push_back(b);
+    if (g_sys.runtimePc) {
+        snprintf(b, sizeof(b), "[system] user code: %lu blocks read their instruction pointer, %lu ran at another address than translated, %lu reads failed",
+                 (unsigned long)pcn, (unsigned long)pcmov, (unsigned long)pcfail);
+        L.push_back(b);
+    }
+    if (g_sysWpLines.load() || g_sysWpDropped.load()) {
+        snprintf(b, sizeof(b), "[system] wrong-path instruction fetches: %lu lines at the guest-physical address of their target,"
+                 " %lu not fetched (the target had no translation)", (unsigned long)g_sysWpLines.load(),
+                 (unsigned long)g_sysWpDropped.load());
+        L.push_back(b);
+    }
+    if (g_sysDet) {
+        const detsched::Stats d = detsched::stats();
+        snprintf(b, sizeof(b), "[system] repeatable runs: untimed phases (before and after the ROI) %lu instructions in %lu turns (%lu went to another CPU, %lu ended by"
+                 " a spin-wait hint), guest clock"
+                 " advanced %lu ns by instruction count, timed phase from %ld ns with %lu CPU(s) handed over; wakes announced %ld (in the"
+                 " timed phase %lu credited, %lu given back, %lu gate passes); interrupts raised outside a vCPU %ld; work queued by another"
+                 " thread %ld; parked callbacks %ld, blocks left before they ran %ld (timed phase %lu, untimed phase %lu), translation-cache"
+                 " flushes %ld, instructions run alone (untimed) %lu",
+                 (unsigned long)d.insns, (unsigned long)d.turns, (unsigned long)d.switches, (unsigned long)d.pauses, (unsigned long)d.advanced,
+                 (long)g_sysHandoverNs.load(), (unsigned long)g_sysHandoverCpus.load(), (long)g_sysDetStat(0),
+                 (unsigned long)g_sysWakeCredits.load(), (unsigned long)g_sysWakeReturned.load(), (unsigned long)g_sysGatePasses.load(),
+                 (long)g_sysDetStat(1), (long)g_sysDetStat(2), (long)g_sysDetStat(4), (long)g_sysDetStat(5),
+                 (unsigned long)g_sysReplaySkips.load(), (unsigned long)g_sysRestartsEarly.load(), (long)g_sysDetStat(6),
+                 (unsigned long)g_sysExclSkips.load());
+        L.push_back(b);
+        if (g_sysDetStat(1) > 0) L.push_back("[system] WARNING: interrupts were raised outside the guest CPUs' threads (a device completing"
+                                             " on the host's time): this run is not covered by the repeatability of OS mode");
+    }
+    for (std::string& l : L) {   // which lines the repeatability claim covers
+        const bool whole = l.rfind("[system] guest clock:", 0) == 0 || l.rfind("[system] REP strings:", 0) == 0 ||
+                           l.rfind("[system] repeatable runs:", 0) == 0 || l.rfind("[system] exception deliveries", 0) == 0;
+        if (l.rfind("[system] WARNING", 0) != 0) l += whole ? " (whole run)" : " (ROI)";
+    }
+    L.push_back(g_sysPostRoiDet.load()
+                ? "[system] the lines marked (ROI) and the statistics (zsim.out) cover the region of interest; the lines marked"
+                  " (whole run) also count the unsimulated runs before and after it; all repeat bit for bit, except the count of"
+                  " work queued by another thread"
+                : "[system] the lines marked (ROI) and the statistics (zsim.out) cover the region of interest and repeat bit for bit;"
+                  " the lines marked (whole run) also count the run after the ROI, which runs on host time");
+    sysPeReport(L);
+    for (const std::string& l : L) qemu_plugin_outs((l + "\n").c_str());
+}
+
 static void plugin_exit(void *userdata) {
     (void)userdata;
+    g_sysWdStop.store(1);   // the run is ending: the stall watchdog stops (sysWatchdogStart)
+    pimid_jitter::debugReport(qemu_plugin_outs);   // debug only: the host jitter's line (nothing without it)
+    /* a host signal inside the timed ROI ends it here too when QEMU's shutdown came first (the CPUs stopped before
+     * the handler's thread acted): a run cut short writes no statistics either way */
+    if (g_sysTermSig) sysTermStop(g_sysTermSig);
+    if (g_sysTermStopped.load()) {   // a host signal ended the simulation (sysTermStop): no report, no statistics
+        pimid_noc_mark_state(PIMID_NOC_EXITED);
+        fprintf(stderr, "[system] the run was stopped by signal %d inside the timed ROI: no statistics\n", (int)g_sysTermSig);
+        fflush(stderr);
+        _exit(128 + (int)g_sysTermSig);
+    }
+    if (g_sysMode) sysReport();
     /* Shared detailed-MPI Garnet: mark this rank EXITED first, so peers'
      * merged-replay cuts stop including it immediately (no wait on the dead). */
     pimid_noc_mark_state(PIMID_NOC_EXITED);
@@ -8322,6 +10510,18 @@ int qemu_plugin_install(qemu_plugin_id_t id,
                         const qemu_info_t *info,
                         int argc, char **argv) {
     pluginId = id;
+    /* System mode: loaded by qemu-system, a guest kernel runs in the simulation (sys_mode.h). Its settings are read
+     * here and nowhere in a user-mode run. */
+    g_sysMode = info && info->system_emulation;
+    if (g_sysMode) g_maxVcpus = MAX_VCPU_SLOTS;   // system mode: the guest's CPUs and the PE device's, one slot each
+    if (g_sysMode) {
+        std::string err;
+        if (!sysLoadParams(g_sys, err)) {
+            qemu_plugin_outs(("ERROR: OS mode: " + err + "\n").c_str());
+            return -1;
+        }
+        g_sysTimed.store(!g_sys.untimedUntilRoi);
+    }
 
     /* Parse arguments */
     uint32_t argProcIdx = 0;
@@ -8355,7 +10555,7 @@ int qemu_plugin_install(qemu_plugin_id_t id,
     (void)system(mkdirCmd);
 
     /* Initialize vcpu->tid mapping and internal-vCPU tracking */
-    for (uint32_t i = 0; i < MAX_VCPUS; i++) {
+    for (uint32_t i = 0; i < MAX_VCPU_SLOTS; i++) {
         vcpuToTid[i] = UNINITIALIZED_CID;
         vcpu_is_internal[i] = false;
         in_zsim[i] = false;
@@ -8434,7 +10634,15 @@ int qemu_plugin_install(qemu_plugin_id_t id,
      * procIdx > 0 the process bits are OR-ed into it, and another process's
      * lines are not in this address space. */
     dqDataReadable = (procIdx == 0 && zinfo->numProcs == 1);
-    pimidGuestReadHook = pimidPluginGuestRead;   // (1.12.137)
+    pimidGuestReadHook = g_sysMode ? sysPluginGuestRead : pimidPluginGuestRead;   // (1.12.137); system mode: guest-physical lines
+    /* the guest's NUMA layout (sys.guestMemory) is a guest kernel's: a user-mode run with it would price virtual addresses
+     * as guest-physical ones */
+    if (zinfo->guestMem.on && !g_sysMode) {
+        qemu_plugin_outs("ERROR: the configuration lays out a guest's physical memory (sys.guestMemory, os: linux), and this QEMU "
+                         "runs a user-mode program\n");
+        return -1;
+    }
+    if (g_sysMode && zinfo->guestMem.on) sysGuestMemoryLayout();
     perProcessEndFlag = 0;
 
     /* Compute core-type masks for co-sim domain routing.
@@ -8618,8 +10826,12 @@ int qemu_plugin_install(qemu_plugin_id_t id,
      * (and therefore any magic op) can run. See g_mpi_thread_mode decl. */
     {
         const char* mpi_ranks_env = getenv("PIMID_MPI_RANKS");
+        /* system mode: PIMID's MPI model applies only inside PE launches; a host-side message-passing program's ranks
+         * are ordinary guest threads (or processes) that the guest kernel schedules, so the thread-MPI emulation (its
+         * message pricing, rank order, cut rules and last-rank ROI end) is off: the program's own ROI markers start and
+         * end the region (rank 0's roi_end), as in a shared-memory run */
         g_mpi_thread_mode = (mpi_ranks_env && atoi(mpi_ranks_env) > 1 &&
-                             !getenv("PIMID_MPI_RANK"));
+                             !getenv("PIMID_MPI_RANK") && !g_sysMode);
         g_spCut = PEMemoryInterface::singleProcCut();   // 1.12.18
         /* 1.11.19: remember the rank count.
          * 1.11.62: the flush no longer slices by it -- each rank
@@ -8696,6 +10908,25 @@ int qemu_plugin_install(qemu_plugin_id_t id,
         g_lockSync = on && !g_mpi_thread_mode;
         info("[ZSim] lock-word sync (simulation.lock_sync): %s", g_lockSync ? "on" : (on ? "off (thread-MPI)" : "off"));
     }
+    {   /* simulation.roi_start (PIMID_ROI_START): cold (the default) | warm; simulation.warm_instructions
+         * (PIMID_WARM_INSTRUCTIONS): OS mode, warm, only the untimed phase's last N instructions (0: all). A warm SE-mode
+         * run prints nothing here: it is the run as it always was. */
+        const char* rs = getenv("PIMID_ROI_START");
+        if (rs && strcmp(rs, "cold") && strcmp(rs, "warm")) panic("PIMID_ROI_START must be cold or warm (got %s)", rs);
+        g_roiCold = !(rs && !strcmp(rs, "warm"));
+        const char* wi = getenv("PIMID_WARM_INSTRUCTIONS");
+        g_warmInsns = wi ? strtoull(wi, nullptr, 10) : 0;
+        g_sysWarmOn = g_sysMode && !g_roiCold;
+        if (g_roiCold) {
+            info("[ZSim] region start (simulation.roi_start): cold -- at the ROI baseline the caches, prefetchers, branch predictors%s, "
+                 "DRAM row buffers, controller queues and measured latencies are as if nothing had run before the region",
+                 g_sysMode ? ", TLBs" : "");
+        } else if (g_sysMode) {
+            const std::string w = g_warmInsns ? "last " + std::to_string(g_warmInsns) + " instructions" : std::string("instructions");
+            info("[ZSim] region start (simulation.roi_start): warm -- the untimed phase's %s feed the caches, TLBs and branch "
+                 "predictors functionally", w.c_str());
+        }
+    }
     rtInit();   // 1.12.18: PIM runtime primitives (simulation.pim_runtime -> PIMID_PIM_RUNTIME)
     g_cosim_trace = (getenv("PIMID_COSIM_TRACE") != nullptr);
     if (g_cosim_trace) {
@@ -8726,10 +10957,115 @@ int qemu_plugin_install(qemu_plugin_id_t id,
     /* (1.12.157): PIMID seeds the guest (-seed); QEMU answers the guest's getrandom() from that seed only with
      * external/qemu-patches/0005, which exports this flag (without it the host answered, and glibc's malloc
      * stores a getrandom() value in every freed chunk, memory the DQ data statistics read) */
-    if (!dlsym(RTLD_DEFAULT, "qemu_getrandom_seeded"))
+    if (!g_sysMode && !dlsym(RTLD_DEFAULT, "qemu_getrandom_seeded"))   // system mode: the guest kernel answers getrandom()
         panic("this QEMU lacks external/qemu-patches/0005-linux-user-seeded-getrandom.patch (docs/build.md): "
               "the guest's getrandom() would come from the host");
-    {
+    if (g_sysMode) {
+        /* the guest clock (QEMU patch 0009), halted CPUs, interrupt and exception deliveries */
+        g_sysClockAdvance = (void (*)(int64_t))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_clock_advance");
+        g_sysClockRelease = (void (*)())dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_clock_release");
+        g_sysClockStat = (int64_t (*)(int))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_clock_stat");
+        /* repeatable runs (QEMU patch 0010): the clock owned from the VM start, the wake hook, parked callbacks */
+        g_sysClockOwn = (void (*)())dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_clock_own");
+        g_sysWakeHook = (void (*)(void (*)(unsigned int)))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_wake_hook");
+        g_sysPark = (int (*)(int))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_vcpu_park");
+        g_sysRestart = (void (*)(int))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_vcpu_restart");
+        g_sysStopping = (int (*)())dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_vcpu_stopping");
+        g_sysExclusive = (int (*)())dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_vcpu_exclusive");
+        g_sysDetStat = (int64_t (*)(int))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_det_stat");
+        g_sysTimeSource = (void (*)(int64_t (*)(unsigned int)))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_time_source");
+        g_sysDet = g_sysClockAdvance && g_sysClockOwn && g_sysWakeHook && g_sysPark && g_sysRestart && g_sysStopping &&
+                   g_sysExclusive && g_sysDetStat && g_sysTimeSource;
+        if (g_sysDet) {
+            g_sysClockOwn();
+            g_sysWakeHook(sysWake);
+            g_sysTimeSource(sysOwnNs);
+        }
+        /* the guest CPUs' cores (the out-of-order and in-order cores outside a device node) keep elapsed time
+         * (Core::pimidSetElapsedClock) */
+        for (uint32_t c = 0; c < zinfo->numCores; c++) {
+            Core* co = zinfo->cores[c];
+            if (co && !co->pimidDeviceGrid() && !pimidDeviceNodeCore(c)) co->pimidSetElapsedClock();
+        }
+        /* the PE device (QEMU patch 0011): which vCPUs are its PEs, its launches and ends */
+        g_sysPeIndexFn = (int (*)(unsigned int))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_pe_index");
+        if (auto peHooks = (void (*)(void (*)(int, unsigned, unsigned, unsigned, uint64_t),
+                                     void (*)(unsigned, unsigned, unsigned, uint64_t)))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_pe_hooks"))
+            peHooks(sysPeLaunch, sysPeExit);
+        /* replayable page faults (QEMU patch 0013): a PE's stall and its replay */
+        if (auto pfHooks = (void (*)(void (*)(unsigned, unsigned, uint64_t, uint32_t), void (*)(int, unsigned, unsigned)))
+                dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_pe_fault_hooks"))
+            pfHooks(sysPeFault, sysPeReplay);
+        /* a fault that ends a launch: its running PEs stop at a point the simulation fixes (QEMU patch 0013) */
+        g_sysPeStopFn = (void (*)(unsigned))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_pe_stop");
+        if (auto stopHook = (void (*)(bool (*)(unsigned, unsigned)))dlsym(RTLD_DEFAULT, "qemu_plugin_pimid_pe_stop_hook"))
+            if (g_sysPeStopFn) stopHook(sysPeStopHook);
+        qemu_plugin_register_vcpu_idle_cb(id, sysIdle, NULL);
+        OOOCore::wrongPathXlate = sysWrongPathXlate;   // wrong-path fetches at guest-physical addresses
+        if (g_sysDet) qemu_plugin_register_vcpu_resume_cb(id, sysResume, NULL);
+        qemu_plugin_register_vcpu_discon_cb(id, (enum qemu_plugin_discon_type)(QEMU_PLUGIN_DISCON_INTERRUPT | QEMU_PLUGIN_DISCON_EXCEPTION),
+                                            sysDiscontinuity, NULL);
+        for (uint32_t v = 0; v < MAX_VCPUS; v++) g_sysCpu[v].la57 = 0xff;
+        if (g_sys.tlbOn) {
+            g_sysTlb = new SysTlb[MAX_VCPU_SLOTS];
+            for (uint32_t v = 0; v < MAX_VCPUS; v++) g_sysTlb[v].init(g_sys);
+        }
+        /* REP strings on the out-of-order cores: their line accesses hold the queues, paced; the DRAM replay's gate
+         * holds the core's clock for them */
+        uint32_t nOoo = 0;
+        for (uint32_t i = 0; i < zinfo->numCores; i++) {
+            OOOCore* oc = zinfo->cores[i] ? zinfo->cores[i]->asOOOCore() : nullptr;
+            if (oc) { oc->setRepStringModel(g_sys.repFillsInFlight, g_sys.repPaceCycles, g_sys.repThrottle); nOoo++; }
+        }
+        DramEpochReplay::setRepThrottle(g_sys.repThrottle);
+        char sm[768];
+        snprintf(sm, sizeof(sm), "[system] system-mode QEMU: the guest kernel runs inside the simulation, one simulated core per guest CPU"
+                 " (%u cores, %u out-of-order); guest clock %s\n", zinfo->numCores, nOoo,
+                 g_sysClockAdvance ? "follows simulated time" : "on host time (this QEMU lacks the plugin clock of external/qemu-patches/0009)");
+        qemu_plugin_outs(sm);
+        if (const char* mr = getenv("PIMID_MPI_RANKS")) {
+            if (atoi(mr) > 1) {
+                snprintf(sm, sizeof(sm), "[system] message passing: the program's %d ranks run as ordinary guest threads under the guest"
+                         " kernel; PIMID's MPI model does not price their messages. Each rank may mark its region: the ROI runs from"
+                         " the first roi_begin to the roi_end that closes the last open one. Ranks as guest processes: the guest's"
+                         " MPICH (os_config.mpi_runtime: mpich).\n", atoi(mr));
+                qemu_plugin_outs(sm);
+                g_sysMpiNotice = true;
+                g_sysMpiProcs = (uint32_t)atoi(mr);
+            }
+        }
+        if (const char* mp = getenv("PIMID_SYS_MPI_PROCS")) {   // the guest runner's --mpiexec N
+            if (atoi(mp) > 0) g_sysMpiProcs = (uint32_t)atoi(mp);
+            if (atoi(mp) > 0) {
+                snprintf(sm, sizeof(sm), "[system] message passing: the program runs as %u processes, started by MPICH's mpiexec in the"
+                         " guest; their messages go through the guest's shared memory, timed as the guest's own execution. Each process"
+                         " may mark its region: the ROI runs from the first roi_begin to the roi_end that closes the last open one.\n",
+                         g_sysMpiProcs);
+                qemu_plugin_outs(sm);
+            }
+        }
+        if (g_sysDet) {
+            char tt[160];   // the untimed turn: a number of instructions, or adaptive (run.untimed_turn_insns 0)
+            if (g_sys.untimedTurnInsns) snprintf(tt, sizeof(tt), "turns of %lu instructions", (unsigned long)g_sys.untimedTurnInsns);
+            else snprintf(tt, sizeof(tt), "adaptive turns of %lu instructions (%lu while the guest boots without a snapshot)",
+                          (unsigned long)g_sys.untimedTurnRun, (unsigned long)g_sys.untimedTurnBoot);
+            snprintf(sm, sizeof(sm), "[system] repeatable: the guest clock is the simulation's from the VM start (seeded with the snapshot's);"
+                     " untimed phase one CPU at a time, %s (a spin-wait hint ends one), %lu ps of guest time per"
+                     " instruction; timed phase in the"
+                     " fixed thread order, every wake of a halted CPU announced to it; the guest's time stamp counter reads its CPU's own"
+                     " simulated time at the instruction; inside the ROI the guest clock, and so every timer, steps once per phase"
+                     " (%.3f us = %u cycles at %u MHz, os_config.phase_ns)\n",
+                     tt, (unsigned long)g_sys.untimedPsPerInsn,
+                     zinfo->freqMHz ? (double)zinfo->phaseLength / zinfo->freqMHz : 0.0, (unsigned)zinfo->phaseLength,
+                     (unsigned)zinfo->freqMHz);
+        } else {
+            snprintf(sm, sizeof(sm), "[system] WARNING: not repeatable: this QEMU lacks external/qemu-patches/0010 (the guest clock follows host"
+                     " time until the first ROI, and the guest CPUs' interleaving follows the host)\n");
+        }
+        qemu_plugin_outs(sm);
+        for (const std::string& l : sysParamsText(g_sys)) qemu_plugin_outs((l + "\n").c_str());
+    }
+    if (!g_sysMode) {   // user mode: the guest's processor queries (system mode: the guest kernel's own CPUs)
         char gm[256];
         snprintf(gm, sizeof(gm), "[guest] processors: the guest sees %u (0-%u, the simulated cores) in sched_getaffinity and"
                  " /sys/devices/system/cpu, not the host's [(1.12.107)]\n", g_guestCpus, g_guestCpus ? g_guestCpus - 1 : 0);

@@ -128,6 +128,9 @@ class OutputUnit : public Consumer
     int m_vc_per_vnet;
     NetworkLink *m_out_link;
     CreditLink *m_credit_link;
+  public:
+    inline CreditLink* creditLink() { return m_credit_link; }
+  private:
 
     // This is for the network link to consume
     flitBuffer outBuffer;

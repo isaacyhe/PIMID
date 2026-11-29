@@ -162,7 +162,7 @@ int main(int argc, char* argv[]) {
     pimid_spm_open(&spm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
 
     /* Kernel: each rank computes its rows of y (on slot pointers if prepped) */
     /* 1.12.18: no scratchpad -- the 1.12.17 code, unchanged */
@@ -190,7 +190,7 @@ int main(int argc, char* argv[]) {
             gemv_rows(&spm, A_local, x, y_local, (size_t)local_rows, (size_t)N);
     }
 
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     MPI_Barrier(MPI_COMM_WORLD);
     pimid_spm_close(&spm);
 

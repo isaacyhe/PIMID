@@ -121,14 +121,48 @@ class AggregateStat;
 class Network;
 
 /* Base class for all memory objects (caches and memories) */
+class MemObject;
+/* Every memory object, in construction order (InitSystem builds them single-threaded): the region's cold start
+ * (simulation.roi_start: cold) resets each one at the ROI baseline, in this order. */
+g_vector<MemObject*>& zsimAllMemObjects();
 class MemObject : public GlobAlloc {
     public:
+        MemObject() { zsimAllMemObjects().push_back(this); }
         //Returns response cycle
         virtual uint64_t access(MemReq& req) = 0;
         virtual void initStats(AggregateStat* parentStat) {}
         virtual const char* getName() = 0;
         virtual uint32_t getAccessLatency() const { return 0; }   // a cache's access latency (an L2 prefetcher tells a hit from a miss by it)
+        /* The region's cold start (simulation.roi_start: cold): the object's timing state goes back to what it was when
+         * it was built, as if nothing had run before the region. A cache empties (its dirty lines are written back
+         * untimed: no traffic, the memory's contents are the program's and do not change), a controller forgets its
+         * queues and measured load. Called once, at the ROI baseline, while no other core runs (the fixed thread
+         * order). Returns the number of dirty lines dropped (caches), else 0. */
+        virtual uint64_t coldReset() { return 0; }
+        /* Functional warming (OS mode, simulation.roi_start: warm): an access made while the guest is untimed updates
+         * the caches' contents only. A cache (or a port between two caches) passes such an access on to its parent;
+         * any other object (a memory controller, a router to memory) is not called at all, and the requester takes the
+         * state a memory would give it (pimidWarmMemState). */
+        virtual bool warmPassThrough() const { return false; }
 };
+
+/* Functional warming: true on the thread that feeds an untimed access into the caches (OS mode, roi_start: warm) */
+extern thread_local bool t_pimidWarm;
+/* The coherence state a memory gives the requester (the states SimpleMemory::access sets), without touching it. */
+inline uint64_t pimidWarmMemState(MemReq& req) {
+    switch (req.type) {
+        case PUTS: case PUTX: *req.state = I; break;
+        case GETS: *req.state = req.is(MemReq::NOEXCL) ? S : E; break;
+        case GETX: *req.state = M; break;
+        default: break;
+    }
+    return req.cycle;
+}
+/* A cache's call to its parent: under functional warming a parent that is not a cache is skipped (see above). */
+inline uint64_t pimidParentAccess(MemObject* parent, MemReq& req) {
+    if (__builtin_expect(t_pimidWarm, 0) && !parent->warmPassThrough()) return pimidWarmMemState(req);
+    return parent->access(req);
+}
 
 // Forward declarations for type checking without RTTI
 class FilterCache;
@@ -140,6 +174,7 @@ class BaseCache : public MemObject {
         virtual void setParents(uint32_t _childId, const g_vector<MemObject*>& parents, Network* network) = 0;
         virtual void setChildren(const g_vector<BaseCache*>& children, Network* network) = 0;
         virtual uint64_t invalidate(const InvReq& req) = 0;
+        bool warmPassThrough() const override { return true; }
 
         // Virtual type checks for use without RTTI (Pin 4.x requires -fno-rtti)
         virtual FilterCache* asFilterCache() { return nullptr; }

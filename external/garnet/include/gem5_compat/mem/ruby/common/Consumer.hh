@@ -59,14 +59,23 @@ public:
     // Must be called when resetting network state to prevent stale
     // wakeupTicks_ entries from causing event dedup in scheduleEventAbsolute.
     void clearSchedule() {
+        m_poked = true;
         wakeupTicks_.clear();
         if (wakeupEvent_.isScheduled()) {
             gem5::deschedule(wakeupEvent_);
         }
     }
 
+    /* On-demand wakeup bodies (TreeRouter): a consumer is "poked" when anything other than its own wakeup schedules it
+     * (a link delivering a flit or a credit, an injection, a dequeue callback) or its schedule is cleared (a reset).
+     * A consumer whose last wakeup changed nothing, and that nothing has poked since, sees the same inputs again. */
+    static Consumer*& running() { static Consumer* c = nullptr; return c; }
+    bool poked() const { return m_poked; }
+    void clearPoked() { m_poked = false; }
+
     // Schedule event at absolute time
     void scheduleEventAbsolute(Tick timeAbs) {
+        if (running() != this) m_poked = true;
         if (wakeupTicks_.find(timeAbs) != wakeupTicks_.end())
             return; // Already scheduled
 
@@ -113,14 +122,18 @@ private:
         // later scheduleEventAbsolute() is always honored.
         wakeupTicks_.erase(wakeupTicks_.begin(), wakeupTicks_.upper_bound(now));
 
-        // Call the actual wakeup handler
+        // Call the actual wakeup handler (the consumer running it is known: its own schedules are not pokes)
+        Consumer* const prev = running();
+        running() = this;
         wakeup();
+        running() = prev;
 
         // Schedule next wakeup if needed
         scheduleNextWakeup();
     }
 
     std::set<Tick> wakeupTicks_;
+    bool m_poked = true;
     EventFunctionWrapper wakeupEvent_;
     ClockedObject* em_;
 };

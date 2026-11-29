@@ -133,23 +133,30 @@ class PrintExpr {
     _exit(PANIC_EXIT_CODE); \
 }
 
+/* PIMID: the stream's own lock (flockfile) keeps one message, header, text and newline, in one piece when several
+ * threads print at once (the guest CPUs of a system-mode run start together); without it the pieces of two messages
+ * could interleave in the stream's buffer. One thread's output is unchanged. */
 #define warn(args...) \
 { \
     log_lock(); \
+    flockfile(logFdErr); \
     fprintf(logFdErr, "%sWARN: ", logHeader); \
     fprintf(logFdErr, args); \
     fprintf(logFdErr, "\n"); \
     fflush(logFdErr); \
+    funlockfile(logFdErr); \
     log_unlock(); \
 }
 
 #define info(args...) \
 { \
     log_lock(); \
+    flockfile(logFdOut); \
     fprintf(logFdOut, "%s", logHeader); \
     fprintf(logFdOut, args); \
     fprintf(logFdOut, "\n"); \
     fflush(logFdOut); \
+    funlockfile(logFdOut); \
     log_unlock(); \
 }
 

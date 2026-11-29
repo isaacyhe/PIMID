@@ -4,12 +4,13 @@
 
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://isocpp.org/)
-[![Version](https://img.shields.io/badge/version-1.12.300-green.svg)]()
+[![Version](https://img.shields.io/badge/version-1.13.0-green.svg)]()
 [![arXiv](https://img.shields.io/badge/arXiv-2607.24196-b31b1b.svg)](https://arxiv.org/abs/2607.24196)
 
 PIMID is a cycle-accurate simulator for Processing-in-Memory (PIM)
-architectures. Workloads execute under QEMU user-mode emulation; a TCG plugin
-drives ZSim microarchitectural models backed by Ramulator2, CACTI, NVSim,
+architectures. Workloads run in SE mode, the program alone under QEMU's user-mode
+emulator, or in OS mode, Linux and the program under QEMU's system emulator
+([docs/modes.md](docs/modes.md)); a TCG plugin drives ZSim microarchitectural models backed by Ramulator2, CACTI, NVSim,
 McPAT, and Garnet for timing, power, and area.
 
 <br clear="all" />
@@ -38,17 +39,24 @@ McPAT, and Garnet for timing, power, and area.
   (there are no co-simulation-specific workloads) -> [docs/benchmarks.md](docs/benchmarks.md)
 - **Power/area** via McPAT -> [docs/power.md](docs/power.md)
 
-## What 1.12 simulates
+## What PIMID simulates
 
 Every hardware block is written under `system:` as `hosts`, `devices` (a
-memory with PEs) and `memories` (a memory without PEs). 1.12 simulates these
-three system shapes:
+memory with PEs) and `memories` (a memory without PEs). PIMID simulates these
+system shapes:
 
 | Shape | Nodes | What runs |
 |---|---|---|
 | Device run | one device | the PIM device alone; its memory is the device's |
 | Co-simulation | one host + one device | the device is the host's main memory |
 | Co-simulation with host memory | one host + one memory + one device | the memory is the host's own main memory, with its own technology and DDR5 speed grade; the device is the PIM accelerator |
+| Host alone (OS mode only) | one host | Linux and the program on the host's own memory, one guest memory node |
+
+A host runs its program in SE mode (`os: none`, the default: the program alone
+under QEMU's user-mode emulator) or in OS mode (`os: linux`: Linux 6.8.12 and
+the program under QEMU's system emulator, the device's memory a memory node of
+the guest and its PEs a device the guest drives); see
+[docs/modes.md](docs/modes.md) and [docs/os_mode.md](docs/os_mode.md).
 
 Each device and memory may declare its address window, and the host and the
 device what they may address (`address`, `allowed_address_ranges`, 1.12.12);
@@ -56,9 +64,9 @@ without them the memory takes the first 4 GB window and the device the next.
 See [docs/yaml_reference.md](docs/yaml_reference.md).
 
 **Multi-node systems are not supported.** Several hosts, several devices,
-several memories, a host-only system (a host with no device), and a device or
-host reaching other nodes' memory beyond the wiring above are refused at load,
-by name, rather than run on a model that does not exist.
+several memories, a host with only a memory, a host alone in SE mode, and a
+device or host reaching other nodes' memory beyond the wiring above are refused
+at load, by name, rather than run on a model that does not exist.
 
 ## Project layout
 
@@ -191,7 +199,7 @@ also cite its paper:
 | McPAT | power and area | [Li et al., MICRO 2009](https://doi.org/10.1145/1669112.1669172) | [HewlettPackard/mcpat](https://github.com/HewlettPackard/mcpat) |
 | Wattch | clock-network power model (H-tree wiring, repeaters, clocked loads; conditional clocking by measured activity), implemented inside the McPAT fork since 1.12.18 -- the model, no code reused | [Brooks, Tiwari and Martonosi, ISCA 2000](https://doi.org/10.1145/339647.339657) | -- |
 | ZSim | microarchitectural core models | [Sanchez and Kozyrakis, ISCA 2013](https://doi.org/10.1145/2485922.2485963) | [s5z/zsim](https://github.com/s5z/zsim) |
-| QEMU | user-mode execution and TCG plugins | [Bellard, USENIX ATC 2005](https://www.usenix.org/legacy/publications/library/proceedings/usenix05/tech/freenix/bellard.html) | [qemu-project/qemu](https://gitlab.com/qemu-project/qemu) |
+| QEMU | the emulators of SE mode and OS mode, and TCG plugins | [Bellard, USENIX ATC 2005](https://www.usenix.org/legacy/publications/library/proceedings/usenix05/tech/freenix/bellard.html) | [qemu-project/qemu](https://gitlab.com/qemu-project/qemu) |
 
 **These are not stock copies.** Each carries our defect fixes, added models, and
 calibration against vendor and JEDEC source data, so PIMID's numbers need not

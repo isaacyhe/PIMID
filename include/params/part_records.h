@@ -272,6 +272,24 @@ struct CacheRecord {
 /* Loads params/cache/default.yaml (PIMID_PARAMS honoured); false + error on a
  * missing file or field, or a value outside its range. */
 bool loadCacheRecord(CacheRecord& out, std::string& error);
+/* A named host preset (params/host/<name>.yaml, system.hosts[].preset): a processor's clock and its caches in the cache
+ * record's `host` format (sizes, associativity, load-to-use latencies, L3 inclusion), and optionally the L3's total size.
+ * A host with a preset takes them for every key its configuration does not give. */
+struct HostPreset {
+    std::string name, file, record;
+    double frequency_mhz = -1.0;
+    int l3_kb = -1;          // the L3's total size (KB) when the processor's L3 is not one slice per core; -1 = slices
+    HostCacheRecord host;
+    /* system mode (os: linux) only: the TLB geometry (l1_sets, l1_ways, l2_sets, l2_ways) and the user-mode instruction
+     * cycles (iret, xsave, xrstor, verw) of the processor, handed to the plugin as PIMID_SYS_* variables; -1 = the os
+     * record's */
+    int tlb[4] = {-1, -1, -1, -1};
+    int user_cycles[4] = {-1, -1, -1, -1};
+};
+/* The PIMID_SYS_* variables a preset's system-mode fields set (name, value), in a fixed order; empty without them. */
+std::vector<std::pair<std::string, std::string>> hostPresetSystemVariables(const HostPreset& p);
+/* Loads params/host/<name>.yaml (PIMID_PARAMS honoured); false + error (naming the presets shipped) otherwise. */
+bool loadHostPreset(const std::string& name, HostPreset& out, std::string& error);
 /* The slice rule: clamp(size_kb / (slice_mb * 1024), 1, 32). */
 int cacheBanksSlice(int size_kb, int slice_mb);
 std::string describeCacheRecord(const CacheRecord& rec);
@@ -327,6 +345,23 @@ bool loadCoreRecord(CoreRecord& out, std::string& error);
  * disagrees with the timing core; the template is the authority. */
 constexpr int kOooRobRetireWidth = 4;
 std::string describeCoreRecord(const CoreRecord& rec);
+
+/* The host-device link's load/store record (params/link/load_store.yaml): for every link class, the latency a host
+ * load or store of one line in the device's memory adds over the same access to the host's own memory -- the link's
+ * round trip and the protocol and port logic on both sides; the DRAM access itself is the device's controller's -- with
+ * its source. A guest kernel's run (os: linux) whose device memory (its second memory node) is reached over the link
+ * prices every node-1 access with its class's row; power.link.load_store_ns replaces the row for one run. */
+struct LinkLoadStoreRow { double added_ns = -1.0; std::string source; };
+struct LinkLoadStoreRecord {
+    std::string file, record;
+    std::map<std::string, LinkLoadStoreRow> classes;   // link class (power.link.link_type) -> its row
+};
+/* The link classes PIMID's link model distinguishes (power.link.link_type, system.network.links[].type); the record
+ * carries a row for each. */
+const std::vector<std::string>& linkClassNames();
+/* Loads params/link/load_store.yaml (PIMID_PARAMS honoured); false + error on a missing file, class or field, or an
+ * added latency outside 0..100000 ns. */
+bool loadLinkLoadStoreRecord(LinkLoadStoreRecord& out, std::string& error);
 
 } // namespace params
 } // namespace pimid

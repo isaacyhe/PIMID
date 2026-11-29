@@ -112,6 +112,11 @@ class StreamPrefetcher : public BaseCache {
 
         uint64_t access(MemReq& req);
         uint64_t invalidate(const InvReq& req);
+        uint64_t coldReset() override {   // MemObject::coldReset: the stream table as built
+            timestamp = 0;
+            for (uint32_t i = 0; i < 16; i++) { tag[i] = 0; array[i] = Entry(); }
+            return 0;
+        }
 };
 
 
@@ -184,6 +189,9 @@ class L2StreamPrefetcher : public BaseCache {
         void setChildren(const g_vector<BaseCache*>& children, Network* network);
         uint64_t access(MemReq& req);
         uint64_t invalidate(const InvReq& req) { return child->invalidate(req); }
+        /* MemObject::coldReset: the streams and the L2's outstanding-request entries as built; the lines prefetched
+         * and not yet consumed are dropped */
+        uint64_t coldReset() override;
         /* The superqueue entries of core `core`'s L2 (0: no L2 prefetcher), known once the core's first L1D miss
          * has passed: a replay that releases a core's prefetch records in a closed loop gates them by it. */
         static uint32_t superqueueOf(uint32_t core);

@@ -61,7 +61,7 @@ int main(int argc, char* argv[]) {
     pimid_spm_open(&spm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
 
     /* Kernel: each rank computes partial sum */
     double local_sum = 0.0;
@@ -81,7 +81,7 @@ int main(int argc, char* argv[]) {
     double global_sum = 0.0;
     MPI_Reduce(&local_sum, &global_sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
 
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     MPI_Barrier(MPI_COMM_WORLD);
     pimid_spm_close(&spm);
 

@@ -1183,6 +1183,19 @@ public:
             runBatchDrain_(std::move(kv.second), kv.first);
     }
 
+    /* The region's cold start (simulation.roi_start: cold), after the records made before the region were replayed:
+     * the measured latencies (per pair, the average, the epochs' accumulators and snapshots) as built, so the region's
+     * first epoch is priced at the zero-load latencies, as a network nothing had crossed. The routers themselves start
+     * every replay batch empty (resetGarnetState). */
+    void coldReset() {
+        futex_lock(&epochLock_);
+        if (pairLat_) for (size_t i = 0; i < pairCells_(); ++i) pairLat_[i].store(0, std::memory_order_relaxed);
+        batchAvgLatency_.store(0, std::memory_order_relaxed);
+        epochAvgLat_.clear(); tmPairAcc_.clear(); tmSnaps_.clear(); epochPairAcc_.clear(); snaps_.clear();
+        bootSnap_ = FrozenSnap();
+        anyPublished_ = false; lastPublishedEpoch_ = 0;
+        futex_unlock(&epochLock_);
+    }
     /* 1.12.18: see frozenPublish_. Set once by the plugin
      * for single-process runs (no thread-MPI, no shared NoC). */
     void setEpochFrozenPublish(bool on) { frozenPublish_ = on; }

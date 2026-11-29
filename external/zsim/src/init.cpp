@@ -523,6 +523,7 @@ CacheGroup* BuildCacheGroup(Config& config, const string& name, bool isTerminal)
 
 static void InitSystem(Config& config) {
     HostFabric* hostFabric = nullptr;   // 1.12.23: the host's on-chip fabric (built with the host MCs)
+    GuestNodeRouter* guestRouter = nullptr;   // system mode: the host's memory requests by guest NUMA node
     unordered_map<string, string> parentMap; //child -> parent
     unordered_map<string, vector<vector<string>>> childMap; //parent -> children (a parent may have multiple children)
 
@@ -1032,6 +1033,43 @@ static void InitSystem(Config& config) {
              zinfo->bridge.bytesPerCycle, zinfo->bridge.channels, zinfo->bridge.uncachedCycles);
     }
 
+    /* System mode (os: linux): the guest's two NUMA nodes (zsim.h, GlobSimInfo::guestMem), laid out by PIMID's launcher
+     * and the guest runner from the configuration. Only a guest kernel's run has the block. */
+    if (config.exists("sys.guestMemory")) {
+        auto& g = zinfo->guestMem;
+        g.on = true;
+        g.shared = config.get<uint32_t>("sys.guestMemory.shared") != 0;
+        g.node0Low = config.get<uint64_t>("sys.guestMemory.node0Low");
+        g.node0Size = config.get<uint64_t>("sys.guestMemory.node0Size");
+        g.node1Base = config.get<uint64_t>("sys.guestMemory.node1Base");
+        g.node1Size = config.get<uint64_t>("sys.guestMemory.node1Size");
+        g.hostPagesPerUnit = config.get<uint32_t>("sys.guestMemory.hostPagesPerUnit");
+        g.node1PagesPerUnit = config.get<uint32_t>("sys.guestMemory.node1PagesPerUnit");
+        const uint64_t units = config.get<uint64_t>("sys.hierarchy.totalUnits", 0);
+        const uint64_t ppu = config.get<uint64_t>("sys.hierarchy.pagesPerUnit", 0);
+        const uint64_t hi = 1ull << 32;
+        if (g.node0Low == 0 || g.node0Low > g.node0Size || g.node0Low > hi || g.node1Size == 0 || g.node1PagesPerUnit == 0)
+            panic("sys.guestMemory: an empty node or node 0 below 4 GiB larger than the node (node0Low %lu, node0Size %lu, node1Size %lu)",
+                  (unsigned long)g.node0Low, (unsigned long)g.node0Size, (unsigned long)g.node1Size);
+        const uint64_t n0End = (g.node0Size > g.node0Low) ? hi + (g.node0Size - g.node0Low) : g.node0Low;
+        if (g.node1Base < hi || g.node1Base < n0End)
+            panic("sys.guestMemory: node 1 at 0x%lx overlaps node 0 (which ends at 0x%lx) or the space below 4 GiB",
+                  (unsigned long)g.node1Base, (unsigned long)n0End);
+        if (units && ppu && ((uint64_t)g.hostPagesPerUnit + g.node1PagesPerUnit != ppu || g.node1Size > units * g.node1PagesPerUnit * 4096ull))
+            panic("sys.guestMemory: the host's %u and node 1's %u pages per unit are not the device's %lu, or node 1 (%lu bytes) "
+                  "is larger than %lu units of %u pages", g.hostPagesPerUnit, g.node1PagesPerUnit, (unsigned long)ppu,
+                  (unsigned long)g.node1Size, (unsigned long)units, g.node1PagesPerUnit);
+        char above[64] = "";
+        if (g.node0Size > g.node0Low) snprintf(above, sizeof above, " and [0x100000000, 0x%lx)", (unsigned long)n0End);
+        char share[64] = "";
+        if (g.shared) snprintf(share, sizeof share, ", above the host's %u", g.hostPagesPerUnit);
+        info("[ZSim] guest memory (OS mode): node 0, the host's memory (%s), at [0, 0x%lx)%s; node 1, the device's memory, "
+             "at [0x%lx, 0x%lx), %u pages in every unit of the device%s",
+             g.shared ? "a share of the device's array: the lowest pages of every unit" : "the declared host memory",
+             (unsigned long)g.node0Low, above, (unsigned long)g.node1Base, (unsigned long)(g.node1Base + g.node1Size),
+             g.node1PagesPerUnit, share);
+    }
+
     // Case-1 COHERENCE flush accounting (1.7.2). Standalone top-level block,
     // read whether or not a DRAM hierarchy is present. Charged on the host core
     // at roi_begin in system-scope co-sim (see qemu_zsim_plugin coherenceFlushCycles).
@@ -1108,6 +1146,22 @@ static void InitSystem(Config& config) {
              zinfo->launch.enabled ? "enabled" : "present-disabled",
              zinfo->launch.doorbellCycles, zinfo->launch.dispatchCycles,
              zinfo->launch.cmdBytes, zinfo->launch.ackBytes);
+    }
+
+    // The PE device's replayable page faults (OS mode, faults: replay): the block is emitted only then. zinfo is
+    // allocated zeroed (no member initializers run): -1 = from the bridge model, set here.
+    zinfo->peFault.reportCycles = -1;
+    zinfo->peFault.replayCycles = -1;
+    if (config.exists("sys.peFault")) {
+        zinfo->peFault.replay = config.get<uint32_t>("sys.peFault.replay", 0) != 0;
+        if (config.exists("sys.peFault.reportCycles"))   // absent: from the bridge model
+            zinfo->peFault.reportCycles = (int64_t)config.get<uint64_t>("sys.peFault.reportCycles", 0);
+        if (config.exists("sys.peFault.replayCycles"))
+            zinfo->peFault.replayCycles = (int64_t)config.get<uint64_t>("sys.peFault.replayCycles", 0);
+        info("[ZSim] PE page faults: replay %s, report latency %s, replay latency %s",
+             zinfo->peFault.replay ? "on" : "off",
+             zinfo->peFault.reportCycles < 0 ? "from the bridge" : std::to_string(zinfo->peFault.reportCycles).c_str(),
+             zinfo->peFault.replayCycles < 0 ? "from the bridge" : std::to_string(zinfo->peFault.replayCycles).c_str());
     }
 
     // Read node map (multi-host/multi-device system mode)
@@ -1570,6 +1624,53 @@ static void InitSystem(Config& config) {
                     mems.resize(1);
                     mems[0] = splitter;
                 }
+            }
+
+            /* System mode (os: linux): the host's memory requests by the guest NUMA node their guest-physical line lands in
+             * (zsim.h, GlobSimInfo::guestMem). Shared array: both nodes are the controller above (the device's array), the
+             * node only decides the place on the array (PEMemoryInterface::hostTarget); the router counts. Declared host
+             * memory: node 0 is the controller above; node 1 is the device's memory, reached through a port of its own on
+             * the host's side of the host-device link: the host's memory path (the host-path adder) and the link's
+             * load/store latency of its class (what the link adds to a load or store over one of the host's own memory),
+             * then the device's replayed controller (a host interface of the device's instance; the M/D/1 at the device
+             * memory's zero-load latency before its first replayed epoch). */
+            if (zinfo->guestMem.on) {
+                auto& g = zinfo->guestMem;
+                if (mems.size() != 1) panic("sys.guestMemory: the host's memory path has %lu controllers without an address split; the guest's nodes need one path", (unsigned long)mems.size());
+                MemObject* node1 = mems[0];
+                if (!g.shared) {
+                    const string pType = config.get<const char*>("sys.mem.type", "Simple");
+                    if (pType != "Simple" && pType != "WeaveSimple")
+                        panic("sys.guestMemory: node 1's port needs a Simple or WeaveSimple host controller (got %s)", pType.c_str());
+                    const uint32_t hFreq = config.get<uint32_t>("sys.mem.hostFreqMHz", zinfo->freqMHz);
+                    /* the link's load/store latency of its class (params/link/load_store.yaml, or power.link.load_store_ns),
+                     * host cycles: what a load or store of a node-1 line adds over one of node 0 */
+                    const uint64_t link = config.get<uint32_t>("sys.guestMemory.linkLoadStoreCycles");
+                    const string linkClass = config.get<const char*>("sys.guestMemory.linkClass");
+                    const uint32_t hPath = config.get<uint32_t>("sys.mem.hostPathCycles", 0);
+                    g.devicePathCycles = (uint32_t)(hPath + link);
+                    const uint32_t dLat = config.get<uint32_t>("sys.guestMemory.deviceLatency");
+                    const uint32_t dBw = config.get<uint32_t>("sys.guestMemory.deviceBandwidth");
+                    g_string pn("guest-node1");
+                    SimpleMemory* port = (pType == "WeaveSimple")
+                        ? new WeaveSimpleMemory(zinfo->lineSize, zinfo->freqMHz, dBw, dLat + g.devicePathCycles, dLat + g.devicePathCycles, 0, pn)
+                        : new SimpleMemory(zinfo->lineSize, zinfo->freqMHz, dBw, dLat + g.devicePathCycles, pn);
+                    port->dqData().setBeatBytes(config.get<uint32_t>("sys.hierarchy.dqBeatBytes", 8));
+                    if (zinfo->dramReplay && !rawMIs.empty()) {
+                        PEMemoryInterface* m0 = rawMIs[0];
+                        zinfo->dramReplay->setHostTarget([m0](uint64_t la, uint32_t& u, uint32_t& s, uint64_t& r, uint64_t& c) { m0->hostTarget(la, u, s, r, c); });
+                        const uint32_t mi = zinfo->dramReplay->addHostInterface(1000000ull * hFreq);
+                        port->setHostReplay(zinfo->dramReplay, mi, g.devicePathCycles);
+                        zinfo->dramReplay->bindCounters(mi, port->rdCounter(), port->wrCounter());
+                    }
+                    node1 = port;
+                    info("[ZSim] guest memory: node 1 is reached over the %s link: %u host cycles (the host path %u + the link's load/store "
+                         "latency %lu) on top of %s", linkClass.c_str(), g.devicePathCycles, hPath, (unsigned long)link,
+                         zinfo->dramReplay ? "the device's replayed controller (a host interface of its instance)"
+                                           : "the device memory's zero-load latency (M/D/1; the device's memory is not replayed)");
+                }
+                guestRouter = new GuestNodeRouter(mems[0], node1, "guestMem");
+                mems[0] = guestRouter;
             }
 
             /* 1.12.23: the host on-chip fabric (multi-core host; a 1-core host
@@ -2199,6 +2300,10 @@ static void InitSystem(Config& config) {
     if (hostFabric) {   // 1.12.23: the host fabric counters, their own ROI-rebased group
         AggregateStat* hs = hostFabric->initStats(zinfo->rootStat);
         if (hs) zinfo->roiRebaseStats->push_back(hs);
+    }
+    if (guestRouter) {   // system mode: the requests by guest NUMA node, their own ROI-rebased group (`mem` holds controllers only)
+        AggregateStat* gs = guestRouter->initOwnStats(zinfo->rootStat);
+        zinfo->roiRebaseStats->push_back(gs);
     }
     /* 1.9.35: in co-simulation the PE memory interfaces were CONSTRUCTED and
      * then dropped from `mems` (see the cosimMode branch above, which clears the

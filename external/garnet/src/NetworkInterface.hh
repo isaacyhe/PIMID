@@ -343,6 +343,12 @@ class NetworkInterface : public ClockedObject, public Consumer
     // Input Flit Buffers
     // The flit buffers which will serve the Consumer
     std::vector<flitBuffer>  niOutVcs;
+    /* On-demand wakeup bodies (see NetworkInterface::wakeup): the previous wakeup changed nothing */
+    uint64_t m_sends = 0;           // flits handed to an output link (scheduleFlit)
+    bool sameAsLast_ = false;
+    Tick sameUntil_ = 0, sameNext_ = 0;
+    bool sameRescheduled_ = false;
+    void noteNoChange();
     std::vector<Tick> m_ni_out_vcs_enqueue_time;
 
     // The Message buffers that takes messages from the protocol

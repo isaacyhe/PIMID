@@ -1,0 +1,53 @@
+# PIMID link record: what a host load or store of one line in the device's memory adds, over the same access to the
+# host's own memory, when the device is reached over a host-device link. It is read by a guest kernel's run (os: linux)
+# with a declared host memory (system.memories[]): the device's memory is then the guest's second memory node, and every
+# host access to it pays the host's memory path, this added latency of the link's class (power.link.link_type, or the
+# class the device's attachment implies) and the device's own replayed memory controller. power.link.load_store_ns
+# replaces the value for one run. Every class needs a row; PIMID_PARAMS names another directory holding link/load_store.yaml.
+#
+# The value covers the link's round trip (the request out, the data back) and the protocol and port logic on both
+# sides; it leaves out the DRAM access, which the device's controller prices. Where a source gives a total load latency,
+# the value is that total minus the local-memory latency the same source measured. A host load of a device's memory
+# over PCIe is an uncached MMIO read, whose measured total holds no DRAM access, so the total is the value.
+#
+# pcie_gen3 766: a 64 B MMIO read takes 766.0 ns on a PCIe Gen3 host (Xeon Gold 6248, Alveo U55C) (W. Hou, J. Zhang,
+#   Z. Wang, M. Liu, "Understanding Routable PCIe Performance for Composable Infrastructures", NSDI 2024, Sec. 4.2,
+#   Fig. 3a). A device's 64 B DMA read of host memory, the reverse direction, takes 493-520 ns at least (R. Neugebauer et
+#   al., "Understanding PCIe performance for end host networking", SIGCOMM 2018, Fig. 6).
+# pcie_gen4 1026: "median MMIO read latency of 982ns (8B) and 1026ns (64B AVX512)" on an Ice Lake host to an E810 NIC
+#   over PCIe 4.0 x16 (H. Schuh, A. Krishnamurthy, D. Culler, H. Levy, L. Rizzo, S. Khan, B. Stephens, "CC-NIC: a
+#   Cache-Coherent Interface to the NIC", ASPLOS 2024, Sec. 2).
+# pcie_gen5 1026: carried from Gen 4; the read latency is set by the protocol stack and the ports, not the lane rate.
+# cxl_2_0 100: a CXL memory device measured 214 ns against 114 ns for local DDR5 (Intel MLC idle latency), the
+#   lowest of three devices (100, 122 and 157 ns over local) (J. Liu et al., "Systematic CXL Memory Characterization and
+#   Performance Analysis at Scale", ASPLOS 2025, Table 1). An estimate from the port latencies gives 70 ns over local
+#   DRAM (H. Li et al., "Pond: CXL-Based Memory Pooling Systems for Cloud Platforms", ASPLOS 2023, Sec. 2).
+# cxl_3_0 100: carried from CXL 2.0: the CXL 3.0 specification doubles the rate "with no added latency over CXL 2.0"
+#   (CXL Consortium, CXL 3.0 specification release, 2 August 2022).
+# nvlink_c2c 608: a Grace CPU's load from the Hopper GPU's HBM over NVLink-C2C against one from Grace's own memory:
+#   798.8 against 170.0 ns (L. Fusco, M. Khalilov, M. Chrapek, G. Chukkapalli, T. Schulthess, T. Hoefler, "Understanding
+#   Data Movement in Tightly Coupled Heterogeneous Systems: A Case Study with the Grace Hopper Superchip", 2024, Fig. 11),
+#   and 807 against 220 ns (F. Werner, M. Weisgut, T. Rabl, "Towards Memory Disaggregation via NVLink C2C", HCDS 2025,
+#   Sec. 3.4); the value is the mean of the two differences, 629 and 587 ns.
+# nvlink_4_0 679: a Hopper GPU's load from a peer GPU's HBM over NVLink 4 (direct links, no switch) against one from its
+#   own HBM: 1022.9 against 344.2 ns (Fusco et al., as above, Fig. 11).
+# nvlink_3_0 679: carried from NVLink 4.
+# ualink_1_0 1000: the UALink 1.0 target for a request-to-response round trip, "Req-To-Resp RTT < 1us" (N.
+#   Kalyanasundharam, "Introducing UALink 200G 1.0 Specification", UALink Consortium white paper, April 2025, Fig. 2):
+#   an upper bound.
+# interposer 4: UCIe's die-to-die latency, "Latency (Tx + Rx) < 2ns", adapter and PHY, one way (UCIe Consortium, "UCIe
+#   1.0: Characteristics and Key Metrics", Hot Chips 2023 tutorial, slide 23): a request and its data, 4 ns.
+# dram_channel 0: the device sits on the host's own DRAM channel, behind the host's memory controller: no link between.
+record: pimid link load/store
+classes:
+  pcie_gen3:    { added_ns: 766,  source: "Hou et al., NSDI 2024, Fig. 3a: 64 B MMIO read 766 ns (PCIe Gen3)" }
+  pcie_gen4:    { added_ns: 1026, source: "Schuh et al., CC-NIC, ASPLOS 2024, Sec. 2: 64 B MMIO read 1026 ns (PCIe 4.0 x16)" }
+  pcie_gen5:    { added_ns: 1026, source: "carried from PCIe 4.0 (Schuh et al., CC-NIC, ASPLOS 2024)" }
+  cxl_2_0:      { added_ns: 100,  source: "Liu et al., ASPLOS 2025, Table 1: CXL memory 214 ns, local DDR5 114 ns" }
+  cxl_3_0:      { added_ns: 100,  source: "carried from CXL 2.0 (CXL 3.0 specification release: no added latency over CXL 2.0)" }
+  nvlink_3_0:   { added_ns: 679,  source: "carried from NVLink 4 (Fusco et al., 2024, Fig. 11)" }
+  nvlink_4_0:   { added_ns: 679,  source: "Fusco et al., 2024, Fig. 11: peer GPU HBM 1022.9 ns, own HBM 344.2 ns" }
+  nvlink_c2c:   { added_ns: 608,  source: "Fusco et al., 2024, Fig. 11 (798.8 vs 170.0 ns) and Werner et al., HCDS 2025 (807 vs 220 ns): the mean difference" }
+  ualink_1_0:   { added_ns: 1000, source: "UALink 1.0 white paper, 2025, Fig. 2: request-to-response round trip under 1 us" }
+  interposer:   { added_ns: 4,    source: "UCIe 1.0 key metrics, Hot Chips 2023: under 2 ns Tx + Rx each way" }
+  dram_channel: { added_ns: 0,    source: "the host's own DRAM channel: no link" }

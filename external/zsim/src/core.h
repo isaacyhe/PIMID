@@ -100,6 +100,7 @@ struct InstrFuncPtrs {  // NOLINT(whitespace)
 class InOrderCore;
 class OOOCore;
 class EventRecorder;
+class FilterCache;
 
 /* 1.8.7 co-sim MPI post-ROI protocol-tail RECEIPT, indexed by GLOBAL CORE INDEX
  * (== ALUCore::srcId_ == the plugin's cid). Kept in a FIXED file-scope array
@@ -371,6 +372,10 @@ class Core : public GlobAlloc {
         virtual uint64_t pimidClkIn(uint64_t t) const { return t; }
         virtual uint64_t pimidClkOut(uint64_t c) const { return c; }
         virtual uint64_t syncToWaker(uint64_t t) { (void)t; return 0; }
+        /* OS mode: the guest CPUs' cores keep elapsed time (a halted CPU keeps its time; ooo_core.h, in_order_core.h);
+         * a core model without the mode keeps its own clock */
+        virtual void pimidSetElapsedClock() {}
+        virtual bool pimidElapsedClock() const { return false; }
         /* (1.12.188): a PE held by the cut hold (g_peCutHold) for one phase. An in-order / OOO core moves its clock to t,
          * the end of the held phase, booked as waiting (out of the unhalted clock, as syncToWaker): the weave's core
          * recorder needs a running core's clock at the phase end, and the ROI-relative clock (getCycles) does not
@@ -437,6 +442,16 @@ class Core : public GlobAlloc {
         // Used by MPI timing handlers and PE-MC remote access modeling.
         // Default: no-op (overridden by ALUCore, InOrderCore, OOOCore)
         virtual void addDelay(uint32_t /*cycles*/) {}
+
+        /* The region's cold start (simulation.roi_start: cold): the core's predictors as built (conditional-branch
+         * history and counters, branch target buffer, return stack). Its caches are memory objects (MemObject::
+         * coldReset). The default: a core without predictors. */
+        virtual void coldReset() {}
+        /* Functional warming (OS mode, simulation.roi_start: warm): a conditional branch's outcome (kind 0/1) or an
+         * indirect control flow (CtrlFlowKind >= 2) updates the predictors only; nothing is timed or counted. */
+        virtual void warmBranch(uint32_t /*kind*/, uint64_t /*pc*/, uint64_t /*target*/, uint64_t /*retAddr*/) {}
+        /* the core's first-level caches for functional warming (nullptr: none) */
+        virtual FilterCache* warmL1(bool /*insn*/) { return nullptr; }
 
         // Snapshot the ROI baseline so per-core cycle/instr stats report only
         // the region of interest (roi_begin..roi_end). Default no-op.

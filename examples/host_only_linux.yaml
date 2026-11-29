@@ -1,0 +1,31 @@
+# A host alone under a Linux guest (os: linux): 4 out-of-order cores and their own DDR5 main memory, no device.
+#
+# The guest has one memory node, the host's memory, sized by os_config.memory (default 1G); every guest-physical
+# access goes to the host's own memory controller (hosts[].memory). This is the host-only Linux baseline, and the
+# machine the kernel event-cost calibration runs on (guest/calib/run_sim.py). A host alone runs only under os: linux;
+# under os: none a host needs a device (system.devices[]).
+#
+# Run with:
+#   ./build/pimid --method exec --config examples/host_only_linux.yaml \
+#       --workload guest/out/bin/stream_triad_omp --size 16384 --workload-type openmp
+#
+# 4 cores: the host fabric is a crossbar (uniform one-hop; contention at ports, not hops).
+
+system:
+  hosts:
+    - name: host
+      core_type: ooo_core
+      num_cores: 4
+      os: linux
+      frequency_mhz: 2000
+      tech_node_nm: 22
+      cache:
+        l1d_kb: 32
+        l1i_kb: 32
+        l2_kb: 256
+      memory:
+        technology: DDR5
+      noc:
+        topology: crossbar
+        model: analytical
+        hop_cycles: 4

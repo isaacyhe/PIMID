@@ -125,6 +125,11 @@ class InputUnit : public Consumer
         return virtualChannels[vc].need_stage(stage, time);
     }
 
+    inline flit*
+    peekHead(int invc) { return virtualChannels[invc].peekHead(); }
+    inline int numVcs() const { return (int)virtualChannels.size(); }
+    inline NetworkLink* inLink() { return m_in_link; }
+
     inline bool
     isReady(int invc, Tick curTime)
     {

@@ -84,6 +84,7 @@ class NonInclusiveCache : public Cache {
         uint32_t sfWords;
         uint32_t sfShift;
         uint64_t sfCap, sfUsed;
+        uint64_t sfCap0 = 0;   // the snoop filter's capacity as built (setChildren)
 
         g_vector<MemObject*> parents;
         g_vector<uint32_t> parentRTTs;
@@ -130,6 +131,7 @@ class NonInclusiveCache : public Cache {
         uint64_t access(MemReq& req);
         uint64_t invalidate(const InvReq& req);
         uint64_t flushDirtyLines(std::unordered_set<Address>& distinctDirty, std::vector<Address>* order = nullptr);
+        uint64_t coldReset() override;   // MemObject::coldReset: the data array and the snoop filter as built
 };
 
 #endif  // NINC_CACHE_H_

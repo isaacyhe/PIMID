@@ -58,6 +58,10 @@ class ReplPolicy : public GlobAlloc {
 
         virtual void initStats(AggregateStat* parent) {}
 
+        /* the region's cold start (MemObject::coldReset): the policy's state as built. A policy PIMID does not emit
+         * has no cold start and stops the run when one is asked for. */
+        virtual void coldReset() { panic("this cache replacement policy has no cold start (simulation.roi_start: cold); use LRU"); }
+
         // Virtual type check for use without RTTI (Pin 4.x requires -fno-rtti)
         virtual IdealLRUPartReplPolicy* asIdealLRUPartReplPolicy() { return nullptr; }
 };
@@ -122,6 +126,11 @@ class LRUReplPolicy : public ReplPolicy {
 
         void replaced(uint32_t id) {
             array[id] = 0;
+        }
+
+        void coldReset() {
+            for (uint32_t i = 0; i < numLines; i++) array[i] = 0;
+            timestamp = 1;
         }
 
         template <typename C> inline uint32_t rank(const MemReq* req, C cands) {

@@ -372,6 +372,10 @@ The node lists decide whether the PIM device is the host's main memory (1.12.10)
   becomes an explicit variable, and only true host<->device traffic crosses the
   bridge. A device with `is_default_mem: false` and no memory entry is refused.
 
+With `os: linux` the guest sees the same two cases as two memory nodes: node 0 the host's memory (a share of the
+device's array, or the declared memory), node 1 the device's memory, priced by the node a guest-physical address lands
+in ([yaml_reference.md](yaml_reference.md#guest-operating-system-os-os_config)).
+
 The `host.mem` / `system.hosts[].mem` block that named the separate host memory from
 1.7.4 to 1.12.9 is retired: it is dropped with a warning.
 
@@ -500,10 +504,11 @@ single-rank and must be regenerated. Device runs were never affected (changelog,
 - **One host, one device, at most one host memory (1.12).** A co-simulation
   is one host and one PIM device, optionally with the host's own main memory
   as one `system.memories[]` entry (1.12.10). Multi-node systems -- several
-  hosts, devices or memories, a host-only system, a node reaching another
-  node's memory beyond the 1.12 wiring -- are not supported and are refused
+  hosts, devices or memories, a host-only system in SE mode (OS mode runs a
+  host alone), a node reaching another node's memory beyond the 1.12 wiring
+  -- are not supported and are refused
   at load. The address keys (`address`, `allowed_address_ranges`, 1.12.12)
-  are accepted and checked. See the README, "What 1.12 simulates".
+  are accepted and checked. See the README, "What PIMID simulates".
 - **Detailed host NoC not wired** (decision 3 note above): the host fabric is
   analytic (`ring`, `crossbar` or `bus`); a host `noc.model` other than
   `analytical` warns and runs the analytical model.

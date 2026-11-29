@@ -241,6 +241,37 @@ NetworkInterface::wakeup()
 #endif
 
     assert(curTick() == clockEdge());
+
+    /* On-demand wakeup body, as TreeRouter::wakeup. An interface whose flits wait for credits wakes every cycle
+     * (checkReschedule) and repeats the same cycle: no message to packetize, nothing to send, no stalled flit, no flit
+     * or credit arriving. When the previous wakeup was such a cycle and the previous cycle, nothing has scheduled this
+     * interface since (poked), and nothing it holds or will receive becomes ready by time alone, this wakeup does only
+     * what that one did: it clears the ports' enqueue marks, schedules the credit links that hold credits (live, as the
+     * body does: a link may have taken them meanwhile) and itself for the next cycle. The event still runs in its
+     * place: every event keeps its tick, priority and sequence number. PIMID_NOC_SKIP_CHECK=1 runs the whole body and
+     * stops at the first difference. */
+    static const bool check = getenv("PIMID_NOC_SKIP_CHECK") && getenv("PIMID_NOC_SKIP_CHECK")[0] == '1';
+    const Tick now = curTick();
+    const bool predicted = sameAsLast_ && !poked() && now == sameNext_ && now < sameUntil_;
+    if (predicted && !check) {
+        for (auto &iPort: inPorts) iPort->messageEnqueuedThisCycle = false;
+        for (auto &iPort: inPorts)
+            if (iPort->outCreditQueue()->getSize() > 0)
+                iPort->outCreditLink()->scheduleEventAbsolute(clockEdge(Cycles(1)));
+        if (sameRescheduled_) scheduleEvent(Cycles(1));
+        sameNext_ = clockEdge(Cycles(1));
+        return;
+    }
+    const bool predictedResched = sameRescheduled_;
+    clearPoked();
+    bool arrived = false;
+    for (auto* b : inNode_ptr) if (b && b->isReady(now)) arrived = true;
+    for (auto &iPort: inPorts) {
+        if (iPort->inNetLink()->isReady(now) || !iPort->m_stall_queue.empty()) arrived = true;
+    }
+    for (auto &oPort: outPorts) if (oPort->inCreditLink()->isReady(now)) arrived = true;
+    const uint64_t sends0 = m_sends;
+
     MsgPtr msg_ptr;
     Tick curTime = clockEdge();
 
@@ -355,6 +386,35 @@ NetworkInterface::wakeup()
         }
     }
     checkReschedule();
+
+    const bool changed = arrived || m_sends != sends0;
+    if (predicted && (changed || alreadyScheduled(clockEdge(Cycles(1))) != predictedResched)) {
+        fprintf(stderr, "[garnet] FATAL: NetworkInterface %d at tick %lu: a wakeup the on-demand body would skip changed "
+                "something (changed %d, rescheduled %d against %d)\n", m_id, (unsigned long)now, (int)changed,
+                (int)alreadyScheduled(clockEdge(Cycles(1))), (int)predictedResched);
+        abort();
+    }
+    if (changed) { sameAsLast_ = false; return; }
+    noteNoChange();
+}
+
+/* the wakeup changed nothing: the next one repeats it while nothing it reads changes. The earliest change by time
+ * alone: a message that becomes ready, a buffered flit that becomes ready to send, a flit or a credit on an incoming
+ * link that becomes ready. */
+void
+NetworkInterface::noteNoChange()
+{
+    const Tick now = curTick();
+    Tick until = MaxTick;
+    auto take = [&](Tick t) { if (t > now && t < until) until = t; };
+    for (auto* b : inNode_ptr) if (b) take(b->readyTime());
+    for (auto& v : niOutVcs) if (!v.isEmpty()) take(v.peekTopFlit()->get_time());
+    for (auto &iPort: inPorts) take(iPort->inNetLink()->nextReady());
+    for (auto &oPort: outPorts) take(oPort->inCreditLink()->nextReady());
+    sameAsLast_ = true;
+    sameUntil_ = until;
+    sameNext_ = clockEdge(Cycles(1));
+    sameRescheduled_ = alreadyScheduled(sameNext_);
 }
 
 void
@@ -647,6 +707,7 @@ void
 NetworkInterface::scheduleFlit(flit *t_flit)
 {
     OutputPort *oPort = getOutportForVnet(t_flit->get_vnet());
+    m_sends++;
 
     if (oPort) {
         DPRINTF(RubyNetwork, "Scheduling at %s time:%ld flit:%s Message:%s\n",

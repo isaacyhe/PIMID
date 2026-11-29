@@ -176,7 +176,7 @@ int main(int argc, char* argv[]) {
     pimid_spm_open(&spm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
 
     /* Kernel: each rank builds a local histogram from its data chunk
      * (on slot pointers if prepped) */
@@ -205,7 +205,7 @@ int main(int argc, char* argv[]) {
      * barrier, so the last-rank ROI rule still counts every rank's arrival. */
     MPI_Reduce(prep ? hpe : local_hist, global_hist, nbins, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
 
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     MPI_Barrier(MPI_COMM_WORLD);
     pimid_spm_close(&spm);
 

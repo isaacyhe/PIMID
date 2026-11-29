@@ -29,6 +29,7 @@ Complete reference for all YAML configuration keys supported by PIMID.
   - [Host-Device Link](#host-device-link-powerlink-legacy-powerpcie)
 - [System Configuration](#system-configuration)
   - [Hosts](#hosts)
+  - [Guest Operating System](#guest-operating-system-os-os_config)
   - [Host Memory Path (co-simulation)](#host-memory-path-co-simulation)
   - [Host NoC (co-simulation)](#host-noc-co-simulation)
   - [Separate Host Memory (co-simulation)](#separate-host-memory-co-simulation)
@@ -794,7 +795,58 @@ simulation:
 | `simulation.dram_epoch_phases` | int | `1` | Epoch length, in phases, of the DRAM epoch replay (device and host memory interfaces), when it is set; otherwise `simulation.dram_epoch_cycles` sets it (a note says which applies). An access in epoch k is priced from the newest epoch at or before k-2 the controller has been fed (its measured mean, or while it is in flight the mean with its unfinished requests counted at their age). It was `det_epoch_phases` (4) until 1.12.145. Must be >= 1. Handed to the timing plugin as `PIMID_DRAM_EPOCH_PHASES`, which the key overrides. |
 | `simulation.pim_runtime.*` | map | see below | PIM runtime primitives (1.12.18): the parallel runtime's own code is not executed on a PE; each runtime event is charged its primitive. [Section below](#pim-runtime-primitives-simulationpim_runtime). |
 | `simulation.lock_sync` | bool | `true` | 1.12.18: model the lock word. A lock handed from one thread to another carries the releaser's clock: when a thread takes a word (an atomic read-modify-write -- `LOCK`-prefixed RMW or `XCHG` with memory -- that changes it from its free value) that another thread released (the holder wrote the free value back, by an atomic RMW or a plain store), the acquirer's clock becomes max(own, release time), on the same clock domain only (host cores with host cores, device PEs with device PEs). This makes spinning locks (taken without a futex sleep on a lightly loaded simulation host) serialize like sleeping ones; atomic counters and a thread re-taking its own lock never sync. Per-core stats `lockSyncs` / `lockSyncCycles` (device PEs: the jumps are waiting, kept out of `cycles`); the run log prints a `[lock-sync]` ROI line. Thread-MPI runs never use it (the transport places rank clocks). `false` turns it off. A timing switch, so it lives here, not under `power.models`. Handed to the timing plugin as `PIMID_LOCK_SYNC`, which the key overrides. |
+| `simulation.roi_start` | string | `cold` | The state of the timing models when the region of interest begins: `cold` (as if nothing had run before the region) or `warm` (what the run before the region left). Same meaning in SE mode and OS mode. `--roi-start` overrides it. [Section below](#region-start-simulationroi_start). |
+| `simulation.warm_instructions` | long | `0` | OS mode with `roi_start: warm`: only the last N instructions before the region warm the models (0: all of them). Ignored otherwise. |
 | `simulation.mpi_contention_points` | int | `64` | Number of contention points on which the MPI transport reserves message time (keyed by destination PE modulo the count; fewer points, more collisions). Applies under `detailed`. Must be >= 1; the transport caps it at 256 without a message. Handed to the MPI shim as `PIMID_MPI_CONTEND_POINTS`, which the key overrides. |
+
+### Region start (`simulation.roi_start`)
+
+```yaml
+simulation:
+  roi_start: cold          # cold (default) | warm
+  warm_instructions: 0     # OS mode, warm: only the last N instructions warm the models (0 = all)
+```
+
+The run time and the energy of a region depend on what the caches, TLBs, branch predictors and memory controllers hold
+when the region begins. `simulation.roi_start` says what they hold, with the same meaning in SE mode (`os: none`) and
+OS mode (`os: linux`). Both modes default to `cold`.
+
+**`cold` (default).** When the region begins (`roi_begin`; in an MPI program whose ranks other than 0 never call it,
+the first MPI barrier), the timing models are as if nothing had run before the region:
+
+| Part | At the region's start |
+|------|------------------------|
+| Caches (L1I, L1D, L2, L3 of the host; every cache of the device) | Empty. Their dirty lines are written back untimed: nothing is charged and no memory traffic is counted, and the memory keeps the program's data. The replacement state and the non-inclusive L3's snoop filter are as built. |
+| L2 prefetchers (host streamer) | No stream, no outstanding prefetch. |
+| Branch predictors | Conditional history and counters, branch target buffer and return stack as built. |
+| TLBs (OS mode: each guest CPU and each PE; first and second level) | Empty, global entries included. SE mode has no TLB model. The model has no page-walk cache: a walk reads the leaf entry through the data caches, which are empty. |
+| DRAM (every replayed host and device controller: DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3) | The requests made before the region are served first; then every open bank is closed with an untimed precharge-all, so the region starts with every row buffer closed and every queue empty. |
+| Memory controllers, PE memory interfaces (every memory technology, SRAM and the non-volatile ones included), host fabric | No queued or booked work (bus and bank bookings, the PE write buffer), no open-row register set, and no measured load: the first accesses are priced at the zero-load latency. |
+| Network | Its records made before the region are replayed first; its measured latencies are then cleared, so the region's first epoch is priced at the zero-load latency. |
+| Core pipelines | SE mode: the instructions in flight at `roi_begin` (a few dozen) stay in the pipeline. OS mode: empty, as the cores have not run before the region. This is the one difference between the two modes' cold start. |
+
+Not reset, because they are not state the timing models learned from the program: the memory's and the scratchpads'
+contents (the program's data), page placement and the page tables, the clocks, and the DRAM refresh schedule (it
+follows elapsed time). The activity counters start at the region in both settings, as always. The run log says what was reset: `[roi] cold start
+...` and, per DRAM controller, `cold start: every bank closed before the region`. A cold region's timing still depends
+slightly on where it starts on the simulation's phase grid (the memory and the network are priced per epoch), so two
+cold runs of one region after different setups can differ by a fraction of a percent.
+
+**`warm`.** The region starts with what the run before it left there.
+- SE mode simulates the program from its first instruction, so the caches, predictors and controllers hold the
+  program's setup (its dirty lines among them) when the region begins. This is how SE mode always ran; a warm SE-mode
+  run gives the results it gave before this key existed.
+- OS mode runs the guest untimed up to the region. With `warm`, the instruction fetches, the data accesses (by their
+  guest-physical addresses, as in the region) and the branches of that untimed run are fed into the caches, the TLBs
+  and the branch predictors, without timing: no memory controller, network or prefetcher sees them and nothing is
+  counted. Each guest CPU warms the core it runs on in the region; the PEs are not warmed. The untimed run starts at
+  the guest's snapshot, so the guest's own work before the program (copying the program in, starting it) counts as
+  warm-up too, unless `simulation.warm_instructions: N` bounds it: then only the untimed run's last N instructions are
+  fed (recorded as the guest runs and fed at the region's start). The prefetchers are not trained. The run log prints a `[system] warm start` line with the counts.
+
+The setting changes results in both directions: a cold region pays the misses its setup would have avoided, but it
+does not write the setup's dirty lines back inside the region (nor flush them to the device at the first launch), as a
+warm one does when it evicts them. Compare runs in the same setting.
 
 ### PIM runtime primitives (`simulation.pim_runtime`)
 
@@ -1209,6 +1261,7 @@ blocks is refused (1.11.106).
 | `power.link.controller_clock_mhz` | int | the class's published clock | Link controller clock (MHz, > 0; 0 or a negative value is refused) for any link class (1.12.18). Absent: PCIe/CXL take the PIPE-derived clock; `interposer` takes the UCIe D2D adapter clock McPAT derives as lanes x lane rate / (8 x 64 B FDI) (64 x 16 GT/s -> 2000 MHz; sources in [power.md](power.md#the-host-device-link-ucie)); `nvlink_*` and `ualink_1_0` have no default controller clock and are refused at load without this key (they used to run on a 1000 MHz assumed clock). A given value is printed as the user's. |
 | `power.link.header_bytes` | int | the class's | Protocol framing bytes per transaction: charged by the timing model and priced at the link's pJ/bit. Absent: the class's value (PCIe 24, the MWr header with framing and DLL, Neugebauer et al. SIGCOMM 2018; CXL, NVLink and UALink 16; `interposer` and `dram_channel` 0). `0` is a real value. |
 | `power.link.coherence_extra_ns` | double | `0.0` | Average extra latency (ns) of a coherent access over the link. |
+| `power.link.load_store_ns` | double | the class's | With `os: linux` and a declared host memory (`system.memories[]`): what a guest's load or store of one line in the device's memory node adds over the same access to the host's own memory, in ns: the link's round trip and its protocol and port logic on both sides (the device's DRAM access is its replayed controller's). Absent: the link class's row of `params/link/load_store.yaml` (the Load/store column of [Link Types](#link-types-co-simulation)). 0 to 100000. Read by nothing else (a run without a guest kernel, or one whose device is the host's memory, prints a note). Alias `power.pcie.load_store_ns`. |
 
 ---
 
@@ -1265,6 +1318,7 @@ system:
 |-----|------|---------|-------------|
 | `system.hosts[].name` | string | - | Host node name (required). The retired flat `host:` block (see [Host Block](#host-block-host-scope-cosim----retired-in-1128)) was `system.hosts[0]`, named `host`. |
 | `system.hosts[].core_type` | string | `"ooo_core"` | Host core type. |
+| `system.hosts[].preset` | string | absent | A named host preset, `params/host/<name>.yaml`: a processor's clock, the size of its L3 and its caches (size, associativity, load-to-use latency, L3 inclusion, in the cache record's `host` format, [cores.md](cores.md#the-hosts-caches)). The host takes them for every key it does not give: `frequency_mhz`, `cache.l3_kb` (unless `cache.l3_kb` or `cache.l3` is given), and in place of the cache record's host core for the cache sizes, associativities and latencies it does not give. The out-of-order core is the core record's either way. With `os: linux` the preset's `system_mode` section also gives the guest's simulated TLB geometry and the cost of user-mode IRET, XSAVE, XRSTOR and VERW instructions (the os record's `tlb` and `user_instruction_cycles`; a `PIMID_SYS_*` variable already set wins). Shipped: `zen4-epyc-9684x` (3700 MHz; 32 KB 8-way L1D at 4 cycles, 32 KB L1I, 1 MB 8-way L2 at 14 cycles, 96 MB L3 at 14.6 ns) and `sapphirerapids-w9-3575x` (2200 MHz, turbo off; the cache record's Golden Cove caches; 96 MB L3, the nearest buildable size to its 97.5 MB). Each file gives the sources of its values. An unknown name is refused (rc 2), naming the presets shipped. The run prints what the preset set. |
 | `system.hosts[].num_cores` | int | `4` | Number of host cores. |
 | `system.hosts[].allowed_address_ranges` | list of `{ base, size }` | every window of the run | What the host may address (1.12.12). Given, the ranges must contain every device's and memory's window (a host that does not reach a node is not supported; refused naming the node); a range covering addresses no node owns is kept with a WARNING. `system.hosts[].address` is refused by name: a host has no window of its own. |
 | `system.hosts[].frequency_mhz` | double | `3000.0` | Host frequency. |
@@ -1300,6 +1354,297 @@ system:
 | `system.hosts[].pg` | bool | `false` | Power-gate the host as one piece: cores and host memory controller share one domain and one idle residency. Since 1.11.106 the residency is 1 minus the measured union of core-active and host-MC-active phases; it used to take max(core, mc), which understates activity and over-credits the gating. A stats file without the union counter falls back to the max and the `[pg]` line says it over-credits. |
 | `system.hosts[].workload` | map | - | Per-host workload: `binary`, `args`, `env`. A node without a `binary` inherits the top-level binary and args. |
 | `system.hosts[].workload.env` | map | `{}` | Environment for the node's workload, read since 1.11.106 (documented earlier and ignored). The system runs as one simulated process, so the map joins that process's environment, the top-level `workload.env`. Nodes are applied in file order, hosts before devices; a name already set with a different value takes the node's value and the run prints a NOTE naming both values. A value that is not a map of `NAME: value` is refused. |
+
+#### Guest Operating System (`os`, `os_config`)
+
+A host runs its workload in one of two ways ([modes.md](modes.md)). With
+`os: none` (the default), SE mode, the program runs under `qemu-x86_64` as a
+user process, as in every earlier release; configurations without the key run
+in SE mode (the region's start state is `simulation.roi_start`, cold by
+default; `warm` is the start of earlier releases). With
+`os: linux` the program runs inside a Linux guest under
+`qemu-system-x86_64`: the guest kernel, its page tables, system calls and
+interrupts execute along with the program. `--os none|linux` on the command
+line sets `os` for every host and overrides the YAML.
+
+```yaml
+system:
+  hosts:
+    - name: cpu0
+      num_cores: 4
+      os: linux
+      os_config:          # optional; every key has a default
+        cpus: 4
+        memory: 2G
+        snapshot: auto
+        profile: genoa    # kernel event costs (default: the cpu_model's profile)
+```
+
+How an `os: linux` run proceeds (`guest/run/pimid-guest`, see
+[guest/README.md](../guest/README.md)):
+
+- The guest boots without the simulator, waits for a run request, and its
+  machine state is saved (a snapshot). The boot is never timed.
+- The run resumes the snapshot under `qemu-system-x86_64` with the PIMID
+  plugin. The workload binary is copied into the guest and started there with
+  the workload's arguments and environment (the OpenMP runtime's variables,
+  PIMID's guest-read variables and `workload.env`, as in SE mode).
+- The program's ROI markers start and end the measured region; a program
+  without markers is measured as a whole.
+- The program, its arguments and its environment reach the guest through a
+  QEMU firmware configuration file, never the kernel command line, so every
+  run of one snapshot has the same command line.
+- A host alone (no device and no `system.memories[]` entry; allowed only with
+  `os: linux`, e.g. `examples/host_only_linux.yaml`): the guest has one memory
+  node, the host's memory, with every guest CPU, sized by `os_config.memory`.
+  Every access goes to the host's own memory controller (`hosts[].memory`,
+  replayed as a declared host memory is). This is the host-only Linux baseline,
+  and the machine the kernel event-cost calibration runs on.
+- With a device the guest has two memory nodes. Node 0 is the host's memory, with every
+  guest CPU (`os_config.memory`); node 1 is the device's memory, without CPUs.
+  The guest kernel places pages itself (first touch, `mbind`, `numactl`), and
+  each access is priced by the node its guest-physical address lands in:
+  - the device is the host's memory (no `system.memories[]` entry, the
+    co-simulation default): both nodes are the device's array behind the
+    host's memory controller, as the host uses it in SE mode. Node 0 is the
+    host's share, the lowest pages of every placement unit, spread by the
+    host's interleave (`memory.controller.host_interleave_bytes`); node 1 is
+    the rest of every unit, by the device's address map: frame f of the node is
+    in unit f / P1 (P1 = the unit's pages left after the host's share), as
+    `pages_per_unit` lays a unit out;
+  - a declared host memory (`system.memories[]`): node 0 is that memory, on
+    its own controller; node 1 is the whole device, reached over the
+    host-device link on the device's replayed controller. A node-1 access
+    pays the host's memory path, the link's load/store latency of its class
+    (`power.link.load_store_ns`; the classes' values in
+    [Link Types](#link-types-co-simulation)) and the device's controller.
+  Node 0 starts at address 0, node 1 at 4 GiB (after node 0's part above
+  4 GiB when node 0 is larger than 3 GiB). The run prints `[guest] guest memory
+  nodes`, `[system] guest memory` with the layout, and at the end `[system]
+  guest memory requests by node`; the guest's system markers
+  (`zsim_sys_mark`) print the requests so far by node. See
+  [guest/README.md](../guest/README.md#memory-nodes).
+- `system.page_placement: standalone` (the simulator's own placement in SE
+  mode) is refused with `os: linux` (rc 2): the guest kernel places the pages.
+
+The workload binary must be statically linked, or the guest image must hold
+its loader and libraries; a dynamic binary whose loader the image does not
+hold is refused by name. `guest/image/build_initramfs.sh` builds PIMID's
+kernels (stream triad, gemv, bfs, stencil_2d and histogram; serial, OpenMP and
+MPI) static, into `guest/out/bin`; with the OpenMP target toolchain it also
+builds their OpenMP target versions (stream triad, gemv, histogram), which are
+dynamic, and adds their loader and libraries to the image
+([openmp_target.md](openmp_target.md)); with MPICH (`external/mpich`,
+`guest/mpich/build_mpich.sh`) it builds the MPI kernels with MPICH as well
+(`<kernel>_mpich`, dynamic) and adds MPICH's `mpiexec` and library.
+
+The guest CPU has no PCID (QEMU's TCG does not offer it), so every switch of
+address space flushes the simulated TLB's non-global entries: a pipe round
+trip between two processes on one CPU makes about 84 page walks, about 6 % of
+its simulated time, that a processor with PCID avoids.
+
+**Context switches.** The switch of a guest CPU from one process to another
+is an event of its own, `context_switch`: a CR3 write that loads another
+page-table root than the same CPU's previous CR3 write (a reload of the same
+root, a TLB flush, is not one), detected in the guest's own instruction order.
+When the guest kernel isolates its page tables (page-table isolation: the Intel
+CPU models whose command line does not turn it off; the run log says `guest
+kernel page-table isolation: on`), every kernel entry and exit switches
+between the two halves of one address space's PGD pair; those writes are not
+switches, and only a change of address space counts. The guest runner reads the
+isolation from the guest kernel's CPU flags at the snapshot boot.
+It prices the work of a switch that the other kernel events do not carry: the
+bookkeeping a processor's kernel does around a switch outside the simulated
+instructions, state saved lazily, the cost of entering another address space.
+Qualitatively, `context_switch.enabled` in the os record
+(`params/os/default.yaml`; `true` by default, `PIMID_SYS_CONTEXT_SWITCH_ENABLED=0`
+for one run) turns its detection, counter and charge on or off.
+Quantitatively, the profile's `event_cycles.context_switch` (see
+`os_config.profile`; `PIMID_SYS_CONTEXT_SWITCH_CYCLES` for one run) is its
+cost in host-core cycles. The run's event counters report `context_switch`.
+
+**Wake-ups.** A guest CPU with nothing to run halts (HLT) and leaves its
+core; an interrupt from another CPU, a timer or a device wakes it, and it
+resumes at the time that interrupt was raised. A processor's CPU instead waits
+in an idle state and takes time to leave it, and its kernel does idle-exit
+work the guest's halt path does not have. The wake-up is an event of its own,
+`wake`: the end of a guest CPU's halt in the region of interest. A wake that
+reaches a CPU before it halted is not one, and a PE's start is not one. Its
+cost is added to the time the CPU resumes at and counts as waiting, like the
+halt itself: the `cycles` statistic (busy cycles) and the power model's
+activity do not include it, the run time and the time-stamp counter the guest
+reads do. Qualitatively, `wake.enabled` in the os record
+(`params/os/default.yaml`; `false` by default, `PIMID_SYS_WAKE_ENABLED=1` for
+one run) turns its counter and charge on or off; a profile turns it on with a
+`wake: enabled: true` block (the `genoa` and `sapphirerapids` profiles do).
+Quantitatively, the profile's `event_cycles.wake`
+(`PIMID_SYS_WAKE_CYCLES` for one run) is its cost in host-core cycles, one
+cost for every wake-up. The run's event counters report `wake`, and the
+settings line says whether it is on and what it costs.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `system.hosts[].os` | string | `none` | `none`: SE mode, the program alone under `qemu-x86_64`, its system calls served by the host's kernel. `linux`: OS mode, Linux and the program under `qemu-system-x86_64` (see [modes.md](modes.md)). Any other word is refused (rc 2). `linux` needs `--method exec`, exactly one host and one workload binary for the run; a device run (no host) with `--os linux` is refused. A host alone (no device, no `system.memories[]` entry) runs only with `linux`, with one guest memory node; with `none` a host needs a device. |
+| `system.hosts[].os_config` | map | absent | Settings of the guest, read only with `os: linux` (given with `os: none`, refused: they would change nothing). Every key is optional. |
+| `system.hosts[].os_config.kernel_profile` | string | `default` | Which shipped guest kernel runs, both stock Linux 6.8.12 built by `guest/kernel/build.sh`: `default` (`guest/out/bzImage`: `x86_64_defconfig` plus the options PIMID needs) or `trimmed` (`guest/out/bzImage-trimmed`: the same without graphics, sound and USB drivers, which the guest has no devices for; a smaller kernel and a shorter boot). Any other word is refused (rc 2). |
+| `system.hosts[].os_config.kernel` | string | the `kernel_profile` kernel | The guest kernel (a bzImage), a path. Given, it overrides `kernel_profile`. |
+| `system.hosts[].os_config.initrd` | string | `guest/out/initramfs.cpio.gz` | The guest root image (an initramfs). The default is the busybox image that `guest/image/build_initramfs.sh` builds; `guest/image/build_rootfs.sh` builds larger ones. |
+| `system.hosts[].os_config.cmdline` | string | the line in `guest/run/cmdline`, plus the words `guest/run/cmdline.models` gives the CPU model, plus `hashdist=0` with a device memory node | The kernel command line, the same for every run. Its content and length are part of the guest machine: the run log prints it with its length. A per-model addition makes the guest kernel turn on the same mitigations as the native processor (`SapphireRapids`: `pti=off mds=off`). With the device's memory node the kernel keeps its boot-time hash tables on the CPUs' node (`hashdist=0`), so they do not take the device node's lowest frames (the first PE's own unit). A line given here is used as given, with no addition. |
+| `system.hosts[].os_config.cpus` | int | `num_cores` | Guest CPUs, 1 to `num_cores`; each runs on one of the host's simulated cores. |
+| `system.hosts[].os_config.memory` | string | `1G` | The guest's first memory node, the host's memory (it has the guest CPUs): a whole number of MiB, as QEMU's `-m` takes it (a number of MiB, or a number with K, M, G or T). The guest's second node is the device's memory, without CPUs, sized from the device (see below); a host alone (no device) has this node only, on the host's own memory controller. When the device is the host's memory (no `system.memories[]` entry) the first node is a share of the device's array, and a size that leaves the device no memory for the second node is refused (rc 2). |
+| `system.hosts[].os_config.cpu_model` | string | `EPYC-Genoa` | The QEMU CPU model the guest sees: any model `qemu-system-x86_64 -cpu help` lists, checked when the configuration is loaded (an unknown name is refused, rc 2; QEMU options may follow a comma). Under `EPYC-Genoa` (the default), `EPYC-Milan`, `EPYC-Turin`, `SapphireRapids` and `GraniteRapids` the stock kernel sets `rep_good`, `erms` and `fsrm`, and clears and copies pages with its string-instruction routines (`rep movsq`, `rep movsb`, `rep stosb`). After the boot the run reads the guest kernel's CPU flags; without `rep_good` (for example under `max`) it prints one warning: page copies then take the kernel's slow path (a register loop instead of `rep movsq`), and page clears too when the model also lacks `erms`. See [guest/README.md](../guest/README.md). |
+| `system.hosts[].os_config.profile` | string | the CPU model's profile | The kernel event-cost profile, `params/os/profiles/<name>.yaml`: the host-core cycles OS mode adds to each kernel event (system call entry and exit, exception, interrupt, IRET, CR3 write, INVLPG, XSAVE, context switch, wake-up, ...; the `event_cycles` of `params/os/default.yaml`). Absent: the profile fitted for `cpu_model` (`genoa` for `EPYC-Genoa`, `sapphirerapids` for `SapphireRapids`); a model without one takes `genoa`, and the run log says so. `lean` (hardware costs only, no mitigation) and `mitigated` (a Skylake-SP server with page-table isolation, IBRS and MDS buffer clearing) are named options. The costs are core cycles, so a profile applies to any host clock; each profile names the host preset it was fitted on. A `PIMID_SYS_<CLASS>_CYCLES` variable in the environment replaces that class's cost for one run. An unknown name is refused (rc 2), naming the profiles shipped. |
+| `system.hosts[].os_config.snapshot` | string | `auto` | `auto`: the snapshot is made once for this guest machine (QEMU binary and firmware, kernel, image, command line, CPUs, memory, CPU model) and reused by every later run of it; it is kept in `PIMID_GUEST_CACHE` (default `~/.cache/pimid/guest`). A file path: that snapshot, made there if it does not exist; a snapshot made for another machine is refused, naming what differs. `none`: no snapshot; the guest boots under the simulator, so the boot is timed. |
+| `system.hosts[].os_config.snapshot_deterministic` | bool | `true` | How a snapshot is made (one that already exists is used as it is). `true` (deterministic): the boot runs under PIMID's fixed schedule and instruction-count clock (the plugin `libpimid_detboot.so`, as before the ROI of a run) and the snapshot is taken at a fixed point of `/init`, so the file is the same bit for bit wherever and however often it is made. `false` (host-timed): the guest boots on QEMU's own clock and speed and the snapshot is taken while `/init` waits for the run request; the boot is faster, two snapshots of one machine are different files, and every run of one snapshot repeats. It is part of the snapshot key, so the two kinds are kept as different files. |
+| `system.hosts[].os_config.mpi_runtime` | string | `pimid` | How an MPI program's ranks run in the guest (`workload.type: mpi`, `--mpi-ranks N`). `pimid`: PIMID's MPI library makes them threads of one process, as in SE mode (a program built with it: the image's `<kernel>_mpi`). `mpich`: the guest image's MPICH starts them as N processes, `mpiexec -n N -launcher fork -bind-to core <program>` (a program built with MPICH's `mpicc` or `mpicxx`, `external/mpich/bin/`: the image's `<kernel>_mpich`; give the host at least N + 1 cores, since mpiexec and its proxy also need a CPU now and then, and the run log warns when N is the cores or more); their messages go through MPICH's shared-memory channel and are timed as the guest's own execution, and each rank may mark its own region (the region runs from the first `roi_begin` to the `roi_end` that closes the last open one). A program built for the other runtime is refused before the run (rc 2), and so is any other word. For a workload that is not MPI the key changes nothing, and the run log says so. It does not change the guest machine, so it is not part of the snapshot key. |
+| `system.hosts[].os_config.mpi_bind` | string | `core` | With `mpi_runtime: mpich`: how mpiexec places the ranks. `core`: each rank bound to one guest CPU (Hydra's `-bind-to core`), so the guest kernel never puts two polling ranks on one CPU while another idles. `none`: the ranks are left to the guest kernel's scheduler, which can do that for milliseconds (it does not move a task that ran in the last 0.5 ms). Refused (rc 2) with `mpi_runtime: pimid`, whose thread ranks it would not change, and for any other word. Not part of the snapshot key. |
+| `system.hosts[].os_config.phase_ns` | number | absent (`simulation.phase_length` cycles: 5 000 ns at the default 10 000 cycles and 2 GHz) | The simulator's phase, in ns of guest time; it sets `simulation.phase_length` to the host cycles of that time (rounded; giving both, with different phases, is refused). Inside the ROI the guest clock, and so every guest timer, moves once per phase, so a timer interrupt arrives up to one phase after its deadline: a shorter phase is more punctual and slower, since every phase ends at a barrier of all cores (measured with 2- and 4-CPU guests on AMD and Intel hosts: 1 000 ns took 2 to 27 % more host time in the ROI than 5 000 ns, with five times the phases; a guest timer woke its thread a median 4.1 to 4.8 us after its deadline rather than 6.1 to 6.5 us, and 90 % of wakes came within 5.4 to 6.1 us rather than 8.6 to 8.9 us. About 3.1 us of that, the shortest delay at any phase, is the guest kernel's own path from the interrupt to the thread; `guest/tests/timerlat.c` measures it). It also sets the other per-phase quantities: the fixed thread order's phase and the NoC feedback epoch (`simulation.det_epoch_phases` phases); the DRAM epoch stays at `simulation.dram_epoch_cycles`, the nearest whole number of the new phases. From 100 to 1 000 000 ns, and at least 1 000 host cycles (500 ns at 2 GHz). Runs repeat bit for bit at any setting. The snapshot is taken before the simulation starts, so the phase is not part of the snapshot key. |
+| `system.hosts[].os_config.untimed_turn_insns` | number, 0 .. 100 000 000, or `adaptive` | 0 (adaptive turns; `run.untimed_turn_insns` of `params/os/default.yaml`) | The turn of the untimed schedule, in guest instructions: before the ROI the guest CPUs run one at a time, each for a turn of instructions before the next one runs. **0** (the default; the word `adaptive` means the same): adaptive turns, 1 000 instructions whenever a program runs, and 100 000 only while Linux boots under the simulator without a snapshot (`snapshot: none`), until the guest is ready (the `os` record's `run.untimed_turn_run` and `run.untimed_turn_boot`). A run that resumes a snapshot starts after that point, so it takes 1 000-instruction turns throughout. **N > 0**: turns of N instructions for the whole run (100 000: long turns throughout). `PIMID_SYS_UNTIMED_TURN_INSNS` in the environment overrides the key, with the same values. The snapshot's boot always uses its own 100 000, so snapshots and their keys do not depend on the key. Why short turns: when a program releases its threads or ranks (a barrier, a thread start) just before its ROI begin marker, the ones that get turns before the marker run part of the region's work untimed, before measurement starts, and how much depends on where the turn boundaries fall. With 100 000-instruction turns (50 us of guest time each, as long as a small region) a 16-rank MPI histogram measured a third of its region, and a few KiB more in the guest image moved its run time by up to 3x; with 1 000-instruction turns the threads advance nearly together, as on a machine, and the same program measures its whole region and varies by 2 %. Single-threaded regions are not affected. Short turns can make the untimed part before the ROI take more host time: over a set of 103 OS-mode test cells about 5 % more in all, and up to about twice as long for a cell whose untimed part dominates its run (a 64-rank MPI program on 64 PEs: 13 minutes against 7.5). |
+| `system.hosts[].os_config.perturb_seed` | integer, 0 .. 4096 | 0 | 0: the guest image as built, bit for bit. k > 0: the guest runner appends a padding member of 4 x k KiB (`/pimid-pad/pad`, bytes derived from k) to the image, a small, repeatable change of the guest's initial state (the unpacked size and the page allocator's state; nothing the guest runs). Each seed is its own guest machine with its own snapshot key, the same on every host. `PIMID_PERTURB_SEED` in the environment overrides it. Multi-CPU OS-mode results depend on the guest's schedule (which CPU wins a wake, where a timer falls), and results on the PEs on where the guest places their pages, so their spread over seeds shows how much the initial state moves them: `scripts/perturb_seeds.py` runs one configuration over several seeds (5 by default) and prints the mean and the spread. For multi-CPU and PE results in a paper, report the mean and the spread over 5 or more seeds rather than one seed's value. Gates, regressions and the reproduction set run seed 0. This follows common full-system simulation practice: runs are deterministic by default, and perturbed runs are averaged. |
+
+The run prints `[guest]` lines: the guest machine and its snapshot key, the
+kernel and image hashes, the kernel command line and its length, the
+program, how its ROI is marked (a program that marks its own region and
+exits inside it, before its roi_end, has the region closed at its exit, with a
+`[system] the program ended inside its region of interest` line), the guest
+kernel's string-copy features
+(`rep_good`, `erms`, `fsrm`), and the simulator variables (`PIMID_*`,
+`ZSIM_*`) passed to QEMU. `PIMID_QEMU_SYSTEM` names the
+`qemu-system-x86_64` binary (default: `external/qemu-system/bin/`, where
+`scripts/build_qemu.sh` installs it, then `PATH`), `PIMID_QEMU_FIRMWARE` its
+firmware directory (default: `share/qemu` beside the binary's `bin`
+directory). QEMU runs with `-nodefaults -nic none` (no network card) and with
+`PIMID_SYS_VCLOCK=1`: the guest's time stamp counter counts the guest clock
+the simulator drives. Set `PIMID_SYS_VCLOCK` to `0` (or empty) in the
+environment to leave the counter as QEMU has it; the setting is part of the
+guest machine, so it has its own snapshot.
+
+**Repeatable runs.** Every run of one snapshot with one configuration and one
+program repeats bit for bit, whatever the number of guest CPUs, the host and
+its load: the statistics (`zsim.out`) and every ROI-scoped line of the run log
+are the same. Nothing the guest sees comes from the host:
+
+- The guest CPUs run in PIMID's fixed order: before the first ROI begin marker
+  one at a time, in turns of instructions (`os_config.untimed_turn_insns`; by
+  default 1 000 while a program runs and 100 000 while the guest boots without
+  a snapshot, the `os` record's `run.untimed_turn_*` fields in
+  `params/os/default.yaml`; a PAUSE instruction, the spin-wait hint, ends a
+  turn and counts as its full length);
+  inside the ROI in the
+  simulator's own order. A CPU woken by another (an inter-processor interrupt) or by a timer
+  rejoins at its place in that order.
+- PIMID drives the guest clock from the moment the snapshot resumes: by
+  instruction count before the ROI (`run.untimed_ps_per_insn`), by simulated
+  time inside it, skipping ahead while every CPU is halted. The time stamp
+  counter a CPU reads is its own simulated time at the block that reads it
+  (one count per nanosecond, never below a value already read), so two reads
+  a few instructions apart differ. The device timers a CPU reads (the PIT,
+  the HPET, the ACPI PM timer, the local APIC timer) read the same time, so
+  the guest kernel calibrates its time stamp counter at 1000 MHz on every
+  boot. Timers fire when the guest clock passes
+  their deadline: inside the ROI the clock moves at the simulator's phase
+  boundaries (`os_config.phase_ns`, 5 us with the defaults), so a timer
+  interrupt arrives up to one phase after its deadline (the guest clock is the
+  same on every CPU only at a phase boundary); before and after the ROI, at
+  the end of a turn. While every CPU is halted, the clock skips straight to
+  the next deadline.
+- QEMU runs with `-seed 0` (RDRAND and RDSEED from a fixed seed) and
+  `-rtc base=2024-01-01T00:00:00,clock=vm` (the guest's date starts at a fixed
+  time and follows the guest clock); both are part of the snapshot key.
+
+The run log says this at the start (`[system] repeatable: ...`) and counts
+it at the end (`[system] repeatable runs: ...`): the instructions and turns
+before the ROI, the CPUs that joined the ROI, the wakes, and the two kinds of
+event that come from outside PIMID's order. An interrupt raised outside a
+guest CPU is a device completing in QEMU's main loop; PIMID's machine
+(`-nodefaults -nic none`, no disk) has none after the snapshot, and a run
+that counts one prints a warning, since it may not repeat. Work queued for a
+guest CPU by another thread (QEMU's RCU thread asking every CPU to pass a
+quiescent point) runs between two of that CPU's blocks, or inside the idle
+wait of a halted CPU, and changes nothing the guest sees; its count follows
+host timing.
+
+A run that stops making progress (no simulator phase ends, and before the ROI
+no guest instruction runs) for 1800 s of wall time ends with an error instead
+of hanging: `[system] FATAL: the simulation made no progress ...`, with the
+phase, the joins the fixed order still awaits, each guest CPU's state (woken,
+waiting to rejoin, halted) and the untimed schedule's state. Set
+`PIMID_SYS_WATCHDOG_S` to another bound in seconds (`0`: none). The bound
+only ends such a run; no simulated value depends on it.
+
+A signal to pimid (SIGTERM, SIGINT or SIGHUP: a job's time limit, a
+timeout, Ctrl-C) ends the run and the guest's QEMU with it, within seconds.
+pimid forwards the signal to the processes it started, kills any still
+running `PIMID_TERM_GRACE_S` seconds later (default 15), and exits with 128
+plus the signal. A QEMU also ends when pimid or the guest runner dies.
+Inside the timed ROI the simulation stops at once and writes no statistics:
+a run cut short is not a result.
+
+**Variation over the guest's initial state.** A run repeats bit for bit, but a different initial state of the guest
+(another image, another snapshot) can move a multi-CPU OS-mode result, as a machine's run time varies from run to
+run. `scripts/perturb_seeds.py --seeds N -- build/pimid ...` runs one configuration over N perturbation seeds
+(`os_config.perturb_seed`, through `PIMID_PERTURB_SEED`) and prints, per seed and in summary (mean, coefficient of
+variation, minimum and maximum), the run time and the energy (the run's Total Power times its run-time window).
+Measured over 9 seeds with 1 000-instruction untimed turns: a CV of 0.5 % for the calibration rows, 2-5 % for 4-
+and 16-CPU OpenMP and MPI kernels, at or below the same programs' run-to-run spread on real machines (9-26 %).
+Results on the PEs can move more, since the initial state decides where the guest places their pages: over 5 seeds
+the largest run time of an OpenMP `target` STREAM triad on 64 PEs was 31 % above the smallest (lavaMD on 4 PEs: 2.3
+% over 3 seeds). For multi-CPU and PE results in a paper, report the mean and the spread over 5 or more seeds;
+gates, regressions and the reproduction set stay on seed 0.
+
+Which lines repeat: `zsim.out`, the `[roi]` lines, every model's report, and
+the `[system]` lines marked `(ROI)` count the region of interest. The lines
+marked `(whole run)` count the whole QEMU run (the guest clock, the REP
+strings and exception deliveries, the repeatable-runs counters); they repeat
+too, except the work queued by another thread, which follows host timing.
+Lines with host times (wall time, speed) never repeat. After the ROI end the
+guest runs on to its power-off unsimulated, under the same one-at-a-time
+schedule and instruction-count clock as before the ROI, so the program's
+output after the ROI repeats as well; nothing measured depends on it.
+
+**Run time and halted CPUs.** In OS mode the run time (`roiWallCycles` in
+`zsim.out`, the `[roi] run time` line) is the simulated time from the
+program's `roi_begin` to its `roi_end` on the global clock, for one process or
+many alike and whatever the guest CPUs do meanwhile: time a CPU spends halted
+(HLT, the guest kernel's idle loop) is in it, and so is time the guest clock
+skips while every CPU is halted (the `[roi] OS mode` line gives that part).
+A guest CPU's clock keeps running while it is halted, as a real core's time
+stamp counter does. When an interrupt wakes it, it resumes at the time the
+interrupt was raised: the waking CPU's clock for an inter-processor interrupt,
+the phase boundary for a timer. The time stamp counter it reads and the clock
+its memory requests carry then cover the halt. A core's `cycles` in `zsim.out`
+stay its unhalted (busy) cycles, the count the power model prices activity on;
+its `wakeSyncs` and `wakeSyncCycles` count the wakes that moved its clock
+forward and by how much (the `[system] halted CPUs` line sums them). The time a
+CPU takes to leave a hardware idle state and an interrupt's delivery latency
+are the wake class's (Wake-ups, above): with it on (the `genoa` and
+`sapphirerapids` profiles) a woken CPU resumes `event_cycles.wake` cycles after
+its interrupt is raised, with it off at that instant. The cores of the guest
+CPUs keep elapsed time whether they are out-of-order or in-order; a PE keeps
+the device's clock.
+
+A message-passing program on the host (`--mpi-ranks`, `workload.type: mpi`)
+runs its ranks as threads of one process under the guest kernel (the default,
+`os_config.mpi_runtime: pimid`): PIMID's MPI library carries their messages
+through the process's memory, and PIMID's MPI model (its message pricing and
+rank order) does not apply to them. With `os_config.mpi_runtime: mpich` the
+ranks are processes of the guest's MPICH, started by its `mpiexec`, and their
+messages go through shared memory in the guest, timed as its own execution.
+With either runtime each rank may mark its region, and the run has one region,
+from the first `roi_begin` to the `roi_end` that closes the last open one
+(PIMID's MPI kernels mark it on every rank, after a barrier at each end). The
+run log says which runtime once (`[system] message passing:`). PIMID's MPI
+model applies to ranks continued on the PEs ([os_mode.md](os_mode.md), 4.5).
+
+The out-of-order core's wrong-path instruction fetches (after a mispredicted
+branch) go to the guest-physical address of their target under the running
+CPU's page tables, as the block's own fetch does; a target with no
+translation is not fetched (`[system] wrong-path instruction fetches:`).
+
+`[guest] snapshot md5 ...` names the snapshot file a run resumed. The
+reproducibility unit is that file: runs of it repeat on any host. Two
+snapshots of one machine made on two hosts, or twice, are the same file,
+except host-timed ones (`os_config.snapshot_deterministic: false`).
 
 #### Host Memory Path (co-simulation)
 
@@ -1470,6 +1815,11 @@ key written inside a node was ignored in silence; 1.11.106 refused it.
 | `system.devices[].pim.pe.issue_width` | int | the top-level `pim.pe.issue_width`, else `2` | Per-device in-order issue width (as `pim.pe.issue_width`, 1-6; the node's own). |
 | `system.devices[].pim.pe.branch_predictor` | string | the top-level `pim.pe.branch_predictor`, else the core record (`pag`) | Per-device in-order branch predictor, `pag` or `none` (1.12.1; as `pim.pe.branch_predictor`; the node's own). Refused (rc 2) when the node gives it and the node's PE type (`pe_type` / `pim.pe.type`) is not `in_order_core`. An inherited top-level value names the top-level key in the `[params] <node>: in_order branch predictor` line. |
 | `system.devices[].num_pes` | int | the top-level `pim.pe.count`, else `0` | Number of PEs (compute devices only). Alias of `pim.pe.count` in the node. |
+| `system.devices[].faults` | string | `pin` | The PE device's page faults in OS mode (`os: linux`); refused in SE mode (`os: none`), where a PE never faults, and on a device without PEs. In both modes a launch's PEs reach only the memory it declares (see [guest/README.md](../guest/README.md#the-pe-device)). `pin`: the driver pins the declared pages present at the launch, and a PE that touches a declared page that is not present ends the launch with a page fault (its address and instruction are reported). `replay`: such a PE stalls on the access, as on a GPU with replayable page faults; the device reports the fault (address, access type, PE) to the driver, the driver resolves it in the launching process's address space, and the PE runs the access again while the other PEs keep running. A fault that no mapping allows (an address without a mapping, or an access its protection forbids) ends the launch with the fault reported, as with `pin`. Any other word is refused (rc 2). |
+| `system.devices[].fault_config` | map | absent | Settings of `faults: replay`; every key is optional. Given with `faults: pin`, refused (rc 2): they would change nothing. |
+| `system.devices[].fault_config.migrate` | string | `none` | `none`: a page that a PE's fault brings in goes where the kernel puts it (the process's memory policy; node 0 by default). `on_fault`: the driver places it on the device's memory node (node 1), as GPU unified memory places a page the GPU faults on in GPU memory. Only anonymous memory without a memory policy of its own is placed; a mapping with its own policy keeps it. Pages present when a launch starts do not fault (the PEs translate through the process's own page table) and stay where they are. Any other word is refused (rc 2). |
+| `system.devices[].fault_config.report_ns` | number | from the link | The device's fault report latency, in ns: from a PE's fault until its interrupt reaches the host; a guest CPU the interrupt wakes takes it no earlier. Absent: the host-device link's latency (the `system.bridge` model) for a 32-byte fault record plus a 4-byte interrupt message, the way a launch's command and acknowledgement are priced. 0 to 10000000. |
+| `system.devices[].fault_config.replay_ns` | number | from the link | The device's replay latency, in ns: from the driver's replay command until the stalled PE runs the access again. Absent: the link's latency for an 8-byte command. 0 to 10000000. |
 | `system.devices[].frequency_mhz` | double | the top-level `pim.pe.frequency_mhz` / `noc.clock_mhz`, else `1000` | Device frequency. Alias of `pim.pe.frequency_mhz` (an integer there) and `noc.clock_mhz` in the node. |
 | `system.devices[].tech_node_nm` | int | the device node (`22`) | Device technology node. Alias of `technology.node_nm` in the node. |
 | `system.devices[].process` | map | absent (today's pricing) | PIMID 1.12.18 (per-die process; `power.models.per_die_process`). One block per die the device has; every component is priced at the die it physically sits on. Where a component sits follows the placement matrix: at a DRAM-periphery placement (SUBARRAY..CHIP, and CHANNEL on LPDDR/GDDR/HBM) the PEs, their caches and element controllers and the NoC levels marked on the DRAM die are on the DRAM die (priced at the DRAM die's node through the CACTI periphery transform); the off-die NoC levels (rank/channel/system tier) and the link controller on the logic die; at a logic placement (RANK and above, LOGIC_DIE) every logic component is on the logic die. The fabric's on-die links and TSVs take the DRAM die's node, its off-die links the logic die's. The memory array itself is the memory model's (`memory.technology`). One device is built, so two devices giving different blocks are refused. Absent: every number is today's. |
@@ -1485,6 +1835,14 @@ key written inside a node was ignored in silence; 1.11.106 refused it.
 | `system.devices[].cache` | map | - | Device caches: the flat keys `l1d_kb`, `l1i_kb`, `l2_kb`, `l3_kb` and per level `<level>_latency_ns`, `<level>_ways`, `<level>_banks` (as the host's), or their device-key forms `cache.<level>.size_kb` / `.ways` / `.banks` / `.latency_ns` and `cache.l2.enabled` / `cache.l3.enabled` (1.11.107; one form per quantity). A level is present when its size is above 0; `cache.l3.enabled: true` needs `cache.l3.size_kb`. Since 1.11.107 a device node's L3 is priced by McPAT as well as built (it was built and left out of the node's McPAT description). |
 | `system.devices[].workload` | map | - | Per-device workload: `binary`, `args`, `env`. A node without a `binary` inherits the top-level binary and args. |
 | `system.devices[].workload.env` | map | `{}` | As `system.hosts[].workload.env`: joins the one simulated process's environment (1.11.106). |
+
+The two fault latencies are the device's own steps. The driver's service between them (finding the mapping, bringing
+the page in, placing it) is the guest kernel's code and is timed on the guest CPU that runs it; a stalled PE's time
+runs on meanwhile. No published measurement separates the hardware steps of a GPU page fault: the published costs
+cover the whole service, 20 us per fault (a modelled value; Zheng et al., HPCA 2016) to 45 us (measured on a GTX 1080
+Ti; Ganguly et al., ISCA 2019), and reports on NVIDIA's driver find the interrupt, the replay and the fault-buffer
+flush negligible within it (Allen and Ge, SC 2021; Allen, Cooper and Ge, ACM TACO 2024). The defaults therefore take
+only the link crossings the two steps need.
 
 ### Address map (1.12.12)
 
@@ -1566,7 +1924,9 @@ The node lists say what the run is and how the address space is laid out
 device the host's main memory; hosts, a memory and a device lay the address
 space memory first, then device (the node map's windows); hosts and a memory
 alone describe a host-only system, which, like several hosts, devices or
-memories, is not supported. Every device and memory may declare its window,
+memories, is not supported. A host alone (no memory either) is supported only
+under `os: linux`, as a Linux machine with one memory node (Guest Operating
+System below). Every device and memory may declare its window,
 and a host or a device what it may address (1.12.12, Address map below); a
 node reaching beyond its own window is not supported.
 
@@ -1897,6 +2257,29 @@ or an entry's `lanes` (1, 2, 4, 8, 16).
 | `interposer` | 5 ns | 128 GB/s | 0 B | 0 ns | One UCIe advanced-package module, 64 lanes x 16 GT/s (the rate the UCIe energy rows are measured at; UCIe 1.1: 256 GB/s per module at 32 GT/s). Latency: UCIe 1.1 KPI < 2 ns Tx + Rx one way; 4.2 ns measured end to end (ISSCC 2026 8.3) |
 | `dram_channel` | tRCD + tCL | channels x channel width x data rate | 0 B | 0 ns | The device's own DRAM channel (1.11.103): a DIMM-resident DDR-family device. Timing from the part record; no separate link energy (the channel's I/O and termination are in the DRAM energy model) and no link controller (the host memory controller is priced as itself). |
 
+**Load/store to the device's memory node (`os: linux`).** With a guest kernel and a declared host memory
+(`system.memories[]`), the device's memory is the guest's second memory node, and a guest load or store of one of its
+lines pays what the host's own memory costs plus what the link adds: its round trip and the protocol and port logic on
+both sides (the device's DRAM access is its replayed controller's). The value of each class is in the link record
+`params/link/load_store.yaml` (`added_ns`, with its source; `PIMID_PARAMS` names another directory);
+`power.link.load_store_ns` replaces it for one run. Where a source gives a total load latency, the value is that total
+minus the local-memory latency the same source measured; an uncached MMIO read over PCIe holds no DRAM access, so its
+total is the value.
+
+| Class | Added per load or store | Source |
+|-------|-------------------------|--------|
+| `pcie_gen3` | 766 ns | 64 B MMIO read, Xeon Gold 6248 to an Alveo U55C (Hou et al., "Understanding Routable PCIe Performance for Composable Infrastructures", NSDI 2024, Fig. 3a); a device's 64 B DMA read takes 493-520 ns at least (Neugebauer et al., SIGCOMM 2018, Fig. 6) |
+| `pcie_gen4` | 1026 ns | 64 B MMIO read, Ice Lake to an E810 NIC over PCIe 4.0 x16, median (Schuh et al., "CC-NIC", ASPLOS 2024, Sec. 2) |
+| `pcie_gen5` | 1026 ns | carried from Gen 4 (set by the protocol stack and the ports, not the lane rate) |
+| `cxl_2_0` | 100 ns | a CXL memory device 214 ns against local DDR5 114 ns, the lowest of three devices measured (100, 122, 157 ns over local) (Liu et al., "Systematic CXL Memory Characterization and Performance Analysis at Scale", ASPLOS 2025, Table 1); 70 ns estimated from the ports (Li et al., "Pond", ASPLOS 2023, Sec. 2) |
+| `cxl_3_0` | 100 ns | carried from CXL 2.0: "no added latency over CXL 2.0" (CXL Consortium, CXL 3.0 specification release, 2022) |
+| `nvlink_3_0` | 679 ns | carried from NVLink 4 |
+| `nvlink_4_0` | 679 ns | a Hopper GPU's load from a peer GPU's HBM, 1022.9 ns, against its own, 344.2 ns (Fusco et al., "Understanding Data Movement in Tightly Coupled Heterogeneous Systems: A Case Study with the Grace Hopper Superchip", 2024, Fig. 11) |
+| `nvlink_c2c` | 608 ns | a Grace CPU's load from the Hopper HBM against one from its own memory: 798.8 vs 170.0 ns (Fusco et al., Fig. 11) and 807 vs 220 ns (Werner et al., "Towards Memory Disaggregation via NVLink C2C", HCDS 2025); the mean of the two differences |
+| `ualink_1_0` | 1000 ns | the UALink 1.0 target for a request-to-response round trip, under 1 us (UALink Consortium, "Introducing UALink 200G 1.0 Specification", 2025, Fig. 2): an upper bound |
+| `interposer` | 4 ns | UCIe die-to-die latency under 2 ns Tx + Rx each way (UCIe Consortium, "UCIe 1.0: Characteristics and Key Metrics", Hot Chips 2023) |
+| `dram_channel` | 0 ns | the host's own DRAM channel: no link between |
+
 **Default class (1.11.103).** When no class is
 named, the class follows the attachment the device's placement implies: an
 on-package part (an HBM stack, SRAM, the NVMs) with `attachment: internal`
@@ -1911,7 +2294,7 @@ the fields the configuration did not set, exactly as naming it does.
 
 ## Override Rules
 
-1. **CLI overrides YAML**: `--workload` overrides `workload.binary`, `--mpi-ranks` overrides `workload.mpi_ranks`, etc.
+1. **CLI overrides YAML**: `--workload` overrides `workload.binary`, `--mpi-ranks` overrides `workload.mpi_ranks`, `--os` overrides every `system.hosts[].os`, `--roi-start` overrides `simulation.roi_start`, etc.
 2. **5-param memory override**: All 5 memory params must be provided to override external models. Partial = warning + external model used.
 3. **3-param cache override**: All 3 cache params (`latency_ns`, `energy_nj`, `static_power_mw`) must be provided per level.
 4. **Auto-derivation**: `-1` or unset values are auto-derived from the memory technology via external models.

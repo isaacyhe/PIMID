@@ -82,6 +82,8 @@ class NetworkLink : public ClockedObject, public Consumer
     }
 
     inline flit* peekLink() { return linkBuffer.peekTopFlit(); }
+    // the time its next flit is ready, MaxTick when it holds none (TreeRouter's on-demand wakeups)
+    inline Tick nextReady() { return linkBuffer.isEmpty() ? MaxTick : linkBuffer.peekTopFlit()->get_time(); }
     inline flit* consumeLink() { return linkBuffer.getTopFlit(); }
 
     bool functionalRead(Packet *pkt, WriteMask &mask);

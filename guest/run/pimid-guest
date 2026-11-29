@@ -1,0 +1,1204 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""pimid-guest -- runs one program in PIMID's guest Linux under qemu-system-x86_64.
+
+The boot is never timed: the guest boots without the simulator, waits for a
+run request, and its state is saved (a snapshot). A run resumes that snapshot,
+with the PIMID plugin when one is given, and hands the guest its request. One
+snapshot serves every run of the same machine: the program, its arguments and
+its environment reach the guest through a QEMU firmware configuration file
+(opt/pimid/run), never through the kernel command line, which is fixed.
+
+Subcommands
+  run        run one program (resume a snapshot, made on demand, or boot)
+  snapshot   boot untimed and save a snapshot
+  key        print the machine configuration and its snapshot key
+
+pimid itself calls `run` for a host with `os: linux` (docs/yaml_reference.md,
+system.hosts[].os). Use --help on a subcommand for its options.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GUEST = os.path.dirname(HERE)                      # <pimid>/guest
+PROTOCOL = "pimid-guest-protocol 1"
+REQUEST_BYTES = 8192                              # opt/pimid/run is always this size
+PROG_SLOT_BYTES = 64 << 20                        # opt/pimid/run.prog too: a program copied into the guest leads it
+KERNEL_PROFILES = {                               # the kernels guest/kernel/build.sh builds (--profile)
+    "default": os.path.join(GUEST, "out", "bzImage"),             # x86_64_defconfig + pimid.fragment
+    "trimmed": os.path.join(GUEST, "out", "bzImage-trimmed"),     # the same without DRM, sound and USB
+}
+DEFAULTS = {
+    "kernel_profile": "default",
+    "initrd": os.path.join(GUEST, "out", "initramfs.cpio.gz"),
+    "cmdline_file": os.path.join(HERE, "cmdline"),
+    "cmdline_models": os.path.join(HERE, "cmdline.models"),
+    "cpus": 1,
+    "memory": "1G",
+    "cpu_model": "EPYC-Genoa",
+    "machine": "pc",
+    "tcg_thread": "multi",
+    "rtc": "base=2024-01-01T00:00:00,clock=vm",
+    "seed": 0,                                    # QEMU -seed: the guest's RDRAND/RDSEED from a fixed sequence (as user mode)
+    "tb_size": 1024,                              # MiB: QEMU's own default is host memory / 8 up to 1 GiB, so a host
+                                                  # with less than 8 GB would flush its translations at other points
+}
+DETBOOT_PLUGIN = "libpimid_detboot.so"            # the plugin that boots a deterministic snapshot (os_config.snapshot_deterministic)
+# CPU models of this QEMU under which the stock 6.8.12 kernel sets rep_good, erms and fsrm (page clears and copies by
+# REP string instructions; checked in the running guest)
+REP_GOOD_MODELS = ("EPYC-Genoa", "EPYC-Milan", "EPYC-Turin", "SapphireRapids", "GraniteRapids")
+SIM_PREFIXES = ("PIMID_", "ZSIM_")                # passed to QEMU (the plugin reads them)
+BASE_ENV = ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "USER")
+ROI_MARK = b"[HOOKS] ROI begin"                    # zsim_hooks.h embeds it in a program with ROI markers
+# --mpiexec: the image's MPICH (guest/mpich/build_mpich.sh), its processes forked on this machine; the address its
+# channel announces is the loopback interface's (the guest has no name for itself to look up)
+MPIEXEC = ("/usr/bin/mpiexec", "-launcher", "fork")
+MPI_BIND = ("core", "none")                       # --mpi-bind: Hydra's -bind-to for the processes (core: one per CPU)
+CPU_FLAGS_LINE = "PIMID_GUEST_CPU_FLAGS"           # guest/image/init prints the guest kernel's CPU flags after it
+NODE_LINE = "PIMID_GUEST_NODE"                     # guest/image/init: a memory node's CPUs and memory
+SRAT_LINE = "PIMID_GUEST_SRAT"                     # guest/image/init: a memory range the kernel read from the ACPI SRAT
+GIB = 1 << 30
+MIB = 1 << 20
+# the kernel event classes the plugin prices (params/os/default.yaml, event_cycles); a profile gives each
+PRICED_EVENTS = ("lock", "syscall", "sysret", "iret", "exception", "interrupt", "kernel_ret", "kernel_indirect",
+                 "cr3_write", "invlpg", "swapgs", "xsave", "wrmsr", "verw", "context_switch", "wake")
+# the os record's switches a profile may set (a 'section:' block with 'enabled: true|false'), as PIMID_SYS_<SECTION>_ENABLED
+PROFILE_SWITCHES = ("wake",)
+
+
+def say(msg):
+    print("[guest] " + msg, flush=True)
+
+
+def die(msg, code=2):
+    print("[guest] FATAL: " + msg, file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def guest_cache_dir():
+    """the guest cache: PIMID_GUEST_CACHE, else ~/.cache/pimid/guest"""
+    return os.environ.get("PIMID_GUEST_CACHE") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "pimid", "guest")
+
+
+def perturbed_initrd(base, seed):
+    """The image plus one uncompressed newc cpio member holding /pimid-pad/pad: 4 x seed KiB of bytes derived from the
+    seed (SHA-256 in counter mode), every header field fixed. Linux unpacks concatenated archives in order, so the guest
+    gets the image and that one file: a small change of its initial state (the unpacked size, the page allocator's
+    state), nothing it runs. The same seed gives the same bytes on every host; the file is kept in the guest cache."""
+    tag = sha256_file(base)[:16]
+    cache = os.path.join(guest_cache_dir(), "perturb")
+    os.makedirs(cache, exist_ok=True)
+    path = os.path.join(cache, "initrd-%s-s%d.cpio.gz" % (tag, seed))
+    if os.path.isfile(path):
+        return path
+    n = 4096 * seed
+    data = b"".join(hashlib.sha256(b"pimid-perturb %d %d" % (seed, i)).digest() for i in range((n + 31) // 32))[:n]
+    def member(name, mode, body, ino, nlink=1):
+        nm = name.encode() + b"\0"
+        f = [ino, mode, 0, 0, nlink, 1717027200, len(body), 0, 0, 0, 0, len(nm), 0]
+        h = b"070701" + b"".join(b"%08X" % v for v in f) + nm
+        h += b"\0" * ((4 - len(h) % 4) % 4)
+        return h + body + b"\0" * ((4 - len(body) % 4) % 4)
+    pad = (member("pimid-pad", 0o040755, b"", 900001, 2) + member("pimid-pad/pad", 0o100644, data, 900002)
+           + member("TRAILER!!!", 0, b"", 0))
+    pad += b"\0" * ((512 - len(pad) % 512) % 512)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "wb") as out, open(base, "rb") as src:
+        shutil.copyfileobj(src, out)
+        out.write(pad)
+    os.replace(tmp, path)
+    return path
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_qemu(arg):
+    if arg:
+        return os.path.abspath(arg)
+    q = os.environ.get("PIMID_QEMU_SYSTEM")
+    if q:
+        return os.path.abspath(q)
+    # where scripts/build_qemu.sh installs it, with its firmware in ../share/qemu
+    c = os.path.join(os.path.dirname(GUEST), "external", "qemu-system", "bin", "qemu-system-x86_64")
+    if os.access(c, os.X_OK):
+        return c
+    w = shutil.which("qemu-system-x86_64")
+    if w:
+        return w
+    die("qemu-system-x86_64 not found in %s: build it with scripts/build_qemu.sh system, pass --qemu or set "
+        "PIMID_QEMU_SYSTEM" % c)
+
+
+def qemu_cpu_models(qemu):
+    """The CPU models this QEMU knows: the names `qemu-system-x86_64 -cpu help` lists."""
+    try:
+        r = subprocess.run([qemu, "-cpu", "help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die("%s -cpu help failed: %s" % (qemu, e))
+    models = set()
+    listing = False                                # the names are the first word of each line of "Available CPUs:"
+    for l in r.stdout.decode(errors="replace").splitlines():
+        if l.startswith("Available CPUs:"):
+            listing = True
+        elif listing and l.startswith((" ", "\t")) and l.split():
+            models.add(l.split()[0])
+        else:
+            listing = False
+    if r.returncode != 0 or not models:
+        die("%s -cpu help listed no CPU models (exit %d)" % (qemu, r.returncode))
+    return models
+
+
+def check_cpu_model(qemu, model):
+    """Refuses a CPU model this QEMU does not know (the part before the first comma: options may follow it)."""
+    name = model.split(",", 1)[0]
+    models = qemu_cpu_models(qemu)
+    if name not in models:
+        near = sorted(m for m in models if m.lower().startswith(name.lower()[:4]))[:12]
+        die("CPU model %r is not one this QEMU knows (%s -cpu help lists them%s)"
+            % (name, qemu, "; similar: " + ", ".join(near) if near else ""))
+
+
+def cpu_flags_of(console_text):
+    """The guest kernel's CPU flags as guest/image/init printed them, or None if the console has no such line."""
+    for l in console_text.splitlines():
+        if l.startswith(CPU_FLAGS_LINE + " "):
+            return l[len(CPU_FLAGS_LINE) + 1:].split()
+    return None
+
+
+def report_guest_cpu(m, flags):
+    """The guest kernel's string-copy features, and one warning when it did not set rep_good under this CPU model."""
+    if flags is None:
+        return
+    say("guest kernel CPU features at boot: %s"
+        % ", ".join("%s %s" % (f, "yes" if f in flags else "no") for f in ("rep_good", "erms", "fsrm")))
+    if "rep_good" not in flags:
+        # copy_page needs rep_good for rep movsq; clear_page takes rep stosb from erms when the model has it
+        what = ("page copies take the kernel's slow path (copy_page runs its register loop, not rep movsq; page "
+                "clears still use rep stosb, from erms)" if "erms" in flags else
+                "page clears and copies take the kernel's slow path (register loops, not REP string instructions)")
+        say("WARNING: the guest kernel did not set rep_good under CPU model %s: %s. CPU models that give rep_good, "
+            "erms and fsrm: %s." % (m.cpu_model, what, ", ".join(REP_GOOD_MODELS)))
+
+
+def parse_size(text, what):
+    """A size as QEMU's -m takes it (a number of MiB, or a number with K, M, G or T), in bytes."""
+    t = text.strip()
+    unit = {"K": 10, "M": 20, "G": 30, "T": 40}
+    if t[-1:].upper() in unit:
+        num, sh = t[:-1], unit[t[-1].upper()]
+    else:
+        num, sh = t, 20
+    if not num.isdigit() or int(num) == 0:
+        die("%s %r is not a size (a number of MiB, or a number with K, M, G or T)" % (what, text))
+    return int(num) << sh
+
+
+# the words the fixed command line gets when the guest has the device's memory node (--device-memory)
+NODE1_CMDLINE_WORDS = "hashdist=0"
+
+
+def numa_layout(node0, node1):
+    """The guest-physical layout of the two memory nodes on QEMU's pc machine with max-ram-below-4g = the part of node 0
+    below 4 GiB (at most 3 GiB): node 0 from 0 (and, when it is larger than 3 GiB, on from 4 GiB), node 1 after it,
+    from 4 GiB on. Returns (below_4g, {node: [(start, end), ...]}) with the ranges QEMU's ACPI SRAT gives (the
+    640 KiB - 1 MiB hole cut out), end exclusive; PIMID's plugin prices accesses by the same layout."""
+    low = min(node0, 3 * GIB)
+    r0 = [(0, 0xA0000), (0x100000, low)]
+    if node0 > low:
+        r0.append((4 * GIB, 4 * GIB + node0 - low))
+    base1 = 4 * GIB + node0 - low
+    return low, {0: r0, 1: [(base1, base1 + node1)]}
+
+
+def guest_nodes_of(console_text):
+    """The guest kernel's memory nodes as guest/image/init printed them: {node: {"cpus": str, "mem_kb": int,
+    "srat": [(start, end, flags)]}}, or None if the console has no such lines."""
+    nodes = {}
+    for l in console_text.splitlines():
+        f = l.split()
+        if not f:
+            continue
+        if f[0] == NODE_LINE and len(f) >= 2 and f[1].isdigit():
+            d = nodes.setdefault(int(f[1]), {"cpus": "", "mem_kb": 0, "srat": []})
+            for kv in f[2:]:
+                k, _, v = kv.partition("=")
+                if k == "cpus":
+                    d["cpus"] = v
+                elif k == "mem_kb" and v.isdigit():
+                    d["mem_kb"] = int(v)
+        elif f[0] == SRAT_LINE and len(f) >= 4 and f[1].isdigit():
+            d = nodes.setdefault(int(f[1]), {"cpus": "", "mem_kb": 0, "srat": []})
+            d["srat"].append((int(f[2], 16), int(f[3], 16) + 1, " ".join(f[4:])))
+    return nodes or None
+
+
+def check_guest_nodes(m, nodes, report=True):
+    """The guest's memory nodes must be the layout PIMID prices: node 0 with every CPU, node 1 with none, each at its
+    guest-physical ranges, none hot-pluggable. report: say what the guest sees (once per run: a run that makes its
+    snapshot checks the snapshot boot's nodes there and reports them with the run's other machine lines)."""
+    if m.device_memory is None:
+        return
+    if nodes is None:
+        die("the guest printed no memory nodes (%s lines): its image is older than the two-node layout; rebuild it with "
+            "guest/image/build_initramfs.sh" % NODE_LINE)
+    want_cpus = "0" if m.cpus == 1 else "0-%d" % (m.cpus - 1)
+    problems = []
+    if sorted(nodes) != [0, 1]:
+        problems.append("nodes %s, not 0 and 1" % sorted(nodes))
+    for n, ranges in m.numa_ranges.items():
+        d = nodes.get(n)
+        if d is None:
+            continue
+        got = sorted((a, b) for a, b, _ in d["srat"])
+        if got != ranges:
+            problems.append("node %d at %s, not %s" % (n, ", ".join("[%#x, %#x)" % r for r in got) or "no range",
+                                                       ", ".join("[%#x, %#x)" % r for r in ranges)))
+        if any(fl for _, _, fl in d["srat"]):
+            problems.append("node %d has %s memory" % (n, " ".join(sorted({fl for _, _, fl in d["srat"] if fl}))))
+    if 0 in nodes and nodes[0]["cpus"] != want_cpus:
+        problems.append("node 0 has CPUs %r, not %s" % (nodes[0]["cpus"], want_cpus))
+    if 1 in nodes and nodes[1]["cpus"]:
+        problems.append("node 1 has CPUs %s; it has none" % nodes[1]["cpus"])
+    if problems:
+        die("the guest's memory nodes are not the layout given to QEMU: " + "; ".join(problems))
+    if not report:
+        return
+    say("guest memory nodes: node 0 CPUs %s, %d MiB usable at %s; node 1 no CPUs, %d MiB usable at %s (the guest kernel's view)"
+        % (nodes[0]["cpus"], nodes[0]["mem_kb"] >> 10, ", ".join("[%#x, %#x)" % r for r in m.numa_ranges[0]),
+           nodes[1]["mem_kb"] >> 10, ", ".join("[%#x, %#x)" % r for r in m.numa_ranges[1])))
+
+
+def find_firmware(arg, qemu):
+    """The directory QEMU loads its firmware from (-L), or None to let QEMU search its own."""
+    if arg:
+        return os.path.abspath(arg)
+    f = os.environ.get("PIMID_QEMU_FIRMWARE")
+    if f:
+        return os.path.abspath(f)
+    d = os.path.dirname(qemu)
+    for c in (os.path.join(d, "pc-bios"), os.path.join(d, "..", "share", "qemu"), os.path.join(d, "firmware")):
+        if os.path.isfile(os.path.join(c, "bios-256k.bin")):
+            return os.path.abspath(c)
+    return None
+
+
+def model_cmdline_words(model, path):
+    """The words guest/run/cmdline.models adds to the fixed kernel command line for this CPU model ('' if none).
+    The model matches by its name before any comma options, with a -vN version suffix removed."""
+    base = re.sub(r"-v\d+$", "", model.split(",")[0])
+    if not os.path.isfile(path):
+        return ""
+    with open(path) as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            name, _, words = line.partition(" ")
+            if name == base:
+                return " ".join(words.split())
+    return ""
+
+
+class Machine:
+    """Everything a snapshot depends on. A snapshot is used only by a run whose Machine has the same key."""
+
+    def __init__(self, a):
+        self.qemu = find_qemu(a.qemu)
+        if not os.access(self.qemu, os.X_OK):
+            die("QEMU %s is not executable" % self.qemu)
+        self.firmware = find_firmware(a.firmware, self.qemu)
+        # the kernel: --kernel (a path) if given, else the shipped bzImage of --kernel-profile
+        self.kernel_profile = a.kernel_profile or DEFAULTS["kernel_profile"]
+        if self.kernel_profile not in KERNEL_PROFILES:
+            die("--kernel-profile is %s" % " or ".join(sorted(KERNEL_PROFILES)))
+        if a.kernel:
+            self.kernel_profile = "given path"
+        self.kernel = os.path.abspath(a.kernel or KERNEL_PROFILES[self.kernel_profile])
+        self.initrd = os.path.abspath(a.initrd or DEFAULTS["initrd"])
+        for what, p in (("kernel", self.kernel), ("initrd", self.initrd)):
+            if not os.path.isfile(p):
+                die("the guest %s %s does not exist (build it with guest/kernel/build.sh%s and "
+                    "guest/image/build_initramfs.sh, or give its path)"
+                    % (what, p, " --profile trimmed" if p == KERNEL_PROFILES["trimmed"] else ""))
+        # the image as built (its directory holds the host copies of its programs), and the image the guest boots: with
+        # --perturb-seed k > 0, the image plus a padding member of its own (perturbed_initrd)
+        self.initrd_base = self.initrd
+        self.perturb_seed = getattr(a, "perturb_seed", 0) or 0
+        if self.perturb_seed < 0:
+            die("--perturb-seed is %d (0 or more)" % self.perturb_seed)
+        if self.perturb_seed > 0:
+            self.initrd = perturbed_initrd(self.initrd_base, self.perturb_seed)
+        if a.cmdline is not None:
+            self.cmdline = a.cmdline
+            self.cmdline_src = "given"
+        else:
+            cf = os.path.abspath(a.cmdline_file or DEFAULTS["cmdline_file"])
+            with open(cf) as f:
+                lines = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+            if len(lines) != 1:
+                die("%s must hold the kernel command line on one line" % cf)
+            self.cmdline = lines[0]
+            self.cmdline_src = cf
+        if "\n" in self.cmdline or len(self.cmdline) > 2000:
+            die("the kernel command line must be one line of at most 2000 characters")
+        self.cpus = int(a.cpus or DEFAULTS["cpus"])
+        if self.cpus < 1 or self.cpus > 64:
+            die("--cpus %d is outside 1..64 (the kernel's NR_CPUS)" % self.cpus)
+        self.memory = a.memory or DEFAULTS["memory"]
+        # --device-memory: the guest's second memory node, the device's memory, without CPUs (node 0, --memory, has them)
+        self.device_memory = None
+        self.numa_ranges = None
+        self.below_4g = None
+        if a.device_memory:
+            n0, n1 = parse_size(self.memory, "--memory"), parse_size(a.device_memory, "--device-memory")
+            if n0 % MIB or n1 % MIB:
+                die("--memory and --device-memory take whole MiB (the memory backends of the two nodes)")
+            self.device_memory = "%dM" % (n1 >> 20)
+            self.memory = "%dM" % (n0 >> 20)
+            self.below_4g, self.numa_ranges = numa_layout(n0, n1)
+        self.cpu_model = a.cpu_model or DEFAULTS["cpu_model"]
+        check_cpu_model(self.qemu, self.cpu_model)
+        # the fixed line gets the CPU model's words from cmdline.models (the guest kernel's mitigations then match the
+        # native processor of the model's profile); a line given with --cmdline or --cmdline-file is used as given
+        self.cmdline_model_words = ""
+        if a.cmdline is None and not a.cmdline_file:
+            self.cmdline_model_words = model_cmdline_words(self.cpu_model, DEFAULTS["cmdline_models"])
+            if self.cmdline_model_words:
+                self.cmdline = self.cmdline + " " + self.cmdline_model_words
+            # with the device's memory node: the kernel's boot-time hash tables stay on the CPUs' node. Interleaved over
+            # the nodes (hashdist, on by default with NUMA), they took the device node's lowest frames, which are the
+            # first PE's own unit: its local memory then came from the next unit.
+            if self.device_memory is not None:
+                self.cmdline = self.cmdline + " " + NODE1_CMDLINE_WORDS
+            if len(self.cmdline) > 2000:
+                die("the kernel command line must be one line of at most 2000 characters")
+        self.machine = a.machine or DEFAULTS["machine"]
+        if self.device_memory is not None and self.machine != "pc":
+            die("--device-memory lays the guest's memory nodes out on QEMU's pc machine; --machine is %s" % self.machine)
+        self.tcg_thread = a.tcg_thread or DEFAULTS["tcg_thread"]
+        if self.tcg_thread not in ("single", "multi"):
+            die("--tcg-thread is single or multi")
+        self.icount = a.icount
+        if self.icount and self.tcg_thread != "single":
+            die("--icount needs --tcg-thread single (QEMU runs icount on one TCG thread)")
+        self.seed = a.seed if a.seed is not None else DEFAULTS["seed"]
+        self.rtc = a.rtc or DEFAULTS["rtc"]
+        self.tb_size = a.tb_size if a.tb_size is not None else DEFAULTS["tb_size"]
+        if self.tb_size is not None and self.tb_size < 1:
+            die("--tb-size is a number of MiB, at least 1")
+        # a deterministic snapshot: the boot runs under the plugin that owns the guest clock (QEMU patch 0010) and
+        # stops at the guest's snapshot point, so the same machine gives the same snapshot file on every host
+        self.snapshot_det = bool(a.snapshot_deterministic)
+        self.boot_plugin = None
+        if self.snapshot_det:
+            self.boot_plugin = find_boot_plugin(a.boot_plugin)
+            if self.tcg_thread != "multi" or self.icount:
+                die("a deterministic snapshot (the default) boots with --tcg-thread multi and without --icount (the plugin "
+                    "schedules the CPUs); --no-snapshot-deterministic makes a host-timed one")
+        self.qemu_env = {}
+        for kv in a.qemu_env or []:
+            if "=" not in kv:
+                die("--qemu-env takes NAME=VALUE, not %r" % kv)
+            k, v = kv.split("=", 1)
+            self.qemu_env[k] = v
+        # PIMID_SYS_VCLOCK (patch 0009): the guest's time stamp counter counts the guest clock the plugin drives.
+        # On (1) unless --qemu-env or this environment sets it; an empty value or 0 turns it off.
+        if "PIMID_SYS_VCLOCK" not in self.qemu_env:
+            self.qemu_env["PIMID_SYS_VCLOCK"] = os.environ.get("PIMID_SYS_VCLOCK", "1")
+        self.extra = list(a.qemu_arg or [])
+
+    def record(self):
+        fw = {}
+        if self.firmware:
+            for n in sorted(os.listdir(self.firmware)):
+                p = os.path.join(self.firmware, n)
+                if os.path.isfile(p):
+                    fw[n] = sha256_file(p)
+        rec = {
+            "protocol": PROTOCOL,
+            "request_bytes": REQUEST_BYTES, "prog_slot_bytes": PROG_SLOT_BYTES,
+            "qemu": self.qemu, "qemu_sha256": sha256_file(self.qemu),
+            "firmware": self.firmware, "firmware_sha256": fw,
+            "kernel": self.kernel, "kernel_sha256": sha256_file(self.kernel),
+            "initrd": self.initrd, "initrd_sha256": sha256_file(self.initrd),
+            "cmdline": self.cmdline, "cmdline_chars": len(self.cmdline),
+            "cpus": self.cpus, "memory": self.memory, "cpu_model": self.cpu_model,
+            "machine": self.machine, "tcg_thread": self.tcg_thread, "icount": self.icount,
+            "seed": self.seed, "rtc": self.rtc, "qemu_env": self.qemu_env, "extra_args": self.extra,
+            "snapshot_deterministic": self.snapshot_det,
+            "boot_plugin_sha256": sha256_file(self.boot_plugin) if self.boot_plugin else None,
+        }
+        if self.device_memory is not None:          # a one-node machine keeps the record (and snapshot key) it had
+            rec["device_memory"] = self.device_memory
+        return rec
+
+    @staticmethod
+    def key_of(rec):
+        keyed = {k: v for k, v in rec.items() if k not in ("qemu", "firmware", "kernel", "initrd", "boot_plugin")}
+        return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()[:24]
+
+    def args(self, console, request, prog, run=False):
+        # the translation-cache size (--tb-size) is not part of the machine: a snapshot holds no translated code, so
+        # only the run uses it (the snapshot boot and the snapshot key do not); the run always passes it, so the cache
+        # is flushed at the same points on every host
+        tb = ",tb-size=%d" % self.tb_size if run and self.tb_size else ""
+        a = [self.qemu]
+        if self.firmware:
+            a += ["-L", self.firmware]
+        if self.device_memory is None:
+            machine, mem = self.machine, ["-m", self.memory]
+        else:
+            # two memory nodes: node 0 (the host's memory) with every CPU, node 1 (the device's memory) with none; node 0
+            # below 4 GiB ends at max-ram-below-4g, so node 1 starts at 4 GiB (numa_layout)
+            n0, n1 = parse_size(self.memory, "--memory"), parse_size(self.device_memory, "--device-memory")
+            machine = "%s,max-ram-below-4g=%d" % (self.machine, self.below_4g)
+            mem = ["-m", "%dM" % ((n0 + n1) >> 20),
+                   "-object", "memory-backend-ram,id=pimid-node0,size=%d" % n0,
+                   "-object", "memory-backend-ram,id=pimid-node1,size=%d" % n1,
+                   "-numa", "node,nodeid=0,cpus=0-%d,memdev=pimid-node0" % (self.cpus - 1),
+                   "-numa", "node,nodeid=1,memdev=pimid-node1"]
+        a += ["-nodefaults", "-no-user-config", "-nic", "none", "-machine", machine,
+              "-accel", "tcg,thread=" + self.tcg_thread + tb,
+              "-cpu", self.cpu_model, "-smp", str(self.cpus)] + mem + [
+              "-display", "none", "-no-reboot", "-rtc", self.rtc,
+              "-serial", "file:" + console,
+              "-kernel", self.kernel, "-initrd", self.initrd, "-append", self.cmdline,
+              "-fw_cfg", "name=opt/pimid/run,file=" + request,
+              "-fw_cfg", "name=opt/pimid/run.prog,file=" + prog]
+        if self.icount:
+            a += ["-icount", self.icount]
+        if self.seed is not None:
+            a += ["-seed", str(self.seed)]
+        return a + self.extra
+
+
+def params_dir():
+    """The simulator's parameter directory: PIMID_PARAMS, else <pimid>/params next to this runner's tree."""
+    return os.environ.get("PIMID_PARAMS") or os.path.join(os.path.dirname(GUEST), "params")
+
+
+def read_profile(path):
+    """A kernel event-cost profile (params/os/profiles/<name>.yaml): top-level 'key: value' lines, lists in brackets,
+    the event_cycles block of 'class: cycles' lines, and other blocks ('section:' then indented 'key: value' lines)
+    as dictionaries."""
+    out, block = {"event_cycles": {}}, None
+    with open(path) as f:
+        for line in f:
+            s = line.split("#", 1)[0].rstrip()
+            if not s.strip():
+                continue
+            if not s[0].isspace():
+                k, _, v = s.partition(":")
+                k, v = k.strip(), v.strip()
+                block = k if (k == "event_cycles" or not v) else None
+                if block:
+                    out.setdefault(block, {})
+                else:
+                    out[k] = [x.strip() for x in v[1:-1].split(",") if x.strip()] if v.startswith("[") and v.endswith("]") else v
+            elif block:
+                k, _, v = s.strip().partition(":")
+                out[block][k.strip()] = v.strip()
+    return out
+
+
+def choose_profile(cpu_model, name):
+    """(name, file, profile, note): the profile named; else the one whose cpu_models lists the CPU model (its name before
+    any comma options, a -vN suffix removed); else the fallback profile, with a note."""
+    d = os.path.join(params_dir(), "os", "profiles")
+    shipped = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".yaml")) if os.path.isdir(d) else []
+    if name:
+        if "/" in name or name not in shipped:
+            die("--profile %s: %s has no such profile; the profiles shipped are: %s" % (name, d, ", ".join(shipped) or "none"))
+        p = os.path.join(d, name + ".yaml")
+        return name, p, read_profile(p), ""
+    base = re.sub(r"-v\d+$", "", cpu_model.split(",")[0])
+    profiles = {n: read_profile(os.path.join(d, n + ".yaml")) for n in shipped}
+    for n in shipped:
+        if base in profiles[n].get("cpu_models", []):
+            return n, os.path.join(d, n + ".yaml"), profiles[n], ""
+    for n in shipped:
+        if profiles[n].get("fallback") == "true":
+            return (n, os.path.join(d, n + ".yaml"), profiles[n],
+                    "CPU model %s has no profile of its own; the %s profile prices its kernel events" % (base, n))
+    die("%s holds no event-cost profile for CPU model %s and no fallback profile" % (d, base))
+
+
+def apply_profile(env, m, name):
+    """The profile's event costs as PIMID_SYS_<CLASS>_CYCLES in QEMU's environment (the plugin replaces the os record's
+    event_cycles with them). A variable already set (this process's environment or --qemu-env) is kept."""
+    pname, path, prof, note = choose_profile(m.cpu_model, name)
+    kept = []
+    for k in PRICED_EVENTS:
+        var = "PIMID_SYS_%s_CYCLES" % k.upper()
+        if var in env:
+            kept.append(var)
+            continue
+        v = prof["event_cycles"].get(k)
+        if v is None or not v.isdigit():
+            die("profile %s: event_cycles.%s is %s (a whole number of cycles is needed)" % (path, k, v if v is not None else "missing"))
+        env[var] = v
+    for sec in PROFILE_SWITCHES:   # e.g. wake: enabled: true -> PIMID_SYS_WAKE_ENABLED=1
+        v = (prof.get(sec) or {}).get("enabled") if isinstance(prof.get(sec), dict) else None
+        if v is None:
+            continue
+        var = "PIMID_SYS_%s_ENABLED" % sec.upper()
+        if var in env:
+            kept.append(var)
+            continue
+        if v not in ("true", "false"):
+            die("profile %s: %s.enabled is %s (true or false)" % (path, sec, v))
+        env[var] = "1" if v == "true" else "0"
+    return {"name": pname, "file": path, "note": note, "kept_from_environment": kept}
+
+
+def qemu_environment(m):
+    """QEMU's environment, built explicitly: a few base variables, every PIMID_* and ZSIM_* variable of
+    this process (the simulator's parameters, PIMID_PARAMS among them), and --qemu-env."""
+    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
+    sim = {k: v for k, v in os.environ.items() if k.startswith(SIM_PREFIXES)}
+    env.update(sim)
+    env.update(m.qemu_env)
+    p = sim.get("PIMID_PARAMS")
+    if p is not None and not os.path.isdir(p):
+        die("PIMID_PARAMS=%s is not a directory" % p)
+    return env, sim
+
+
+def write_request(path, lines):
+    body = ("\n".join(lines) + "\n").encode()
+    if len(body) > REQUEST_BYTES:
+        die("the run request is %d bytes; the limit is %d (fewer or shorter arguments and variables)"
+            % (len(body), REQUEST_BYTES))
+    with open(path, "wb") as f:
+        f.write(body + b"\n" * (REQUEST_BYTES - len(body)))
+
+
+def write_prog_slot(path, program):
+    """The file behind opt/pimid/run.prog: always PROG_SLOT_BYTES long (the guest's sysfs keeps the size its
+    boot saw), the program's bytes first, zeros after (a sparse file)."""
+    with open(path, "wb") as f:
+        if program:
+            with open(program, "rb") as p:
+                shutil.copyfileobj(p, f)
+        f.truncate(PROG_SLOT_BYTES)
+
+
+def read_console(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return b""
+
+
+class Qmp:
+    def __init__(self, path, timeout=60):
+        self.s = socket.socket(socket.AF_UNIX)
+        t0 = time.time()
+        while True:
+            try:
+                self.s.connect(path)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.time() - t0 > timeout:
+                    raise
+                time.sleep(0.1)
+        self.s.settimeout(timeout)
+        self.buf = b""
+        self._msg()                               # greeting
+        self.cmd("qmp_capabilities")
+
+    def _msg(self):
+        while b"\n" not in self.buf:
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError("QMP closed")
+            self.buf += d
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def cmd(self, name, **args):
+        self.s.sendall(json.dumps({"execute": name, "arguments": args} if args else {"execute": name}).encode() + b"\n")
+        while True:
+            r = self._msg()
+            if "return" in r or "error" in r:
+                return r
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def find_boot_plugin(arg):
+    """The plugin that boots a deterministic snapshot: --boot-plugin, PIMID_GUEST_BOOT_PLUGIN, or next to the simulator's
+    plugins (<pimid>/build/external/zsim/)."""
+    for c in (arg, os.environ.get("PIMID_GUEST_BOOT_PLUGIN"),
+              os.path.join(GUEST, "..", "build", "external", "zsim", DETBOOT_PLUGIN)):
+        if c and os.path.isfile(c):
+            return os.path.abspath(c)
+    die("a deterministic snapshot (the default) needs %s (built with PIMID: build/external/zsim/; or --boot-plugin); "
+        "--no-snapshot-deterministic makes a host-timed one" % DETBOOT_PLUGIN)
+
+
+def md5_file(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def make_snapshot(m, rec, out, boot_timeout, report_nodes=True):
+    """Boots untimed and saves the machine while the guest waits for a run request. The boot's request file
+    says PIMID_WAIT, so the guest cannot start a workload: the snapshot is always taken before it.
+    A deterministic snapshot (the default; --no-snapshot-deterministic for a host-timed one): the boot runs under the boot plugin, which owns the guest
+    clock and schedules the CPUs by instruction count, and the guest stops itself at its snapshot point (before its
+    wait loop); the paused machine is saved without its run state, so a run resumes it running."""
+    tmpd = tempfile.mkdtemp(prefix="pimid-guest-snap-")
+    try:
+        req = os.path.join(tmpd, "request")
+        write_request(req, ["PIMID_WAIT"])
+        prog = os.path.join(tmpd, "prog")
+        write_prog_slot(prog, None)
+        console = out + ".console"
+        open(console, "wb").close()
+        sock = os.path.join(tmpd, "qmp.sock")
+        env, _ = qemu_environment(m)
+        argv = m.args(console, req, prog) + ["-qmp", "unix:%s,server=on,wait=off" % sock]
+        if m.snapshot_det:
+            argv += ["-plugin", m.boot_plugin, "-d", "plugin", "-global", "migration.store-global-state=off"]
+        elif m.device_memory is not None:
+            # two memory backends: saved paused, without the run state, so a run resumes it running (see below; a
+            # deterministic snapshot is saved that way already)
+            argv += ["-global", "migration.store-global-state=off"]
+        with open(out + ".qemu.log", "wb") as log:
+            log.write((" ".join(argv) + "\n").encode())
+            log.flush()
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, preexec_fn=_qemu_child)
+            _QEMU_PIDS.append(p.pid)
+        t0 = time.time()
+        try:
+            if m.snapshot_det:                     # the guest stops itself at its snapshot point: wait for the pause
+                q = Qmp(sock)
+                while q.cmd("query-status").get("return", {}).get("status") != "paused":
+                    if p.poll() is not None:
+                        die("the snapshot boot's QEMU exited with %d before the guest reached its snapshot point; see %s and %s"
+                            % (p.returncode, console, out + ".qemu.log"))
+                    if time.time() - t0 > boot_timeout:
+                        die("the guest did not reach its snapshot point after %d s; see %s" % (boot_timeout, console))
+                    time.sleep(0.2)
+                if b"PIMID_GUEST_READY" not in read_console(console):
+                    die("the guest paused before it was ready; see %s and %s" % (console, out + ".qemu.log"))
+                t_ready = time.time() - t0
+            else:
+                while b"PIMID_GUEST_WAITING" not in read_console(console):
+                    if p.poll() is not None:
+                        die("the snapshot boot's QEMU exited with %d before the guest was ready; see %s and %s"
+                            % (p.returncode, console, out + ".qemu.log"))
+                    if time.time() - t0 > boot_timeout:
+                        die("the guest was not ready after %d s; see %s" % (boot_timeout, console))
+                    time.sleep(0.1)
+                t_ready = time.time() - t0
+                time.sleep(0.5)                    # the guest is in its wait loop
+                q = Qmp(sock)
+            tmp_mig = out + ".part"
+            if m.device_memory is not None:
+                # QEMU 11.1.2 under TCG: a live save that finds new dirty pages in a RAM block other than the first
+                # (node 1's backend) passes the pages' offset in the block where their RAM address belongs and stops
+                # on an assertion (migration/ram.c, physical_memory_sync_dirty_bitmap). The guest waits (in its wait loop, or
+                # paused at its snapshot point already); paused, it dirties nothing while it is saved.
+                q.cmd("stop")
+            r = q.cmd("migrate", uri="file:" + tmp_mig)
+            if "error" in r:
+                die("migrate: %s" % r["error"])
+            while True:
+                st = q.cmd("query-migrate").get("return", {})
+                s = st.get("status")
+                if s == "completed":
+                    break
+                if s in ("failed", "cancelled"):
+                    die("migrate %s: %s" % (s, st.get("error-desc", "")))
+                if time.time() - t0 > boot_timeout + 600:
+                    die("migrate did not complete")
+                time.sleep(0.2)
+            con = read_console(console)
+            q.cmd("quit")
+            q.close()
+            p.wait(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        if b"PIMID_WORKLOAD_START" in con:
+            os.unlink(tmp_mig)
+            die("the snapshot boot started a workload (it must wait); snapshot discarded")
+        ready = [l for l in con.decode(errors="replace").splitlines() if l.startswith("PIMID_GUEST_READY")]
+        flags = cpu_flags_of(con.decode(errors="replace"))
+        node_lines = [l for l in con.decode(errors="replace").splitlines() if l.startswith((NODE_LINE + " ", SRAT_LINE + " "))]
+        if m.device_memory is not None:
+            try:
+                check_guest_nodes(m, guest_nodes_of("\n".join(node_lines)), report_nodes)
+            except SystemExit:
+                os.unlink(tmp_mig)
+                raise
+        man = dict(rec)
+        man.update({"key": Machine.key_of(rec), "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "host": socket.gethostname(), "ready_after_s": round(t_ready, 2),
+                    "guest_ready_line": ready[0] if ready else "", "guest_cpu_flags": flags,
+                    "guest_node_lines": node_lines,
+                    "bytes": os.path.getsize(tmp_mig), "md5": md5_file(tmp_mig)})
+        with open(out + ".json.part", "w") as f:
+            json.dump(man, f, indent=1, sort_keys=True)
+        os.replace(tmp_mig, out)
+        os.replace(out + ".json.part", out + ".json")
+        say("snapshot %s saved (%d bytes, md5 %s; guest ready after %.1f s, untimed%s): %s"
+            % (out, man["bytes"], man["md5"], t_ready, ", deterministic boot" if m.snapshot_det else "",
+               man["guest_ready_line"]))
+        return man
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+
+def check_snapshot(path, rec):
+    try:
+        with open(path + ".json") as f:
+            man = json.load(f)
+    except (OSError, ValueError) as e:
+        die("snapshot %s has no readable record %s.json (%s)" % (path, path, e))
+    key = Machine.key_of(rec)
+    if man.get("key") != key:
+        diff = [k for k in sorted(set(rec) | set(man)) if k in rec and rec.get(k) != man.get(k)
+                and k not in ("qemu", "firmware", "kernel", "initrd")]
+        die("snapshot %s was made for another machine (key %s, this run %s); differing: %s"
+            % (path, man.get("key"), key, ", ".join(diff) or "?"))
+    return man
+
+
+def snapshot_path(m, rec, a):
+    """auto -> the cache file for this machine; none -> None; else the given path."""
+    s = a.snapshot or "auto"
+    if s == "none":
+        return None
+    if s == "auto":
+        cache = os.environ.get("PIMID_GUEST_CACHE") or os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "pimid", "guest")
+        os.makedirs(cache, exist_ok=True)
+        return os.path.join(cache, "snap-%s.mig" % Machine.key_of(rec))
+    return os.path.abspath(s)
+
+
+def ensure_snapshot(m, rec, path, boot_timeout, report_nodes=True):
+    """Uses the snapshot at path if it was made for this machine, else makes it (one maker at a time)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if os.path.isfile(path):
+            man = check_snapshot(path, rec)
+            say("snapshot %s (key %s, made %s on %s)" % (path, man["key"], man.get("created"), man.get("host")))
+            return man
+        say("making snapshot %s (key %s): booting untimed" % (path, Machine.key_of(rec)))
+        return make_snapshot(m, rec, path, boot_timeout, report_nodes)
+
+
+def roi_mode(a, host_prog, guest_prog, initrd):
+    if a.roi in ("wrap", "program"):
+        return a.roi
+    probe = host_prog
+    if probe is None:                              # an image program: its host copy, if built next to the image
+        c = os.path.join(os.path.dirname(initrd), "bin", os.path.basename(guest_prog))
+        probe = c if os.path.isfile(c) else None
+    if probe is None:
+        return "wrap"
+    with open(probe, "rb") as f:
+        return "program" if ROI_MARK in f.read() else "wrap"
+
+
+def elf_interp(path):
+    with open(path, "rb") as f:
+        d = f.read(1 << 16)
+    if d[:4] != b"\x7fELF":
+        return None
+    import struct
+    phoff, = struct.unpack_from("<Q", d, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        if o + 56 > len(d):
+            break
+        ptype, = struct.unpack_from("<I", d, o)
+        if ptype == 3:                             # PT_INTERP
+            off, = struct.unpack_from("<Q", d, o + 8)
+            sz, = struct.unpack_from("<Q", d, o + 32)
+            with open(path, "rb") as f:
+                f.seek(off)
+                return f.read(sz).rstrip(b"\0").decode(errors="replace")
+    return ""
+
+
+def image_files(initrd):
+    """The guest paths of an image (the .files list build_initramfs.sh writes next to it); empty without one."""
+    files = os.path.splitext(initrd)[0].replace(".cpio", "") + ".files"
+    if not os.path.isfile(files):
+        return set()
+    with open(files) as f:
+        return {l.strip() for l in f}
+
+
+def cmd_run(a):
+    m = Machine(a)
+    rec = m.record()
+    os.makedirs(a.workdir, exist_ok=True)
+    work = os.path.abspath(a.workdir)
+    # the program
+    if (a.program is None) == (a.guest_program is None):
+        die("give exactly one of --program (a host file, copied into the guest) and --guest-program (a path in the image)")
+    if a.mpiexec is not None:
+        if a.mpiexec < 1:
+            die("--mpiexec takes the number of MPI processes (1 or more)")
+        if MPIEXEC[0] not in image_files(m.initrd_base):
+            die("--mpiexec runs the program under MPICH's %s, and the guest image %s has none (guest/mpich/build_mpich.sh, "
+                "then guest/image/build_initramfs.sh)" % (MPIEXEC[0], m.initrd))
+    host_prog = guest_prog = None
+    req = ["PIMID_RUN 1"]
+    if a.program is not None:
+        host_prog = os.path.abspath(a.program)
+        if not os.path.isfile(host_prog):
+            die("program %s does not exist" % host_prog)
+        interp = elf_interp(host_prog)
+        if interp:
+            have = image_files(m.initrd_base)
+            if interp not in have:
+                die("%s is dynamically linked (interpreter %s), and the guest image has no such loader; "
+                    "build it static (guest/image/build_initramfs.sh builds PIMID's kernels static, in guest/out/bin) "
+                    "or use an image that has its libraries" % (host_prog, interp))
+        name = os.path.basename(host_prog)
+        size = os.path.getsize(host_prog)
+        if size > PROG_SLOT_BYTES or not name or any(c.isspace() for c in name):
+            die("program %s: the copy into the guest takes a file of at most %d bytes whose name has no spaces"
+                % (host_prog, PROG_SLOT_BYTES))
+        guest_prog = "/pimid-guest/" + name
+        req += ["prog_file %s %d" % (name, size)]
+        prog_file = os.path.join(work, "prog.slot")
+        write_prog_slot(prog_file, host_prog)
+    else:
+        guest_prog = a.guest_program
+        prog_file = os.path.join(work, "prog.slot")
+        write_prog_slot(prog_file, None)
+    roi = roi_mode(a, host_prog, guest_prog, m.initrd_base)
+    args = list(a.args)
+    if a.mpiexec is not None:                      # N processes of the program, started by MPICH's mpiexec in the guest
+        args = ["-n", str(a.mpiexec)] + list(MPIEXEC[1:]) + ["-bind-to", a.mpi_bind] + [guest_prog] + args
+        req += ["prog " + MPIEXEC[0]]
+        os.environ["PIMID_SYS_MPI_PROCS"] = str(a.mpiexec)   # to the plugin: every process may mark its region, one ROI spans them
+    else:
+        req += ["prog " + guest_prog]
+    for v in args:
+        if "\n" in v:
+            die("an argument holds a newline")
+        req.append("arg " + v)
+    for kv in a.env or []:
+        if "=" not in kv or "\n" in kv:
+            die("--env takes NAME=VALUE on one line, not %r" % kv)
+        req.append("env " + kv)
+    req += ["roi " + roi, "cwd /", "end"]
+    request = os.path.join(work, "request")
+    write_request(request, req)
+
+    snap = snapshot_path(m, rec, a)
+    man = ensure_snapshot(m, rec, snap, a.boot_timeout, report_nodes=False) if snap else None   # reported below, once
+    snap_md5 = md5_file(snap) if snap else None
+    if snap:                                       # the run's input: two results compare only from the same bytes
+        say("snapshot md5 %s (%s)" % (snap_md5, "deterministic boot: the same on every host" if m.snapshot_det
+                                      else "the boot was host-timed: another snapshot of this machine differs"))
+    console = os.path.join(work, "console.log")
+    open(console, "wb").close()
+    argv = m.args(console, request, prog_file, run=True)
+    if snap:
+        argv += ["-incoming", "file:" + snap]
+        os.environ["PIMID_GUEST_RESUMED"] = "1"   # the run starts after the guest's ready point (adaptive turns: the short turn at once)
+    if a.plugin:
+        # -d plugin: the plugin's system-mode report ([system] lines) goes through QEMU's plugin log
+        argv += ["-plugin", a.plugin, "-d", "plugin"]
+    env, sim = qemu_environment(m)
+    prof = apply_profile(env, m, a.profile) if a.plugin else None
+    pti = None   # the guest kernel's page-table isolation, from its CPU flags at the snapshot boot (a booted run: unknown)
+    if a.plugin and man and man.get("guest_cpu_flags") is not None:
+        pti = "pti" in man["guest_cpu_flags"]
+        if "PIMID_SYS_PTI" not in env:
+            env["PIMID_SYS_PTI"] = "1" if pti else "0"
+
+    say("machine: %s, %d vCPU, %s, cpu %s, tcg thread=%s%s%s%s, rtc %s, key %s"
+        % (m.machine, m.cpus, m.memory if m.device_memory is None else
+           "memory node 0 %s with the CPUs, node 1 %s without CPUs" % (m.memory, m.device_memory), m.cpu_model, m.tcg_thread,
+           ", tb-size %d MiB" % m.tb_size if m.tb_size else "",
+           ", icount " + m.icount if m.icount else "", ", seed %d" % m.seed if m.seed is not None else "",
+           m.rtc, Machine.key_of(rec)))
+    say("kernel %s (%s, sha256 %s), image %s (sha256 %s)"
+        % (m.kernel, "profile " + m.kernel_profile if m.kernel_profile in KERNEL_PROFILES else m.kernel_profile,
+           rec["kernel_sha256"][:16], m.initrd, rec["initrd_sha256"][:16]))
+    say("kernel command line (%d characters, the same for every run): %s%s"
+        % (len(m.cmdline), m.cmdline, " (the fixed line and, for CPU model %s, %s)" % (m.cpu_model.split(",")[0], m.cmdline_model_words)
+           if m.cmdline_model_words else ""))
+    say("program %s%s, ROI %s, %d arguments, %d environment variables; %s"
+        % (guest_prog, " (copied from %s)" % host_prog if host_prog else "", "by the program's own markers (closed at the"
+           " program's exit if it ends inside it)" if roi == "program" else "around the whole program", len(a.args), len(a.env or []),
+           "resumed from snapshot %s" % snap if snap else "booted (the boot is simulated)"))
+    if a.mpiexec is not None:
+        say("MPI: %d processes of the program, started by MPICH's mpiexec in the guest (%s); %s"
+            % (a.mpiexec, " ".join((MPIEXEC[0], "-n", str(a.mpiexec)) + MPIEXEC[1:] + ("-bind-to", a.mpi_bind)),
+               ("the ROI runs from the first process's roi_begin to the roi_end that closes the last open region"
+                if roi == "program" else "the ROI covers mpiexec")
+               + ("; each process bound to one CPU" if a.mpi_bind == "core" else "; the processes are not bound to CPUs")))
+        if a.mpiexec >= m.cpus:
+            say("WARNING: %d MPI processes on %d guest CPU%s. mpiexec and its proxy stay in the guest while the processes "
+                "run and need a CPU now and then (they pass on the processes' output and answer their start-up), so "
+                "the guest kernel can take a CPU from a process inside the region; the others keep waiting for it until "
+                "the kernel gives it back, and the run time then depends on that schedule. Give the guest at least %d "
+                "CPUs (the processes + 1)." % (a.mpiexec, m.cpus, "" if m.cpus == 1 else "s", a.mpiexec + 1))
+    say("simulator variables passed to QEMU: %s"
+        % (", ".join("%s=%s" % (k, sim[k]) for k in sorted(sim)) if sim else "none"))
+    say("plugin: %s" % (a.plugin or "none (the guest runs untimed)"))
+    if prof:
+        say("kernel event costs: profile %s (%s)%s%s"
+            % (prof["name"], prof["file"], "; " + prof["note"] if prof["note"] else "",
+               "; kept from the environment: " + ", ".join(prof["kept_from_environment"]) if prof["kept_from_environment"] else ""))
+    if man:                                        # the snapshot boot's flags; a booted run's are read after it
+        report_guest_cpu(m, man.get("guest_cpu_flags"))
+    if pti is not None:
+        say("guest kernel page-table isolation: %s (its CPU flags; the plugin counts a context switch as a change of address"
+            " space%s)" % ("on" if pti else "off", ", not a switch between the two halves of one PGD pair" if pti else ""))
+    if man:                                        # the snapshot boot's memory nodes; a booted run's are read after it
+        check_guest_nodes(m, guest_nodes_of("\n".join(man.get("guest_node_lines") or [])))
+
+    record = {"argv": argv, "qemu_env": env, "simulator_variables": sorted(sim), "request": req,
+              "snapshot": snap, "snapshot_md5": snap_md5, "snapshot_record": man, "machine": rec, "workdir": work,
+              "event_cost_profile": prof}
+    with open(os.path.join(work, "guest_run.json"), "w") as f:
+        json.dump(record, f, indent=1, sort_keys=True)
+
+    t0 = time.time()
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=env, preexec_fn=_qemu_child)
+    _QEMU_PIDS.append(p.pid)
+    try:
+        rc = p.wait(timeout=a.timeout) if a.timeout else p.wait()
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        die("the run took longer than %d s; console %s" % (a.timeout, console), 124)
+    wall = time.time() - t0
+    con = read_console(console).decode(errors="replace")
+    lines = con.splitlines()
+
+    def section(name):
+        try:
+            b = lines.index("PIMID_%s_BEGIN" % name)
+            e = lines.index("PIMID_%s_END" % name, b)
+        except ValueError:
+            return None
+        return lines[b + 1:e]
+
+    out, err = section("STDOUT"), section("STDERR")
+    for l in out or []:
+        print(l)
+    sys.stdout.flush()
+    for l in err or []:
+        print(l, file=sys.stderr)
+    sys.stderr.flush()
+    for l in lines:                                # notes from /init (the program copied through the slow path)
+        if l.startswith("PIMID_GUEST_NOTE "):
+            say(l[len("PIMID_GUEST_NOTE "):])
+    wexit = [l for l in lines if l.startswith("PIMID_WORKLOAD_EXIT ")]
+    status = int(wexit[-1].split()[1]) if wexit else None
+    if not snap:                                   # booted in this run: its console has the CPU flags
+        report_guest_cpu(m, cpu_flags_of(con))
+        check_guest_nodes(m, guest_nodes_of(con))
+    record.update({"qemu_exit": rc, "workload_exit": status, "wall_s": round(wall, 2)})
+    with open(os.path.join(work, "guest_run.json"), "w") as f:
+        json.dump(record, f, indent=1, sort_keys=True)
+    say("QEMU exited with %d after %.1f s; the program exited with %s; console %s"
+        % (rc, wall, status if status is not None else "(it did not finish)", console))
+    if rc != 0:
+        return rc
+    if status is None:
+        tail = "\n".join(lines[-15:])
+        print("[guest] the guest did not report the program's exit; console tail:\n" + tail, file=sys.stderr)
+        return 125
+    return status
+
+
+def cmd_snapshot(a):
+    m = Machine(a)
+    rec = m.record()
+    path = os.path.abspath(a.out) if a.out else snapshot_path(m, rec, argparse.Namespace(snapshot="auto"))
+    man = ensure_snapshot(m, rec, path, a.boot_timeout)
+    print(path)
+    return 0 if man else 1
+
+
+def cmd_key(a):
+    m = Machine(a)
+    rec = m.record()
+    rec["key"] = Machine.key_of(rec)
+    json.dump(rec, sys.stdout, indent=1, sort_keys=True)
+    print()
+    return 0
+
+
+def machine_options(p):
+    g = p.add_argument_group("machine (a snapshot is reused only when all of these match)")
+    g.add_argument("--qemu", help="qemu-system-x86_64 (default: PIMID_QEMU_SYSTEM, external/qemu-system/bin/, PATH)")
+    g.add_argument("--firmware", help="QEMU firmware directory, -L (default: PIMID_QEMU_FIRMWARE or next to QEMU)")
+    g.add_argument("--kernel-profile", choices=sorted(KERNEL_PROFILES),
+                   help="the shipped kernel: default (guest/out/bzImage) or trimmed (guest/out/bzImage-trimmed, "
+                        "without DRM, sound and USB); --kernel overrides it")
+    g.add_argument("--kernel", help="bzImage (default: the --kernel-profile kernel)")
+    g.add_argument("--initrd", help="initramfs (default guest/out/initramfs.cpio.gz)")
+    g.add_argument("--perturb-seed", type=int, default=0,
+                   help="0 (default): the image as built; k > 0: the image plus a padding member of 4 x k KiB, a small "
+                        "repeatable change of the guest's initial state (its own snapshot key)")
+    g.add_argument("--cmdline", help="kernel command line (default: the line in guest/run/cmdline plus the words "
+                                     "guest/run/cmdline.models gives the CPU model)")
+    g.add_argument("--cmdline-file", help="file holding the kernel command line")
+    g.add_argument("--cpus", type=int, help="vCPUs (default 1)")
+    g.add_argument("--memory", help="guest RAM, QEMU -m (default 1G); with --device-memory: memory node 0, which has the CPUs")
+    g.add_argument("--device-memory", help="a second memory node without CPUs (the device's memory), in whole MiB: QEMU's pc "
+                                           "machine gets one memory backend per node, node 0 from address 0, node 1 from 4 GiB "
+                                           "on (after node 0's part above 4 GiB when node 0 is larger than 3 GiB)")
+    g.add_argument("--cpu-model", help="QEMU CPU model, one `qemu-system-x86_64 -cpu help` lists (default %s)"
+                   % DEFAULTS["cpu_model"])
+    g.add_argument("--machine", help="QEMU machine (default pc)")
+    g.add_argument("--tcg-thread", choices=("single", "multi"), help="TCG threading (default multi)")
+    g.add_argument("--icount", help="QEMU -icount value (needs --tcg-thread single)")
+    g.add_argument("--seed", type=int, help="QEMU -seed: the guest's RDRAND/RDSEED values from a fixed seed (default %d)"
+                   % DEFAULTS["seed"])
+    g.add_argument("--tb-size", type=int, help="QEMU's translation cache for the run, MiB (-accel tcg,tb-size; default 1024, "
+                   "on every host)")
+    g.add_argument("--snapshot-deterministic", action=argparse.BooleanOptionalAction, default=True,
+                   help="boot the snapshot under the boot plugin (the guest clock it owns, the CPUs by instruction count) "
+                        "and stop at the guest's snapshot point: the same snapshot file on every host (default). "
+                        "--no-snapshot-deterministic: a host-timed snapshot, booted on QEMU's own clock and speed and "
+                        "taken while the guest waits for its run request")
+    g.add_argument("--boot-plugin", help="the deterministic boot's plugin (default: %s next to the simulator's plugins)"
+                   % DETBOOT_PLUGIN)
+    g.add_argument("--rtc", help="QEMU -rtc value (default %s)" % DEFAULTS["rtc"])
+    g.add_argument("--qemu-env", action="append", metavar="NAME=VALUE",
+                   help="an environment variable for QEMU (PIMID_SYS_VCLOCK is 1 unless set here or in the environment)")
+    g.add_argument("--qemu-arg", action="append", metavar="ARG", help="one more QEMU argument")
+    g.add_argument("--boot-timeout", type=int, default=600, help="seconds the untimed boot may take (default 600)")
+
+
+# A signal to the runner (SIGTERM, SIGINT, SIGHUP) reaches its QEMU: forwarded, and QEMU is killed if it has not ended
+# PIMID_GUEST_TERM_GRACE_S seconds later (default 10). QEMU also dies with the runner (PR_SET_PDEATHSIG), so no QEMU
+# outlives the run that started it.
+_QEMU_PIDS = []
+try:
+    import ctypes
+    _LIBC = ctypes.CDLL(None, use_errno=True)
+except (ImportError, OSError):
+    _LIBC = None
+
+
+def _qemu_child():
+    if _LIBC is not None:
+        _LIBC.prctl(1, int(signal.SIGKILL), 0, 0, 0)   # PR_SET_PDEATHSIG
+
+
+_TERMINATING = []
+
+
+def _on_term(sig, frame):
+    if _TERMINATING:                 # a second signal (the process group's, after pimid's): the first one is handled
+        return
+    _TERMINATING.append(sig)
+    try:
+        grace = float(os.environ.get("PIMID_GUEST_TERM_GRACE_S", "10"))
+    except ValueError:
+        grace = 10.0
+    left = []
+    for pid in _QEMU_PIDS:
+        try:
+            os.kill(pid, sig)
+            left.append(pid)
+        except ProcessLookupError:
+            pass
+    end = time.time() + grace
+    while left and time.time() < end:
+        for pid in list(left):
+            try:
+                r, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                r = pid
+            if r == pid:
+                left.remove(pid)
+        if left:
+            time.sleep(0.05)
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    sys.exit(128 + sig)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="pimid-guest", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="run one program in the guest")
+    machine_options(r)
+    r.add_argument("--snapshot", help="auto (default: made once per machine, then reused), none (boot timed), or a file")
+    r.add_argument("--plugin", help="the -plugin argument (the PIMID plugin and its options); none: untimed")
+    r.add_argument("--program", help="a host file, copied into the guest at run time (static, or with its loader in the image)")
+    r.add_argument("--guest-program", help="a program inside the image, e.g. /pimid/bin/stream_triad_omp")
+    r.add_argument("--env", action="append", metavar="NAME=VALUE", help="the program's environment (only these)")
+    r.add_argument("--mpiexec", type=int, metavar="N", help="run the program as N MPI processes under the image's MPICH "
+                                                           "mpiexec (a program built with MPICH's mpicc)")
+    r.add_argument("--mpi-bind", choices=MPI_BIND, default="core",
+                   help="with --mpiexec: core (default) binds each process to one CPU (Hydra's -bind-to core); none "
+                        "leaves them to the guest kernel's scheduler")
+    r.add_argument("--roi", choices=("auto", "wrap", "program"), default="auto",
+                   help="auto (default): the program's own markers if it has them, else around the whole program")
+    r.add_argument("--workdir", default=os.path.join(tempfile.gettempdir(), "pimid-guest-%d" % os.getpid()),
+                   help="where the console, the request and the run record go")
+    r.add_argument("--timeout", type=int, help="seconds before the run is killed")
+    r.add_argument("--profile", help="kernel event-cost profile, params/os/profiles/NAME.yaml (default: the one fitted for "
+                                     "the CPU model, else the fallback profile); applies with --plugin")
+    r.add_argument("args", nargs="*", help="the program's arguments (after --)")
+    s = sub.add_parser("snapshot", help="boot untimed and save a snapshot")
+    machine_options(s)
+    s.add_argument("--out", help="snapshot file (default: the cache file for this machine)")
+    k = sub.add_parser("key", help="print the machine configuration and its snapshot key")
+    machine_options(k)
+    a = p.parse_args()
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, _on_term)
+    return {"run": cmd_run, "snapshot": cmd_snapshot, "key": cmd_key}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -63,6 +63,7 @@ void StreamPrefetcher::initStats(AggregateStat* parentStat) {
 uint64_t StreamPrefetcher::access(MemReq& req) {
     uint32_t origChildId = req.childId;
     req.childId = childId;
+    if (t_pimidWarm) { const uint64_t r = parent->access(req); req.childId = origChildId; return r; }   // functional warming: not trained
 
     if (req.type != GETS) return parent->access(req); //other reqs ignored, including stores
 
@@ -269,6 +270,17 @@ L2StreamPrefetcher::Stream* L2StreamPrefetcher::allocate(uint64_t page, int32_t 
 
 /* a prefetched line leaves the table unconsumed (its entry replaced, or the line evicted before use): the replay
  * no longer keeps it for a consumer */
+uint64_t L2StreamPrefetcher::coldReset() {
+    for (uint32_t i = 0; i < MAX_STREAMS; i++) {
+        Stream& e = streamTab[i];
+        for (uint32_t pos = 0; pos < 64; pos++) if (e.pending[pos]) forget(e, pos);
+        e = Stream();
+    }
+    for (uint32_t i = 0; i < MAX_QUEUE; i++) slots[i] = Slot();
+    timestamp = 0;
+    return 0;
+}
+
 void L2StreamPrefetcher::forget(Stream& e, uint32_t pos) {
     if (e.tag[pos]) DramEpochReplay::prefetchDropped(e.tag[pos], core);
     e.tag[pos] = 0;
@@ -305,6 +317,11 @@ bool L2StreamPrefetcher::issue(MemReq& req, uint64_t reqCycle, uint64_t lineAddr
 uint64_t L2StreamPrefetcher::access(MemReq& req) {
     const uint32_t origChildId = req.childId;
     req.childId = childId;
+    if (t_pimidWarm) {   // functional warming (OS mode, roi_start: warm): the request passes to the L2, untrained
+        const uint64_t r = parent->access(req);
+        req.childId = origChildId;
+        return r;
+    }
     if (req.type != GETS && req.type != GETX) {   // writebacks pass through
         const uint64_t r = parent->access(req);
         req.childId = origChildId;

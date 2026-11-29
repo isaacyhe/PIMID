@@ -283,7 +283,7 @@ int main(int argc, char* argv[]) {
     pimid_spm_open(&spm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
 
     int level = 0;
     int gsize = 1;   /* the frontier, summed over the ranks: the source */
@@ -338,7 +338,7 @@ int main(int argc, char* argv[]) {
         MPI_Allreduce(&fsize, &gsize, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     }
 
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     /* The closing barrier every MPI kernel has: the device-scope ROI ends when the last rank arrives here. */
     MPI_Barrier(MPI_COMM_WORLD);
     pimid_spm_close(&spm);

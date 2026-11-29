@@ -123,6 +123,10 @@ class Cache : public BaseCache {
          * flush writes the lines back. */
         virtual uint64_t flushDirtyLines(std::unordered_set<Address>& distinctDirty, std::vector<Address>* order = nullptr);
 
+        /* the region's cold start (MemObject::coldReset): every line invalid, no sharer, the replacement state as
+         * built; returns the lines that were dirty (written back untimed: the memory's contents do not change) */
+        uint64_t coldReset() override;
+
         //NOTE: reqWriteback is pulled up to true, but not pulled down to false.
         virtual uint64_t invalidate(const InvReq& req) {
             startInvalidate();

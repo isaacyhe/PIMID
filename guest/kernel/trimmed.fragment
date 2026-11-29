@@ -1,0 +1,16 @@
+# The trimmed kernel (build.sh --profile trimmed; os_config.kernel_profile:
+# trimmed): the default kernel (x86_64_defconfig plus pimid.fragment) without
+# graphics, sound and USB. The guest has no display, sound card or USB
+# controller (QEMU runs with -nodefaults), so these drivers only probe and
+# find nothing; leaving them out gives a smaller kernel and a shorter boot.
+# build.sh --profile trimmed --regen-config merges this file after
+# pimid.fragment; the result is recorded in config-6.8.12-trimmed.
+
+# Graphics (DRM, with the i915 and virtio-gpu drivers x86_64_defconfig builds in)
+# CONFIG_DRM is not set
+
+# Sound
+# CONFIG_SOUND is not set
+
+# USB (host controllers, storage, HID over USB)
+# CONFIG_USB_SUPPORT is not set

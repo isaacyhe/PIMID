@@ -73,6 +73,12 @@ class BranchPredictorPAg {
             static_assert(LB >= NB, "Too few PHT entries (you'll need more XOR'ing)");
         }
 
+        /* the region's cold start: the tables as built (the write counts are activity, rebased at roi_begin) */
+        void coldReset() {
+            for (uint32_t i = 0; i < (1u << NB); i++) bhsr[i] = 0;
+            for (uint32_t i = 0; i < (1u << LB); i++) pht[i] = 1;
+        }
+
         // Predicts and updates; returns false if mispredicted
         inline bool predict(Address branchPc, bool taken) {
             uint32_t bhsrMask = (1 << NB) - 1;
@@ -155,6 +161,11 @@ class IndirectPredictor {
 
     public:
         IndirectPredictor() {
+            for (uint32_t i = 0; i < (1u << BTB_BITS); i++) btb[i] = {0, 0};
+            for (uint32_t i = 0; i < RAS_SZ; i++) ras[i] = 0;
+            rasTop = 0; rasCount = 0;
+        }
+        void coldReset() {   // the region's cold start: as built
             for (uint32_t i = 0; i < (1u << BTB_BITS); i++) btb[i] = {0, 0};
             for (uint32_t i = 0; i < RAS_SZ; i++) ras[i] = 0;
             rasTop = 0; rasCount = 0;
@@ -480,6 +491,27 @@ class OOOCore : public Core {
         Address storeAddrs[256];
         uint32_t loads;
         uint32_t stores;
+        /* System mode (the plugin under qemu-system; never set in user mode). A TLB miss the plugin noted for an access
+         * of the current block, by kind ([0] loads, [1] stores) and position: the access starts tlbLat cycles late; a
+         * page walk (tlbIsWalk) waits for one of tlbWalkers page walkers and reads its leaf page-table entry's line
+         * (tlbPte, a guest-physical address; 0 = not read) through the cache hierarchy. */
+        uint32_t tlbLat[2][256];
+        uint64_t tlbPte[2][256];
+        uint8_t tlbIsWalk[2][256];
+        uint32_t tlbNotes;             // notes in the current block
+        uint32_t tlbWalkers;           // page walks in flight at most (0 = no limit)
+        uint64_t tlbWalkerFree[8];
+        uint64_t tlbMissStart(uint32_t kind, uint32_t i, uint64_t t);
+        uint64_t repLineAccess(Address a, uint64_t dc, bool store);
+        /* System mode: the line accesses of a REP string (drained after the decoded uops) each hold a load- or
+         * store-queue entry and a ROB entry until the line arrives; at most repFillsMax of their line fills are in flight,
+         * and a missing line arrives at most repPace cycles after the previous one (repCursor). repFillsMax 0: they hold
+         * nothing (user mode). repThrottleMark: their records in the DRAM replay are marked (DramEpochReplay REP throttle). */
+        uint32_t repFillsMax;
+        CycleQueue<64> repFills;
+        uint32_t repPace;
+        uint64_t repCursor;
+        bool repThrottleMark;
 
         uint64_t lastStoreCommitCycle;
         uint64_t lastStoreAddrCommitCycle; //tracks last store addr uop, all loads queue behind it
@@ -534,6 +566,15 @@ class OOOCore : public Core {
          * the record default. The ctor refuses a penalty below R. */
         uint32_t redirectGap;
 
+    public:
+        /* system mode: the guest-physical address of a wrong-path fetch. The branch targets the plugin feeds are
+         * guest-virtual (the block's own fetch uses the guest-physical address found at translation), so under
+         * qemu-system the plugin sets this; null (user mode, the trace driver): the address is fetched as it is.
+         * false: the target has no translation, and the wrong path stops there (its fetch would miss the TLB and be
+         * squashed before it reached memory). */
+        static bool (*wrongPathXlate)(Address vaddr, Address* paddr);
+
+    private:
         Address branchPc;  //0 if last bbl was not a conditional branch
         bool branchTaken;
         Address branchTakenNpc;
@@ -689,9 +730,19 @@ class OOOCore : public Core {
         uint64_t pimidPhantomWait = 0;
         void pimidRewindCycles(uint64_t delta) override { pimidPhantomWait += delta; }
         uint64_t getCycles() const {
-            uint64_t c = cRec.getUnhaltedCycles(curCycle);
+            uint64_t c = pimidElapsed ? cRec.getElapsedCycles(curCycle) : cRec.getUnhaltedCycles(curCycle);
             return (c > pimidPhantomWait) ? (c - pimidPhantomWait) : 0;
         }
+        /* System mode (the plugin sets it on the guest CPUs' cores): the core's clock -- getCycles(), on which its
+         * records, its ROI-relative clock and the run time are read -- is its elapsed time. A guest CPU that halts
+         * keeps its time, as a real core's time stamp counter does: its clock keeps up with the phase clock while it
+         * is out, and the join that ends the halt moves it to the time of the interrupt that woke it (syncToWaker).
+         * Without it the clock was the unhalted one: a CPU's halts were missing from its clock, and the run time of
+         * a program whose CPUs halt (blocking, several processes) fell short of the elapsed time. The "cycles"
+         * statistic stays the unhalted count (the power model's activity). */
+        bool pimidElapsed = false;
+        void pimidSetElapsedClock() override { pimidElapsed = true; }
+        bool pimidElapsedClock() const override { return pimidElapsed; }
 
         uint64_t pimidRawCycle() const override { return curCycle; }   // 1.12.18
         void contextSwitch(int32_t gid);
@@ -702,6 +753,21 @@ class OOOCore : public Core {
          * same rebase the weave end performs (advance), so the window and
          * decode cursor move together. Was the empty default. */
         void addDelay(uint32_t cycles) override;
+        /* system mode: a TLB miss for the access the plugin hands over next (see tlbLat) */
+        void tlbMissNote(bool store, uint32_t lat, bool walk, uint64_t pte, uint32_t walkers) {
+            const uint32_t i = store ? stores : loads;
+            if (i >= 256 || !lat) return;
+            tlbLat[store][i] = lat; tlbIsWalk[store][i] = walk ? 1 : 0; tlbPte[store][i] = pte;
+            tlbWalkers = walkers > 8 ? 8 : walkers;
+            tlbNotes++;
+        }
+        /* system mode: the REP-string line model (see repFillsMax) */
+        void setRepStringModel(uint32_t fills, uint32_t pace, bool throttleMark) {
+            repFillsMax = fills > 64 ? 64 : fills;
+            repFills.setSize(repFillsMax ? repFillsMax : 1);
+            repPace = pace;
+            repThrottleMark = throttleMark;
+        }
         /* (1.12.189): the record's L1D fill buffers, a line request holding one until the line arrives (host: Golden
          * Cove 16; a processing element: Westmere 10); a core configured without a limit overlaps as many misses as
          * its load and store queues hold */
@@ -724,6 +790,18 @@ class OOOCore : public Core {
 
         // Virtual type check for use without RTTI (Pin 4.x requires -fno-rtti)
         OOOCore* asOOOCore() override { return this; }
+        void coldReset() override { branchPred.coldReset(); indirPred.coldReset(); }
+        void warmBranch(uint32_t kind, uint64_t pc, uint64_t target, uint64_t retAddr) override {
+            switch (kind) {
+                case CF_COND_NT: case CF_COND_T: branchPred.predict(pc, kind == CF_COND_T); break;
+                case CF_DIR_CALL: indirPred.push(retAddr); break;
+                case CF_IND_CALL: indirPred.indirect(pc, target); indirPred.push(retAddr); break;
+                case CF_IND_JMP: indirPred.indirect(pc, target); break;
+                case CF_RET: indirPred.ret(target); break;
+                default: break;
+            }
+        }
+        FilterCache* warmL1(bool insn) override { return insn ? l1i : l1d; }
 
         // Contention simulation interface
         bool hasContentionSim() const override { return true; }
@@ -733,7 +811,8 @@ class OOOCore : public Core {
 
         // Snapshot current counters as the ROI baseline (called on roi_begin).
         void markRoiBegin() override {
-            roiBaseInstrs = instrs; roiBaseCycle = getCycles();  // adjusted clock: pre-ROI phantom excluded
+            roiBaseInstrs = instrs;   // the unhalted clock (the "cycles" statistic's base), pre-ROI phantom excluded
+            { const uint64_t u = cRec.getUnhaltedCycles(curCycle); roiBaseCycle = (u > pimidPhantomWait) ? (u - pimidPhantomWait) : 0; }
             // 1.9.33: rebase the activity counters on the same window as instrs.
             roiBaseUops = uops; roiBaseBbls = bbls;
             roiBaseIfetchChunks = ifetchChunks;   // PIMID (1.12.71)

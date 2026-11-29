@@ -423,6 +423,7 @@ class Scheduler : public GlobAlloc, public Callee {
 
         void leave(uint32_t pid, uint32_t tid, uint32_t cid) {
             if (g_detOrder && g_detBeforeLeave) g_detBeforeLeave(tid);   // (1.12.123): the turn is settled before it passes on
+            PIMID_JITTER(LEAVE);
             futex_lock(&schedLock);
             leaveLocked(pid, tid, cid);
             futex_unlock(&schedLock);
@@ -721,8 +722,10 @@ class Scheduler : public GlobAlloc, public Callee {
                 /* BOUNDED wait: lost wakes recover via predicate recheck */
                 const struct timespec _fto = {0, 50000000};
                 int futex_res = syscall(SYS_futex, &th->futexWord, FUTEX_WAIT, 1 /*a racing thread waking us up will change value to 0, and we won't block*/, &_fto, nullptr, 0);
-                if (futex_res == 0 || th->futexWord != 1) break;
+                if (futex_res == 0 || th->futexWord != 1 || g_simStopping) break;
             }
+            PIMID_JITTER(CONTEXT);
+            if (g_simStopping && th->futexWord == 1) return;   // a host signal stopped the run: no core comes
             //info("%d out of sched wait, got cid = %d, needsJoin = %d", th->gid, th->cid, th->needsJoin);
             if (th->needsJoin) {
                 futex_lock(&schedLock);
@@ -746,6 +749,7 @@ class Scheduler : public GlobAlloc, public Callee {
             /* (1.12.123) fixed thread order: the thread joins the barrier on its own host
              * thread; the turn that handed it the core waits for that join */
             if (g_detOrder && needsJoin) { th->detHanded = true; g_detPending.fetch_add(1); }
+            PIMID_JITTER(WAKEUP);
             bool succ = __sync_bool_compare_and_swap(&th->futexWord, 1, 0);
             if (!succ) panic("Wakeup race in barrier?");
             syscall(SYS_futex, &th->futexWord, FUTEX_WAKE, 1, nullptr, nullptr, 0);

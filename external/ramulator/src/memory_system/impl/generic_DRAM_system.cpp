@@ -136,6 +136,8 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
       return true;
     }
 
+    int pimid_close_all_banks() override { return m_dram ? m_dram->pimid_precharge_all() : 0; }   // PIMID: the region's cold start
+
     float get_tCK() override {
       return m_dram->m_timing_vals("tCK_ps") / 1000.0f;
     }

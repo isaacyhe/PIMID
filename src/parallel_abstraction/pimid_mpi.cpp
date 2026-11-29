@@ -99,12 +99,49 @@ static thread_local PimidMpiParams tl_mpi_params;
 static inline void zsim_magic_op(uint64_t op) {
 #ifdef __x86_64__
     COMPILER_BARRIER();
+#ifdef PIMID_FULL_SYSTEM
+    __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op), "d"(&tl_mpi_params) : "memory");
+#else
     __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op));
+#endif
     COMPILER_BARRIER();
 #else
     (void)op;
 #endif
 }
+
+#ifdef PIMID_FULL_SYSTEM
+/* A full-system build: an MPI kernel whose ranks continue on the PE device of a Linux guest (guest/libpimid, every
+ * rank on its own PE). Every magic op above also carries the rank's parameter block in %rdx: the simulator reads and
+ * writes it as guest memory of the PE that runs the rank. A PE makes no system call, so on a PE the waits spin: a
+ * mutex is taken by trylock, a condition wait releases the mutex, pauses and takes it again (the callers recheck
+ * their predicate), a signal or broadcast wakes no one (while the ranks run on their PEs no rank sleeps on the
+ * host), and usleep is a pause loop. On the host they are the C library's. */
+extern "C" int pimid_on_pe(void);
+static int fs_mutex_lock(pthread_mutex_t* m) {
+    if (!pimid_on_pe()) return pthread_mutex_lock(m);
+    while (pthread_mutex_trylock(m)) __asm__ __volatile__("pause");
+    return 0;
+}
+static int fs_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
+    if (!pimid_on_pe()) return pthread_cond_wait(c, m);
+    pthread_mutex_unlock(m);
+    for (int i = 0; i < 16; i++) __asm__ __volatile__("pause");
+    return fs_mutex_lock(m);
+}
+static int fs_cond_signal(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_signal(c); }
+static int fs_cond_broadcast(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_broadcast(c); }
+static int fs_usleep(useconds_t us) {
+    if (!pimid_on_pe()) return usleep(us);
+    for (int i = 0; i < 16; i++) __asm__ __volatile__("pause");
+    return 0;
+}
+#define pthread_mutex_lock fs_mutex_lock
+#define pthread_cond_wait fs_cond_wait
+#define pthread_cond_signal fs_cond_signal
+#define pthread_cond_broadcast fs_cond_broadcast
+#define usleep fs_usleep
+#endif
 
 /* ---- Shared-memory mailbox layout ----
  *
@@ -580,7 +617,15 @@ static bool stage_arena_create(int nranks) {
     const size_t b_used  = ns;
     const size_t b_copy  = (size_t)nranks * PIMID_MPI_MAX_MSG_BYTES;   /* (1.12.177) */
     g_stage_arena_bytes = b_slots + b_copy + b_order + b_n + b_used;
+#ifdef PIMID_FULL_SYSTEM
+    /* a full-system build: reserved, not committed (the guest refuses a commitment of nranks^2 slots); the parts
+     * after the slots, which every send and receive writes, are touched now, so a rank on a PE finds them present */
+    g_stage_arena = mmap(nullptr, g_stage_arena_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (g_stage_arena == MAP_FAILED) g_stage_arena = nullptr;
+    else memset((char*)g_stage_arena + b_slots, 0, g_stage_arena_bytes - b_slots);
+#else
     g_stage_arena = calloc(1, g_stage_arena_bytes);
+#endif
     if (!g_stage_arena) {
         fprintf(stderr, "[pimid_mpi] thread-mode staging arena alloc failed (%zu bytes)\n", g_stage_arena_bytes);
         return false;

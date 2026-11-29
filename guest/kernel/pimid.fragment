@@ -1,0 +1,48 @@
+# Options PIMID's system mode adds to x86_64_defconfig (Linux 6.8.12).
+# build.sh --regen-config merges this file into x86_64_defconfig, runs
+# olddefconfig, then turns every module (=m) off (mod2noconfig), so the
+# kernel is one bzImage with no modules to load. The result is recorded in
+# config-6.8.12; a normal build uses that file and nothing else.
+
+# Serial console (the guest's only console)
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+
+# NUMA: device memory becomes a CPU-less node; placement by mbind/move_pages
+CONFIG_NUMA=y
+CONFIG_ACPI_NUMA=y
+CONFIG_X86_64_ACPI_NUMA=y
+CONFIG_MIGRATION=y
+# automatic NUMA balancing is built in but off unless the guest turns it on
+# (sysctl kernel.numa_balancing)
+CONFIG_NUMA_BALANCING=y
+# CONFIG_NUMA_BALANCING_DEFAULT_ENABLED is not set
+
+# Transparent huge pages, only where a program asks (madvise)
+CONFIG_TRANSPARENT_HUGEPAGE=y
+CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
+
+# virtio over PCI, 9p file sharing with the host, a virtio disk for larger images
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_NET_9P=y
+CONFIG_NET_9P_VIRTIO=y
+CONFIG_9P_FS=y
+CONFIG_9P_FS_POSIX_ACL=y
+
+# QEMU firmware configuration files in sysfs: the run request reaches the
+# guest through them
+CONFIG_FW_CFG_SYSFS=y
+
+# PIMID's PE device (QEMU's pimid-pe): the driver behind /dev/pimid0
+# (guest/driver, added to the tree as drivers/misc/pimid by build.sh)
+CONFIG_PIMID_PE=y
+
+# initramfs root and its devices
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y

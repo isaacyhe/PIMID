@@ -1,0 +1,64 @@
+OpenMP target entry names from the source file's name and contents
+
+clang names each target region (and each declare target variable entry)
+__omp_offloading_<device>_<file>_<function>_l<line>, where <device> and <file>
+are the source file's device and inode numbers (sys::fs::getUniqueID). The
+same sources then build to other bytes in another checkout, directory, file
+system or machine. With this patch the two numbers are the high and the low
+32 bits of the first 64 bits of the MD5 of the file's last path component, a
+NUL byte and the file's contents. The host and the device compile compute the
+same numbers, as before.
+
+Applied to the LLVM 20.1.8 release source by guest/omptarget/build_llvm.sh
+(patch -p1 in llvm-project-20.1.8.src).
+
+--- a/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp
++++ b/llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp
+@@ -49,6 +49,9 @@
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/FileSystem.h"
++#include "llvm/Support/MD5.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/Path.h"
+ #include "llvm/Target/TargetMachine.h"
+ #include "llvm/Target/TargetOptions.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+@@ -9423,16 +9426,31 @@
+ TargetRegionEntryInfo
+ OpenMPIRBuilder::getTargetEntryUniqueInfo(FileIdentifierInfoCallbackTy CallBack,
+                                           StringRef ParentName) {
+-  sys::fs::UniqueID ID;
++  // The two IDs of a target region's entry come from the MD5 of the source
++  // file's name (its last path component) and its contents, not from the
++  // file's device and inode numbers, so a program builds to the same bytes
++  // from any copy of its sources, in any directory and on any file system.
+   auto FileIDInfo = CallBack();
+-  if (auto EC = sys::fs::getUniqueID(std::get<0>(FileIDInfo), ID)) {
+-    report_fatal_error(("Unable to get unique ID for file, during "
+-                        "getTargetEntryUniqueInfo, error message: " +
+-                        EC.message())
++  const std::string &FileName = std::get<0>(FileIDInfo);
++  ErrorOr<std::unique_ptr<MemoryBuffer>> Buf =
++      MemoryBuffer::getFile(FileName, /*IsText=*/false,
++                            /*RequiresNullTerminator=*/false);
++  if (!Buf) {
++    report_fatal_error(("Unable to read file " + FileName +
++                        ", during getTargetEntryUniqueInfo, error message: " +
++                        Buf.getError().message())
+                            .c_str());
+   }
++  MD5 Hash;
++  Hash.update(sys::path::filename(FileName));
++  Hash.update(StringRef("\0", 1));
++  Hash.update((*Buf)->getBuffer());
++  MD5::MD5Result Digest;
++  Hash.final(Digest);
++  uint64_t ID = Digest.low();
+ 
+-  return TargetRegionEntryInfo(ParentName, ID.getDevice(), ID.getFile(),
++  return TargetRegionEntryInfo(ParentName, static_cast<unsigned>(ID >> 32),
++                               static_cast<unsigned>(ID),
+                                std::get<1>(FileIDInfo));
+ }
+ 

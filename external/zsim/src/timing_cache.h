@@ -61,6 +61,8 @@ class TimingCache : public Cache {
         void initStats(AggregateStat* parentStat);
 
         uint64_t access(MemReq& req);
+        /* its miss status holding registers live in the weave phase; PIMID does not emit this cache type */
+        uint64_t coldReset() override { panic("%s: a Timing cache has no cold start (simulation.roi_start: cold)", name.c_str()); return 0; }
 
         void simulateHit(HitEvent* ev, uint64_t cycle);
         void simulateMissStart(MissStartEvent* ev, uint64_t cycle);

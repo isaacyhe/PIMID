@@ -294,6 +294,10 @@ uint64_t CoreRecorder::getUnhaltedCycles(uint64_t curCycle) const {
     return cycle - haltedCycles;
 }
 
+uint64_t CoreRecorder::getElapsedCycles(uint64_t curCycle) const {
+    return MAX(curCycle, ownClock ? pimidHostToDev(zinfo->globPhaseCycles) : zinfo->globPhaseCycles);
+}
+
 uint64_t CoreRecorder::getContentionCycles() const {
     return totalGapCycles + gapCycles;
 }

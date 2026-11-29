@@ -1,0 +1,142 @@
+PIMID: full-system mode: pimid-pe, a context per PE (up to 1024 contexts)
+
+The device of patch 0011 holds at most 16 contexts, one MSI-X vector each,
+so at most 16 processes or threads launch at once. A continuation launch
+(the guest's libpimid moves a thread onto a PE: the PE takes over the
+thread's register file and XSAVE image at the start and hands them back at
+its end) puts each rank of an MPI program on its own PE, each with its own
+context. This patch lets the device hold up to 1024 contexts (the contexts
+property, default 8):
+- BAR 0 grows to 512 KiB (the context registers stay where 0011 put them);
+- the device has at most 32 MSI-X vectors; context c signals vector
+  c % vectors, and the new register VECTORS (0x24) reports their number
+  (INTx without MSI-X, as before);
+- the interface version is 2 (the registers and the launch descriptor are
+  otherwise unchanged); the migration state holds every context.
+
+The device also takes unit-pages (register UNIT_PAGES, 0x28): the pages of
+one placement unit in the guest's device memory node, which the launcher
+lays out unit by unit; with units, the driver places a PE's local memory
+in that PE's own units.
+
+A started PE also has AVX enabled when its launching CPU has (CR4.OSXSAVE
+and XCR0 with the YMM state): 0011 loaded both but left QEMU's derived AVX
+flag at its reset value, so a PE took every VEX instruction (the C
+library's AVX2 string functions among them) as an invalid opcode.
+
+It changes only hw/i386/pimid-pe.c and include/hw/i386/pimid-pe.h, which
+only the full-system binary compiles: qemu-x86_64 is unchanged. It applies
+on 0001-0011.
+---
+diff --git a/hw/i386/pimid-pe.c b/hw/i386/pimid-pe.c
+index 814c3d8..5956dce 100644
+--- a/hw/i386/pimid-pe.c
++++ b/hw/i386/pimid-pe.c
+@@ -13,7 +13,8 @@
+  * EFER.SCE is clear on a PE, an interrupt instruction) ends that PE and fails
+  * the launch, with the fault recorded in the context's registers. When every
+  * PE of a launch has ended, the context's MSI-X vector fires (INTx without
+- * MSI-X).
++ * MSI-X). Contexts share vectors when there are more of them than
++ * PIMID_PE_MAX_VECTORS: context c signals vector c % vectors.
+  *
+  * The start reaches a PE as a startup interrupt (CPU_INTERRUPT_SIPI), raised
+  * by the doorbell write in the launching vCPU's thread: the PE sets up its
+@@ -69,8 +70,9 @@ struct PimidPeState {
+     PCIDevice pdev;
+     MemoryRegion mmio;
+     uint32_t pes, contexts;
+-    uint32_t placement, units, pes_per_unit;
++    uint32_t placement, units, pes_per_unit, unit_pages;
+     uint32_t launches;
++    uint32_t vectors;       /* MSI-X vectors */
+     /* per context (migrated) */
+     uint64_t desc_addr[PIMID_PE_MAX_CONTEXTS];
+     uint32_t status[PIMID_PE_MAX_CONTEXTS];
+@@ -171,7 +173,7 @@ static void pimid_pe_update_intx(PimidPeState *s)
+ static void pimid_pe_notify(PimidPeState *s, uint32_t c)
+ {
+     if (msix_enabled(&s->pdev)) {
+-        msix_notify(&s->pdev, c);
++        msix_notify(&s->pdev, c % s->vectors);
+     } else {
+         s->irq_pending[c] = true;
+         pimid_pe_update_intx(s);
+@@ -322,6 +324,7 @@ void x86_pimid_pe_start(X86CPU *cpu)
+     cpu_set_fpuc(env, 0x37f);
+     cpu_set_mxcsr(env, 0x1f80);
+     x86_update_hflags(env);
++    cpu_sync_avx_hflag(env);   /* AVX enabled as on the launching CPU (its CR4.OSXSAVE and XCR0) */
+     tlb_flush(cs);   /* the caller's page table */
+     cs->halted = 0;
+ }
+@@ -445,6 +448,8 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+         case PIMID_PE_REG_FEATURES:
+             return PIMID_PE_FEAT_MSIX | PIMID_PE_FEAT_ABORT | PIMID_PE_FEAT_PER_PE_FS;
+         case PIMID_PE_REG_LAUNCHES:     return s->launches;
++        case PIMID_PE_REG_VECTORS:      return s->vectors;
++        case PIMID_PE_REG_UNIT_PAGES:   return s->unit_pages;
+         default:                        return 0;
+         }
+     }
+@@ -564,10 +569,11 @@ static void pimid_pe_realize(PCIDevice *pdev, Error **errp)
+                           PIMID_PE_BAR0_SIZE);
+     pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64,
+                      &s->mmio);
+-    if (msix_init_exclusive_bar(pdev, s->contexts, 2, errp)) {
++    s->vectors = MIN(s->contexts, PIMID_PE_MAX_VECTORS);
++    if (msix_init_exclusive_bar(pdev, s->vectors, 2, errp)) {
+         return;
+     }
+-    for (uint32_t c = 0; c < s->contexts; c++) {
++    for (uint32_t c = 0; c < s->vectors; c++) {
+         msix_vector_use(pdev, c);
+     }
+     s->pe = g_new0(PimidPeCpu, s->pes);
+@@ -636,8 +642,8 @@ static int pimid_pe_pre_save(void *opaque)
+ 
+ static const VMStateDescription vmstate_pimid_pe = {
+     .name = "pimid-pe",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .pre_save = pimid_pe_pre_save,
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(pdev, PimidPeState),
+@@ -663,6 +669,7 @@ static const Property pimid_pe_properties[] = {
+     DEFINE_PROP_UINT32("placement", PimidPeState, placement, 0),
+     DEFINE_PROP_UINT32("units", PimidPeState, units, 0),
+     DEFINE_PROP_UINT32("pes-per-unit", PimidPeState, pes_per_unit, 0),
++    DEFINE_PROP_UINT32("unit-pages", PimidPeState, unit_pages, 0),
+ };
+ 
+ static void pimid_pe_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/i386/pimid-pe.h b/include/hw/i386/pimid-pe.h
+index cf4587b..240a1e7 100644
+--- a/include/hw/i386/pimid-pe.h
++++ b/include/hw/i386/pimid-pe.h
+@@ -13,10 +13,11 @@
+ #define PIMID_PE_VENDOR_ID      0x1234      /* PCI_VENDOR_ID_QEMU */
+ #define PIMID_PE_DEVICE_ID      0x5049
+ #define PIMID_PE_ID             0x44494d50  /* "PMID" */
+-#define PIMID_PE_VERSION        1
++#define PIMID_PE_VERSION        2
+ #define PIMID_PE_MAX_PES        4000
+-#define PIMID_PE_MAX_CONTEXTS   16
+-#define PIMID_PE_BAR0_SIZE      0x10000
++#define PIMID_PE_MAX_CONTEXTS   1024
++#define PIMID_PE_MAX_VECTORS    32       /* MSI-X vectors: context c signals vector c % vectors */
++#define PIMID_PE_BAR0_SIZE      0x80000
+ 
+ /* BAR 0: device registers (32-bit unless noted) */
+ #define PIMID_PE_REG_ID           0x00
+@@ -28,6 +29,8 @@
+ #define PIMID_PE_REG_PES_PER_UNIT 0x18
+ #define PIMID_PE_REG_FEATURES     0x1c
+ #define PIMID_PE_REG_LAUNCHES     0x20
++#define PIMID_PE_REG_VECTORS      0x24  /* MSI-X vectors; context c signals vector c % vectors */
++#define PIMID_PE_REG_UNIT_PAGES   0x28  /* pages of one placement unit in the guest's device memory node (0: not known) */
+ #define PIMID_PE_FEAT_MSIX        (1u << 0)
+ #define PIMID_PE_FEAT_ABORT       (1u << 1)
+ #define PIMID_PE_FEAT_PER_PE_FS   (1u << 2)

@@ -1,0 +1,167 @@
+# PIMID os record: the settings of OS mode, where a guest kernel (Linux) runs inside the simulation under
+# qemu-system-x86_64. The plugin reads this record only when it is loaded by qemu-system; an SE-mode run
+# (qemu-x86_64) never reads it. Every field is required. PIMID_PARAMS names another directory that holds os/default.yaml;
+# a single field can be replaced for one run by the variable named beside it (sensitivity studies; the run log lists
+# every field replaced).
+#
+# run
+#   untimed_until_roi (PIMID_SYS_UNTIMED_UNTIL_ROI): true. Nothing is simulated until the guest's first ROI begin
+#     marker (magic op 1025): the program starts (and without a snapshot the kernel boots) unsimulated, in the fixed
+#     schedule below, and the guest clock follows simulated time from that marker on. false: everything from the start
+#     (or the snapshot) is timed.
+#   untimed_turn_insns (PIMID_SYS_UNTIMED_TURN_INSNS): 0 (adaptive turns). Before the first ROI begin marker the guest
+#     CPUs run one at a time, a turn of instructions each (whole translated blocks): the CPU whose own time is earliest
+#     runs next, the lower index on a tie, and a CPU that halts gives up its turn. A PAUSE instruction (the spin-wait
+#     hint) ends the turn, counted in full, so a CPU that waits for another lets it run at once. Everything the guest
+#     does before the ROI, its interleaving included, is then the same in every run. A number N > 0: turns of N
+#     instructions for the whole run (100000 was the turn of earlier releases). 0 (or the word adaptive): adaptive
+#     turns, the two fields below. os_config.untimed_turn_insns sets this field for one run.
+#   untimed_turn_run (PIMID_SYS_UNTIMED_TURN_RUN): 1000. Adaptive turns: the turn while a program runs, from the guest's
+#     ready point on (the snapshot point of /init; a run that resumes a snapshot, from its start), so the program's
+#     threads advance nearly together before the ROI.
+#   untimed_turn_boot (PIMID_SYS_UNTIMED_TURN_BOOT): 100000. Adaptive turns: the turn while the guest boots under the
+#     simulator (os_config.snapshot: none), until its ready point. A snapshot's own boot always takes turns of 100000
+#     instructions (libpimid_detboot.so), so snapshots do not depend on these fields.
+#   untimed_ps_per_insn (PIMID_SYS_UNTIMED_PS_PER_INSN): 1000. The guest clock before the ROI counts instructions: a
+#     CPU's own time advances this many picoseconds per instruction it runs (1000: one instruction per nanosecond),
+#     the guest clock is the earliest own time of the CPUs that are not halted, and while every CPU is halted it skips
+#     to the next timer. The time stamp counter a CPU reads is its own time.
+#   post_roi_wait_s (PIMID_SYS_POST_ROI_WAIT_S): 600. After the ROI end the statistics are written and the guest runs
+#     to its own power-off unsimulated, under the untimed schedule below (with QEMU patch 0010; without it, on host
+#     time); a guest still running this many seconds of wall time after the
+#     statistics are written is ended. The value is read only after the ROI, so no measured value depends on it.
+#
+# cpus
+#   halted_cpu_leaves_cut (PIMID_SYS_HALTED_CPU_LEAVES_CUT): true. A guest CPU that halts (HLT, the kernel's idle loop)
+#     leaves its core and the single-process consistent cut until an interrupt wakes it, as a futex sleeper of an
+#     SE-mode run does; on that wake its records are re-based to the DRAM cut folded meanwhile. With false, a halted
+#     CPU's frozen clock holds the DRAM cut: the closed-loop DRAM replay folds nothing while it sleeps and the running
+#     CPUs' DRAM balance reaches no clock until the end of the region.
+#   user_code_runtime_pc (PIMID_SYS_USER_CODE_RUNTIME_PC): true. QEMU translates a user code page once for every
+#     virtual mapping of it (position-independent blocks), so a block's translation-time addresses are those of the
+#     first process that ran it. A user block reads the instruction pointer when it starts and feeds branch prediction,
+#     the return stack and the instruction TLB at the address it runs at.
+#
+# context_switch: the switch of a guest CPU from one process to another, priced as one event (event_cycles.
+#   context_switch) for the work of a switch that the other classes do not carry: the scheduler's and the memory
+#   management's bookkeeping a processor's kernel does outside the simulated instructions, state the guest saves lazily,
+#   the cost of entering another address space.
+#   enabled (PIMID_SYS_CONTEXT_SWITCH_ENABLED): true. A context switch is a CR3 write that loads another page-table root
+#     than the same CPU's previous CR3 write (the guest kernel switches address space; a reload of the same root, a TLB
+#     flush, is not one; neither is the CPU's first CR3 write after the run starts). It is detected in the guest's own
+#     instruction order, counted (context_switch in the run's event counters) and charged before the CPU's next block.
+#     false: not detected, not counted, not charged.
+#
+# wake: the wake-up of a halted guest CPU, priced as one event (event_cycles.wake) of waiting before the CPU runs again:
+#   the exit from the idle state a processor's CPU waits in, and the kernel's own idle-exit work that the guest's halt
+#   path does not have. Without it a woken CPU runs at the instant its interrupt was raised.
+#   enabled (PIMID_SYS_WAKE_ENABLED): false. A wake-up is the end of a guest CPU's halt (HLT) in the region of interest,
+#     woken by an interrupt: from another CPU, a timer or a device. A wake that reaches a CPU before it halted is not
+#     one, and neither is a PE's start. The cost is added to the time the CPU resumes at (the time of the interrupt) and
+#     counts as waiting, like the halt itself: the busy-cycle statistic and the power model's activity do not include
+#     it. Counted as wake in the run's event counters. false: not counted, not charged.
+#
+# tlb: a TLB per guest CPU, kept by the guest's own CR3 writes (every non-global entry dropped; the model has no PCID)
+#   and INVLPG (one page). A user address is a 4 KB page; a kernel-half address is treated as a 2 MB global page.
+#   enabled (PIMID_SYS_TLB_ENABLED): true.
+#   l1_sets / l1_ways (PIMID_SYS_TLB_L1_SETS / _L1_WAYS): 16 x 4 = 64 entries, one level for data and one for
+#     instructions, the size of a Skylake-class first-level data TLB for 4 KB pages.
+#   l2_sets / l2_ways (PIMID_SYS_TLB_L2_SETS / _L2_WAYS): 256 x 8 = 2048 entries, shared by data and instructions, the
+#     size of Golden Cove's second-level TLB.
+#   l2_hit_cycles (PIMID_SYS_TLB_L2_HIT_CYCLES): 7. A first-level miss that hits the second level.
+#   walk_cycles (PIMID_SYS_TLB_WALK_CYCLES): 30. A page walk on top of the second-level lookup when the leaf entry's
+#     line is in the L1D; with read_leaf_entry the walk also reads that line through the cache hierarchy at its
+#     guest-physical address, and a miss there lengthens it.
+#   walkers (PIMID_SYS_TLB_WALKERS): 4. Page walks in flight at most (Golden Cove has 4 page walkers, Skylake 2). 0 = no
+#     limit; at most 8. On an out-of-order core a data-TLB miss delays only its own access; an instruction-TLB miss and
+#     a miss on an in-order core are core idle time.
+#   read_leaf_entry (PIMID_SYS_TLB_READ_LEAF_ENTRY): true. The leaf entry is found by walking the guest's page table
+#     from the CPU's CR3 (4- and 5-level paging; 2 MB and 1 GB leaves).
+#
+# rep_strings: the kernel clears and copies pages with REP STOS / REP MOVS.
+#   per_line (PIMID_SYS_REP_PER_LINE): true. An iteration retires as an instruction only when the previous one touched
+#     a new cache line: one instruction per line (fast strings), each line's accesses priced as before.
+#   fills_in_flight (PIMID_SYS_REP_FILLS_IN_FLIGHT): 16, the host core's L1D fill buffers (core record
+#     ooo_host.l1d_fill_buffers). On an out-of-order core each line access of a REP string holds a load- or store-queue
+#     entry and a reorder-buffer entry until its line arrives, and at most this many of its line fills are in flight.
+#     0 = the accesses hold no queue. At most 64.
+#   pace_cycles (PIMID_SYS_REP_PACE_CYCLES): 6. A line of a REP string that misses the cache arrives no later than this
+#     many cycles after the previous such line: a cold 4 KB rep stosb clear measured 182 ns on an AMD EPYC 9554
+#     (Zen 4), 2.85 ns per line, about 6 cycles of a 2 GHz core. 0 = the hierarchy's own rate.
+#   throttle (PIMID_SYS_REP_THROTTLE): true. A REP-string access of an out-of-order core that leaves the closed-loop
+#     DRAM replay's gate (the core's fill buffers, its L2 superqueue) later than it was ready bounds the core's clock
+#     from below: at each phase barrier the core receives the larger of its DRAM balance and that bound, never the
+#     sum. Without it a long string issues lines faster than the memory serves them and the time the core owes
+#     surfaces only at the end of the region.
+#
+# event_cycles: host cycles added per event, charged to the CPU before its next block (core idle time). 0 = the event
+#   costs what its instructions cost in the core model. The values depend on the guest kernel's build and mitigations;
+#   0 until a profile is fitted for the shipped kernel.
+#   lock (LOCK-prefixed or XCHG-with-memory instruction), syscall, sysret, iret, exception (each exception delivered;
+#   page faults), interrupt (each interrupt delivered; the delivery of a raised exception is not counted again),
+#   kernel_ret (near RET at a kernel-half address), kernel_indirect (indirect CALL / JMP at a kernel-half address),
+#   cr3_write, invlpg, swapgs, xsave (XSAVE* / XRSTOR* / FXSAVE / FXRSTOR), wrmsr, verw, context_switch (each context
+#   switch, as context_switch above defines it: the switch work the other classes do not price), wake (each wake-up
+#   of a halted CPU, as wake above defines it: waiting time, not core idle time).
+#   Variable: PIMID_SYS_<NAME>_CYCLES, e.g. PIMID_SYS_SYSCALL_CYCLES. The kernel's own instances of IRET, XSAVE* /
+#   XRSTOR* and VERW (at kernel-half addresses) are these events; user-mode instances are priced below.
+#
+# user_instruction_cycles: host cycles a user-mode instance (at a user-half address) of these instructions adds, charged
+#   like an event: the rest of the instruction's hardware cost, beyond the 3 to 4 cycles the core model charges for it.
+#   iret (IRETQ to the same privilege level), xsave (XSAVE, XSAVEOPT, XSAVEC, XSAVES, FXSAVE), xrstor (XRSTOR, XRSTORS,
+#   FXRSTOR), verw. The values are a Golden Cove core's, the host core of the cache and core records: measured with
+#   guest/calib (group hw) on an Intel Xeon w9-3575X, iretq 331, xsave 549, xrstor 173, verw 28 cycles, less the core
+#   model's 4, 3, 3 and 3. A host preset (params/host) gives its processor's own.
+#   Variable: PIMID_SYS_USER_<NAME>_CYCLES, e.g. PIMID_SYS_USER_IRET_CYCLES.
+record: pimid os default
+run:
+  untimed_until_roi: true
+  post_roi_wait_s: 600
+  untimed_turn_insns: 0
+  untimed_turn_run: 1000
+  untimed_turn_boot: 100000
+  untimed_ps_per_insn: 1000
+context_switch:
+  enabled: true
+wake:
+  enabled: false
+cpus:
+  halted_cpu_leaves_cut: true
+  user_code_runtime_pc: true
+tlb:
+  enabled: true
+  l1_sets: 16
+  l1_ways: 4
+  l2_sets: 256
+  l2_ways: 8
+  l2_hit_cycles: 7
+  walk_cycles: 30
+  walkers: 4
+  read_leaf_entry: true
+rep_strings:
+  per_line: true
+  fills_in_flight: 16
+  pace_cycles: 6
+  throttle: true
+event_cycles:
+  lock: 0
+  syscall: 0
+  sysret: 0
+  iret: 0
+  exception: 0
+  interrupt: 0
+  kernel_ret: 0
+  kernel_indirect: 0
+  cr3_write: 0
+  invlpg: 0
+  swapgs: 0
+  xsave: 0
+  wrmsr: 0
+  verw: 0
+  context_switch: 0
+  wake: 0
+user_instruction_cycles:
+  iret: 327
+  xsave: 546
+  xrstor: 170
+  verw: 25

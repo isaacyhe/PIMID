@@ -50,6 +50,7 @@
 #include "locks.h"
 #include "log.h"
 #include "mtrand.h"
+#include "debug_jitter.h"   // debug only: PIMID_DEBUG_JITTER
 
 // Configure futex timeouts (die rather than deadlock)
 #include <atomic>
@@ -61,6 +62,9 @@ extern std::atomic<uint8_t> g_detCredit[MAX_THREADS];    // per tid: its next jo
 extern uint64_t (*g_detClockOf)(uint32_t cid);           // a core's clock (the global phase axis)
 extern void (*g_detTurnStart)();                         // run by a thread as its turn starts
 extern void (*g_detBeforeLeave)(uint32_t tid);           // run before a thread leaves its core
+/* OS mode: a host signal (SIGTERM, SIGINT, SIGHUP) stopped the run inside the timed phase. No thread waits for a
+ * core or a phase any more: QEMU stops its CPUs and exits (qemu_zsim_plugin.cpp, sysTermStop). */
+extern volatile uint32_t g_simStopping;
 /* (1.12.284): the guest's timed waits (qemu_zsim_plugin.cpp, "a timed wait expires on simulated time"): at each phase end, with
  * schedLock held; the earliest armed deadline phase (0: none); end every armed wait (the program runs free) */
 extern void (*g_twOnPhase)(uint64_t phase);
@@ -205,6 +209,7 @@ class Barrier : public GlobAlloc {
                 int futex_res = syscall(SYS_futex, &threadList[tid].futexWord, FUTEX_WAIT, 1 /*a racing thread waking us up will change value to 0, and we won't block*/, &_fto, nullptr, 0);
                 if (futex_res == 0 || threadList[tid].futexWord != 1) break;
             }
+            PIMID_JITTER(BARRIER);
             //The thread that wakes us up changes this
             assert(threadList[tid].state == RUNNING);
         }
@@ -285,6 +290,7 @@ class Barrier : public GlobAlloc {
                     int futex_res = syscall(SYS_futex, &threadList[tid].futexWord, FUTEX_WAIT, 1 /*a racing thread waking us up will change value to 0, and we won't block*/, &_fto, nullptr, 0);
                     if (futex_res == 0 || threadList[tid].futexWord != 1) break;
                 }
+                PIMID_JITTER(BARRIER);
                 //The thread that wakes us up changes this
                 assert(threadList[tid].state == RUNNING);
             }
@@ -320,6 +326,7 @@ class Barrier : public GlobAlloc {
                     int futex_res = syscall(SYS_futex, &threadList[tid].futexWord, FUTEX_WAIT, 1, &_fto, nullptr, 0);
                     if (futex_res == 0 || threadList[tid].futexWord != 1) break;
                 }
+                PIMID_JITTER(YIELD);
             }
             if (g_detOrder && g_detTurnStart) g_detTurnStart();
         }

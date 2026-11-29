@@ -96,6 +96,12 @@ static int64_t pfDrain(PfShard& k) {
     return corr;
 }
 static thread_local bool t_recTail = false;   // (1.12.181): the device access being recorded is in a rank's post-ROI tail
+/* system mode, the REP-string throttle (see setRepThrottle in the header): on for the run, and the mark of the line
+ * access being recorded on this thread */
+static bool g_repThrottle = false;
+static thread_local bool t_recRepLine = false;
+void DramEpochReplay::setRepThrottle(bool on) { g_repThrottle = on; }
+void DramEpochReplay::repStringLine(bool on) { t_recRepLine = on; }
 
 #ifdef _WITH_RAMULATOR_
 
@@ -531,6 +537,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
     Rec rc{stamp, addr, mi, (uint8_t)(isWrite ? 1 : 0), ch, shadow, grp,
            (mpiHost_ && isHostMi(mi)) ? t_recSrc : ~0u, t_recChg, (uint8_t)(t_recTail ? 1 : 0)};   // (1.12.153): source, charge; (1.12.181): tail
     rc.core = t_recCore; rc.hold = t_recHold; rc.dmab = t_recDma;   // (1.12.189)
+    if (g_repThrottle && t_recRepLine) rc.rep = 1;   // system mode: a REP string's line access (REP throttle)
     if (t_recPf && isHostMi(mi)) {
         rc.pf = 1;
         if (t_pfTag && clOn() && roiMarked_ && rc.core < kPfCores) {
@@ -550,6 +557,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
          * refund of the core's over-charges, which lowers this access's charge */
         auto k = cl_.find(rc.core);
         if (k != cl_.end() && k->second.pendDly) { rc.dly = (int32_t)std::max<int64_t>(INT32_MIN, std::min<int64_t>(k->second.pendDly, INT32_MAX)); k->second.pendDly -= rc.dly; }
+        if (rc.rep && k != cl_.end()) rc.repDlyAt = k->second.dlyTot;   // REP throttle: the delays its stamp contains
         if (rc.hold && rc.chg) {
             const int64_t av = pool_[rc.core].load(std::memory_order_relaxed);
             const uint32_t take = (uint32_t)std::min<int64_t>(av, (int64_t)rc.chg);
@@ -722,20 +730,30 @@ uint32_t DramEpochReplay::hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cy
             if (!hostTarget_) panic("DramEpochReplay %s: a host interface on the shared array needs the device placement (setHostTarget)", name_.c_str());
             uint32_t unit = 0, slot = 0; uint64_t row = 0, colLine = lineAddr;
             hostTarget_(lineAddr, unit, slot, row, colLine);
-            if (chipSplit_) {
+            /* System mode: a line of the guest's node 1 sits at its own row of its unit's bank (the device's address map,
+             * PEMemoryInterface::guestNode1Place): the host's access opens that row in every chip of the rank, so its row
+             * is a chip's row already and is not divided by the chips; it is sent once at chip 0's address, as below. */
+            const bool node1Row = zinfo->guestMem.on && guestNodeOf((uint64_t)lineAddr << lineBits_, nullptr) == 1;
+            if (chipSplit_ && node1Row) {
+                addr = composeAddr(unit, slot, row, colLine, &ch, 0);
+                recordAddr(epoch, stamp, addr, ch, isWrite, mi);
+            } else if (chipSplit_) {
                 /* 1.12.18: a host access drives every chip of the rank in lock step:
                  * its row is chips_ x the per-chip row (the PE row model's stripe is one chip's page), the same
                  * bank and row in every chip. (1.12.151): sent ONCE, at chip 0's address; the controller
                  * (pimid_lockstep_chips) drives the rank's chips with it -- one queue entry, one rank-wide command
                  * per step on the CA bus, one burst. Before, each chip was a request of its own (copy 0 counted,
-                 * the others source_id 4/6 shadows), so the queue held 4 entries per host request. */
+                 * the others source_id 4/6 shadows), so the queue held 4 entries per host request.
+                 * hostTarget gives the unfolded row: the division by the chips comes first, and composeAddr folds the
+                 * host row onto the bank's rows after it, so every row of a bank is reachable and host addresses alias
+                 * only at the period of that fold, not at 1 / chips of it. */
                 const uint64_t s = hostRowSlots_ ? hostRowSlots_ : 1;
                 const uint64_t stripe = (row * s + slot) / chips_;
                 slot = (uint32_t)(stripe % s); row = stripe / s;
                 addr = composeAddr(unit, slot, row, colLine, &ch, 0);
                 recordAddr(epoch, stamp, addr, ch, isWrite, mi);
             } else {
-                addr = composeAddr(unit, slot, row, colLine, &ch);
+                addr = composeAddr(unit, slot, row, colLine, &ch);   // folds the unfolded host row as rowOf folds a PE's
                 recordAddr(epoch, stamp, addr, ch, isWrite, mi);
             }
         }
@@ -813,13 +831,12 @@ uint32_t DramEpochReplay::serviceLatencyCut(uint32_t mi, uint64_t epoch, uint64_
     { auto f = fedEp_.upper_bound(r); if (f != fedEp_.begin()) fedE = *std::prev(f); }   // the newest fed epoch at or before r
     const bool newerFed = fedE != ~0ull && (it == carried_.begin() || std::prev(it)->first < fedE);
     uint64_t e0 = ~0ull, n0 = 0;   // (1.12.153): the epoch read and its request count, for the price window
-    if (newerFed && (v = partialMean(fedE, sl)) > 0) {
+    uint64_t nPart = 0;
+    if (newerFed && (v = partialMean(fedE, sl, &nPart)) > 0) {
         partial_++;
         if (fedE != r) stale_++;
         e0 = fedE;
-        auto a = acc_.find(fedE); auto pc = pcache_.find(fedE);
-        n0 = ((a != acc_.end() && sl < a->second.cnt.size()) ? a->second.cnt[sl] : 0)
-           + ((pc != pcache_.end() && sl < pc->second.cnt.size()) ? pc->second.cnt[sl] : 0);
+        n0 = nPart;   // the requests the partial mean is over (its completed and its aged ones)
     } else if (it != carried_.begin()) {
         --it;
         if (it->first != r) stale_++;
@@ -1274,14 +1291,17 @@ void DramEpochReplay::serveDoors() {
 /* 1.12.18: the mean service latency of interface mi over epoch e's
  * requests completed so far; 0 = e is not in flight or mi has none yet.
  * Called under lock_. */
-uint32_t DramEpochReplay::partialMean(uint64_t e, uint32_t mi) {   // (1.12.189): mi = a price slot (priceSlot)
+uint32_t DramEpochReplay::partialMean(uint64_t e, uint32_t mi, uint64_t* nOut) {   // (1.12.189): mi = a price slot (priceSlot)
+    if (nOut) *nOut = 0;
     auto a = acc_.find(e);
     if (a == acc_.end() || !a->second.fed || mi >= a->second.cnt.size()) return 0;
     /* (1.12.145): the finished requests of an epoch in flight are its fast ones; the
      * slow ones are still queued. Each unfinished request now counts at its age so far (a lower bound on
      * its latency): in the controller since it reached the door, or still waiting at the door. */
     PartialCache& pc = pcache_[e];
+    bool fresh = false;
     if (pc.tick != curTick_) {
+        fresh = true;
         pc.tick = curTick_;
         pc.sum.assign(kPriceKinds * (size_t)numMIs_, 0); pc.cnt.assign(kPriceKinds * (size_t)numMIs_, 0);   // (1.12.189): price slots
         std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> grpAge;   // a lock-step host request counts once, as its oldest copy
@@ -1303,12 +1323,16 @@ uint32_t DramEpochReplay::partialMean(uint64_t e, uint32_t mi) {   // (1.12.189)
                 if (w.epoch == e && !w.r.shadow) add(priceSlot(w.r.mi, w.r.wr != 0), w.feed, 0);
         }
         for (const auto& kv : grpAge) { pc.sum[kv.second.second] += kv.second.first; pc.cnt[kv.second.second] += 1; }
-        while (pcache_.size() > 4) pcache_.erase(pcache_.begin());
     }
-    const uint64_t n = a->second.cnt[mi] + (mi < pc.cnt.size() ? pc.cnt[mi] : 0);
+    /* this epoch's aged counts, read before the cache is trimmed to its 4 newest epochs: the trim can drop this very
+     * entry (the oldest epoch), and the counts were then read from freed memory, a value that changed from run to run */
+    const uint64_t pcn = (mi < pc.cnt.size()) ? pc.cnt[mi] : 0, pcs = (mi < pc.sum.size()) ? pc.sum[mi] : 0;
+    if (fresh) while (pcache_.size() > 4) pcache_.erase(pcache_.begin());
+    const uint64_t n = a->second.cnt[mi] + pcn;
+    if (nOut) *nOut = n;
     if (n == 0) return 0;
-    const uint64_t s = a->second.sum[mi] + (mi < pc.sum.size() ? pc.sum[mi] : 0);
-    if (mi < pc.cnt.size() && pc.cnt[mi] > 0) partialAged_++;
+    const uint64_t s = a->second.sum[mi] + pcs;
+    if (pcn > 0) partialAged_++;
     if (!cutMode_) partial_++;
     return std::max<uint32_t>(1, (uint32_t)((s + n / 2) / n));   // (1.12.189): measured, if below a cycle (0 = none measured)
 }
@@ -1377,6 +1401,7 @@ void DramEpochReplay::clRelease(CoreCL& k) {
         const bool sqFull = k.sqCap && k.out + k.pfOut >= k.sqCap;
         if (h.r.pf && sqFull) break;
         if (h.r.hold && !inDma && !(h.r.sync && !k.ooo) && (k.out >= k.cap || sqFull || (k.dmaOpen && k.out > 0))) break;
+        const bool dmaWasOpen = k.dmaOpen != 0;   // REP throttle: the gate also waited for an open DMA transfer
         if (h.r.hold && !inDma && k.dmaOpen) recDmaClose(k);
         k.dlySeen += (double)h.r.dly;
         /* the core's timeline: its stamp + its balance not applied yet. An out-of-order core charged more than measured
@@ -1396,6 +1421,22 @@ void DramEpochReplay::clRelease(CoreCL& k) {
         if (inDma && h.r.hold)   // a later line of the transfer: the engine's pace from the transfer's start
             t = k.dmaT0 + (double)(h.r.stamp > k.dmaS0 ? h.r.stamp - k.dmaS0 : 0) * ticksPerCycle_;
         uint64_t tgt = (t > 0.0) ? (uint64_t)t : 0;
+        /* system mode, the REP throttle (see setRepThrottle): a REP-string access an out-of-order core waits for leaves
+         * the gate now, later than it was ready (its place on the core's timeline, t, or the tick it reached the core's
+         * queue, if later). By now the core must have received its unapplied balance (off) and the gate wait on top of
+         * the delays it had received when it issued the access. The rule only raises a lower bound the barriers apply
+         * (repNeed); this access's release, its measured latency and the core's balance are as without it. It acts on
+         * out-of-order cores, which the late-hold charge below leaves out (1.12.291), so the two never charge the same
+         * wait: a blocking core's late release is charged at the access, an out-of-order core's REP lines at barriers. */
+        if (g_repThrottle && h.r.rep && k.ooo && h.r.hold && !inDma && !dmaWasOpen && !h.r.dmab && roiMarked_ && !h.out) {
+            const double ready = std::max(t, (double)h.queued);
+            if ((double)curTick_ > ready) {
+                const double w = ((double)curTick_ - ready) / ticksPerCycle_;
+                const double need = off + w + (double)h.r.repDlyAt;
+                if (need > k.repNeed) k.repNeed = need;
+                repThr_.late++; repThr_.waitSum += w; if (w > repThr_.waitMax) repThr_.waitMax = w;
+            }
+        }
         if (tgt < curTick_) {   // (1.12.216): behind the controller's clock; a settling core waits for it (setRealTime)
             /* (1.12.291): the wait is added to what the access measured only for a blocking core, which is timed at its
              * balance, so that the wait holds it to the controller's clock. An out-of-order core is timed at its stamps
@@ -1527,12 +1568,21 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
             if (!k.on || c >= kRecCores) continue;
             if (k.dmaOpen && k.out == 0) recDmaClose(k);   // (1.12.189): a transfer done before the barrier
             double owed = k.diff + (double)used_[c].load(std::memory_order_relaxed) / 1024.0 - (double)k.dlyTot;
+            const double balOwed = owed;
+            if (g_repThrottle) {   // the REP throttle: the larger of the balance and what the gate still requires
+                const double g = k.repNeed - (double)k.dlyTot;
+                if (g > owed) owed = g;
+                const uint64_t backlog = k.fifo.size() + k.out;
+                repThr_.bars++; repThr_.backlogSum += (double)backlog;
+                if (backlog > repThr_.backlogMax) { repThr_.backlogMax = backlog; repThr_.backlogCore = c; }
+            }
             if (owed >= 1.0 && c < zinfo->numCores && zinfo->cores[c] && canTake(c)) {
                 const uint32_t d = (uint32_t)std::min(owed, 4294967295.0);   // whole cycles; the fraction stays
                 zinfo->cores[c]->addDelay(d);
                 k.dlyTot += d; k.pendDly += d;
                 ledAdd(k, ++seqA_[c], -(double)d);   // (1.12.216): in the core's sequence (settleMark)
                 recApplied_ += d; recDelays_++; recAppliedCls_[k.host ? 1 : 0] += d;
+                if (g_repThrottle && owed > balOwed) { repThr_.extra += std::min((double)d, owed - std::max(balOwed, 0.0)); repThr_.extraN++; }
                 owed -= (double)d;
             }
             /* an over-charge (a negative balance) is refunded from the core's next charges */
@@ -1779,6 +1829,7 @@ void DramEpochReplay::feedAll() {
             const bool out = (closeArmed_ && target > closeTick_) || r.tail;
             if (out) pastEndRecs_++;
             Waiting w{r, epoch, target, out, 0, 0, 0};
+            if (g_repThrottle) w.queued = curTick_;   // REP throttle: the tick it reaches its core's queue
             CoreCL* k = clCore(r.core);
             if (k) { k->fifo.push_back(w); clHeld_++; if (r.hold) k->live.insert(r.seq); clRelease(*k); }
             else clQueue(w, target);
@@ -1990,6 +2041,7 @@ double DramEpochReplay::owedEnd(uint32_t core) {
         const int64_t used = runEndMarked_ ? k.usedAtEnd : used_[core].load(std::memory_order_relaxed);
         const int64_t dly = runEndMarked_ ? k.dlyAtEnd : k.dlyTot;
         o = k.diff + (double)used / 1024.0 - (double)dly;
+        if (g_repThrottle && k.repNeed - (double)dly > o) o = k.repNeed - (double)dly;   // the REP throttle (reconcileAtBarrier)
     }
     futex_unlock(&lock_);
     return o > 0.0 ? o : 0.0;
@@ -2053,6 +2105,16 @@ void DramEpochReplay::recReport() {
          name_.c_str(), clOn() ? "on" : "off", nc, clShiftN_ ? clShiftSum_ / (double)clShiftN_ / ticksPerCycle_ : 0.0, (unsigned long)clShiftN_,
          recCredit_[0], recCredit_[1], recCredit_[2], recOvUni_[0] > 0.0 ? recOvChg_[0] / recOvUni_[0] : 1.0, recOvUni_[1] > 0.0 ? recOvChg_[1] / recOvUni_[1] : 1.0);
     if (recDmaN_) info("[rec] %s: DMA transfers reconciled %lu, their balance %.0f cycles", name_.c_str(), (unsigned long)recDmaN_, recDma_);
+    if (g_repThrottle) {
+        double gEnd = 0.0; int gCore = -1;
+        for (const auto& kv : cl_) { const double g = kv.second.repNeed - (double)kv.second.dlyTot; if (g > gEnd) { gEnd = g; gCore = (int)kv.first; } }
+        info("[rec] %s: REP throttle: %lu REP-string accesses left their core's gate after they were ready (waits %.0f cycles, largest %.0f); "
+             "delay given beyond the balance %.0f cycles at %lu barriers; backlog at a barrier mean %.1f, largest %lu (core %lu) over %lu "
+             "core-barriers; still required at the report %.0f cycles (core %d)",
+             name_.c_str(), (unsigned long)repThr_.late, repThr_.waitSum, repThr_.waitMax, repThr_.extra, (unsigned long)repThr_.extraN,
+             repThr_.bars ? repThr_.backlogSum / (double)repThr_.bars : 0.0, (unsigned long)repThr_.backlogMax, (unsigned long)repThr_.backlogCore,
+             (unsigned long)repThr_.bars, gEnd, gCore);
+    }
     info("[rec] %s: applied=%lu cycles in %lu delays over %lu barriers; refunded=%lu; pending=%.0f on %u core(s) (max %.0f, core %d); negative=%.0f; applied device %lu host %lu",
          name_.c_str(), (unsigned long)recApplied_, (unsigned long)recDelays_, (unsigned long)recBarriers_, (unsigned long)recRefund_, pend, pn, pmax, pcore, neg,
          (unsigned long)recAppliedCls_[0], (unsigned long)recAppliedCls_[1]);
@@ -2152,6 +2214,7 @@ void DramEpochReplay::replayEpoch(uint64_t epoch) {
             if (out) pastEndRecs_++;
             if (target > endT) endT = target;
             Waiting w{r, epoch, target, out, 0, 0, 0};
+            if (g_repThrottle) w.queued = curTick_;   // REP throttle: the tick it reaches its core's queue
             CoreCL* k = clCore(r.core);
             if (k) { k->fifo.push_back(w); clHeld_++; if (r.hold) k->live.insert(r.seq); clRelease(*k); }   // (1.12.216): live
             else clQueue(w, target);
@@ -2541,6 +2604,12 @@ void DramEpochReplay::markRoi() {
      * carries into the ROI, then snapshot */
     while (!pending_.empty()) { uint64_t ep = pending_.begin()->first; replayEpoch(ep); pending_.erase(ep); pendNe_.erase(ep); }
     drainAll();   // 1.12.18 (drain the lag): the pre-ROI requests are served before the window opens
+    if (coldStart_ && !roiMarked_) {   // the region's cold start: every bank closed, untimed, before the counters are taken
+        int n = 0;
+        if (par()) { for (Chan& K : chans_) if (K.sys) n += K.sys->pimid_close_all_banks(); }
+        else n = sys_->pimid_close_all_banks();
+        coldPrecharges_ = (uint64_t)n;
+    }
     /* the ROI snapshot restarts epoch numbering (mpiNocRoiBasePhase): the
      * frozen pre-ROI epochs are on the old axis and must not be found, or
      * pruned instead of the new ones */
@@ -2595,6 +2664,9 @@ void DramEpochReplay::markRoi() {
     futex_unlock(&lock_);
     info("[mem] %s: statistics window %s at roi_begin (%lu pre-ROI requests replayed; counters report the ROI only) [1.11.98]",
          name_.c_str(), again ? "re-opened" : "opened", (unsigned long)base_.req);
+    if (coldStart_ && !again)
+        info("[mem] %s: cold start: every bank closed before the region (%lu precharge-all commands, untimed)", name_.c_str(),
+             (unsigned long)coldPrecharges_);
 }
 
 void DramEpochReplay::finalize() {
@@ -2819,7 +2891,21 @@ void DramEpochReplay::finalize() {
     profMaxChanPermille_.set(tot ? (mx * 1000 + tot / 2) / tot : 0);
     recReport();   // (1.12.189)
     const uint64_t late = late_, stale = stale_;
+    /* a check of the cold start's bank close (simulation.roi_start): PIMID_DEBUG_CLOSE_ALL_AT_END issues the same
+     * untimed precharge-all after the statistics are taken, when the region has left banks open, and counts the banks
+     * still open after it (must be 0) */
+    static const bool dbgClose = getenv("PIMID_DEBUG_CLOSE_ALL_AT_END") != nullptr;
+    int dbgN = -1, dbgOpen = -1;
+    if (dbgClose) {
+        dbgN = 0;
+        if (par()) { for (Chan& K : chans_) if (K.sys) dbgN += K.sys->pimid_close_all_banks(); }
+        else dbgN = sys_->pimid_close_all_banks();
+        dbgOpen = 0;
+        if (par()) { for (Chan& K : chans_) if (K.sys) dbgOpen += K.sys->pimid_close_all_banks(); }
+        else dbgOpen = sys_->pimid_close_all_banks();
+    }
     futex_unlock(&lock_);
+    if (dbgClose) info("[mem] %s: (debug) precharge-all at the end: %d command(s); a second pass found %d rank(s) with a bank open", name_.c_str(), dbgN, dbgOpen);
     if (doorRecs_ > 0 && !doorReported_) {   // 1.12.18 (drain the lag)
         doorReported_ = true;
         info("[mem] %s: 1.12.18 drain the lag: %lu request(s) found their controller queue full and entered when it could take them, mean wait %.0f, max %lu DRAM cycles; %lu read(s) of an epoch still in flight took its partial mean (%lu with unfinished requests at their age)",

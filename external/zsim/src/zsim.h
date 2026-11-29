@@ -721,6 +721,16 @@ struct GlobSimInfo {
         volatile uint64_t launchCyclesCharged = 0;
     } launch;
 
+    // The PE device's replayable page faults (OS mode, system.devices[].faults: replay; QEMU patch 0013).
+    // A fault's record and interrupt reach the host after reportCycles, a replay reaches the PE after
+    // replayCycles; -1 = from the bridge model (qemu_zsim_plugin.cpp, sysPeReportCycles / sysPeReplayCycles).
+    // Absent (pin mode): replay false, nothing read.
+    struct {
+        bool replay = false;
+        int64_t reportCycles = -1;
+        int64_t replayCycles = -1;
+    } peFault;
+
     // Multi-host/multi-device node map
     struct {
         uint32_t numNodes = 0;
@@ -795,6 +805,32 @@ struct GlobSimInfo {
     volatile uint64_t imgMin = ~0ull, imgMax = 0;
     volatile uint64_t imgArgLo = 0, imgArgHi = 0;
     volatile int32_t imgArgStack = -1;
+
+    /* System mode (os: linux): the guest's physical memory, two NUMA nodes laid out by the guest runner (QEMU's pc
+     * machine, max-ram-below-4g = node0Low) and given to zsim as sys.guestMemory; absent (on = false) in every user-mode
+     * run. Node 0 is the host's memory and holds the guest CPUs: [0, node0Low) and, when the node is larger than its part
+     * below 4 GiB, [4 GiB, 4 GiB + node0Size - node0Low). Node 1 is the device's memory, without CPUs:
+     * [node1Base, node1Base + node1Size). The guest kernel places pages on either node (first touch, mbind, numactl); a
+     * host access is priced by the node its guest-physical address lands in (guestNodeOf):
+     *  - shared (the device is the host's memory: no system.memories[] entry): both nodes are the one device array behind
+     *    the host's memory controller. Node 0 is the host's share of every unit, its lowest hostPagesPerUnit pages, laid
+     *    out by the host's interleave (PEMemoryInterface::hostTarget); node 1 is the rest, by the device's address map:
+     *    frame f of the node is page hostPagesPerUnit + f mod node1PagesPerUnit of unit f / node1PagesPerUnit.
+     *  - decoupled (a system.memories[] entry is the host's memory): node 0 is that memory; node 1 is the whole device
+     *    (hostPagesPerUnit 0), reached over the host-device link (devicePathCycles) on the device's own controller.
+     * The counters count the host's memory requests by node (reads, writes, read latency in host cycles) and the
+     * requests at no address of either node (firmware ROM and the rest of the hole below 4 GiB; they go to node 0's
+     * controller). Every fetch the core makes, a wrong-path one included, is at a guest-physical address. */
+    struct GuestMemory {
+        bool on = false;
+        bool shared = true;
+        uint64_t node0Low = 0, node0Size = 0;
+        uint64_t node1Base = 0, node1Size = 0;
+        uint32_t hostPagesPerUnit = 0, node1PagesPerUnit = 0;
+        uint32_t devicePathCycles = 0;   // decoupled: the host's path to node 1 (host path + the link's load/store latency), host cycles
+        volatile uint64_t rd[2] = {}, wr[2] = {}, rdLat[2] = {};
+        volatile uint64_t outside = 0;
+    } guestMem;
 };
 
 
@@ -833,6 +869,18 @@ static inline uint64_t pimidDevToHost(uint64_t c) {
     if (!pimidClkScaled()) return c;
     return (uint64_t)((unsigned __int128)c * zinfo->phaseLength / zinfo->phaseLengthDev);
 }
+/* System mode: the guest NUMA node of guest-physical byte address a (GlobSimInfo::guestMem): 0 or 1, with the byte's
+ * offset in the node's memory in *off (node 0's part above 4 GiB follows its part below); -1 outside both nodes (the
+ * hole below 4 GiB, firmware ROM, beyond the last node). Only meaningful when guestMem.on. */
+static inline int guestNodeOf(uint64_t a, uint64_t* off) {
+    const auto& g = zinfo->guestMem;
+    if (a >= g.node1Base && a - g.node1Base < g.node1Size) { if (off) *off = a - g.node1Base; return 1; }
+    if (a < g.node0Low) { if (off) *off = a; return 0; }
+    const uint64_t hi = 1ull << 32;
+    if (a >= hi && a - hi < g.node0Size - g.node0Low) { if (off) *off = g.node0Low + (a - hi); return 0; }
+    return -1;
+}
+
 /* (1.12.283): the phase clock on the device's grid (globPhaseCycles is phases x phaseLength: exactly phases x phaseLengthDev) */
 static inline uint64_t pimidDevGlob() { return pimidHostToDev(zinfo->globPhaseCycles); }
 /* (1.12.283): the device's epoch unit (the DRAM replay's and the device network's epochs, and the network's phase-grid

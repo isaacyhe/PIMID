@@ -166,6 +166,14 @@ static inline size_t pimid_devorg_slot_bytes(const pimid_devorg_t* d) {
  * charge), the base is aligned up to a period boundary, and the head before the
  * base and the tail after base + span are unmapped. What stays mapped is exactly
  * span = slot*num_pes bytes; pages are committed only when touched. */
+#ifdef PIMID_FULL_SYSTEM
+/* A full-system build (OS mode, guest/libpimid): placement goes by guest-physical frame, so slot i is PE i's local
+ * memory from the PE device's driver, each page at its first touch in PE i's own units. */
+#ifdef __cplusplus
+extern "C"
+#endif
+void *pimid_map_local(size_t bytes, size_t slot_bytes, unsigned first_pe);
+#endif
 static inline void* pimid_devorg_alloc(const pimid_devorg_t* d, size_t* slot_bytes_out) {
     size_t slot = pimid_devorg_slot_bytes(d);
     size_t period = (size_t)d->total_units * (size_t)d->pages_per_unit * PIMID_PAGE_BYTES;
@@ -173,6 +181,12 @@ static inline void* pimid_devorg_alloc(const pimid_devorg_t* d, size_t* slot_byt
     if (slot_bytes_out) *slot_bytes_out = slot;
     if (slot == 0 || span / slot != (size_t)d->num_pes) return NULL;   /* overflow */
     if (span > SIZE_MAX - period) return NULL;                         /* overflow */
+#ifdef PIMID_FULL_SYSTEM
+    {
+        void* local = pimid_map_local(span, slot, 0);
+        if (local) return local;   /* else (no PE-local memory) the virtual layout below */
+    }
+#endif
     size_t len = span + period;   /* worst-case slack to reach a period boundary */
     void* m = mmap(NULL, len, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

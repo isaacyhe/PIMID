@@ -273,6 +273,18 @@ units hold wraps around within them, as the address map did. Each PE
 interface reports `ftPages`, the pages it first touched inside the ROI (pages
 claimed during setup are not counted there).
 
+**Under a guest kernel the kernel places the pages.** With `os: linux` the simulator claims no page. A host alone (no
+device) gives the guest one memory node, the host's memory on its own controller. With a device the guest has
+two memory nodes, node 0 the host's memory (with the guest CPUs) and node 1 the device's memory (without CPUs), and its
+kernel puts each page on one of them (first touch by the touching CPU's node, `mbind`, `numactl`). A host access is
+priced by the node its guest-physical address lands in. When the device is the host's memory, node 0 is the host's
+share of the array, the lowest pages of every unit laid out by the host's interleave, and node 1 the rest of every
+unit by the device's address map (frame f of the node in unit f / P1, P1 the unit's pages left after the host's
+share, at its place in that unit's block); with a declared host memory node 0 is that memory and node 1 the whole
+device, reached over the host-device link (its class's load/store latency, `power.link.load_store_ns`). A line of node 1 opens its own row in every chip of a lock-step rank (a
+host line of node 0 is divided over the chips, as above). See [yaml_reference.md](yaml_reference.md#guest-operating-system-os-os_config)
+and [guest/README.md](../guest/README.md#memory-nodes).
+
 **Message passing: each rank's own copy of the program's data ((1.12.281)).** The ranks of a message-passing run are
 threads of one process, so the program's own data -- its and its libraries' code, read-only data, data and bss, and
 argv / envp / auxv at the top of the main stack -- exists once, and under first touch it lives with the element that

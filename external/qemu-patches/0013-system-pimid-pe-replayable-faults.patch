@@ -1,0 +1,776 @@
+PIMID: OS mode: the pimid-pe device's page faults, declared ranges and TLB flush
+
+Patch 0011's PE device gains, in both of its page-fault modes:
+- Declared ranges. A launch descriptor with PIMID_PE_DESC_RANGES carries the
+  guest-physical address and count of the launch's ranges (reserved[0] and
+  reserved[1]; sorted, apart, page aligned; at most PIMID_PE_MAX_RANGES). A PE
+  access outside them, found at the PE's TLB fill (linear addresses only; the
+  page walk's own reads are not checked), is a page fault whose error code has
+  PIMID_PE_FERR_RANGE; it ends the launch and is never replayed. A descriptor
+  without the flag runs as before.
+- The first fault ends the launch: the device aborts the launch's other PEs,
+  so a sibling waiting for the faulting PE does not wait forever. Each
+  sibling is aborted at once, unless a plugin takes the stop over
+  (qemu_plugin_pimid_pe_stop_hook): it then stops every sibling from that
+  PE's own thread (qemu_plugin_pimid_pe_stop), at a point the simulation
+  fixes rather than where another thread's interrupt lands.
+- FLUSH: every running PE of the launch drops its translations, in its own
+  thread at its next block (a start interrupt); FLUSH_PEND counts those that
+  have not yet. A guest driver's MMU notifier writes FLUSH and waits for 0
+  whenever the kernel invalidates the process's TLB entries, so a PE never
+  keeps a translation the kernel has dropped. A stalled PE drops its own at
+  its replay, a PE not started yet at its start.
+The feature bits PIMID_PE_FEAT_RANGES and PIMID_PE_FEAT_FLUSH announce these.
+
+A second page-fault mode is chosen by the device property faults (pin, the
+default, or replay). With faults=pin a page fault ends the PE and fails the
+launch, as in 0011. With faults=replay a PE that takes a page fault inside its
+declared ranges stalls on the faulting instruction, as a GPU's replayable
+fault does:
+- the device writes a 32-byte record (address, instruction, the PE's index in
+  the launch, the x86 error code, a sequence number) into the context's fault
+  ring, a buffer in guest memory the driver gives it (FAULT_RING, FAULT_SIZE),
+  counts it (FAULT_PUT) and raises the context's interrupt;
+- the driver reads the records up to FAULT_PUT and writes FAULT_GET; a PE whose
+  fault it cannot resolve is named in CANCEL and ends with its fault recorded;
+- REPLAY resumes every stalled PE whose record the driver has read: the PE
+  flushes its TLB and executes the faulting instruction again.
+A PE with no ring, or with a full ring, ends on its fault as with faults=pin.
+PIMID_PE_FEAT_REPLAY and the register FAULT_MODE announce the mode;
+migrate=on_fault (with faults=replay only) sets a second FAULT_MODE bit that
+asks the driver to place the pages it faults in on the device's memory node.
+The interface version stays 1: a driver that knows none of this drives the
+device as before (no ranges, no FLUSH, faults=pin). The fault rings are saved
+in a subsection present only with faults=replay.
+
+A TCG plugin also finds (plugins/pimid-pe.symbols)
+- qemu_plugin_pimid_pe_fault_hooks(fault, replay): fault(vcpu, pe, addr,
+  error) in the PE's thread as it stalls, before the interrupt, and
+  replay(writer_vcpu, pe_vcpu, pe) in the writer's thread for each PE a REPLAY
+  resumes; both with the BQL held;
+- qemu_plugin_pimid_pe_stop_hook(stop): stop(vcpu, ctx), with the BQL held in
+  the thread of the PE whose fault ends its launch; true: the plugin stops the
+  launch's running PEs itself;
+- qemu_plugin_pimid_pe_stop(vcpu), called in that vCPU's own thread: the PE
+  ends ABORTED at its next block.
+
+Files: hw/i386/pimid-pe.c, include/hw/i386/pimid-pe.h, plugins/pimid-pe.symbols
+(three lines), target/i386/tcg/system/excp_helper.c (the TLB fill's range check,
+one hunk). All are OS-mode only: qemu-x86_64 is not affected.
+
+The fault-mode register is at 0x2c (0x24 and 0x28 are patch 0012's VECTORS and
+UNIT_PAGES); the migration state of the fault rings is a subsection, needed only
+with faults=replay, of patch 0012's version 2.
+
+Applies to QEMU v11.1.2 after 0001-0012. Apply inside external/qemu:
+    git apply ../qemu-patches/0013-system-pimid-pe-replayable-faults.patch
+
+diff --git a/hw/i386/pimid-pe.c b/hw/i386/pimid-pe.c
+index 5956dce..a0fd2ca 100644
+--- a/hw/i386/pimid-pe.c
++++ b/hw/i386/pimid-pe.c
+@@ -30,6 +30,28 @@
+  *       exit(vcpu, pe, status, rip) in the PE's thread as it ends, both with
+  *       the BQL held.
+  *
++ * PIMID patch 0013 adds replayable page faults (property faults=replay; the
++ * default, faults=pin, is the device above unchanged). A PE page fault then
++ * stalls the PE on the faulting instruction: the device writes a record into
++ * the context's fault ring in guest memory and raises the context's interrupt;
++ * the driver resolves the fault in the launching process and writes REPLAY,
++ * and the PE executes the instruction again. A fault the driver cannot resolve
++ * is cancelled and ends the PE as before. migrate=on_fault only asks the
++ * driver (PIMID_PE_REG_FAULT_MODE) to place the pages it faults in on the
++ * device's memory node. In both modes (0013):
++ * - a launch whose descriptor has PIMID_PE_DESC_RANGES confines its PEs to the ranges the driver declares: an access
++ *   outside them is a page fault marked PIMID_PE_FERR_RANGE, which ends the launch (it is never replayed);
++ * - the first fault that ends a PE aborts the launch's other PEs (a sibling waiting for it would wait forever): a
++ *   halted one at once; a running one at once too, unless a plugin takes the stop over (stop hook): it then stops
++ *   each running PE in that PE's own thread (qemu_plugin_pimid_pe_stop), at a point its own timing decides;
++ * - FLUSH makes every running PE of the launch drop its translations, in its own thread at its next block;
++ *   FLUSH_PEND counts the PEs that have not yet (the driver's MMU notifier waits for 0).
++ * A plugin also finds
++ *   void qemu_plugin_pimid_pe_fault_hooks(fault, replay): fault(vcpu, pe,
++ *       addr, error) in the PE's thread as it stalls, before the interrupt;
++ *       replay(writer_vcpu, pe_vcpu, pe) in the writer's thread for each PE a
++ *       REPLAY resumes; both with the BQL held.
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
+@@ -64,6 +86,12 @@ typedef struct PimidPeCpu {
+     uint32_t index;       /* its index in the launch */
+     bool started;
+     bool abort;
++    /* PIMID 0013, replay mode: stalled on a page fault (its record's number, its fault) */
++    bool stalled, resume, cancel;
++    bool flush;           /* 0013: asked to drop its translations (FLUSH) */
++    uint32_t rec;
++    uint32_t ferror;
++    uint64_t faddr, frip;
+ } PimidPeCpu;
+ 
+ struct PimidPeState {
+@@ -93,6 +121,19 @@ struct PimidPeState {
+     uint64_t cr0[PIMID_PE_MAX_CONTEXTS], cr4[PIMID_PE_MAX_CONTEXTS], efer[PIMID_PE_MAX_CONTEXTS];
+     uint64_t xcr0[PIMID_PE_MAX_CONTEXTS], pat[PIMID_PE_MAX_CONTEXTS];
+     PimidPeCpu *pe;
++    /* PIMID 0013: replayable page faults (faults=replay), and the driver's page placement (migrate=on_fault) */
++    char *faults_prop, *migrate_prop;
++    bool replay, place_device;
++    uint64_t fault_ring[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_size[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_put[PIMID_PE_MAX_CONTEXTS];
++    uint32_t fault_get[PIMID_PE_MAX_CONTEXTS];
++    uint32_t nfaults[PIMID_PE_MAX_CONTEXTS];
++    /* PIMID 0013, both modes: the launch's declared ranges (PIMID_PE_DESC_RANGES; 0 ranges: not enforced) and the
++     * running PEs a FLUSH still waits for */
++    PimidPeRange *ranges[PIMID_PE_MAX_CONTEXTS];
++    uint32_t nranges[PIMID_PE_MAX_CONTEXTS];
++    uint32_t flush_pending[PIMID_PE_MAX_CONTEXTS];
+ };
+ 
+ static PimidPeState *pimid_pe_dev_state;
+@@ -101,6 +142,9 @@ static int pimid_pe_realizing_k;
+ static int pimid_pe_of[PIMID_PE_VCPUS];     /* cpu_index -> PE + 1, 0 for a guest CPU */
+ static void (*pimid_pe_launch_hook)(int vcpu, unsigned ctx, unsigned first_pe, unsigned n_pes, uint64_t cr3);
+ static void (*pimid_pe_exit_hook)(unsigned vcpu, unsigned pe, unsigned status, uint64_t rip);
++static void (*pimid_pe_fault_hook)(unsigned vcpu, unsigned pe, uint64_t addr, uint32_t error);   /* 0013 */
++static void (*pimid_pe_replay_hook)(int writer_vcpu, unsigned pe_vcpu, unsigned pe);           /* 0013 */
++static bool (*pimid_pe_stop_hook)(unsigned vcpu, unsigned ctx);                                 /* 0013 */
+ 
+ /* ---- the target hooks (target/i386/cpu.c, target/i386/tcg/system/seg_helper.c, hw/i386/pc.c) ---- */
+ 
+@@ -158,6 +202,44 @@ void qemu_plugin_pimid_pe_hooks(void (*launch)(int, unsigned, unsigned, unsigned
+     pimid_pe_exit_hook = exit_fn;
+ }
+ 
++/* PIMID 0013 */
++void qemu_plugin_pimid_pe_fault_hooks(void (*fault)(unsigned, unsigned, uint64_t, uint32_t),
++                                      void (*replay)(int, unsigned, unsigned));
++void qemu_plugin_pimid_pe_fault_hooks(void (*fault)(unsigned, unsigned, uint64_t, uint32_t),
++                                      void (*replay)(int, unsigned, unsigned))
++{
++    pimid_pe_fault_hook = fault;
++    pimid_pe_replay_hook = replay;
++}
++
++/*
++ * PIMID 0013: stop(vcpu, ctx) is called (BQL held) in the thread of the PE vcpu whose fault ends its launch; true:
++ * the plugin stops the launch's running PEs itself, each by qemu_plugin_pimid_pe_stop(its vcpu) from its own thread
++ * (it ends ABORTED at its next block). Halted PEs are aborted at once either way.
++ */
++void qemu_plugin_pimid_pe_stop_hook(bool (*stop)(unsigned, unsigned));
++void qemu_plugin_pimid_pe_stop_hook(bool (*stop)(unsigned, unsigned))
++{
++    pimid_pe_stop_hook = stop;
++}
++
++void qemu_plugin_pimid_pe_stop(unsigned vcpu);
++void qemu_plugin_pimid_pe_stop(unsigned vcpu)
++{
++    PimidPeState *s = pimid_pe_dev_state;
++    CPUState *cs;
++    int k;
++
++    if (!s || vcpu >= PIMID_PE_VCPUS || (k = qatomic_read(&pimid_pe_of[vcpu]) - 1) < 0 || s->pe[k].ctx < 0) {
++        return;
++    }
++    cs = CPU(s->pe[k].cpu);
++    g_assert(qemu_cpu_is_self(cs));
++    qatomic_set(&s->pe[k].abort, true);
++    cpu_set_interrupt(cs, CPU_INTERRUPT_SIPI);   /* as tcg_handle_interrupt for the CPU itself */
++    qatomic_set(&cs->neg.icount_decr.u16.high, -1);
++}
++
+ /* ---- interrupts ---- */
+ 
+ static void pimid_pe_update_intx(PimidPeState *s)
+@@ -180,6 +262,69 @@ static void pimid_pe_notify(PimidPeState *s, uint32_t c)
+     }
+ }
+ 
++/* PIMID 0013: a PE's TLB fill (its thread): outside its launch's declared ranges? (sorted [start, end) pairs) */
++bool pimid_pe_outside_ranges(CPUState *cs, uint64_t addr, int access_type, uint32_t *error)
++{
++    PimidPeState *s = pimid_pe_dev_state;
++    const PimidPeRange *r;
++    int k, c;
++    uint32_t lo, hi;
++
++    if (likely(!s) || cs->cpu_index < 0 || cs->cpu_index >= PIMID_PE_VCPUS) {
++        return false;
++    }
++    k = qatomic_read(&pimid_pe_of[cs->cpu_index]) - 1;
++    if (k < 0 || (c = s->pe[k].ctx) < 0 || !s->nranges[c]) {
++        return false;
++    }
++    r = s->ranges[c];
++    lo = 0;
++    hi = s->nranges[c];
++    while (lo < hi) {   /* the first range ending after addr */
++        uint32_t m = lo + (hi - lo) / 2;
++        if (r[m].end <= addr) {
++            lo = m + 1;
++        } else {
++            hi = m;
++        }
++    }
++    if (lo < s->nranges[c] && r[lo].start <= addr) {
++        return false;
++    }
++    *error = 4 /* user */ | (access_type == MMU_DATA_STORE ? 2 : 0) | (access_type == MMU_INST_FETCH ? 0x10 : 0) |
++             PIMID_PE_FERR_RANGE;
++    return true;
++}
++
++/*
++ * PIMID 0013, as PE p of context c ends (BQL held): its replay and FLUSH state goes, and the launch's first fault ends
++ * the launch: the other PEs stop. Without a plugin stop hook (or when it declines) each is aborted at once (its start
++ * interrupt). With one, the plugin stops every other PE of the launch itself, from that PE's own thread
++ * (qemu_plugin_pimid_pe_stop): one not started yet or stalled stops at its first block once it runs, so no PE's end
++ * depends on how far another thread had got when the fault came.
++ */
++static void pimid_pe_end_0013(PimidPeState *s, PimidPeCpu *p, int c, bool first_fault)
++{
++    bool deferred;
++
++    if (p->flush && s->flush_pending[c]) {
++        s->flush_pending[c]--;
++    }
++    p->stalled = p->resume = p->cancel = p->flush = false;
++    if (!first_fault) {
++        return;
++    }
++    deferred = pimid_pe_stop_hook && pimid_pe_stop_hook(CPU(p->cpu)->cpu_index, c);
++    for (uint32_t k = 0; k < s->pes && !deferred; k++) {
++        PimidPeCpu *q = &s->pe[k];
++
++        if (q != p && q->ctx == c) {
++            q->abort = true;
++            cpu_interrupt(CPU(q->cpu), CPU_INTERRUPT_SIPI);
++        }
++    }
++}
++
+ /* ---- PE end (BQL held) ---- */
+ 
+ static void pimid_pe_end(PimidPeState *s, int k, unsigned st, unsigned vector, uint32_t error,
+@@ -191,6 +336,7 @@ static void pimid_pe_end(PimidPeState *s, int k, unsigned st, unsigned vector, u
+     if (c < 0) {
+         return;
+     }
++    pimid_pe_end_0013(s, p, c, st == PIMID_PE_ST_FAULT && !s->faulted[c]);   /* 0013 */
+     if (st == PIMID_PE_ST_FAULT && !s->faulted[c]) {
+         s->faulted[c] = true;
+         s->fault_pe[c] = p->index;
+@@ -225,6 +371,45 @@ static G_NORETURN void pimid_pe_park(CPUState *cs)
+     cpu_loop_exit(cs);
+ }
+ 
++/*
++ * PIMID 0013, replay mode: a page fault stalls PE k (its thread, BQL held). Its record goes into the context's ring,
++ * then the plugin hears of it, then the context's interrupt. false: no ring, a full ring or a failed write; the fault
++ * then ends the PE as without replay.
++ */
++static bool pimid_pe_stall(PimidPeState *s, int k, uint32_t error, uint64_t addr, uint64_t rip)
++{
++    PimidPeCpu *p = &s->pe[k];
++    uint32_t c = p->ctx;
++    PimidPeFaultRec r;
++
++    if (!s->fault_ring[c] || !s->fault_size[c] || s->fault_put[c] - s->fault_get[c] >= s->fault_size[c]) {
++        return false;
++    }
++    r.addr = cpu_to_le64(addr);
++    r.rip = cpu_to_le64(rip);
++    r.pe = cpu_to_le32(p->index);
++    r.error = cpu_to_le32(error);
++    r.seq = cpu_to_le32(s->fault_put[c]);
++    r.reserved = 0;
++    if (pci_dma_write(&s->pdev, s->fault_ring[c] + (uint64_t)(s->fault_put[c] % s->fault_size[c]) * sizeof(r),
++                      &r, sizeof(r)) != MEMTX_OK) {
++        return false;
++    }
++    p->stalled = true;
++    p->resume = p->cancel = false;
++    p->rec = s->fault_put[c];
++    p->ferror = error;
++    p->faddr = addr;
++    p->frip = rip;
++    s->fault_put[c]++;
++    s->nfaults[c]++;
++    if (pimid_pe_fault_hook) {
++        pimid_pe_fault_hook(CPU(p->cpu)->cpu_index, k, addr, error);
++    }
++    pimid_pe_notify(s, c);
++    return true;
++}
++
+ /* x86_cpu_do_interrupt on a PE CPU: an exception ends the PE (its thread; the BQL is held) */
+ G_NORETURN void x86_pimid_pe_exception(X86CPU *cpu)
+ {
+@@ -236,6 +421,11 @@ G_NORETURN void x86_pimid_pe_exception(X86CPU *cpu)
+     uint64_t rip = env->eip;
+ 
+     if (s && k >= 0 && s->pe[k].ctx >= 0) {
++        if (s->replay && vector == EXCP0E_PAGE && !env->exception_is_int &&
++            !(env->error_code & PIMID_PE_FERR_RANGE) &&
++            pimid_pe_stall(s, k, env->error_code, env->cr[2], rip)) {
++            pimid_pe_park(cs);   /* 0013: stalled; RIP is the faulting instruction, which a replay runs again */
++        }
+         const bool normal = vector == EXCP06_ILLOP && !env->exception_is_int &&
+                             rip == s->desc[s->pe[k].ctx].exit_rip;
+         pimid_pe_end(s, k, normal ? PIMID_PE_ST_DONE : PIMID_PE_ST_FAULT, vector,
+@@ -266,6 +456,31 @@ void x86_pimid_pe_start(X86CPU *cpu)
+         }
+         pimid_pe_park(cs);
+     }
++    if (s->pe[k].flush) {   /* 0013: FLUSH: its translations go (a stalled PE's go at its replay as well) */
++        s->pe[k].flush = false;
++        if (s->flush_pending[c]) {
++            s->flush_pending[c]--;
++        }
++        tlb_flush(cs);
++        if (s->pe[k].started && !s->pe[k].stalled) {
++            return;   /* a running PE runs on */
++        }
++    }
++    if (s->pe[k].stalled) {   /* 0013: a stalled PE: replayed, cancelled, or still waiting */
++        PimidPeCpu *p = &s->pe[k];
++
++        if (p->cancel) {
++            pimid_pe_end(s, k, PIMID_PE_ST_FAULT, EXCP0E_PAGE, p->ferror, p->faddr, p->frip);
++            pimid_pe_park(cs);
++        }
++        if (!p->resume) {
++            pimid_pe_park(cs);
++        }
++        p->stalled = p->resume = false;
++        tlb_flush(cs);   /* the driver changed the process's page table */
++        cs->halted = 0;
++        return;
++    }
+     if (s->pe[k].started) {   /* a running PE: nothing to do */
+         return;
+     }
+@@ -389,6 +604,35 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+             return;
+         }
+     }
++    /* 0013: the declared ranges, sorted, apart and page aligned */
++    s->nranges[c] = 0;
++    if (d.flags & PIMID_PE_DESC_RANGES) {
++        uint64_t a = le64_to_cpu(d.reserved[0]);
++        uint64_t n = le64_to_cpu(d.reserved[1]);
++        uint64_t prev = 0;
++
++        if (n == 0 || n > PIMID_PE_MAX_RANGES) {
++            pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
++            return;
++        }
++        s->ranges[c] = g_renew(PimidPeRange, s->ranges[c], n);
++        if (pci_dma_read(&s->pdev, a, s->ranges[c], n * sizeof(PimidPeRange)) != MEMTX_OK) {
++            pimid_pe_refuse(s, c, PIMID_PE_RF_DMA);
++            return;
++        }
++        for (i = 0; i < n; i++) {
++            PimidPeRange *r = &s->ranges[c][i];
++
++            r->start = le64_to_cpu(r->start);
++            r->end = le64_to_cpu(r->end);
++            if (r->start >= r->end || r->start < prev || ((r->start | r->end) & 4095) || !pimid_pe_user_addr(r->end - 1)) {
++                pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
++                return;
++            }
++            prev = r->end;
++        }
++        s->nranges[c] = n;
++    }
+     src = X86_CPU(current_cpu ? current_cpu : first_cpu);
+     s->cr0[c] = src->env.cr[0];
+     s->cr4[c] = src->env.cr[4];
+@@ -401,6 +645,8 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+     s->aborted[c] = false;
+     s->fault_pe[c] = s->fault_vector[c] = s->fault_error[c] = 0;
+     s->fault_addr[c] = s->fault_rip[c] = 0;
++    s->nfaults[c] = 0;
++    s->flush_pending[c] = 0;
+     s->status[c] = PIMID_PE_ST_RUNNING;
+     s->launches++;
+     for (i = 0; i < d.n_pes; i++) {
+@@ -409,6 +655,7 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+         p->index = i;
+         p->started = false;
+         p->abort = false;
++        p->stalled = p->resume = p->cancel = p->flush = false;
+     }
+     if (pimid_pe_launch_hook) {
+         pimid_pe_launch_hook(current_cpu ? current_cpu->cpu_index : -1, c, s->pe_first[c], d.n_pes, d.cr3);
+@@ -418,6 +665,70 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+     }
+ }
+ 
++/* PIMID 0013: REPLAY (the writer's thread, BQL held): every stalled PE of the launch whose record the driver has read
++ * runs its faulting instruction again */
++static void pimid_pe_replay(PimidPeState *s, uint32_t c, uint32_t how)
++{
++    if ((s->status[c] & 0xff) != PIMID_PE_ST_RUNNING || !(how & PIMID_PE_RP_REPLAY)) {
++        return;
++    }
++    for (uint32_t i = 0; i < s->desc[c].n_pes; i++) {
++        uint32_t k = s->pe_first[c] + i;
++        PimidPeCpu *p;
++
++        if (k >= s->pes) {
++            break;
++        }
++        p = &s->pe[k];
++        if (p->ctx != (int)c) {
++            continue;
++        }
++        if (p->stalled) {
++            if (!p->resume && !p->cancel && (int32_t)(s->fault_get[c] - p->rec) > 0) {
++                p->resume = true;
++                if (pimid_pe_replay_hook) {
++                    pimid_pe_replay_hook(current_cpu ? current_cpu->cpu_index : -1, CPU(p->cpu)->cpu_index, k);
++                }
++                cpu_interrupt(CPU(p->cpu), CPU_INTERRUPT_SIPI);
++            }
++        }
++    }
++}
++
++/* PIMID 0013: FLUSH (the writer's thread, BQL held): every running PE of the launch drops its translations in its own
++ * thread at its next block (a start interrupt); a stalled PE does at its replay, one not started yet at its start */
++static void pimid_pe_flush(PimidPeState *s, uint32_t c)
++{
++    if ((s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++        return;
++    }
++    for (uint32_t i = 0; i < s->desc[c].n_pes && s->pe_first[c] + i < s->pes; i++) {
++        PimidPeCpu *p = &s->pe[s->pe_first[c] + i];
++
++        if (p->ctx != (int)c || !p->started || p->stalled || p->flush) {
++            continue;
++        }
++        p->flush = true;
++        s->flush_pending[c]++;
++        cpu_interrupt(CPU(p->cpu), CPU_INTERRUPT_SIPI);
++    }
++}
++
++/* PIMID 0013: CANCEL: the PE (index i in the launch) ends with its fault recorded */
++static void pimid_pe_cancel(PimidPeState *s, uint32_t c, uint32_t i)
++{
++    PimidPeCpu *p;
++
++    if ((s->status[c] & 0xff) != PIMID_PE_ST_RUNNING || i >= s->desc[c].n_pes || s->pe_first[c] + i >= s->pes) {
++        return;
++    }
++    p = &s->pe[s->pe_first[c] + i];
++    if (p->ctx == (int)c && p->stalled && !p->cancel && !p->resume) {
++        p->cancel = true;
++        cpu_interrupt(CPU(p->cpu), CPU_INTERRUPT_SIPI);
++    }
++}
++
+ static void pimid_pe_abort(PimidPeState *s, uint32_t c)
+ {
+     for (uint32_t k = 0; k < s->pes; k++) {
+@@ -446,10 +757,13 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+         case PIMID_PE_REG_UNITS:        return s->units;
+         case PIMID_PE_REG_PES_PER_UNIT: return s->pes_per_unit;
+         case PIMID_PE_REG_FEATURES:
+-            return PIMID_PE_FEAT_MSIX | PIMID_PE_FEAT_ABORT | PIMID_PE_FEAT_PER_PE_FS;
++            return PIMID_PE_FEAT_MSIX | PIMID_PE_FEAT_ABORT | PIMID_PE_FEAT_PER_PE_FS |
++                   PIMID_PE_FEAT_RANGES | PIMID_PE_FEAT_FLUSH | (s->replay ? PIMID_PE_FEAT_REPLAY : 0);
+         case PIMID_PE_REG_LAUNCHES:     return s->launches;
+         case PIMID_PE_REG_VECTORS:      return s->vectors;
+         case PIMID_PE_REG_UNIT_PAGES:   return s->unit_pages;
++        case PIMID_PE_REG_FAULT_MODE:   /* 0013 */
++            return (s->replay ? PIMID_PE_FM_REPLAY : 0) | (s->place_device ? PIMID_PE_FM_PLACE_DEVICE : 0);
+         default:                        return 0;
+         }
+     }
+@@ -462,6 +776,10 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+             return 0;
+         }
+         /* 64-bit registers, read whole or by halves */
++        if (r8 == PIMID_PE_CTX_FAULT_RING) {   /* 0013 */
++            v = s->fault_ring[c];
++            return size == 8 ? v : (r & 4) ? v >> 32 : (uint32_t)v;
++        }
+         if (r8 == PIMID_PE_CTX_DESC || r8 == PIMID_PE_CTX_FAULT_ADDR || r8 == PIMID_PE_CTX_FAULT_RIP) {
+             v = r8 == PIMID_PE_CTX_DESC ? s->desc_addr[c]
+               : r8 == PIMID_PE_CTX_FAULT_ADDR ? s->fault_addr[c] : s->fault_rip[c];
+@@ -475,6 +793,11 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+         case PIMID_PE_CTX_FAULT_PE:     return s->fault_pe[c];
+         case PIMID_PE_CTX_FAULT_VECTOR: return s->fault_vector[c];
+         case PIMID_PE_CTX_FAULT_ERROR:  return s->fault_error[c];
++        case PIMID_PE_CTX_FAULT_SIZE:   return s->fault_size[c];    /* 0013 */
++        case PIMID_PE_CTX_FAULT_PUT:    return s->fault_put[c];
++        case PIMID_PE_CTX_FAULT_GET:    return s->fault_get[c];
++        case PIMID_PE_CTX_FAULTS:       return s->nfaults[c];
++        case PIMID_PE_CTX_FLUSH_PEND:   return s->flush_pending[c];
+         default:                        return 0;
+         }
+     }
+@@ -522,6 +845,45 @@ static void pimid_pe_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
+             s->pe_count[c] = MIN((uint32_t)val, s->pes);
+         }
+         break;
++    case PIMID_PE_CTX_FAULT_RING:   /* 0013: the fault ring, set while the context is idle */
++        if (s->replay && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->fault_ring[c] = size == 8 ? val : (s->fault_ring[c] & ~0xffffffffull) | (uint32_t)val;
++        }
++        break;
++    case PIMID_PE_CTX_FAULT_RING + 4:
++        if (s->replay && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->fault_ring[c] = (s->fault_ring[c] & 0xffffffffull) | (val << 32);
++        }
++        break;
++    case PIMID_PE_CTX_FAULT_SIZE:
++        if (s->replay && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
++            s->fault_size[c] = MIN((uint32_t)val, 65536u);
++            s->fault_put[c] = s->fault_get[c] = 0;
++        }
++        break;
++    case PIMID_PE_CTX_FAULT_GET:
++        if (s->replay && (uint32_t)val - s->fault_get[c] <= s->fault_put[c] - s->fault_get[c]) {
++            s->fault_get[c] = (uint32_t)val;
++            if (s->fault_get[c] == s->fault_put[c] && s->irq_pending[c] &&
++                (s->status[c] & 0xff) == PIMID_PE_ST_RUNNING) {
++                s->irq_pending[c] = false;   /* INTx: the records are read */
++                pimid_pe_update_intx(s);
++            }
++        }
++        break;
++    case PIMID_PE_CTX_REPLAY:
++        if (s->replay) {
++            pimid_pe_replay(s, c, (uint32_t)val);
++        }
++        break;
++    case PIMID_PE_CTX_CANCEL:
++        if (s->replay) {
++            pimid_pe_cancel(s, c, (uint32_t)val);
++        }
++        break;
++    case PIMID_PE_CTX_FLUSH:   /* 0013, both modes */
++        pimid_pe_flush(s, c);
++        break;
+     case PIMID_PE_CTX_ACK:
+         if (val == 1 && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING) {
+             s->status[c] = PIMID_PE_ST_IDLE;
+@@ -564,6 +926,21 @@ static void pimid_pe_realize(PCIDevice *pdev, Error **errp)
+         error_setg(errp, "pimid-pe: contexts must be 1..%d", PIMID_PE_MAX_CONTEXTS);
+         return;
+     }
++    /* 0013: faults=pin (the default) or replay; migrate=none (the default) or on_fault, with replay only */
++    if (s->faults_prop && strcmp(s->faults_prop, "pin") && strcmp(s->faults_prop, "replay")) {
++        error_setg(errp, "pimid-pe: faults must be pin or replay");
++        return;
++    }
++    if (s->migrate_prop && strcmp(s->migrate_prop, "none") && strcmp(s->migrate_prop, "on_fault")) {
++        error_setg(errp, "pimid-pe: migrate must be none or on_fault");
++        return;
++    }
++    s->replay = s->faults_prop && !strcmp(s->faults_prop, "replay");
++    s->place_device = s->migrate_prop && !strcmp(s->migrate_prop, "on_fault");
++    if (s->place_device && !s->replay) {
++        error_setg(errp, "pimid-pe: migrate=on_fault needs faults=replay");
++        return;
++    }
+     pci_config_set_interrupt_pin(pdev->config, 1);
+     memory_region_init_io(&s->mmio, OBJECT(s), &pimid_pe_mmio_ops, s, "pimid-pe-mmio",
+                           PIMID_PE_BAR0_SIZE);
+@@ -620,10 +997,14 @@ static void pimid_pe_reset(DeviceState *dev)
+         s->pe_first[c] = s->pe_count[c] = s->seq[c] = 0;
+         s->running[c] = 0;
+         s->irq_pending[c] = false;
++        s->fault_ring[c] = 0;   /* 0013 */
++        s->fault_size[c] = s->fault_put[c] = s->fault_get[c] = s->nfaults[c] = 0;
++        s->nranges[c] = s->flush_pending[c] = 0;
+     }
+     for (uint32_t k = 0; s->pe && k < s->pes; k++) {
+         s->pe[k].ctx = -1;
+         s->pe[k].started = s->pe[k].abort = false;
++        s->pe[k].stalled = s->pe[k].resume = s->pe[k].cancel = s->pe[k].flush = false;
+     }
+ }
+ 
+@@ -640,6 +1021,26 @@ static int pimid_pe_pre_save(void *opaque)
+     return 0;
+ }
+ 
++/* PIMID 0013: the fault rings of replay mode (a pin-mode device saves what it saved before) */
++static bool pimid_pe_replay_needed(void *opaque)
++{
++    return ((PimidPeState *)opaque)->replay;
++}
++
++static const VMStateDescription vmstate_pimid_pe_replay = {
++    .name = "pimid-pe/replay",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = pimid_pe_replay_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64_ARRAY(fault_ring, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_size, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_put, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(fault_get, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static const VMStateDescription vmstate_pimid_pe = {
+     .name = "pimid-pe",
+     .version_id = 2,
+@@ -661,6 +1062,10 @@ static const VMStateDescription vmstate_pimid_pe = {
+         VMSTATE_UINT64_ARRAY(fault_rip, PimidPeState, PIMID_PE_MAX_CONTEXTS),
+         VMSTATE_END_OF_LIST()
+     },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_pimid_pe_replay,   /* 0013 */
++        NULL
++    },
+ };
+ 
+ static const Property pimid_pe_properties[] = {
+@@ -670,6 +1075,8 @@ static const Property pimid_pe_properties[] = {
+     DEFINE_PROP_UINT32("units", PimidPeState, units, 0),
+     DEFINE_PROP_UINT32("pes-per-unit", PimidPeState, pes_per_unit, 0),
+     DEFINE_PROP_UINT32("unit-pages", PimidPeState, unit_pages, 0),
++    DEFINE_PROP_STRING("faults", PimidPeState, faults_prop),     /* 0013: pin (default) or replay */
++    DEFINE_PROP_STRING("migrate", PimidPeState, migrate_prop),   /* 0013: none (default) or on_fault */
+ };
+ 
+ static void pimid_pe_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/i386/pimid-pe.h b/include/hw/i386/pimid-pe.h
+index 240a1e7..5860e2c 100644
+--- a/include/hw/i386/pimid-pe.h
++++ b/include/hw/i386/pimid-pe.h
+@@ -34,6 +34,12 @@
+ #define PIMID_PE_FEAT_MSIX        (1u << 0)
+ #define PIMID_PE_FEAT_ABORT       (1u << 1)
+ #define PIMID_PE_FEAT_PER_PE_FS   (1u << 2)
++#define PIMID_PE_FEAT_REPLAY      (1u << 3)   /* PIMID 0013: replayable PE page faults (faults=replay) */
++#define PIMID_PE_FEAT_RANGES      (1u << 4)   /* PIMID 0013: a launch's declared ranges are enforced (PIMID_PE_DESC_RANGES) */
++#define PIMID_PE_FEAT_FLUSH       (1u << 5)   /* PIMID 0013: FLUSH drops the running PEs' translations */
++#define PIMID_PE_REG_FAULT_MODE   0x2c        /* PIMID 0013, RO: PIMID_PE_FM_* */
++#define PIMID_PE_FM_REPLAY        (1u << 0)   /* a PE page fault stalls the PE until the driver replays it */
++#define PIMID_PE_FM_PLACE_DEVICE  (1u << 1)   /* the driver places a faulted page on the device's memory node */
+ 
+ /* BAR 0: context c at PIMID_PE_CTX_BASE + c * PIMID_PE_CTX_STRIDE */
+ #define PIMID_PE_CTX_BASE         0x1000
+@@ -50,10 +56,23 @@
+ #define PIMID_PE_CTX_FAULT_ADDR   0x28  /* 64-bit, RO: CR2 of a page fault */
+ #define PIMID_PE_CTX_FAULT_RIP    0x30  /* 64-bit, RO: the instruction */
+ #define PIMID_PE_CTX_ACK          0x38  /* WO: 1 = an ended launch is read, the context is idle again */
++/* PIMID 0013, replay mode (PIMID_PE_FEAT_REPLAY): the context's fault ring, in guest memory, and its replay */
++#define PIMID_PE_CTX_FAULT_RING   0x40  /* 64-bit, RW while idle: guest-physical address of the ring (0 = none) */
++#define PIMID_PE_CTX_FAULT_SIZE   0x48  /* RW while idle: its entries (PimidPeFaultRec) */
++#define PIMID_PE_CTX_FAULT_PUT    0x4c  /* RO: records written; the next goes to entry PUT % SIZE */
++#define PIMID_PE_CTX_FAULT_GET    0x50  /* RW: records the driver has read */
++#define PIMID_PE_CTX_REPLAY       0x54  /* WO: PIMID_PE_RP_* */
++#define PIMID_PE_CTX_CANCEL       0x58  /* WO: a PE (its index in the launch) whose fault cannot be resolved ends */
++#define PIMID_PE_CTX_FAULTS       0x5c  /* RO: faults recorded in the launch */
++/* PIMID 0013, both modes: the process's page table changed; the launch's running PEs drop their translations */
++#define PIMID_PE_CTX_FLUSH        0x60  /* WO: any value */
++#define PIMID_PE_CTX_FLUSH_PEND   0x64  /* RO: running PEs that have not dropped them yet (0: done) */
+ 
+ #define PIMID_PE_DB_LAUNCH        1
+ #define PIMID_PE_DB_ABORT         2
+ 
++#define PIMID_PE_RP_REPLAY        1     /* resume the stalled PEs whose records were read (before GET) */
++
+ #define PIMID_PE_ST_IDLE          0
+ #define PIMID_PE_ST_RUNNING       1
+ #define PIMID_PE_ST_DONE          2
+@@ -69,6 +88,14 @@
+ 
+ #define PIMID_PE_DESC_MAGIC       0x4c4d4950  /* "PIML" */
+ #define PIMID_PE_DESC_PER_PE_FS   (1u << 0)
++/* PIMID 0013: reserved[0] is the guest-physical address of reserved[1] ranges, PimidPeRange, sorted, apart and page
++ * aligned; a PE access outside them is a page fault with PIMID_PE_FERR_RANGE in its error code, which ends the launch */
++#define PIMID_PE_DESC_RANGES      (1u << 1)
++#define PIMID_PE_MAX_RANGES       8192
++#define PIMID_PE_FERR_RANGE       (1u << 30)
++typedef struct PimidPeRange {
++    uint64_t start, end;   /* [start, end), little endian */
++} PimidPeRange;
+ 
+ /*
+  * The launch descriptor, in guest memory, little endian. PE i of a launch of
+@@ -97,7 +124,28 @@ typedef struct PimidPeDesc {
+     uint64_t reserved[3];
+ } PimidPeDesc;
+ 
++/*
++ * PIMID 0013, replay mode: a PE page fault stalls the PE on the faulting
++ * instruction; the device writes one record into the context's ring, counts
++ * PUT and raises the context's interrupt. The driver reads the records up to
++ * PUT, writes GET, resolves the faults and writes REPLAY: every stalled PE
++ * whose record it read executes the instruction again. A PE it cannot help is
++ * named in CANCEL and ends with its fault recorded, as without replay. With no
++ * ring, or a full one, a page fault ends the PE as without replay.
++ */
++typedef struct PimidPeFaultRec {
++    uint64_t addr;       /* CR2 */
++    uint64_t rip;        /* the faulting instruction */
++    uint32_t pe;         /* the PE's index in the launch */
++    uint32_t error;      /* the x86 page-fault error code */
++    uint32_t seq;        /* the record's number (PUT when it was written) */
++    uint32_t reserved;
++} PimidPeFaultRec;
++
+ /* the machine's hotplug handler leaves a PE CPU alone (hw/i386/pc.c) */
+ bool x86_pimid_pe_dev(DeviceState *dev);
++/* PIMID 0013, the TLB fill of a PE (target/i386/tcg/system/excp_helper.c): true when addr lies outside its launch's
++ * declared ranges; *error is then the page fault's error code */
++bool pimid_pe_outside_ranges(CPUState *cs, uint64_t addr, int access_type, uint32_t *error);
+ 
+ #endif
+diff --git a/plugins/pimid-pe.symbols b/plugins/pimid-pe.symbols
+index 68e3a41..707f114 100644
+--- a/plugins/pimid-pe.symbols
++++ b/plugins/pimid-pe.symbols
+@@ -2,4 +2,7 @@
+   qemu_plugin_pimid_pe_index;
+   qemu_plugin_pimid_pe_count;
+   qemu_plugin_pimid_pe_hooks;
++  qemu_plugin_pimid_pe_fault_hooks;
++  qemu_plugin_pimid_pe_stop_hook;
++  qemu_plugin_pimid_pe_stop;
+ };
+diff --git a/target/i386/tcg/system/excp_helper.c b/target/i386/tcg/system/excp_helper.c
+index d7ea77c..abccbd6 100644
+--- a/target/i386/tcg/system/excp_helper.c
++++ b/target/i386/tcg/system/excp_helper.c
+@@ -26,6 +26,7 @@
+ #include "exec/target_page.h"
+ #include "exec/tlb-flags.h"
+ #include "tcg/helper-tcg.h"
++#include "hw/i386/pimid-pe.h"   /* PIMID 0013 */
+ 
+ typedef struct TranslateParams {
+     target_ulong addr;
+@@ -617,7 +618,18 @@ bool x86_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
+     CPUX86State *env = cpu_env(cs);
+     TranslateResult out;
+     TranslateFault err;
++    uint32_t pimid_err;
+ 
++    if (mmu_idx != MMU_PHYS_IDX && mmu_idx != MMU_NESTED_IDX &&
++        unlikely(pimid_pe_outside_ranges(cs, addr, access_type, &pimid_err))) {
++        /* PIMID 0013: a PE's access outside its launch's declared ranges (linear addresses; its page walks are not) */
++        env->error_code = pimid_err;
++        if (probe) {
++            return false;
++        }
++        env->cr[2] = addr;
++        raise_exception_err_ra(env, EXCP0E_PAGE, pimid_err, retaddr);
++    }
+     if (get_physical_address(env, addr, access_type, mmu_idx, &out, &err,
+                              retaddr)) {
+         /*

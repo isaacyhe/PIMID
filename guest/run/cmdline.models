@@ -1,0 +1,12 @@
+# Words added to the fixed guest kernel command line (guest/run/cmdline) for one QEMU CPU model, so that the guest
+# kernel's mitigations match the native processor the model's kernel event-cost profile is fitted against
+# (params/os). A line: MODEL WORD... MODEL as `qemu-system-x86_64 -cpu help` lists it; its -vN versions and a
+# model given with ,options match the same line. Models without a line run the fixed line as it is.
+#
+# SapphireRapids: under TCG the guest gets no IA32_ARCH_CAPABILITIES, so the stock kernel takes the processor for
+# one affected by Meltdown and MDS and turns on page-table isolation (two CR3 writes on every kernel entry and exit)
+# and the VERW buffer clear on every exit. The native Sapphire Rapids processors report both "Not affected".
+SapphireRapids pti=off mds=off
+# GraniteRapids: a later processor of the same kind (Meltdown and MDS "Not affected"); it has no event-cost profile of
+# its own, so its kernel events take the fallback profile.
+GraniteRapids pti=off mds=off

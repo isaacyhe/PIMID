@@ -97,6 +97,14 @@ class TreeRouter : public Router {
 
     double m_input_arbiter_activity;
     double m_output_arbiter_activity;
+    /* On-demand wakeup bodies: a wakeup whose inputs are those of the previous one, which changed nothing, does what it
+     * did (see TreeRouter::wakeup) */
+    bool sameAsLast_ = false;       // the previous wakeup changed nothing
+    Tick sameUntil_ = 0;            // ... and nothing it reads changes by time alone before this tick
+    Tick sameNext_ = 0;             // the tick right after it (the next cycle)
+    double sameInputArb_ = 0;       // its input-arbiter count
+    bool sameRescheduled_ = false;  // it rescheduled itself for the next cycle
+    void noteNoChange(double inputArb);
 };
 
 } // namespace garnet

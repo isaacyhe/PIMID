@@ -1,0 +1,24 @@
+# PIMID kernel event-cost profile `lean`: hardware costs only, without any mitigation, from published figures for a
+# Skylake-class core, in cycles of a host core at 2000 MHz. A named option (os_config.profile: lean); no CPU model takes
+# it by default.
+profile: lean
+cpu_models: []
+fallback: false
+host_preset: none
+event_cycles:
+  lock: 0
+  syscall: 71
+  sysret: 65
+  iret: 279
+  exception: 440
+  interrupt: 440
+  kernel_ret: 0
+  kernel_indirect: 0
+  cr3_write: 186
+  invlpg: 200
+  swapgs: 22
+  xsave: 160
+  wrmsr: 0
+  verw: 0
+  context_switch: 0
+  wake: 0

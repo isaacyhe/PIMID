@@ -96,6 +96,9 @@ class CC : public GlobAlloc {
         virtual void flushLock() = 0;
         virtual void flushUnlock() = 0;
         virtual void takeDirtyLineIds(std::vector<uint32_t>& out) = 0;
+        /* the region's cold start (MemObject::coldReset): every line invalid and no sharer, as built; the number of
+         * lines that were dirty (M) is returned (they are written back untimed: the memory's contents do not change) */
+        virtual uint64_t coldReset() = 0;
 };
 
 
@@ -148,6 +151,11 @@ class MESIBottomCC : public GlobAlloc {
         void takeDirtyLineIds(std::vector<uint32_t>& out) {
             for (uint32_t i = 0; i < numLines; i++)
                 if (array[i] == M) { array[i] = E; out.push_back(i); }
+        }
+        uint64_t coldReset() {   // MemObject::coldReset
+            uint64_t dirty = 0;
+            for (uint32_t i = 0; i < numLines; i++) { if (array[i] == M) dirty++; array[i] = I; }
+            return dirty;
         }
                 MESIBottomCC(uint32_t _numLines, uint32_t _selfId, bool _nonInclusiveHack) : numLines(_numLines), selfId(_selfId), nonInclusiveHack(_nonInclusiveHack) {
             array = gm_calloc<MESIState>(numLines);
@@ -289,6 +297,8 @@ class MESITopCC : public GlobAlloc {
         inline void unlock() {
             futex_unlock(&ccLock);
         }
+
+        void coldReset() { for (uint32_t i = 0; i < numLines; i++) array[i].clear(); }   // MemObject::coldReset
 
         /* Replacement policy query interface */
         inline uint32_t numSharers(uint32_t lineId) {
@@ -465,6 +475,7 @@ class MESICC : public CC {
         void flushLock() {bcc->lock();}
         void flushUnlock() {bcc->unlock();}
         void takeDirtyLineIds(std::vector<uint32_t>& out) {bcc->takeDirtyLineIds(out);}
+        uint64_t coldReset() { if (tcc) tcc->coldReset(); return bcc ? bcc->coldReset() : 0; }
 };
 
 // Terminal CC, i.e., without children --- accepts GETS/X, but not PUTS/X
@@ -557,6 +568,7 @@ class MESITerminalCC : public CC {
         void flushLock() {bcc->lock();}
         void flushUnlock() {bcc->unlock();}
         void takeDirtyLineIds(std::vector<uint32_t>& out) {bcc->takeDirtyLineIds(out);}
+        uint64_t coldReset() { return bcc ? bcc->coldReset() : 0; }
 };
 
 #endif  // COHERENCE_CTRLS_H_

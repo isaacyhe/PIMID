@@ -61,10 +61,10 @@ int main(int argc, char* argv[]) {
     free(perm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
     for (long s = 0; s < S; s++)
         p = p->next;
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     MPI_Barrier(MPI_COMM_WORLD);
 
     double local = (double)(p - L), global = 0.0;

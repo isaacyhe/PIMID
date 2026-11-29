@@ -35,6 +35,7 @@ void (*g_twOnPhase)(uint64_t phase) = nullptr;   // (1.12.284)
 uint64_t (*g_twEarliest)() = nullptr;
 void (*g_twFree)() = nullptr;
 bool g_detClockMode = true;
+volatile uint32_t g_simStopping = 0;   // see barrier.h
 uint64_t g_detShufKey[MAX_THREADS];
 #include "bithacks.h"
 #include <fstream>

@@ -72,6 +72,10 @@ class IMemorySystem : public TopLevel<IMemorySystem> {
 
     virtual float get_tCK() { return -1.0f; };
 
+    /* PIMID: the region's cold start: every bank closed, untimed (IDRAM::pimid_precharge_all); returns the commands
+     * issued, 0 when the memory system cannot */
+    virtual int pimid_close_all_banks() { return 0; }
+
     /* PIMID 1.11.91: the cumulative bank-open sums of the DRAM
      * device (dram/pimid_bank_open.h). false when the device does not keep
      * them; the caller then exports nothing. */

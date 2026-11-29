@@ -7,11 +7,12 @@ into PIMID.
 
 ### 1. QEMU (Execution Engine)
 - **Repository**: https://gitlab.com/qemu-project/qemu
-- **Purpose**: User-mode emulation that drives execution-based simulation; PIMID's
+- **Purpose**: The emulators that drive execution-based simulation (`qemu-x86_64` in SE mode, `qemu-system-x86_64` in OS mode); PIMID's
   zsim-derived timing model attaches as a QEMU TCG plugin (`libzsim_qemu.so`)
-- **Location**: `qemu/`
-- **Patches**: `qemu-patches/` (all required; see [build.md](build.md))
-- **Build**: see [build.md](build.md); a stock `qemu-x86_64` lacks the patches PIMID requires
+- **Location**: `qemu/` (source and build directories); the OS-mode binary and its firmware install to `qemu-system/`
+- **Patches**: `qemu-patches/` (all applied; see [build.md](build.md))
+- **Build**: see [build.md](build.md) (`scripts/build_qemu.sh`): `qemu-x86_64` (SE mode) and `qemu-system-x86_64`
+  (OS mode) from one patched tree; a stock QEMU lacks the patches PIMID requires
 
 ### 2. ZSim (Timing Model)
 - **Repository**: https://github.com/s5z/zsim (heavily modified)

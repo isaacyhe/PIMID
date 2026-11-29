@@ -1,0 +1,767 @@
+PIMID: full-system mode: repeatable guest events under the plugin-owned clock
+
+With patch 0009 a plugin drives the guest's virtual clock, but the clock
+runs on host time until the plugin's first advance and takes over from that
+host-time value, the main loop runs the clock's timers and skips it forward
+at host-dependent moments, and a halted vCPU woken by another vCPU rejoins
+the plugin's schedule whenever its host thread gets there. A run then
+depends on the host. This patch lets a plugin that schedules the vCPUs
+itself make every guest event a function of the guest's instructions:
+
+- qemu_plugin_pimid_clock_own(), called at install: the plugin owns the
+  clock from the moment the VM starts, seeded with the stopped clock (the
+  snapshot's value after -incoming). A stopped VM keeps the owned value
+  (cpu_disable_ticks), so a snapshot saves simulated time, not host time.
+- While the plugin owns the clock, it moves only in vCPU threads: the
+  plugin's advance runs at once in the calling vCPU (with the BQL), and the
+  skip to the next timer while every vCPU is idle is done by the vCPU that
+  goes idle last, after the plugins' idle callbacks; the timers due run
+  there. A timer a vCPU arms already due sends that vCPU out of its
+  execution loop, where it runs it (as icount does). The main loop neither
+  moves the clock nor runs its timers.
+- qemu_plugin_pimid_wake_hook(fn): fn(vcpu_index) is called in the thread
+  that raised the interrupt, with the BQL held, when an interrupt gives work
+  to a vCPU that went idle after its idle callbacks.
+- The idle and resume callbacks run without the BQL: the plugin may wait
+  in the idle callback for vCPUs the idle vCPU woke, and hold a woken vCPU
+  in the resume callback until its turn, so it takes the interrupt (its
+  delivery writes the guest's stack, the code it then runs is looked up)
+  in the plugin's order; a vCPU idle only because the VM is stopped does
+  not call them. A halted vCPU runs work queued by another thread (an RCU
+  kick, a remote TLB flush) inside its idle wait and stays there: it leaves
+  the wait only for an interrupt, which the hook announces.
+- When the translation cache fills up while a vCPU looks up a block with
+  cflags of its own (an I/O instruction QEMU runs alone, a block left after
+  a flush), the lookup after the flush keeps those cflags (QEMU dropped
+  them, and ran an ordinary block instead, so where the cache filled up,
+  which follows the host's code size, changed what ran).
+- Stopped and saved under the owned clock (the boot of a deterministic
+  snapshot), the VM's RAM goes into the file in one pass: no time or rate
+  limit splits it into sections, so the file does not depend on the host.
+- qemu_plugin_pimid_time_source(fn): with PIMID_SYS_VCLOCK the guest's time
+  stamp counter reads fn(vcpu_index), the reading vCPU's own simulated time
+  at that instruction, never before the guest clock and never before any
+  earlier read on any vCPU.
+- qemu_plugin_pimid_vcpu_park(begin): a vCPU waiting inside a plugin
+  callback for its turn does not count as running, so work that needs every
+  vCPU out of guest code (a translation-cache flush, an atomic instruction
+  executed alone, other safe work) proceeds without it; park(0) returns 1
+  when the block the vCPU is in was flushed meanwhile (or the VM is
+  stopping), and qemu_plugin_pimid_vcpu_restart(insns) then leaves the
+  block before it runs; looked up again, the block runs before any
+  interrupt that arrived while the vCPU waited (CF_NOIRQ), as it would have
+  without the flush, and has at most the instructions of the block it
+  replaces (insns), so a block QEMU had cut short (one instruction run
+  again after a store to its own code) is replaced by its like.
+  qemu_plugin_pimid_vcpu_exclusive() says the vCPU is
+  running an instruction alone (it must not wait).
+- qemu_plugin_pimid_vm_stop(): every vCPU stops at its next instruction
+  boundary and the VM pauses (a deterministic snapshot point);
+  qemu_plugin_pimid_vcpu_stopping() tells a waiting vCPU to leave its wait.
+- qemu_plugin_pimid_det_stat(i): wakes announced, interrupts raised outside
+  every vCPU thread (a device completing on host time), work queued on a
+  vCPU by another thread, all-idle skips, parks, blocks left, flushes,
+  vCPUs.
+
+Nothing changes until a plugin calls qemu_plugin_pimid_clock_own(). The
+code is in files only the full-system target compiles (and a stub): the
+user-mode qemu-x86_64 built with this patch is byte-identical to one built
+without it in the same build directory.
+
+Applies to QEMU v11.1.2 after 0001-0009. Apply inside external/qemu:
+    git apply ../qemu-patches/0010-system-repeatable-guest-events.patch
+
+diff --git a/accel/tcg/internal-common.h b/accel/tcg/internal-common.h
+index 9e7be2d..c3f5c2a 100644
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -142,4 +142,19 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr);
+ 
+ void tcg_get_stats(AccelState *accel, GString *buf);
+ 
++/*
++ * PIMID patch 0010: when the translation cache fills up while a vCPU looks up
++ * a block with cflags of its own (cflags_next_tb: an I/O instruction run
++ * alone, a block left after a flush), the lookup after the flush keeps them
++ * (tb_gen_code). Full-system mode under a plugin-owned clock only; in user
++ * mode the call is queue_tb_flush() itself, on the same line, so qemu-x86_64
++ * is unchanged byte for byte.
++ */
++#ifdef CONFIG_USER_ONLY
++#define PIMID_QUEUE_TB_FLUSH(cpu, cflags) queue_tb_flush(cpu)
++#else
++void pimid_queue_tb_flush(CPUState *cpu, uint32_t cflags);
++#define PIMID_QUEUE_TB_FLUSH(cpu, cflags) pimid_queue_tb_flush(cpu, cflags)
++#endif
++
+ #endif
+diff --git a/accel/tcg/tcg-accel-ops.c b/accel/tcg/tcg-accel-ops.c
+index 560fe25..a4dec52 100644
+--- a/accel/tcg/tcg-accel-ops.c
++++ b/accel/tcg/tcg-accel-ops.c
+@@ -38,6 +38,9 @@
+ #include "exec/cputlb.h"
+ #include "exec/hwaddr.h"
+ #include "exec/tb-flush.h"
++#include "tb-context.h"
++#include "system/cpu-timers.h"
++#include "internal-common.h"
+ #include "exec/translation-block.h"
+ #include "exec/watchpoint.h"
+ #include "gdbstub/enums.h"
+@@ -244,3 +247,112 @@ static void tcg_accel_ops_register_types(void)
+     type_register_static(&tcg_accel_ops_type);
+ }
+ type_init(tcg_accel_ops_register_types);
++
++/*
++ * PIMID patch 0010: a vCPU that waits inside a plugin callback does not count
++ * as running. A plugin that schedules the vCPUs itself (one runs, the others
++ * wait in a callback for their turn) calls qemu_plugin_pimid_vcpu_park(1)
++ * before such a wait and qemu_plugin_pimid_vcpu_park(0) after it: work that
++ * needs every vCPU out of guest code (a translation-cache flush, an atomic
++ * operation executed alone, other safe work) then runs without waiting for
++ * the parked vCPUs, which wait for it in turn as they leave the park. A park
++ * happens before the vCPU executes the instructions of the block it is in; if
++ * the translation cache was flushed meanwhile, that block's code is gone, and
++ * park(0) returns 1: the plugin then calls qemu_plugin_pimid_vcpu_restart(),
++ * which leaves the block before it runs (the vCPU then looks the block up
++ * again, and runs it before it takes an interrupt that arrived while it
++ * waited, as it would have without the flush). park(0) also returns 1 when
++ * the VM is stopping; restart then only leaves the block. The plugin passes
++ * the number of instructions of the block it leaves: the block looked up
++ * again has no more, so a block QEMU had cut short (one instruction run again
++ * after a store to its own code) is replaced by its like.
++ */
++#define PIMID_PARK_VCPUS 1024
++static unsigned pimid_park_gen[PIMID_PARK_VCPUS];
++static bool pimid_parked[PIMID_PARK_VCPUS];
++static uint64_t pimid_parks, pimid_park_restarts;
++
++int qemu_plugin_pimid_vcpu_park(int begin);
++int qemu_plugin_pimid_vcpu_park(int begin)
++{
++    CPUState *cpu = current_cpu;
++    unsigned i;
++
++    if (!cpu || cpu->cpu_index >= PIMID_PARK_VCPUS) {
++        return 0;
++    }
++    i = cpu->cpu_index;
++    if (begin) {
++        if (pimid_parked[i] || !qatomic_read(&cpu->running)) {
++            return 0;
++        }
++        pimid_parked[i] = true;
++        pimid_park_gen[i] = qatomic_read(&tb_ctx.tb_flush_count);
++        qatomic_inc(&pimid_parks);
++        cpu_exec_end(cpu);
++        return 0;
++    }
++    if (!pimid_parked[i]) {
++        return 0;
++    }
++    pimid_parked[i] = false;
++    cpu_exec_start(cpu);
++    if (qatomic_read(&tb_ctx.tb_flush_count) != pimid_park_gen[i] ||
++        qatomic_read(&cpu->stop)) {
++        qatomic_inc(&pimid_park_restarts);
++        return 1;
++    }
++    return 0;
++}
++
++/* the vCPU runs an instruction alone (an atomic operation QEMU cannot do in parallel): it must not wait */
++int qemu_plugin_pimid_vcpu_exclusive(void);
++int qemu_plugin_pimid_vcpu_exclusive(void)
++{
++    return current_cpu && cpu_in_exclusive_context(current_cpu);
++}
++
++void qemu_plugin_pimid_vcpu_restart(int insns);
++void qemu_plugin_pimid_vcpu_restart(int insns)
++{
++    CPUState *cpu = current_cpu;
++
++    if (!cpu) {
++        return;
++    }
++    if (!qatomic_read(&cpu->stop)) {
++        /*
++         * The vCPU passed this block's interrupt check before it waited:
++         * the block, looked up again, runs next without one (CF_NOIRQ),
++         * and the interrupts that arrived meanwhile are taken after it. It
++         * has at most the instructions of the block it replaces (insns; a
++         * full block, TCG_MAX_INSNS, gives 0: no limit).
++         */
++        cpu->cflags_next_tb = curr_cflags(cpu) | CF_NOIRQ |
++                              (insns > 0 ? (insns & CF_COUNT_MASK) : 0);
++    }
++    cpu_loop_exit(cpu);
++}
++
++/*
++ * PIMID patch 0010 (internal-common.h): the cflags of a block whose translation
++ * overflowed the cache are kept for the lookup after the flush. QEMU dropped
++ * them, and an I/O instruction then ran in an ordinary block with its
++ * callbacks, so where the cache filled up, which follows the host's code size,
++ * changed what ran.
++ */
++void pimid_queue_tb_flush(CPUState *cpu, uint32_t cflags)
++{
++    queue_tb_flush(cpu);
++    if (pimid_clock_owned() && cflags != curr_cflags(cpu)) {
++        cpu->cflags_next_tb = cflags;
++    }
++}
++
++uint64_t pimid_det_park_stat(int which);
++uint64_t pimid_det_park_stat(int which)
++{
++    return which == 0 ? qatomic_read(&pimid_parks)
++         : which == 1 ? qatomic_read(&pimid_park_restarts)
++         : qatomic_read(&tb_ctx.tb_flush_count);
++}
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 328d96a..cecc83f 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -294,7 +294,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+             tb_flush__exclusive_or_serial();
+             goto buffer_overflow;
+         }
+-        queue_tb_flush(cpu);
++        PIMID_QUEUE_TB_FLUSH(cpu, s.cflags);
+         mmap_unlock();
+         /* Make the execution loop process the flush as soon as possible.  */
+         cpu->exception_index = EXCP_INTERRUPT;
+diff --git a/include/system/cpu-timers.h b/include/system/cpu-timers.h
+index b850c9e..6cae34d 100644
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -44,6 +44,10 @@ void cpus_set_virtual_clock(int64_t new_time);
+ /* PIMID patch 0009: plugin-driven guest clock */
+ void pimid_clock_idle_warp(void);
+ void cpu_pimid_clock_rebase(int64_t now_ns);
++/* PIMID patch 0010: deterministic guest events under a plugin-owned clock */
++bool pimid_clock_owned(void);
++void pimid_clock_take_at_start(int64_t stopped_ns);
++void pimid_clock_stopped(int64_t *ticks_offset, int64_t *clock_offset);
+ int64_t cpus_get_elapsed_ticks(void);
+ 
+ #endif /* SYSTEM_CPU_TIMERS_H */
+diff --git a/migration/ram.c b/migration/ram.c
+index 8918b2f..caacf42 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -59,6 +59,7 @@
+ #include "qemu/iov.h"
+ #include "multifd.h"
+ #include "system/runstate.h"
++#include "system/cpu-timers.h"
+ #include "rdma.h"
+ #include "options.h"
+ #include "system/dirtylimit.h"
+@@ -3260,6 +3261,13 @@ static int ram_save_iterate(QEMUFile *f, void *opaque)
+     int i;
+     int64_t t0;
+     int done = 0;
++    /*
++     * PIMID patch 0010: a stopped VM under a plugin-owned clock (the boot of a
++     * deterministic snapshot) is saved in one pass: no time or rate limit
++     * splits its RAM into sections, so the file does not depend on the
++     * host's speed (a stopped VM dirties nothing, so a pass loses nothing)
++     */
++    bool pimid_one_pass = pimid_clock_owned() && !runstate_is_running();
+ 
+     /*
+      * We'll take this lock a little bit long, but it's okay for two reasons.
+@@ -3282,7 +3290,7 @@ static int ram_save_iterate(QEMUFile *f, void *opaque)
+ 
+             t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+             i = 0;
+-            while ((ret = migration_rate_exceeded(f)) == 0 ||
++            while ((ret = migration_rate_exceeded(f)) == 0 || pimid_one_pass ||
+                    postcopy_has_request(rs)) {
+                 int pages;
+ 
+@@ -3310,7 +3318,7 @@ static int ram_save_iterate(QEMUFile *f, void *opaque)
+                  * qemu_clock_get_ns() is a bit expensive, so we only check each
+                  * some iterations
+                  */
+-                if ((i & 63) == 0) {
++                if ((i & 63) == 0 && !pimid_one_pass) {
+                     uint64_t t1 = (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0) /
+                         1000000;
+                     if (t1 > MAX_WAIT) {
+diff --git a/plugins/pimid-clock.symbols b/plugins/pimid-clock.symbols
+index a902d82..375f086 100644
+--- a/plugins/pimid-clock.symbols
++++ b/plugins/pimid-clock.symbols
+@@ -2,4 +2,13 @@
+   qemu_plugin_pimid_clock_advance;
+   qemu_plugin_pimid_clock_release;
+   qemu_plugin_pimid_clock_stat;
++  qemu_plugin_pimid_clock_own;
++  qemu_plugin_pimid_wake_hook;
++  qemu_plugin_pimid_time_source;
++  qemu_plugin_pimid_vcpu_park;
++  qemu_plugin_pimid_vcpu_restart;
++  qemu_plugin_pimid_vcpu_exclusive;
++  qemu_plugin_pimid_vcpu_stopping;
++  qemu_plugin_pimid_vm_stop;
++  qemu_plugin_pimid_det_stat;
+ };
+diff --git a/stubs/cpus-virtual-clock.c b/stubs/cpus-virtual-clock.c
+index 3e1e9e3..3a94fb4 100644
+--- a/stubs/cpus-virtual-clock.c
++++ b/stubs/cpus-virtual-clock.c
+@@ -12,6 +12,11 @@ void cpus_set_virtual_clock(int64_t new_time)
+     /* do nothing */
+ }
+ 
++bool pimid_clock_owned(void)
++{
++    return false;
++}
++
+ void pimid_clock_idle_warp(void)
+ {
+     /* PIMID patch 0009: do nothing */
+diff --git a/system/cpu-timers.c b/system/cpu-timers.c
+index 4a17bb0..c4c0c85 100644
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -120,6 +120,7 @@ void cpu_enable_ticks(void)
+     seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                        &timers_state.vm_clock_lock);
+     if (!timers_state.cpu_ticks_enabled) {
++        pimid_clock_take_at_start(timers_state.cpu_clock_offset);   /* PIMID patch 0010 */
+         timers_state.cpu_ticks_offset -= cpu_get_host_ticks();
+         timers_state.cpu_clock_offset -= get_clock();
+         timers_state.cpu_ticks_enabled = 1;
+@@ -140,6 +141,8 @@ void cpu_disable_ticks(void)
+     if (timers_state.cpu_ticks_enabled) {
+         timers_state.cpu_ticks_offset += cpu_get_host_ticks();
+         timers_state.cpu_clock_offset = cpu_get_clock_locked();
++        pimid_clock_stopped(&timers_state.cpu_ticks_offset,   /* PIMID patch 0010 */
++                            &timers_state.cpu_clock_offset);
+         timers_state.cpu_ticks_enabled = 0;
+     }
+     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+@@ -250,6 +253,17 @@ static void do_nothing(CPUState *cpu, run_on_cpu_data unused)
+ 
+ void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
+ {
++    if (type == QEMU_CLOCK_VIRTUAL && pimid_clock_owned()) {
++        /*
++         * PIMID patch 0010: a timer of the plugin-owned clock armed or moved by
++         * a vCPU sends that vCPU out of its execution loop, where it runs the
++         * timers already due; the main loop never runs them
++         */
++        if (qemu_in_vcpu_thread()) {
++            cpu_exit(current_cpu);
++        }
++        return;
++    }
+     if (!icount_enabled() || type != QEMU_CLOCK_VIRTUAL) {
+         qemu_notify_event();
+         return;
+diff --git a/system/cpus.c b/system/cpus.c
+index 09c7507..146cd7e 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -245,9 +245,30 @@ static void pimid_clock_advance__async(CPUState *cpu, run_on_cpu_data data)
+     qemu_clock_advance_virtual_time(qatomic_read(&pimid_clock_ns) + delta);
+ }
+ 
++static bool pimid_own_req;           /* patch 0010: the plugin owns the clock from the VM start */
++
+ void qemu_plugin_pimid_clock_advance(int64_t delta_ns);
+ void qemu_plugin_pimid_clock_advance(int64_t delta_ns)
+ {
++    if (current_cpu && delta_ns >= 0 && pimid_clock_owned()) {
++        /*
++         * patch 0010: an owned clock moves at once, in the calling vCPU's
++         * thread (a point of its own instruction stream), and the timers that
++         * fall due run here, before the vCPU executes its next instruction
++         */
++        bool locked = bql_locked();
++
++        if (!locked) {
++            bql_lock();
++        }
++        pimid_clock_advanced += delta_ns;
++        qemu_clock_advance_virtual_time(qatomic_read(&pimid_clock_ns) +
++                                        delta_ns);
++        if (!locked) {
++            bql_unlock();
++        }
++        return;
++    }
+     if (current_cpu && delta_ns >= 0) {
+         async_run_on_cpu(current_cpu, pimid_clock_advance__async,
+                          RUN_ON_CPU_HOST_ULONG(delta_ns));
+@@ -280,11 +301,229 @@ int64_t qemu_plugin_pimid_clock_stat(int which)
+          : cpus_get_virtual_clock();
+ }
+ 
++/*
++ * PIMID patch 0010: deterministic guest events under a plugin-owned clock.
++ *
++ * A plugin that calls qemu_plugin_pimid_clock_own() (at install) owns the
++ * guest clock from the moment the VM starts, seeded with the stopped clock,
++ * which after -incoming is the snapshot's: no guest instruction sees host
++ * time. While the plugin owns the clock:
++ * - the clock moves only in vCPU threads: by the plugin's advance, at once in
++ *   the calling vCPU, and by the all-idle skip, done by the vCPU that goes
++ *   idle last, after the plugins' idle callbacks; the timers that fall due run
++ *   there. A timer a vCPU arms already due sends that vCPU out of its
++ *   execution loop, where it runs it (as icount does). The main loop neither
++ *   moves the clock nor runs its timers.
++ * - qemu_plugin_pimid_wake_hook(fn): fn(vcpu_index) is called, in the thread
++ *   that raised the event and with the BQL held, when an interrupt gives work
++ *   to a vCPU that went idle after its idle callbacks. The plugin's scheduler
++ *   then knows, at that point of the waker's instruction stream, which vCPU
++ *   will run again.
++ * - The idle callbacks run without the BQL: the plugin may wait there for the
++ *   vCPUs the idle vCPU woke, and they need the BQL to get going.
++ * - qemu_plugin_pimid_vcpu_park(begin) (accel/tcg/tcg-accel-ops.c): a vCPU that
++ *   waits inside a plugin callback for its turn does not count as running, so
++ *   work that needs every vCPU out of guest code (a translation-cache flush,
++ *   an atomic operation done alone, other "safe" work) proceeds without it.
++ * - A stopped VM keeps the clock it owned (cpu_disable_ticks): a snapshot
++ *   saves the simulated time, not the host's.
++ */
++#define PIMID_MAX_VCPUS 1024
++static void (*pimid_wake_hook)(unsigned int vcpu_index);
++static uint8_t pimid_idle_state[PIMID_MAX_VCPUS];   /* 0 running, 1 idle, 2 woken (told) */
++static uint64_t pimid_det_wakes;      /* wakes the plugin was told of */
++static uint64_t pimid_det_ext_irq;    /* interrupts raised outside every vCPU thread */
++static uint64_t pimid_det_ext_work;   /* work queued on a vCPU by another thread */
++static uint64_t pimid_det_warps;      /* all-idle skips done by a vCPU */
++
++void qemu_plugin_pimid_clock_own(void);
++void qemu_plugin_pimid_clock_own(void)
++{
++    pimid_own_req = true;
++}
++
++bool pimid_clock_owned(void)
++{
++    return pimid_own_req && qatomic_read(&pimid_clock_on);
++}
++
++/* cpu_enable_ticks(), the clock stopped at stopped_ns (vm_clock seqlock held) */
++void pimid_clock_take_at_start(int64_t stopped_ns)
++{
++    if (pimid_own_req && !qatomic_read(&pimid_clock_on)) {
++        qatomic_set(&pimid_clock_ns, stopped_ns);
++        qatomic_set(&pimid_clock_on, true);
++    }
++}
++
++/* cpu_disable_ticks(): a stopped VM keeps the owned clock (a snapshot saves it) */
++void pimid_clock_stopped(int64_t *ticks_offset, int64_t *clock_offset)
++{
++    if (pimid_clock_owned()) {
++        *clock_offset = qatomic_read(&pimid_clock_ns);
++        *ticks_offset = qatomic_read(&pimid_clock_ns);
++    }
++}
++
++void qemu_plugin_pimid_wake_hook(void (*fn)(unsigned int vcpu_index));
++void qemu_plugin_pimid_wake_hook(void (*fn)(unsigned int vcpu_index))
++{
++    pimid_wake_hook = fn;
++}
++
++/*
++ * The guest's time stamp counter (with PIMID_SYS_VCLOCK) under a plugin-owned
++ * clock: the reading vCPU's own simulated time where the plugin gives one
++ * (qemu_plugin_pimid_time_source: its core's cycles at this instruction, not
++ * the last clock step), never before the guest clock, and never before any
++ * earlier read on any vCPU, so the counter only moves forward. The guest's
++ * timers still fire at the clock's steps.
++ */
++static int64_t (*pimid_time_source)(unsigned int vcpu_index);
++static int64_t pimid_tsc_last;
++
++void qemu_plugin_pimid_time_source(int64_t (*fn)(unsigned int vcpu_index));
++void qemu_plugin_pimid_time_source(int64_t (*fn)(unsigned int vcpu_index))
++{
++    pimid_time_source = fn;
++}
++
++static int64_t pimid_tsc_read(void)
++{
++    int64_t t = cpus_get_virtual_clock();
++    int64_t last;
++
++    if (pimid_clock_owned() && pimid_time_source && current_cpu) {
++        int64_t own = pimid_time_source(current_cpu->cpu_index);
++        if (own > t) {
++            t = own;
++        }
++    }
++    last = qatomic_read(&pimid_tsc_last);
++    while (t > last) {
++        int64_t seen = qatomic_cmpxchg(&pimid_tsc_last, last, t);
++        if (seen == last) {
++            return t;
++        }
++        last = seen;
++    }
++    return last;
++}
++
++/* cpu_interrupt(), BQL held */
++static void pimid_note_interrupt(CPUState *cpu)
++{
++    unsigned int i = cpu->cpu_index;
++
++    if (!pimid_clock_owned()) {
++        return;
++    }
++    if (!current_cpu) {
++        pimid_det_ext_irq++;
++    }
++    if (pimid_wake_hook && i < PIMID_MAX_VCPUS && pimid_idle_state[i] == 1 &&
++        cpu_has_work(cpu)) {
++        pimid_idle_state[i] = 2;
++        pimid_det_wakes++;
++        pimid_wake_hook(i);
++    }
++}
++
++/* the owned clock's timers that are due, in this vCPU's thread (BQL held) */
++static void pimid_run_owned_timers(void)
++{
++    if (current_cpu && pimid_clock_owned()) {
++        qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
++        timerlist_run_timers(qemu_get_aio_context()->tlg.tl[QEMU_CLOCK_VIRTUAL]);
++    }
++}
++
++/*
++ * The all-idle skip of an owned clock, done by a vCPU after its idle
++ * callbacks: every vCPU is idle, so nothing will advance simulated time; the
++ * clock moves to the next deadline and the timers due there run here (they
++ * wake the vCPUs). True when it did so: the caller looks at its vCPU again.
++ */
++static bool pimid_clock_idle_warp_vcpu(void)
++{
++    int64_t deadline;
++
++    if (!current_cpu || !pimid_clock_owned() || !runstate_is_running() ||
++        !all_cpu_threads_idle()) {
++        return false;
++    }
++    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                          QEMU_TIMER_ATTR_ALL);
++    if (deadline < 0) {
++        return false;
++    }
++    pimid_clock_warped += deadline;
++    pimid_det_warps++;
++    qemu_clock_advance_virtual_time(qatomic_read(&pimid_clock_ns) + deadline);
++    pimid_run_owned_timers();
++    return true;
++}
++
++/* the guest stops where it is: every vCPU at its next instruction boundary */
++void qemu_plugin_pimid_vm_stop(void);
++void qemu_plugin_pimid_vm_stop(void)
++{
++    CPUState *cpu;
++    bool locked = bql_locked();
++
++    if (!locked) {
++        bql_lock();
++    }
++    CPU_FOREACH(cpu) {
++        qatomic_set(&cpu->stop, true);
++        qemu_cpu_kick(cpu);
++    }
++    qemu_system_vmstop_request_prepare();
++    qemu_system_vmstop_request(RUN_STATE_PAUSED);
++    if (!locked) {
++        bql_unlock();
++    }
++    if (current_cpu) {
++        cpu_exit(current_cpu);
++    }
++}
++
++int qemu_plugin_pimid_vcpu_stopping(void);
++int qemu_plugin_pimid_vcpu_stopping(void)
++{
++    return current_cpu && qatomic_read(&current_cpu->stop);
++}
++
++uint64_t pimid_det_park_stat(int which);
++int64_t qemu_plugin_pimid_det_stat(int which);
++int64_t qemu_plugin_pimid_det_stat(int which)
++{
++    switch (which) {
++    case 0: return pimid_det_wakes;
++    case 1: return pimid_det_ext_irq;
++    case 2: return pimid_det_ext_work;
++    case 3: return pimid_det_warps;
++    case 7: {
++        CPUState *cpu;
++        int64_t n = 0;
++
++        CPU_FOREACH(cpu) {
++            n++;
++        }
++        return n;
++    }
++    default: return pimid_det_park_stat(which - 4);
++    }
++}
++
+ /* every vCPU idle: nothing will advance simulated time, skip to the next timer */
+ void pimid_clock_idle_warp(void)
+ {
+     int64_t deadline;
+ 
++    if (pimid_own_req) {
++        return;   /* patch 0010: an owned clock is never moved by the main loop */
++    }
+     if (!qatomic_read(&pimid_clock_on) || !all_cpu_threads_idle()) {
+         return;
+     }
+@@ -346,6 +585,9 @@ void cpus_set_virtual_clock(int64_t new_time)
+ int64_t cpus_get_elapsed_ticks(void)
+ {
+     if (pimid_vclock_ticks()) {   /* PIMID patch 0009: the TSC counts the virtual clock */
++        if (pimid_own_req) {
++            return pimid_tsc_read();   /* PIMID patch 0010: the reading vCPU's own time */
++        }
+         return cpus_get_virtual_clock();
+     }
+     if (cpus_accel->get_elapsed_ticks) {
+@@ -374,6 +616,7 @@ void cpu_interrupt(CPUState *cpu, int mask)
+     g_assert(bql_locked());
+ 
+     cpus_accel->handle_interrupt(cpu, mask);
++    pimid_note_interrupt(cpu);   /* PIMID patch 0010 */
+ }
+ 
+ /*
+@@ -559,21 +802,78 @@ void qemu_process_cpu_events_common(CPUState *cpu)
+     process_queued_cpu_work(cpu);
+ }
+ 
++/*
++ * PIMID patch 0010: a halted vCPU with work queued by another thread (an RCU
++ * kick, a remote TLB flush) and nothing else to do: under a plugin-owned
++ * clock it runs the work inside its idle wait and stays there, so it leaves
++ * the wait only for an interrupt, which the wake hook announces; it never
++ * takes one outside the plugin's order
++ */
++static bool pimid_idle_with_work(CPUState *cpu)
++{
++    return pimid_own_req && !cpu->stop && !cpu_work_list_empty(cpu) &&
++           !cpu_is_stopped(cpu) && cpu->halted && !cpu_has_work(cpu);
++}
++
+ void qemu_process_cpu_events(CPUState *cpu)
+ {
+     bool slept = false;
+ 
+     qatomic_set(&cpu->exit_request, false);
+-    while (cpu_thread_is_idle(cpu)) {
++    pimid_run_owned_timers();   /* PIMID patch 0010: due timers this vCPU armed */
++    while (cpu_thread_is_idle(cpu) || pimid_idle_with_work(cpu)) {
++        if (pimid_idle_with_work(cpu)) {
++            process_queued_cpu_work(cpu);   /* PIMID patch 0010 */
++            qatomic_set_mb(&cpu->thread_kicked, false);
++            continue;
++        }
++        if (!slept && pimid_own_req && cpu_is_stopped(cpu)) {
++            /* PIMID patch 0010: no idle callbacks while the VM is stopped */
++            qemu_cond_wait(cpu->halt_cond, &bql);
++            continue;
++        }
+         if (!slept) {
+             slept = true;
++            if (pimid_own_req) {
++                /*
++                 * PIMID patch 0010: idle for the wake hook from here on; the
++                 * idle callbacks run without the BQL (the plugin may wait
++                 * there for the vCPUs this one woke), then look again
++                 */
++                if (cpu->cpu_index < PIMID_MAX_VCPUS) {
++                    pimid_idle_state[cpu->cpu_index] = 1;
++                }
++                bql_unlock();
++                qemu_plugin_vcpu_idle_cb(cpu);
++                bql_lock();
++                continue;
++            }
+             qemu_plugin_vcpu_idle_cb(cpu);
+         }
++        if (pimid_clock_idle_warp_vcpu()) {
++            continue;   /* PIMID patch 0010: the skip ran the due timers */
++        }
+         pimid_clock_idle_warp();
+         qemu_cond_wait(cpu->halt_cond, &bql);
+     }
+     if (slept) {
+-        qemu_plugin_vcpu_resume_cb(cpu);
++        if (cpu->cpu_index < PIMID_MAX_VCPUS) {
++            pimid_idle_state[cpu->cpu_index] = 0;   /* PIMID patch 0010 */
++        }
++        if (pimid_own_req) {
++            /*
++             * PIMID patch 0010: the resume callbacks run without the BQL, as
++             * the idle callbacks: the plugin holds a woken vCPU there until
++             * its turn, so the interrupt that woke it is taken, and the code
++             * it then runs looked up, in the plugin's order (this vCPU is
++             * outside guest code meanwhile: work for every vCPU proceeds)
++             */
++            bql_unlock();
++            qemu_plugin_vcpu_resume_cb(cpu);
++            bql_lock();
++        } else {
++            qemu_plugin_vcpu_resume_cb(cpu);
++        }
+     }
+ 
+     qemu_process_cpu_events_common(cpu);
+@@ -599,6 +899,9 @@ void cpus_kick_thread(CPUState *cpu)
+ 
+ void qemu_cpu_kick(CPUState *cpu)
+ {
++    if (pimid_clock_owned() && !qemu_cpu_is_self(cpu) && !cpu_work_list_empty(cpu)) {
++        pimid_det_ext_work++;   /* PIMID patch 0010: work queued by another thread */
++    }
+     qemu_cond_broadcast(cpu->halt_cond);
+     if (cpus_accel->kick_vcpu_thread) {
+         cpus_accel->kick_vcpu_thread(cpu);
+diff --git a/util/main-loop.c b/util/main-loop.c
+index 5ef23e1..7eda69d 100644
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -603,7 +603,18 @@ void main_loop_wait(int nonblocking)
+         icount_start_warp_timer();
+     }
+     pimid_clock_idle_warp();   /* PIMID patch 0009 */
+-    qemu_clock_run_all_timers();
++    if (pimid_clock_owned()) {
++        /* PIMID patch 0010: the plugin-owned clock's timers run in vCPU threads only */
++        QEMUClockType type;
++
++        for (type = 0; type < QEMU_CLOCK_MAX; type++) {
++            if (type != QEMU_CLOCK_VIRTUAL && qemu_clock_use_for_deadline(type)) {
++                qemu_clock_run_timers(type);
++            }
++        }
++    } else {
++        qemu_clock_run_all_timers();
++    }
+ }
+ 
+ /* Functions to operate on the main QEMU AioContext.  */

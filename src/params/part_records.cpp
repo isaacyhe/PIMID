@@ -18,6 +18,9 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <algorithm>
+#include <vector>
+#include <dirent.h>
 
 namespace pimid {
 namespace params {
@@ -767,6 +770,8 @@ static bool loadCacheLevel(const YAML::Node& n, const std::string& name, CacheLe
     return true;
 }
 
+static bool loadHostCacheSection(const YAML::Node& h, const std::string& what, HostCacheRecord& host, std::string& error);
+
 bool loadCacheRecord(CacheRecord& out, std::string& error) {
     out = CacheRecord();
     out.file = paramsDir() + "/cache/default.yaml";
@@ -795,10 +800,15 @@ bool loadCacheRecord(CacheRecord& out, std::string& error) {
     /* the host core's caches: required like every field; sizes in KB, ways, and the measured load-to-use latency */
     const YAML::Node h = n["host"];
     if (!h || !h.IsMap()) { error = "cache record " + out.file + " lacks 'host'"; return false; }
+    return loadHostCacheSection(h, "cache record " + out.file, out.host, error);
+}
+
+/* A `host` section (the cache record's, or a host preset's): every field required, in range, L2 slower than L1D */
+static bool loadHostCacheSection(const YAML::Node& h, const std::string& what, HostCacheRecord& host, std::string& error) {
     auto lvl = [&](const char* name, const char* kbKey, bool cyc, bool ns, HostCacheLevelRecord& r) {
         const YAML::Node l = h[name];
         if (!l || !l.IsMap() || !l[kbKey] || !l["ways"] || (cyc && !l["load_to_use_cycles"]) || (ns && !l["load_to_use_ns"])) {
-            error = std::string("cache record ") + out.file + ": host." + name + " lacks '" + kbKey + "', 'ways'" +
+            error = what + ": host." + name + " lacks '" + kbKey + "', 'ways'" +
                     (cyc ? " or 'load_to_use_cycles'" : "") + (ns ? " or 'load_to_use_ns'" : "");
             return false;
         }
@@ -806,25 +816,92 @@ bool loadCacheRecord(CacheRecord& out, std::string& error) {
             r.kb = l[kbKey].as<int>(); r.ways = l["ways"].as<int>();
             if (cyc) r.cycles = l["load_to_use_cycles"].as<int>();
             if (ns) r.ns = l["load_to_use_ns"].as<double>();
-        } catch (const std::exception&) { error = std::string("cache record ") + out.file + ": host." + name + " has a value that is not a number"; return false; }
+        } catch (const std::exception&) { error = what + ": host." + name + " has a value that is not a number"; return false; }
         if (r.kb < 1 || r.kb > 1048576 || r.ways < 1 || r.ways > 64 || (cyc && (r.cycles < 1 || r.cycles > 1000)) ||
             (ns && !(r.ns > 0.0 && r.ns <= 10000.0))) {
-            error = std::string("cache record ") + out.file + ": host." + name + " has a value outside its range"; return false;
+            error = what + ": host." + name + " has a value outside its range"; return false;
         }
         return true;
     };
-    if (!lvl("l1d", "kb", true, false, out.host.l1d) || !lvl("l1i", "kb", false, false, out.host.l1i) ||
-        !lvl("l2", "kb", true, false, out.host.l2) || !lvl("l3", "slice_kb", false, true, out.host.l3))
+    if (!lvl("l1d", "kb", true, false, host.l1d) || !lvl("l1i", "kb", false, false, host.l1i) ||
+        !lvl("l2", "kb", true, false, host.l2) || !lvl("l3", "slice_kb", false, true, host.l3))
         return false;
-    if (out.host.l1d.cycles >= out.host.l2.cycles) { error = "cache record " + out.file + ": host.l2.load_to_use_cycles must exceed host.l1d.load_to_use_cycles"; return false; }
+    if (host.l1d.cycles >= host.l2.cycles) { error = what + ": host.l2.load_to_use_cycles must exceed host.l1d.load_to_use_cycles"; return false; }
     {   /* the host L3's inclusion: required like every field */
         std::string v;
         try { if (h["l3"]["inclusion"]) v = h["l3"]["inclusion"].as<std::string>(); } catch (const std::exception&) {}
-        if (v == "non-inclusive") out.host.l3_non_inclusive = true;
-        else if (v == "inclusive") out.host.l3_non_inclusive = false;
-        else { error = "cache record " + out.file + ": host.l3 lacks 'inclusion' (inclusive or non-inclusive)"; return false; }
+        if (v == "non-inclusive") host.l3_non_inclusive = true;
+        else if (v == "inclusive") host.l3_non_inclusive = false;
+        else { error = what + ": host.l3 lacks 'inclusion' (inclusive or non-inclusive)"; return false; }
     }
     return true;
+}
+
+bool loadHostPreset(const std::string& name, HostPreset& out, std::string& error) {
+    out = HostPreset();
+    out.name = name;
+    const std::string dir = paramsDir() + "/host";
+    auto shipped = [&]() {
+        std::vector<std::string> v;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (struct dirent* e = readdir(d)) {
+                const std::string f = e->d_name;
+                if (f.size() > 5 && f.compare(f.size() - 5, 5, ".yaml") == 0) v.push_back(f.substr(0, f.size() - 5));
+            }
+            closedir(d);
+        }
+        std::sort(v.begin(), v.end());
+        std::string s;
+        for (const auto& x : v) s += (s.empty() ? "" : ", ") + x;
+        return s.empty() ? std::string("none") : s;
+    };
+    if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
+        error = "'" + name + "' is not a preset name; the presets shipped in " + dir + " are: " + shipped();
+        return false;
+    }
+    out.file = dir + "/" + name + ".yaml";
+    std::ifstream probe(out.file);
+    if (!probe.good()) { error = "no host preset '" + name + "' (" + out.file + "); the presets shipped are: " + shipped(); return false; }
+    YAML::Node n;
+    try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "host preset " + out.file + ": " + e.what(); return false; }
+    if (!n["record"] || !n["frequency_mhz"] || !n["host"] || !n["host"].IsMap()) {
+        error = "host preset " + out.file + " lacks 'record', 'frequency_mhz' or 'host'";
+        return false;
+    }
+    try {
+        out.record = n["record"].as<std::string>("");
+        out.frequency_mhz = n["frequency_mhz"].as<double>();
+        if (n["l3_kb"]) out.l3_kb = n["l3_kb"].as<int>();
+    } catch (const std::exception&) { error = "host preset " + out.file + ": frequency_mhz or l3_kb is not a number"; return false; }
+    if (!(out.frequency_mhz > 0.0 && out.frequency_mhz <= 10000.0)) { error = "host preset " + out.file + ": frequency_mhz outside 0..10000"; return false; }
+    if (n["l3_kb"] && (out.l3_kb < 1 || out.l3_kb > 4194304)) { error = "host preset " + out.file + ": l3_kb outside 1..4194304"; return false; }
+    if (const YAML::Node s = n["system_mode"]) {   // optional: the TLB and the user-mode instruction cycles (os: linux)
+        static const char* tk[4] = {"l1_sets", "l1_ways", "l2_sets", "l2_ways"};
+        static const char* uk[4] = {"iret", "xsave", "xrstor", "verw"};
+        try {
+            for (int i = 0; i < 4; i++) {
+                if (s["tlb"] && s["tlb"][tk[i]]) out.tlb[i] = s["tlb"][tk[i]].as<int>();
+                if (s["user_instruction_cycles"] && s["user_instruction_cycles"][uk[i]]) out.user_cycles[i] = s["user_instruction_cycles"][uk[i]].as<int>();
+            }
+        } catch (const std::exception&) { error = "host preset " + out.file + ": a system_mode value is not a number"; return false; }
+        for (int i = 0; i < 4; i++) {
+            const int t = out.tlb[i], u = out.user_cycles[i];
+            if ((s["tlb"] && t < 1 && t != -1) || t > 4096 || (u < 0 && u != -1) || u > 100000) {
+                error = "host preset " + out.file + ": a system_mode value is outside its range"; return false;
+            }
+        }
+    }
+    return loadHostCacheSection(n["host"], "host preset " + out.file, out.host, error);
+}
+
+std::vector<std::pair<std::string, std::string>> hostPresetSystemVariables(const HostPreset& p) {
+    static const char* tv[4] = {"PIMID_SYS_TLB_L1_SETS", "PIMID_SYS_TLB_L1_WAYS", "PIMID_SYS_TLB_L2_SETS", "PIMID_SYS_TLB_L2_WAYS"};
+    static const char* uv[4] = {"PIMID_SYS_USER_IRET_CYCLES", "PIMID_SYS_USER_XSAVE_CYCLES", "PIMID_SYS_USER_XRSTOR_CYCLES",
+                                "PIMID_SYS_USER_VERW_CYCLES"};
+    std::vector<std::pair<std::string, std::string>> v;
+    for (int i = 0; i < 4; i++) if (p.tlb[i] > 0) v.push_back({tv[i], std::to_string(p.tlb[i])});
+    for (int i = 0; i < 4; i++) if (p.user_cycles[i] >= 0) v.push_back({uv[i], std::to_string(p.user_cycles[i])});
+    return v;
 }
 
 std::string describeCacheRecord(const CacheRecord& rec) {
@@ -998,6 +1075,52 @@ std::string describeCoreRecord(const CoreRecord& rec) {
         o << "none";
     o << ")";
     return o.str();
+}
+
+}}  // namespace pimid::params
+
+
+/* ---- the host-device link's load/store record (os: linux, node 1 over the link) ---- */
+namespace pimid { namespace params {
+
+const std::vector<std::string>& linkClassNames() {
+    static const std::vector<std::string> v = {"pcie_gen3", "pcie_gen4", "pcie_gen5", "cxl_2_0", "cxl_3_0", "nvlink_3_0",
+                                               "nvlink_4_0", "nvlink_c2c", "ualink_1_0", "interposer", "dram_channel"};
+    return v;
+}
+
+bool loadLinkLoadStoreRecord(LinkLoadStoreRecord& out, std::string& error) {
+    out = LinkLoadStoreRecord();
+    out.file = paramsDir() + "/link/load_store.yaml";
+    std::ifstream probe(out.file);
+    if (!probe.good()) { error = "no link load/store record " + out.file; return false; }
+    YAML::Node n;
+    try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "link load/store record " + out.file + ": " + e.what(); return false; }
+    if (!n["record"] || !n["classes"] || !n["classes"].IsMap()) {
+        error = "link load/store record " + out.file + " lacks 'record' or the 'classes' map";
+        return false;
+    }
+    out.record = n["record"].as<std::string>("");
+    for (const auto& c : linkClassNames()) {
+        const YAML::Node r = n["classes"][c];
+        if (!r || !r.IsMap()) { error = "link load/store record " + out.file + ": no row for the link class " + c; return false; }
+        LinkLoadStoreRow row;
+        std::string e;
+        if (!need(r, "added_ns", row.added_ns, e) || !need(r, "source", row.source, e)) {
+            error = "link load/store record " + out.file + ", class " + c + ": " + e;
+            return false;
+        }
+        if (!(row.added_ns >= 0.0 && row.added_ns <= 100000.0) || row.source.empty()) {
+            error = "link load/store record " + out.file + ", class " + c + ": added_ns outside 0..100000 ns, or no source";
+            return false;
+        }
+        out.classes[c] = row;
+    }
+    for (const auto& kv : n["classes"]) {
+        const std::string c = kv.first.as<std::string>("");
+        if (!out.classes.count(c)) { error = "link load/store record " + out.file + ": '" + c + "' is not a link class"; return false; }
+    }
+    return true;
 }
 
 }}  // namespace pimid::params

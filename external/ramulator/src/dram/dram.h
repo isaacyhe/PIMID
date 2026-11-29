@@ -158,6 +158,41 @@ class IDRAM : public Clocked<IDRAM> {
     */
     virtual void finalize() {};
 
+    /* PIMID: the region's cold start (simulation.roi_start: cold). Every bank is closed, untimed: a precharge-all
+     * command is issued to every node at that command's scope (a rank, a channel or a pseudo channel, as the standard
+     * places it) that has a bank open, at the current clock, without waiting for its timing; a node whose banks are all
+     * closed gets none (it is already as built). The requests queued before were served first (the caller drains the
+     * controller). Returns the number of commands issued; 0 when the standard has no precharge-all command. */
+    int pimid_precharge_all() {
+      if (!m_commands.contains("PREA") || !m_levels.contains("bank")) return 0;
+      const int cmd = m_commands("PREA");
+      const int rd = m_commands.contains("RD") ? m_commands("RD") : (m_commands.contains("RD16") ? m_commands("RD16") : -1);
+      const int scope = m_command_scopes(cmd), bank = m_levels("bank");
+      if (rd < 0 || scope < 0 || scope >= bank || bank >= (int)m_organization.count.size()) return 0;
+      AddrVec_t a(m_levels.size(), -1);
+      int issued = 0;
+      // a bank under the scope node a[0..scope] has a row open (a[lv..] is -1 again on return)
+      std::function<bool(int)> anyOpen = [&](int lv) -> bool {
+        for (int i = 0; i < m_organization.count[lv]; i++) {
+          a[lv] = i;
+          const bool open = (lv == bank) ? check_node_open(rd, a) : anyOpen(lv + 1);
+          if (open) { a[lv] = -1; return true; }
+        }
+        a[lv] = -1;
+        return false;
+      };
+      std::function<void(int)> walk = [&](int lv) {
+        for (int i = 0; i < m_organization.count[lv]; i++) {
+          a[lv] = i;
+          if (lv == scope) { if (anyOpen(scope + 1)) { issue_command(cmd, a); issued++; } }
+          else walk(lv + 1);
+        }
+        a[lv] = -1;
+      };
+      walk(0);
+      return issued;
+    }
+
   /************************************************
    *        Interface to Query Device Spec
    ***********************************************/   

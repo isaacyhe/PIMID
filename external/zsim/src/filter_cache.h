@@ -189,6 +189,22 @@ class FilterCache : public Cache {
             futex_unlock(&filterLock);
         }
 
+        /* the region's cold start (MemObject::coldReset): the cache empties and the filter is as built */
+        uint64_t coldReset() override {
+            const uint64_t dirty = Cache::coldReset();
+            futex_lock(&filterLock);
+            for (uint32_t i = 0; i < numSets; i++) filterArray[i].clear();
+            futex_unlock(&filterLock);
+            return dirty;
+        }
+        /* the end of functional warming (OS mode, roi_start: warm): the lines the warming brought in are kept, but
+         * none is still on its way (a warmed line is there at the region's first cycle) */
+        void warmSettle() {
+            futex_lock(&filterLock);
+            for (uint32_t i = 0; i < numSets; i++) filterArray[i].availCycle = 0;
+            futex_unlock(&filterLock);
+        }
+
         /* 1.11.60: THE M -> E CLEAN HAS TO DROP THE L0
          * WRITE FILTER, or a store after the flush never re-dirties the line.
          *

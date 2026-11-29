@@ -116,6 +116,10 @@ class OOOCoreRecorder {
 
         //Stats (called fully synchronized)
         uint64_t getUnhaltedCycles(uint64_t curCycle) const;
+        /* system mode (OOOCore::pimidElapsed): the core's clock with its halted time in, as a real core's time stamp
+         * counter runs on while the core halts -- the clock itself, which keeps up with the phase clock while the core
+         * is out (halted or not yet started) */
+        uint64_t getElapsedCycles(uint64_t curCycle) const;
         /* 1.12.21: a clock jump to a waker's or a
          * lock releaser's release is waiting, not activity (as on the ALU PE):
          * it is counted with the halted cycles, out of the unhalted clock. */

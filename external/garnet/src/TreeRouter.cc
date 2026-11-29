@@ -44,6 +44,38 @@ TreeRouter::wakeup()
     DPRINTF(RubyNetwork, "TreeRouter %d woke up\n", get_id());
     assert(clockEdge() == curTick());
 
+    /* On-demand wakeup body. A router blocked on credits or on a free VC wakes every cycle (check_for_wakeup) and
+     * repeats the same cycle: nothing arrives, the same requests fail, its input arbiter counts the same number of
+     * requests, and it reschedules itself. When the previous wakeup was such a cycle (it consumed no flit or credit,
+     * granted nothing, left the crossbar empty), was the previous cycle, nothing has scheduled this router since
+     * (poked: a link delivering a flit or a credit, a reset), and no flit it holds or will receive becomes eligible
+     * by time alone, this wakeup is that same cycle, and does only what that one did. The event itself still runs in
+     * its place, so every event keeps its tick, priority and sequence number: the same order, the same results.
+     * PIMID_NOC_SKIP_CHECK=1 runs the whole wakeup as well and stops at the first difference. */
+    static const bool check = getenv("PIMID_NOC_SKIP_CHECK") && getenv("PIMID_NOC_SKIP_CHECK")[0] == '1';
+    const Tick now = curTick();
+    if (sameAsLast_ && !poked() && now == sameNext_ && now < sameUntil_) {
+        if (!check) {
+            m_input_arbiter_activity += sameInputArb_;
+            if (sameRescheduled_) schedule_wakeup(Cycles(1));
+            sameNext_ = clockEdge(Cycles(1));
+            return;
+        }
+    } else if (check) {
+        sameAsLast_ = false;   // the check compares only the wakeups the body would have skipped
+    }
+    const bool predicted = sameAsLast_ && !poked() && now == sameNext_ && now < sameUntil_;
+    const double predictedArb = sameInputArb_;
+    const bool predictedResched = sameRescheduled_;
+    clearPoked();
+    bool arrived = false;
+    for (int i = 0; i < m_num_inports && !arrived; i++)
+        arrived = getInputUnit(i)->inLink()->isReady(now);
+    for (int o = 0; o < m_num_outports && !arrived; o++)
+        arrived = getOutputUnit(o)->creditLink()->isReady(now);
+    const double inArb0 = m_input_arbiter_activity, outArb0 = m_output_arbiter_activity;
+    const double xbar0 = crossbarSwitch.get_crossbar_activity();
+
     // 1. Process incoming flits at input units
     for (int i = 0; i < m_num_inports; i++) {
         getInputUnit(i)->wakeup();
@@ -66,6 +98,49 @@ TreeRouter::wakeup()
 
     // 5. Reschedule if more flits pending
     check_for_wakeup();
+
+    const bool changed = arrived || m_output_arbiter_activity != outArb0 ||
+                         crossbarSwitch.get_crossbar_activity() != xbar0 || !crossbarSwitch.allEmpty();
+    if (predicted && (changed || m_input_arbiter_activity - inArb0 != predictedArb ||
+                      alreadyScheduled(clockEdge(Cycles(1))) != predictedResched)) {
+        fprintf(stderr, "[garnet] FATAL: TreeRouter %d at tick %lu: a wakeup the on-demand body would skip changed "
+                "something (changed %d, input-arbiter count %g against %g, rescheduled %d against %d)\n", get_id(),
+                (unsigned long)now, (int)changed, m_input_arbiter_activity - inArb0, predictedArb,
+                (int)alreadyScheduled(clockEdge(Cycles(1))), (int)predictedResched);
+        abort();
+    }
+    if (changed) { sameAsLast_ = false; return; }
+    noteNoChange(m_input_arbiter_activity - inArb0);
+}
+
+/* the wakeup changed nothing: the next one repeats it while nothing it reads changes. The earliest change by time
+ * alone: a buffered flit that becomes eligible for switch allocation (its time and its stage's time), or a flit or
+ * a credit on an incoming link that becomes ready. */
+void
+TreeRouter::noteNoChange(double inputArb)
+{
+    const Tick now = curTick();
+    Tick until = MaxTick;
+    for (int i = 0; i < m_num_inports; i++) {
+        auto iu = getInputUnit(i);
+        for (int vc = 0; vc < iu->numVcs(); vc++) {
+            flit* f = iu->peekHead(vc);
+            if (!f) continue;
+            const Tick t = std::max(f->get_time(), f->get_stage().second);
+            if (t > now && t < until) until = t;
+        }
+        const Tick l = iu->inLink()->nextReady();
+        if (l > now && l < until) until = l;
+    }
+    for (int o = 0; o < m_num_outports; o++) {
+        const Tick c = getOutputUnit(o)->creditLink()->nextReady();
+        if (c > now && c < until) until = c;
+    }
+    sameAsLast_ = true;
+    sameUntil_ = until;
+    sameNext_ = clockEdge(Cycles(1));
+    sameInputArb_ = inputArb;
+    sameRescheduled_ = alreadyScheduled(sameNext_);
 }
 
 // --- Up/Down helpers -----------------------------------------

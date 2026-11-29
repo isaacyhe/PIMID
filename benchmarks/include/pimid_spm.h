@@ -72,6 +72,20 @@ static inline void pimid__spm_core_copy(void* dst, const void* src, size_t n) {
     for (i = w * 8; i < n; i++) ((volatile unsigned char*)dst)[i] = ((const volatile unsigned char*)src)[i];
 }
 
+#ifdef PIMID_FULL_SYSTEM
+/* OS mode (libpimid): the page at addr, which a transfer needs, brought in on the PE (pimid_page_in). The call is in
+ * assembly, through a stub that keeps every register and the vector state (the stack's red zone stepped over), so
+ * that the compiled kernel's own code does not change around it. */
+static inline void pimid__spm_page_in(uint64_t addr, uint64_t write) {
+#ifdef __x86_64__
+    __asm__ __volatile__("lea -128(%%rsp), %%rsp\n\tcall pimid_page_in_stub\n\tlea 128(%%rsp), %%rsp"
+                         : : "D"(addr), "S"(write) : "memory", "cc");
+#else
+    (void)addr; (void)write;
+#endif
+}
+#endif
+
 /* dir 0 = DRAM -> RAM, 1 = RAM -> DRAM. */
 static inline void pimid__spm_move(pimid_spm_t* s, void* dst, const void* src, size_t n, int dir) {
     if (n == 0) return;
@@ -81,6 +95,15 @@ static inline void pimid__spm_move(pimid_spm_t* s, void* dst, const void* src, s
         pimid_spm_msg_t* m = s->cmd;
         m->a = (uint64_t)(uintptr_t)dst; m->b = (uint64_t)(uintptr_t)src; m->c = (uint64_t)n; m->d = (uint64_t)dir; m->ret0 = 0;
         pimid__spm_op(ZSIM_MAGIC_OP_SPM_DMA, m);
+#ifdef PIMID_FULL_SYSTEM
+        /* OS mode: a page of the memory side was not present (ret0 2, its address in ret1: memory nothing touched
+         * before, such as PE-local memory the region writes first); the PE brings it in and issues the transfer again */
+        while (m->ret0 == 2) {
+            pimid__spm_page_in(m->ret1, (uint64_t)(dir == 1));
+            m->a = (uint64_t)(uintptr_t)dst; m->b = (uint64_t)(uintptr_t)src; m->c = (uint64_t)n; m->d = (uint64_t)dir; m->ret0 = 0;
+            pimid__spm_op(ZSIM_MAGIC_OP_SPM_DMA, m);
+        }
+#endif
         if (m->ret0 == 1) return;   /* the engine moved it */
         fprintf(stderr, "pimid_spm: the simulator did not perform a DMA transfer it advertised\n");
         abort();

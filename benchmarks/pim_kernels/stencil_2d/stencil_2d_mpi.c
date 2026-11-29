@@ -173,7 +173,7 @@ int main(int argc, char* argv[]) {
     pimid_spm_open(&spm);
 
     MPI_Barrier(MPI_COMM_WORLD);
-    if (rank == 0) zsim_roi_begin();
+    PIMID_MPI_ROI_BEGIN(rank, nprocs);
 
     /* 1.12.18: no scratchpad -- the 1.12.17 code, unchanged */
     if (!spm.cap) {
@@ -249,7 +249,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (rank == 0) zsim_roi_end();
+    PIMID_MPI_ROI_END(rank, nprocs);
     MPI_Barrier(MPI_COMM_WORLD);
     pimid_spm_close(&spm);
 

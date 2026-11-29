@@ -125,6 +125,7 @@ class SimpleMemory : public MemObject {
         }
 
         uint64_t access(MemReq& req);
+        uint64_t coldReset() override;   // MemObject::coldReset: the M/D/1 load estimate as built
 
         const char* getName() {return name.c_str();}
 
@@ -156,6 +157,43 @@ class SplitAddrMemory : public MemObject {
 
         void initStats(AggregateStat* parentStat) {
             for (auto mem : mems) mem->initStats(parentStat);
+        }
+};
+
+/* System mode (os: linux): the host's memory requests by guest NUMA node (GlobSimInfo::guestMem). A request whose
+ * guest-physical line lands in node 1, the device's memory, goes to node1; any other to node0, the host's memory path.
+ * In a shared array both are the host's controller (the device's array behind it), and the router only counts; with a
+ * declared host memory node1 is the device port: the host-device link and the device's own controller. Counts by node
+ * (reads, writes, read latency) in GlobSimInfo::guestMem and in the stats group. Built only when sys.guestMemory is
+ * given, so a user-mode run never has one. */
+class GuestNodeRouter : public MemObject {
+    private:
+        MemObject* const node0;
+        MemObject* const node1;
+        const g_string name;
+        Counter profRd[2], profWr[2], profRdLat[2], profOutside;
+    public:
+        GuestNodeRouter(MemObject* _node0, MemObject* _node1, const char* _name) : node0(_node0), node1(_node1), name(_name) {}
+        uint64_t access(MemReq& req);
+        const char* getName() { return name.c_str(); }
+        /* the controllers behind it join the parent (`mem`: every child a controller); the router's own counters are a
+         * group of their own (initOwnStats) */
+        void initStats(AggregateStat* parentStat) {
+            node0->initStats(parentStat);
+            if (node1 != node0) node1->initStats(parentStat);
+        }
+        AggregateStat* initOwnStats(AggregateStat* rootStat) {
+            AggregateStat* s = new AggregateStat();
+            s->init(name.c_str(), "Guest memory requests by NUMA node (system mode)");
+            profRd[0].init("node0Rd", "Reads of node 0 (the host's memory)"); s->append(&profRd[0]);
+            profWr[0].init("node0Wr", "Writes of node 0 (the host's memory)"); s->append(&profWr[0]);
+            profRdLat[0].init("node0RdLat", "Read latency of node 0, host cycles"); s->append(&profRdLat[0]);
+            profRd[1].init("node1Rd", "Reads of node 1 (the device's memory)"); s->append(&profRd[1]);
+            profWr[1].init("node1Wr", "Writes of node 1 (the device's memory)"); s->append(&profWr[1]);
+            profRdLat[1].init("node1RdLat", "Read latency of node 1, host cycles"); s->append(&profRdLat[1]);
+            profOutside.init("outside", "Requests at no address of either node (firmware ROM, the hole below 4 GiB), sent to node 0's controller"); s->append(&profOutside);
+            rootStat->append(s);
+            return s;
         }
 };
 
@@ -335,6 +373,14 @@ class SystemAddressRouter : public MemObject {
         GarnetNetwork* systemGarnet_;  // system Garnet (model==2 only, nullptr otherwise)
         g_string name_;
 
+    public:
+        uint64_t coldReset() override {   // MemObject::coldReset: the M/D/1 load estimate as built
+            futex_lock(&updateLock_);
+            smoothedRate_ = 0.0; curAccesses_ = 0; lastPhase_ = 0;
+            futex_unlock(&updateLock_);
+            return 0;
+        }
+    private:
         // M/D/1 state
         double smoothedRate_;
         uint32_t curAccesses_;

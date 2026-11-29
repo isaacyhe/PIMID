@@ -1,0 +1,256 @@
+PIMID: full-system mode: a guest clock a TCG plugin drives with simulated time
+
+In full-system mode under TCG (without -icount) the guest's virtual clock
+follows the host's time: the guest's timers fire, and its time stamp counter
+counts, by host time, whatever time the plugin simulates. QEMU's own plugin
+time control (qemu_plugin_update_ns) cannot set that clock under TCG without
+-icount, and it installs a migration blocker, which rules out a run that
+resumes from a saved snapshot.
+
+This patch lets a plugin drive the virtual clock:
+- qemu_plugin_pimid_clock_advance(delta_ns), called on a vCPU thread (from a
+  plugin callback): at its first call the plugin takes over the virtual clock
+  at its current value (no jump); every call moves it forward by delta_ns,
+  running the guest timers that fall due on the way. From then on the virtual
+  clock is this counter.
+- While every vCPU is idle (halted) nothing advances simulated time, so the
+  clock skips to the next timer deadline, as -icount sleep=off does.
+- qemu_plugin_pimid_clock_release() hands the clock back to host time, which
+  continues from the simulated time without a jump.
+- qemu_plugin_pimid_clock_stat(i) returns the nanoseconds skipped while every
+  vCPU was idle (i = 0), the nanoseconds the plugin advanced (i = 1), or the
+  current virtual clock (any other i).
+- With PIMID_SYS_VCLOCK set in the environment to any value other than an
+  empty one or "0", the guest's time stamp counter counts the virtual clock,
+  one tick per nanosecond, so it stays continuous across a snapshot and
+  resume. Unset, empty or "0" leaves the counter as QEMU has it.
+
+The three functions are exported to plugins (plugins/pimid-clock.symbols); a
+plugin finds them with dlsym. Until a plugin's first advance, and with
+PIMID_SYS_VCLOCK unset, empty or "0", QEMU runs as before. The code is in
+files only the full-system targets compile: qemu-x86_64 (user mode) built
+with this patch is byte-identical to one built without it in the same build
+directory.
+
+Applies to QEMU v11.1.2 after 0001-0008 (its plugins/meson.build hunk follows
+the line 0005 adds). Apply inside external/qemu:
+    git apply ../qemu-patches/0009-system-plugin-driven-guest-clock.patch
+
+diff --git a/include/system/cpu-timers.h b/include/system/cpu-timers.h
+index a1abed0..b850c9e 100644
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -41,6 +41,9 @@ void qemu_timer_notify_cb(void *opaque, QEMUClockType type);
+ /* get/set VIRTUAL clock and VM elapsed ticks via the cpus accel interface */
+ int64_t cpus_get_virtual_clock(void);
+ void cpus_set_virtual_clock(int64_t new_time);
++/* PIMID patch 0009: plugin-driven guest clock */
++void pimid_clock_idle_warp(void);
++void cpu_pimid_clock_rebase(int64_t now_ns);
+ int64_t cpus_get_elapsed_ticks(void);
+ 
+ #endif /* SYSTEM_CPU_TIMERS_H */
+diff --git a/plugins/meson.build b/plugins/meson.build
+index 231e4b7..0638364 100644
+--- a/plugins/meson.build
++++ b/plugins/meson.build
+@@ -26,6 +26,8 @@ if not enable_modules
+     emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-pid.symbols']
+     # PIMID patch 0005: qemu_getrandom_seeded, for a plugin that requires the seeded getrandom
+     emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-random.symbols']
++    # PIMID patch 0009: the plugin-driven guest clock (system mode)
++    emulator_link_args += ['-Xlinker', '--dynamic-list=' + meson.current_source_dir() / 'pimid-clock.symbols']
+   endif
+ endif
+ 
+diff --git a/plugins/pimid-clock.symbols b/plugins/pimid-clock.symbols
+new file mode 100644
+index 0000000..a902d82
+--- /dev/null
++++ b/plugins/pimid-clock.symbols
+@@ -0,0 +1,5 @@
++{
++  qemu_plugin_pimid_clock_advance;
++  qemu_plugin_pimid_clock_release;
++  qemu_plugin_pimid_clock_stat;
++};
+diff --git a/stubs/cpus-virtual-clock.c b/stubs/cpus-virtual-clock.c
+index 0b83a92..3e1e9e3 100644
+--- a/stubs/cpus-virtual-clock.c
++++ b/stubs/cpus-virtual-clock.c
+@@ -11,3 +11,8 @@ void cpus_set_virtual_clock(int64_t new_time)
+ {
+     /* do nothing */
+ }
++
++void pimid_clock_idle_warp(void)
++{
++    /* PIMID patch 0009: do nothing */
++}
+diff --git a/system/cpu-timers.c b/system/cpu-timers.c
+index 9919b46..4a17bb0 100644
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -87,6 +87,17 @@ int64_t cpu_get_clock_locked(void)
+  * Return the monotonic time elapsed in VM, i.e.,
+  * the time between vm_start and vm_stop
+  */
++/* PIMID patch 0009: make the host-time clock continue from now_ns */
++void cpu_pimid_clock_rebase(int64_t now_ns)
++{
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    timers_state.cpu_clock_offset = now_ns -
++        (timers_state.cpu_ticks_enabled ? get_clock() : 0);
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++}
++
+ int64_t cpu_get_clock(void)
+ {
+     int64_t ti;
+diff --git a/system/cpus.c b/system/cpus.c
+index 97e5a5e..09c7507 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -212,8 +212,99 @@ void cpu_exec_reset_hold(CPUState *cpu)
+     }
+ }
+ 
++/*
++ * PIMID patch 0009: a guest clock driven by a plugin (simulated time).
++ * Free-running until the plugin's first advance; then the virtual clock is
++ * this counter, moved only by the plugin and by the all-idle skip below.
++ */
++static bool pimid_clock_on;
++static int64_t pimid_clock_ns;
++static int64_t pimid_clock_warped;
++static int64_t pimid_clock_advanced;
++
++static bool pimid_vclock_ticks(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        /* on for any value but an empty one and "0" */
++        const char *s = getenv("PIMID_SYS_VCLOCK");
++        v = s != NULL && s[0] != 0 && strcmp(s, "0") != 0;
++    }
++    return v;
++}
++
++static void pimid_clock_advance__async(CPUState *cpu, run_on_cpu_data data)
++{
++    int64_t delta = data.host_ulong;
++
++    if (!pimid_clock_on) {
++        qatomic_set(&pimid_clock_ns, cpu_get_clock());
++        qatomic_set(&pimid_clock_on, true);
++    }
++    pimid_clock_advanced += delta;
++    qemu_clock_advance_virtual_time(qatomic_read(&pimid_clock_ns) + delta);
++}
++
++void qemu_plugin_pimid_clock_advance(int64_t delta_ns);
++void qemu_plugin_pimid_clock_advance(int64_t delta_ns)
++{
++    if (current_cpu && delta_ns >= 0) {
++        async_run_on_cpu(current_cpu, pimid_clock_advance__async,
++                         RUN_ON_CPU_HOST_ULONG(delta_ns));
++    }
++}
++
++static void pimid_clock_release__async(CPUState *cpu, run_on_cpu_data data)
++{
++    if (pimid_clock_on) {
++        cpu_pimid_clock_rebase(qatomic_read(&pimid_clock_ns));
++        qatomic_set(&pimid_clock_on, false);
++        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++    }
++}
++
++void qemu_plugin_pimid_clock_release(void);
++void qemu_plugin_pimid_clock_release(void)
++{
++    if (current_cpu) {
++        async_run_on_cpu(current_cpu, pimid_clock_release__async,
++                         RUN_ON_CPU_NULL);
++    }
++}
++
++int64_t qemu_plugin_pimid_clock_stat(int which);
++int64_t qemu_plugin_pimid_clock_stat(int which)
++{
++    return which == 0 ? qatomic_read(&pimid_clock_warped)
++         : which == 1 ? qatomic_read(&pimid_clock_advanced)
++         : cpus_get_virtual_clock();
++}
++
++/* every vCPU idle: nothing will advance simulated time, skip to the next timer */
++void pimid_clock_idle_warp(void)
++{
++    int64_t deadline;
++
++    if (!qatomic_read(&pimid_clock_on) || !all_cpu_threads_idle()) {
++        return;
++    }
++    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                          QEMU_TIMER_ATTR_ALL);
++    if (deadline < 0) {
++        return;
++    }
++    if (deadline > 0) {
++        qatomic_set(&pimid_clock_ns, pimid_clock_ns + deadline);
++        qatomic_set(&pimid_clock_warped, pimid_clock_warped + deadline);
++    }
++    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++}
++
+ int64_t cpus_get_virtual_clock(void)
+ {
++    if (qatomic_read(&pimid_clock_on)) {
++        return qatomic_read(&pimid_clock_ns);
++    }
+     /*
+      * XXX
+      *
+@@ -238,6 +329,10 @@ int64_t cpus_get_virtual_clock(void)
+  */
+ void cpus_set_virtual_clock(int64_t new_time)
+ {
++    if (qatomic_read(&pimid_clock_on)) {
++        qatomic_set(&pimid_clock_ns, new_time);
++        return;
++    }
+     if (cpus_accel && cpus_accel->set_virtual_clock) {
+         cpus_accel->set_virtual_clock(new_time);
+     }
+@@ -250,6 +345,9 @@ void cpus_set_virtual_clock(int64_t new_time)
+  */
+ int64_t cpus_get_elapsed_ticks(void)
+ {
++    if (pimid_vclock_ticks()) {   /* PIMID patch 0009: the TSC counts the virtual clock */
++        return cpus_get_virtual_clock();
++    }
+     if (cpus_accel->get_elapsed_ticks) {
+         return cpus_accel->get_elapsed_ticks();
+     }
+@@ -471,6 +569,7 @@ void qemu_process_cpu_events(CPUState *cpu)
+             slept = true;
+             qemu_plugin_vcpu_idle_cb(cpu);
+         }
++        pimid_clock_idle_warp();
+         qemu_cond_wait(cpu->halt_cond, &bql);
+     }
+     if (slept) {
+diff --git a/util/main-loop.c b/util/main-loop.c
+index 65e5dbc..5ef23e1 100644
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -602,6 +602,7 @@ void main_loop_wait(int nonblocking)
+          */
+         icount_start_warp_timer();
+     }
++    pimid_clock_idle_warp();   /* PIMID patch 0009 */
+     qemu_clock_run_all_timers();
+ }
+ 

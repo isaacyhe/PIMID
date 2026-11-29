@@ -1,0 +1,25 @@
+# PIMID kernel event-cost profile `mitigated`: matched to the wall-clock times of an Intel Xeon Gold 6142 (Skylake-SP)
+# running page-table isolation, IBRS and the MDS buffer clear, in cycles of a host core at 2000 MHz. A named option
+# (os_config.profile: mitigated); no CPU model takes it by default. The guest kernel itself runs without those
+# mitigations; their cost is in these constants.
+profile: mitigated
+cpu_models: []
+fallback: false
+host_preset: none
+event_cycles:
+  lock: 0
+  syscall: 580
+  sysret: 739
+  iret: 1406
+  exception: 1550
+  interrupt: 1550
+  kernel_ret: 0
+  kernel_indirect: 0
+  cr3_write: 93
+  invlpg: 0
+  swapgs: 22
+  xsave: 108
+  wrmsr: 0
+  verw: 0
+  context_switch: 0
+  wake: 0

@@ -70,6 +70,9 @@ class VirtualChannel
         return inputBuffer.isReady(curTime);
     }
 
+    // the flit at the head of the buffer, or null (TreeRouter's on-demand wakeups)
+    inline flit* peekHead() { return inputBuffer.isEmpty() ? nullptr : inputBuffer.peekTopFlit(); }
+
     inline void
     insertFlit(flit *t_flit)
     {

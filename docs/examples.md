@@ -54,6 +54,18 @@ PIMID_COSIM_NO_OFFLOAD=1 ./build/pimid --method exec \
 See [cosim.md](cosim.md) and [benchmarks.md](benchmarks.md) for the full
 experiment shape.
 
+### A host alone under Linux (`host_only_linux.yaml`)
+
+`host_only_linux.yaml` is a host with 4 OoO cores and its own DDR5 main memory, and no device, under a Linux guest
+(`os: linux`). The guest has one memory node, the host's memory, and every access goes to the host's own replayed
+memory controller. A host alone runs only under `os: linux` (with `os: none` a host needs a device); it is the
+host-only Linux baseline and the machine the kernel event-cost calibration runs on (`guest/calib/run_sim.py`).
+
+```bash
+./build/pimid --method exec --config examples/host_only_linux.yaml \
+    --workload guest/out/bin/stream_triad_omp --size 16384 --workload-type openmp
+```
+
 ## Run one
 
 ```bash

@@ -1,0 +1,1 @@
+console=ttyS0 quiet panic=-1 nokaslr norandmaps tsc=reliable spectre_v2=off spec_rstack_overflow=off noreplace-smp

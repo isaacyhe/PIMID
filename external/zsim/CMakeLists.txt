@@ -47,6 +47,28 @@ target_compile_options(pimid_trace PRIVATE
 target_link_libraries(pimid_trace PRIVATE pthread)
 
 # ============================================================
+# Target 1b: libpimid_detboot.so (system mode: the boot of a deterministic snapshot)
+# ============================================================
+# The guest runner loads it into the QEMU that boots the guest for os_config.snapshot_deterministic: the clock the
+# plugin owns (QEMU patch 0010) and the untimed phase's schedule, until the guest's snapshot point.
+
+add_library(pimid_detboot SHARED
+    src/detboot_plugin.cpp
+    src/det_sched.cpp
+)
+
+target_include_directories(pimid_detboot PRIVATE
+    ${QEMU_PLUGIN_INCLUDE}
+)
+
+target_compile_options(pimid_detboot PRIVATE
+    -fvisibility=hidden
+    -Wall -Wextra -O2
+)
+
+target_link_libraries(pimid_detboot PRIVATE pthread)
+
+# ============================================================
 # Target 2: libzsim_qemu.so (full ZSim simulation in QEMU)
 # ============================================================
 # C++, links all Pin-independent ZSim simulation core files.
@@ -103,6 +125,8 @@ set(ZSIM_SIM_SRCS
     # QEMU-specific replacements
     src/decoder_simple.cpp      # replaces decoder.cpp (no XED)
     src/qemu_zsim_plugin.cpp    # replaces zsim.cpp (QEMU frontend)
+    src/sys_mode.cpp            # system mode (qemu-system): the os record, the TLB, kernel-event classes
+    src/det_sched.cpp           # system mode: the deterministic schedule of the untimed phase
     src/qemu_stubs.cpp          # stubs for virt/syscall_name (no Pin)
 )
 
@@ -176,6 +200,13 @@ if(LIBCONFIG_LIBRARY)
     target_link_libraries(zsim_qemu PRIVATE ${LIBCONFIG_LIBRARY})
 else()
     target_link_libraries(zsim_qemu PRIVATE config++)
+endif()
+
+# System mode reads the os record params/os/default.yaml (sys_mode.cpp), located as pimid_lib locates the part
+# records: this compiled-in source path, or PIMID_PARAMS at run time.
+target_compile_definitions(zsim_qemu PRIVATE PIMID_PARAMS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../params")
+if(TARGET yaml-cpp)
+    target_link_libraries(zsim_qemu PRIVATE yaml-cpp)
 endif()
 
 # ============================================================

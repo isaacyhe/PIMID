@@ -42,12 +42,14 @@
 #include <chrono>
 #include <iomanip>
 #include <algorithm>
+#include <dirent.h>   // os_config.profile: the profiles shipped
 #include <set>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <signal.h>
+#include <sys/prctl.h>   // PR_SET_PDEATHSIG: a launch child ends with pimid
 #include <cerrno>
 #include <limits.h>
 #include <libgen.h>
@@ -1105,7 +1107,9 @@ static const char* const kGuestPimidVars[] = {   // the PIMID_* variables the sh
     "PIMID_MPI_RANKS", "PIMID_MPI_RANK", "PIMID_MPI_SHM", "PIMID_MPI_TRACE",                   // MPI shim
     "PIMID_MPI_CONTEND_POINTS", "PIMID_DEBUG_CONTEND", "PIMID_PIM_RUNTIME",
     "PIMID_HOST_CORES", "PIMID_DEVICE_PES", "PIMID_SPM_CHECK_BYTES",                            // benchmarks/include
-    "PIMID_BARNES_POOL_FAULT", "PIMID_BARNES_COINCIDE_FAULT"};                                 // splash3 barnes
+    "PIMID_BARNES_POOL_FAULT", "PIMID_BARNES_COINCIDE_FAULT",                                  // splash3 barnes
+    "PIMID_TARGET_MAP", "PIMID_TARGET_PES", "PIMID_TARGET_QUIET", "PIMID_TARGET_TRACE",         // OpenMP target plugin (OS mode)
+    "PIMID_PE_WAIT", "PIMID_PE_HEAP_KB", "PIMID_PE_PIN_MB", "PIMID_PIN_CACHE"};                // guest/libpimid (OS mode)
 /* (1.12.192): the OpenMP runtime's variables by name (GCC 14 libgomp: the OpenMP 5.2 variables and its GOMP_
  * extensions). An OMP_ or GOMP_ variable of pimid's environment reaches the guest only if it is one of these
  * (with the device suffixes _ALL, _DEV and _DEV_<n> of the variables that take them): the OpenMP runtime scans
@@ -1342,6 +1346,37 @@ static bool binaryHasRoiMarkers(const std::string& path) {
     return false;
 }
 
+/* The shared libraries an ELF program names (DT_NEEDED), from its section headers; empty for a static program or a
+ * file that is not a 64-bit ELF. */
+static std::vector<std::string> binaryNeededLibraries(const std::string& path) {
+    std::vector<std::string> out;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return out;
+    const std::string d((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (d.size() < sizeof(Elf64_Ehdr) || d.compare(0, 4, "\x7f" "ELF") != 0 || d[EI_CLASS] != ELFCLASS64) return out;
+    Elf64_Ehdr eh;
+    std::memcpy(&eh, d.data(), sizeof eh);
+    auto shdr = [&](unsigned i, Elf64_Shdr* s) {
+        const uint64_t o = eh.e_shoff + (uint64_t)i * eh.e_shentsize;
+        if (eh.e_shentsize < sizeof(Elf64_Shdr) || o + sizeof(Elf64_Shdr) > d.size()) return false;
+        std::memcpy(s, d.data() + o, sizeof *s);
+        return true;
+    };
+    for (unsigned i = 0; i < eh.e_shnum; i++) {
+        Elf64_Shdr s, str;
+        if (!shdr(i, &s) || s.sh_type != SHT_DYNAMIC || !shdr(s.sh_link, &str)) continue;
+        for (uint64_t o = s.sh_offset; o + sizeof(Elf64_Dyn) <= s.sh_offset + s.sh_size && o + sizeof(Elf64_Dyn) <= d.size();
+             o += sizeof(Elf64_Dyn)) {
+            Elf64_Dyn e;
+            std::memcpy(&e, d.data() + o, sizeof e);
+            if (e.d_tag == DT_NULL) break;
+            if (e.d_tag != DT_NEEDED || str.sh_offset + e.d_un.d_val >= d.size()) continue;
+            out.push_back(std::string(d.c_str() + str.sh_offset + e.d_un.d_val));
+        }
+    }
+    return out;
+}
+
 /* Builds the full QEMU command line of a launch child: qemu, the guest-image
  * options (with the caller's -E entries), -plugin <plugin>, --, the guest's
  * argv. */
@@ -1403,6 +1438,67 @@ static void closeInheritedFds() {
     for (long fd = 3; fd < maxFd; ++fd) close((int)fd);
 }
 
+/* A signal to pimid (SIGTERM, SIGINT or SIGHUP: a job's time limit, a cell's timeout, Ctrl-C) reaches its launch
+ * children: the handler forwards it to every child still running, and one that has not ended PIMID_TERM_GRACE_S
+ * seconds later (default 15) is killed. Each child also has the kernel send it SIGTERM when pimid itself dies
+ * (PR_SET_PDEATHSIG), so a pimid killed outright leaves no QEMU running on, writing into its log. After a forwarded
+ * signal pimid ends with 128 + the signal once its child has: a run cut short is not parsed. */
+static volatile pid_t g_launchKids[256];
+static volatile sig_atomic_t g_launchKidN = 0;
+static volatile sig_atomic_t g_termSig = 0;
+static unsigned g_termGraceS = 15;
+static void launchKidsSignal(int sig) {
+    for (int i = 0; i < (int)g_launchKidN; i++) if (g_launchKids[i] > 0) kill(g_launchKids[i], sig);
+}
+static void onTermAlarm(int) { launchKidsSignal(SIGKILL); }
+static void onTermSignal(int sig) {
+    if (g_termSig) return;
+    g_termSig = sig;
+    launchKidsSignal(sig);
+    alarm(g_termGraceS);
+}
+static void installTermForwarding() {
+    if (const char* g = getenv("PIMID_TERM_GRACE_S")) { const int v = atoi(g); if (v > 0) g_termGraceS = (unsigned)v; }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onTermSignal;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    for (int s : {SIGTERM, SIGINT, SIGHUP}) sigaction(s, &sa, nullptr);
+    struct sigaction al;
+    memset(&al, 0, sizeof(al));
+    al.sa_handler = onTermAlarm;
+    al.sa_flags = SA_RESTART;
+    sigemptyset(&al.sa_mask);
+    sigaction(SIGALRM, &al, nullptr);
+}
+/* fork() for a launch child (a QEMU, or the guest runner that starts one) */
+static pid_t forkLaunchChild() {
+    const pid_t parent = getpid();
+    const pid_t pid = fork();
+    if (pid == 0) {
+        for (int s : {SIGTERM, SIGINT, SIGHUP, SIGALRM}) signal(s, SIG_DFL);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent) _exit(128 + SIGTERM);   // pimid died before the request took
+    } else if (pid > 0 && g_launchKidN < 256) {
+        g_launchKids[g_launchKidN] = pid;
+        g_launchKidN = g_launchKidN + 1;
+    }
+    return pid;
+}
+static int waitLaunchChild(pid_t pid, int* status) {
+    int r;
+    do r = waitpid(pid, status, 0); while (r < 0 && errno == EINTR);
+    for (int i = 0; i < (int)g_launchKidN; i++) if (g_launchKids[i] == pid) g_launchKids[i] = -1;
+    return r;
+}
+static void termExitIfSignalled() {
+    if (!g_termSig) return;
+    std::cerr << "\n[pimid] stopped by signal " << (int)g_termSig << ": the guest run ended with it; nothing is parsed or priced."
+              << std::endl;
+    _exit(128 + (int)g_termSig);
+}
+
 static void execGuestQemu(const std::vector<std::string>& argvOwned) {
     closeInheritedFds();
     std::vector<char*> a;
@@ -1448,6 +1544,48 @@ static std::string findQemuBinary() {
         }
     }
     return "";
+}
+
+/* os: linux -- the system-mode QEMU: PIMID_QEMU_SYSTEM, then where scripts/build_qemu.sh installs it
+ * (external/qemu-system/bin/, with its firmware in external/qemu-system/share/qemu/), then PATH. */
+static std::string findQemuSystemBinary() {
+    if (const char* q = getenv("PIMID_QEMU_SYSTEM")) {
+        if (q[0] && access(q, X_OK) == 0) return std::string(q);
+        std::cerr << "[qemu] PIMID_QEMU_SYSTEM=" << q << " is not executable; falling back to the search path." << std::endl;
+    }
+    const std::string root = getPimidRoot();
+    std::vector<std::string> paths = {root + "/external/qemu-system/bin/qemu-system-x86_64"};
+    if (const char* path_env = getenv("PATH")) {
+        std::istringstream ss(path_env);
+        std::string dir;
+        while (std::getline(ss, dir, ':')) paths.push_back(dir + "/qemu-system-x86_64");
+    }
+    for (const auto& p : paths)
+        if (access(p.c_str(), X_OK) == 0) return p;
+    return "";
+}
+
+/* os: linux -- the CPU models a qemu-system-x86_64 knows: the names its `-cpu help` lists (the first word of each
+ * indented line under "Available CPUs:", up to the blank line before the CPUID flags). Empty when the binary does not
+ * run or lists none. */
+static std::set<std::string> qemuSystemCpuModels(const std::string& qemu) {
+    std::set<std::string> models;
+    std::string quoted = "'";
+    for (char c : qemu) { if (c == '\'') quoted += "'\\''"; else quoted += c; }
+    quoted += "'";
+    FILE* p = popen((quoted + " -cpu help </dev/null 2>/dev/null").c_str(), "r");
+    if (!p) return models;
+    char buf[4096];
+    bool listing = false;
+    while (fgets(buf, sizeof buf, p)) {
+        std::istringstream ls(buf);
+        std::string name;
+        if (std::strncmp(buf, "Available CPUs:", 15) == 0) listing = true;
+        else if (listing && (buf[0] == ' ' || buf[0] == '\t') && (ls >> name)) models.insert(name);
+        else listing = false;
+    }
+    if (pclose(p) != 0) models.clear();
+    return models;
 }
 
 /* 1.11.90: EVERY SHARED OBJECT PIMID LOADS FOR ITSELF IS VERSION-CHECKED.
@@ -3368,9 +3506,10 @@ static const char* kSchemaPaths[] = {
     "power.pcie.model", "power.pcie.num_channels", "power.pcie.num_lanes", "power.pcie.num_units", "power.pcie.pj_per_bit_override", "power.pcie.total_load_perc",
     "power.pcie.controller_clock_mhz", "power.link.controller_clock_mhz", "power.models.ucie_link",   // 1.12.18
     "power.pcie.process_node_nm", "power.link.process_node_nm",   // 1.12.18: two-node UCIe rows
+    "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -3387,6 +3526,9 @@ static const char* kSchemaPaths[] = {
      * noc, cache, core, technology) is accepted under system.devices[] as well (schemaPathsAll, 1.11.107). */
     "system.devices[].attachment", "system.devices[].frequency_mhz", "system.devices[].is_default_mem", "system.devices[].name",
     "system.devices[].num_pes", "system.devices[].pe_type", "system.devices[].tech_node_nm", "system.devices[].type",
+    /* the PE device's page faults in OS mode (an os: linux host): pin or replay, and replay's settings */
+    "system.devices[].faults", "system.devices[].fault_config.migrate", "system.devices[].fault_config.report_ns",
+    "system.devices[].fault_config.replay_ns",
     /* PIMID 1.12.18 (per-die process): one block per die the device has. */
     "system.devices[].process.logic_die.node_nm", "system.devices[].process.logic_die.device_type",
     "system.devices[].process.dram_die.generation", "system.devices[].process.dram_die.node_nm",
@@ -3415,7 +3557,9 @@ static const char* kSchemaPaths[] = {
     "system.hosts[].mem.bandwidth_gbs", "system.hosts[].mem.capacity_gb", "system.hosts[].mem.channels", "system.hosts[].mem.technology", "system.hosts[].memory.bandwidth_mbs",
     "system.hosts[].memory.channels", "system.hosts[].memory.dram_replay", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
     "system.hosts[].memory.host_path.phy_ns", "system.hosts[].memory.latency_adder_ns", "system.hosts[].memory.technology", "system.hosts[].memory.topology", "system.hosts[].name", "system.hosts[].noc.hop_cycles",
-    "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].tech_node_nm", "system.hosts[].workload.args",
+    "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].preset",
+    "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus",
+    "system.hosts[].os_config.initrd", "system.hosts[].os_config.kernel", "system.hosts[].os_config.kernel_profile", "system.hosts[].os_config.memory", "system.hosts[].os_config.mpi_bind", "system.hosts[].os_config.mpi_runtime", "system.hosts[].os_config.perturb_seed", "system.hosts[].os_config.phase_ns", "system.hosts[].os_config.profile", "system.hosts[].os_config.snapshot", "system.hosts[].os_config.snapshot_deterministic", "system.hosts[].os_config.untimed_turn_insns", "system.hosts[].tech_node_nm", "system.hosts[].workload.args",
     "system.hosts[].workload.binary", "system.hosts[].workload.env",
     "system.launch.ack_bytes", "system.launch.cmd_bytes", "system.launch.dispatch_ns", "system.launch.doorbell_ns",
     "system.network.frequency_ghz", "system.network.input_buffer_depth", "system.network.latency_cycles", "system.network.link_width_bits", "system.network.links", "system.network.model",
@@ -3561,6 +3705,18 @@ static void refuseUnknownKeys(const YAML::Node& root) { std::vector<std::string>
 struct UnifiedConfig {
     // Simulation dimensions
     std::string method;  // "exec", "trace", or "trace-gen"
+    std::string guest_os = "none";  // "linux" when the run's host has os: linux (resolved after the YAML and --os)
+    /* os: linux: the guest's physical memory, two NUMA nodes (generateSystemConfig lays them out from the configuration;
+     * execGuestLinux hands the sizes to the guest runner, which gives them to QEMU). Node 0 is the host's memory, with the
+     * guest CPUs: [0, node0_low) and, above 4 GiB, the rest of node0 bytes. Node 1 is the device's memory, without CPUs:
+     * [node1_base, node1_base + node1). */
+    struct GuestLayout {
+        bool on = false;
+        bool single = false;              // no device: one node, the host's memory (node0); no node 1
+        bool shared = true;               // the device is the host's memory (no system.memories[] entry)
+        uint64_t node0 = 0, node0_low = 0, node1 = 0, node1_base = 0;
+        uint64_t host_pages_per_unit = 0, node1_pages_per_unit = 0, units = 0, pages_per_unit = 0;
+    } guest_layout;
     std::string scope;   // "device" or "system" ("cosim" remapped to "system")
 
     // Trace options
@@ -4251,6 +4407,9 @@ struct UnifiedConfig {
 
     // Simulation parameters
     int phase_length;
+    bool phase_length_given = false;      // simulation.phase_length set in the YAML
+    int dram_epoch_cycles_cfg = 10000;    // simulation.dram_epoch_cycles (the DRAM epoch, in cycles)
+    bool dram_epoch_phases_given = false; // simulation.dram_epoch_phases set (the epoch in phases)
     long long max_instructions;
     int stats_interval;
 
@@ -4395,6 +4554,10 @@ struct UnifiedConfig {
     std::string link_class_implied;         // 1.11.103: the class the device's attachment implies (named beside a configured override)
     int pcie_header_bytes = -1;            // 1.11.94: -1 = derive from the link class; 0 is a real value (interposer)
     double pcie_coherence_extra_ns = 0.0;  // avg extra latency for coherent access
+    /* os: linux: what a host load or store of a line in the device's memory node adds over the link (power.link.load_store_ns);
+     * < 0 = the link class's row of params/link/load_store.yaml */
+    double link_load_store_ns = -1.0;
+    std::string link_load_store_path;   // the key that set it
 
     // Host<->device TWO-LAYER BRIDGE (1.7.1). protocol x phy selects the
     // per-transaction overhead + phy pipeline latency; ALL fields optional,
@@ -4492,6 +4655,10 @@ struct UnifiedConfig {
         int l3_slice_kb = -1;   // a HOST node's cache.l3_slice_kb: the priced slice size in KB; -1 absent
         bool l3_banks_given = false;   // the configuration gave cache.l3_banks (the record's bank rule otherwise)
         int l3_price_slices = 0, l3_price_slice_kb = 0;   // resolved (applyHostCacheRecord): the L3 is priced as these slices
+        /* a HOST node's named preset (system.hosts[].preset, params/host/<name>.yaml): its clock, L3 size and caches replace
+         * the defaults and the cache record's host core for every key the configuration does not give */
+        std::string host_preset;
+        pimid::params::HostPreset preset;
 
         // Memory
         std::string memory_tech = "DDR4";
@@ -4636,6 +4803,30 @@ struct UnifiedConfig {
         // Per-node workload (optional -- inherits top-level if empty)
         std::string workload_binary;
         std::vector<std::string> workload_args;
+
+        /* A host's operating system (system.hosts[].os): none = the workload runs under qemu-x86_64 (user mode);
+         * linux = it runs in a Linux guest under qemu-system-x86_64 (guest/run/pimid-guest). The os_config keys
+         * (system.hosts[].os_config) apply to linux only; empty or 0 = the guest runner's default. */
+        std::string os = "none";
+        bool os_config_given = false;
+        std::string os_kernel, os_kernel_profile, os_initrd, os_cmdline, os_memory, os_cpu_model, os_snapshot;
+        std::string os_profile;   // os_config.profile: the kernel event-cost profile (params/os/profiles/<name>.yaml); "" = the CPU model's
+        int os_cpus = 0;   // 0 = num_cores
+        bool os_snapshot_det = true;    // os_config.snapshot_deterministic: the snapshot's boot repeats on every host
+        double os_phase_ns = 0.0;       // os_config.phase_ns: the simulator's phase, in ns of guest time (0 = simulation.phase_length)
+        /* A compute device's page faults in OS mode (system.devices[].faults, its PE device in the guest): pin = the driver
+         * pins the launching process's present pages and a PE touching a missing page ends the launch; replay = a PE stalls
+         * on the fault, the driver resolves it and the PE runs the access again. fault_config is read with replay only:
+         * migrate (none or on_fault: the faulted pages go on the device's memory node), report_ns and replay_ns (the
+         * device's latencies; below 0 = from the bridge model). */
+        std::string pe_faults = "pin";
+        bool pe_faults_given = false;
+        std::string pe_migrate = "none";
+        double pe_fault_report_ns = -1.0, pe_fault_replay_ns = -1.0;
+        std::string os_turn;            // os_config.untimed_turn_insns: a number (0 = adaptive), "adaptive", or "" (params/os/default.yaml)
+        int os_perturb_seed = 0;        // os_config.perturb_seed: 0 = the image as built; k > 0 = a k-dependent padding member
+        std::string os_mpi_runtime = "pimid";   // os_config.mpi_runtime: an MPI program's ranks are threads of one process (pimid) or MPICH processes (mpich)
+        std::string os_mpi_bind = "core";       // os_config.mpi_bind (mpich): each rank bound to one CPU (core) or left to the guest's scheduler (none)
 
         /* 1.11.107 (ONE VOCABULARY): where the node sits in the YAML
          * ("system.devices[0]"; empty for a synthesized node); for a device node
@@ -5309,7 +5500,7 @@ static L3PriceOrg l3PriceOrg(const UnifiedConfig::SystemNode* host, int total_kb
     return o;
 }
 static bool applyHostCacheRecord(UnifiedConfig::SystemNode& n, const UnifiedConfig& config) {
-    const auto& H = g_cache_rec.host;
+    const auto& H = n.host_preset.empty() ? g_cache_rec.host : n.preset.host;   // a host preset's caches replace the record's host core
     const double f = n.frequency_mhz > 0.0 ? n.frequency_mhz : config.frequency_mhz;
     const bool l3_sz_absent = n.l3_kb < 0;
     n.l3_banks_given = n.l3_banks != -1;
@@ -5436,7 +5627,7 @@ static bool applyHostCacheRecord(UnifiedConfig::SystemNode& n, const UnifiedConf
         n.l3_fabric_comp = true;
         n.host_cache_path_cycles = total;
     }
-    std::cout << "[params] " << n.name << " caches (cache record, host core): L1D " << n.l1d_kb << " KB " << n.l1d_ways << "-way " << l1_hit << " cycles"
+    std::cout << "[params] " << n.name << " caches (" << (n.host_preset.empty() ? std::string("cache record, host core") : "host preset " + n.host_preset) << "): L1D " << n.l1d_kb << " KB " << n.l1d_ways << "-way " << l1_hit << " cycles"
               << ", L1I " << n.l1i_kb << " KB " << n.l1i_ways << "-way, L2 " << n.l2_kb << " KB " << n.l2_ways << "-way"
               << (l2_rec ? " " + std::to_string(H.l2.cycles) + " cycles load-to-use (" + std::to_string(l2_acc) + " beyond the L1D)" : std::string(" ") + std::to_string(l2_acc) + " cycles")
               << (n.enable_l3 ? ", L3 " + std::to_string(n.l3_kb) + " KB " + std::to_string(n.l3_ways) + "-way" +
@@ -10541,18 +10732,27 @@ static void normalizeSystemConfig(UnifiedConfig& config) {
      * alone, or a host with only system.memories[] entries, is a host-only system, whose run is not supported in this build (it needs the multi-host /
      * multi-device / multi-memory implementation). Through 1.12.12 a host with a memory and no device loaded and emitted a
      * system the 1.12 model does not define, and a bare host stopped with rc 1 and no explanation. */
-    bool has_host = false, has_compute = false, has_memory = false;
+    bool has_host = false, has_compute = false, has_memory = false, host_linux = false;
     for (const auto& n : config.system_nodes) {
-        if (n.role == UnifiedConfig::SystemNode::HOST) has_host = true;
+        if (n.role == UnifiedConfig::SystemNode::HOST) { has_host = true; if (n.os == "linux") host_linux = true; }
         else if (n.device_type == UnifiedConfig::SystemNode::COMPUTE) has_compute = true;
         else has_memory = true;
     }
-    if (has_host && !has_compute) {
+    /* os: linux: a host alone (no device, no system.memories[] entry) is a host-only Linux machine: the guest has one
+     * memory node, the host's memory on its own controller (hosts[].memory), sized by os_config.memory
+     * (emitGuestMemoryBlock). Under os: none a host alone stays refused. */
+    const bool host_only_linux = has_host && host_linux && !has_compute && !has_memory;
+    if (has_host && !has_compute && !host_only_linux) {
         std::cerr << "[config] FATAL: this system has a host and no device (no system.devices[] entry, a memory with PEs)"
-                  << (has_memory ? ", only system.memories[]" : "") << ": a host-only system is not supported in this build (it needs the multi-host /"
-                     " multi-device / multi-memory implementation). 1.12 runs one device alone, or one host with one device,"
-                     " optionally with the host's own main memory as one system.memories[] entry (1.12.13). Add a device under"
-                     " system.devices." << std::endl;
+                  << (has_memory ? ", only system.memories[]" : "") << ": "
+                  << (host_linux ? "under os: linux a host alone takes its memory from hosts[].memory, and a host with only"
+                                   " system.memories[] is a multi-memory system, which this build does not support. Remove the"
+                                   " system.memories[] entry, or add a device under system.devices."
+                                 : "under os: none a host-only system is not supported in this build (it needs the multi-host /"
+                                   " multi-device / multi-memory implementation). 1.12 runs one device alone, or one host with one"
+                                   " device, optionally with the host's own main memory as one system.memories[] entry (1.12.13). Add"
+                                   " a device under system.devices, or run the host alone under os: linux (one guest memory node).")
+                  << std::endl;
         exit(2);
     }
 
@@ -18342,13 +18542,21 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
      * time; the host/device wall-cycle fields reconcile to the same window. */
     const bool roi_wall_stamped = (zsim_stats.roi_wall_source == 1 || zsim_stats.roi_wall_source == 3) && zsim_stats.roi_wall_cycles > 0;   // 1.12.18: 3 = single-process cut
     std::string wall_owner = "none";
+    /* OS mode: the run time is the elapsed time on the global clock, which is the host's (one host): its cycles go to
+     * seconds at the host's frequency, whatever clock a device runs at; each node's busy cycles still bound the window
+     * from below at that node's own clock */
+    const bool os_mode = (config.guest_os == "linux");
+    double global_mhz = 0.0;
+    if (os_mode)
+        for (const auto& node : config.system_nodes)
+            if (node.role == UnifiedConfig::SystemNode::HOST && node.frequency_mhz > 0) global_mhz = node.frequency_mhz;
     for (const auto& node : config.system_nodes) {
         if (node.num_cores == 0 || node.frequency_mhz <= 0) continue;
         uint64_t node_wall =
             (node.role == UnifiedConfig::SystemNode::HOST)
                 ? zsim_stats.host_wall_cycles : zsim_stats.dev_wall_cycles;
         if (node_wall == 0) continue;
-        if (roi_wall_stamped) node_wall = std::max(node_wall, zsim_stats.roi_wall_cycles);
+        if (roi_wall_stamped && !(os_mode && global_mhz > 0)) node_wall = std::max(node_wall, zsim_stats.roi_wall_cycles);
         /* 1.12.189: device ranks keep their per-PE window, raised by the DRAM balance no
          * barrier applied (roiWallCycles carries it on the other sources) */
         if (zsim_stats.roi_wall_source == 2 && zsim_stats.dev_wall_cycles > 0 && node.role != UnifiedConfig::SystemNode::HOST) {
@@ -18367,6 +18575,15 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
             node_wall = zsim_stats.roi_wall_cycles;
         double t = static_cast<double>(node_wall) / (node.frequency_mhz * 1e6);
         if (t > wall_seconds) { wall_seconds = t; wall_owner = node.name; }
+    }
+    if (os_mode && global_mhz > 0 && roi_wall_stamped) {
+        const double t = static_cast<double>(zsim_stats.roi_wall_cycles) / (global_mhz * 1e6);
+        if (t >= wall_seconds) {
+            wall_seconds = t;
+            std::ostringstream o;
+            o << "global (the host's, " << static_cast<int>(global_mhz) << " MHz)";
+            wall_owner = o.str();
+        }
     }
     pimid::fmt_scoped(std::cout) << "  [run time] window " << std::setprecision(9) << wall_seconds << " s = "
               << (roi_wall_stamped ? std::string(zsim_stats.roi_wall_source == 3 ? "ROI elapsed wall clock, the latest ROI end on the cores' own clocks (single-process cut: the device PEs, the host cores when no PE ran; roiWallCycles "
@@ -21447,7 +21664,7 @@ static void emitHostMemBlock(std::ostream& out, const UnifiedConfig& config,
         if (!dev)
             for (const auto& n : config.system_nodes)
                 if (n.role == UnifiedConfig::SystemNode::DEVICE) { dev = &n; break; }
-        const bool coupled = dev ? dev->is_default_mem : true;
+        const bool coupled = dev ? dev->is_default_mem : false;   // no device (a host-only Linux machine): the host's own memory
         const bool host_is_dram = pimid::isDRAM(pimid::parseMemoryTechnology(host.memory_tech));
         const bool mpi_trace = (config.workload_type == "mpi" && config.method != "exec");
         std::string off_why;
@@ -21783,6 +22000,27 @@ static uint32_t bridgeCrossingCycles(const BridgeDefaults& d, uint32_t bytes,
     return phy_cyc + proto_cyc + ser;
 }
 
+/* The sys.peFault { ... } block: the PE device's replayable page faults (OS mode, faults: replay; QEMU patch 0013),
+ * emitted only then. A latency the YAML gave is converted at the host's clock, as the launch block's; one it did not
+ * give is left to the plugin, which prices it with the bridge model. */
+static void emitZSimPeFaultBlock(std::ostream& out, const UnifiedConfig& config, double ref_freq_mhz) {
+    const UnifiedConfig::SystemNode* host = nullptr;
+    const UnifiedConfig::SystemNode* pdev = nullptr;
+    for (const auto& n : config.system_nodes) {
+        if (!host && n.role == UnifiedConfig::SystemNode::HOST) host = &n;
+        if (!pdev && n.role == UnifiedConfig::SystemNode::DEVICE && n.num_pes > 0) pdev = &n;
+    }
+    if (!host || host->os != "linux" || !pdev || pdev->pe_faults != "replay") return;
+    const double f = (ref_freq_mhz > 0.0) ? ref_freq_mhz : 1000.0;
+    out << "\n    peFault = {\n";
+    out << "        replay = 1;\n";
+    if (pdev->pe_fault_report_ns >= 0.0)
+        out << "        reportCycles = " << (uint64_t)(pdev->pe_fault_report_ns * f / 1000.0 + 0.5) << ";\n";
+    if (pdev->pe_fault_replay_ns >= 0.0)
+        out << "        replayCycles = " << (uint64_t)(pdev->pe_fault_replay_ns * f / 1000.0 + 0.5) << ";\n";
+    out << "    };\n";
+}
+
 // Emit the sys.launch { ... } block (1.7.3, HANDOFF ISSUE 2). doorbell/dispatch
 // ns are cycle-converted at the host/reference clock; cmd/ack bytes cross the
 // two-layer bridge at runtime. The plugin charges the total on the host core at
@@ -21815,6 +22053,151 @@ static void emitZSimLaunchBlock(std::ostream& out, const UnifiedConfig& config,
                   << " bridge_ack(" << ack_bytes << "B)=" << ack_cyc << "cy"
                   << " -> total=" << total << "cy (" << total_ns << "ns @ " << f << "MHz)\n";
     }
+}
+
+/* os: linux: a guest RAM size as QEMU's -m takes it (a number of MiB, or a number with K, M, G or T), in bytes; false if
+ * it is not one */
+static bool parseGuestSize(const std::string& m, uint64_t* bytes) {
+    size_t d = 0;
+    while (d < m.size() && std::isdigit(static_cast<unsigned char>(m[d]))) ++d;
+    if (d == 0 || d > 15 || !(d == m.size() || (d + 1 == m.size() && std::strchr("KkMmGgTt", m[d])))) return false;
+    const uint64_t v = std::stoull(m.substr(0, d));
+    const char u = (d == m.size()) ? 'M' : static_cast<char>(std::toupper(static_cast<unsigned char>(m[d])));
+    const int sh = (u == 'K') ? 10 : (u == 'M') ? 20 : (u == 'G') ? 30 : 40;
+    if (v > (~0ull >> sh)) return false;
+    *bytes = v << sh;
+    return true;
+}
+
+/* os: linux -- THE GUEST'S PHYSICAL MEMORY: two NUMA nodes (design note Section 3.2).
+ *
+ * Node 0 is the host's memory and holds every guest CPU; node 1 is the device's memory and holds none. The guest kernel
+ * places pages itself (first touch, mbind, numactl), and the plugin prices a host access by the node its guest-physical
+ * address lands in. The guest runner gives QEMU's pc machine one memory backend per node and max-ram-below-4g = the part
+ * of node 0 below 4 GiB, so the layout is fixed by the two sizes alone:
+ *   node 0: [0, L) and, if larger than L, [4 GiB, 4 GiB + S0 - L), with L = min(S0, 3 GiB);
+ *   node 1: [4 GiB + S0 - L, + S1).
+ * Sizes, from the configuration (U = the device's placement units, P = pages per unit: the device's address map holds
+ * U x P x 4 KiB, its capacity):
+ *   - the device is the host's memory (no system.memories[] entry, the 1.12 co-simulation's default): the host keeps using
+ *     the device's array, as it does in user mode. Node 0 (S0 = os_config.memory) is the host's share of that array: the
+ *     lowest h = ceil(S0 / (U x 4 KiB)) pages of every unit, laid out by the host's interleave; node 1 is the rest, the
+ *     device's address map over P - h pages of every unit (S1 = U x (P - h) x 4 KiB). Both are behind the host's memory
+ *     controller, the device's replayed controller (one controller for the shared array).
+ *   - a declared host memory (system.memories[]): node 0 (S0 = os_config.memory) is that memory, on its own controller;
+ *     node 1 is the whole device (S1 = U x P x 4 KiB), reached over the host-device link on the device's controller.
+ * Frame f of node 1 is page h + f mod (P - h) of unit f / (P - h): each unit holds one contiguous block of the node's
+ * frames, as the device's address map lays a unit out (pages_per_unit). Emits sys.guestMemory for zsim and records the
+ * layout in config.guest_layout for the guest runner. */
+static void emitGuestMemoryBlock(std::ostream& out, UnifiedConfig& config, const UnifiedConfig::SystemNode& host) {
+    const UnifiedConfig::SystemNode* dev = nullptr;
+    for (const auto& n : config.system_nodes)
+        if (n.role == UnifiedConfig::SystemNode::DEVICE && n.device_type == UnifiedConfig::SystemNode::COMPUTE) { dev = &n; break; }
+    auto& L = config.guest_layout;
+    L = UnifiedConfig::GuestLayout();
+    const std::string m = host.os_memory.empty() ? std::string("1G") : host.os_memory;
+    uint64_t s0 = 0;
+    if (!parseGuestSize(m, &s0) || s0 == 0 || (s0 & ((1ull << 20) - 1))) {
+        std::cerr << "[config] FATAL: " << host.cfg_path << ".os_config.memory is '" << m << "'; the guest's first memory node"
+                     " (the host's memory) takes a whole number of MiB (a number of MiB, or a number with K, M, G or T)." << std::endl;
+        std::exit(2);
+    }
+    if (!dev) {   /* a host-only Linux machine (normalizeSystemConfig): one node, the host's memory, on the host's controller
+                   * (hosts[].memory); zsim gets no guestMemory block, so every request goes to that controller */
+        L.on = true; L.single = true; L.shared = false;
+        L.node0 = s0; L.node0_low = std::min<uint64_t>(s0, 3ull << 30);
+        std::cout << "  [guest] memory: one node, the host's memory (" << (s0 >> 20) << " MiB, " << host.cfg_path
+                  << ".os_config.memory), with the guest CPUs: the configuration has no device" << std::endl;
+        return;
+    }
+    L.shared = dev->is_default_mem;
+    const uint64_t units = (uint64_t)((config.total_mem_orgs > 0) ? config.total_mem_orgs
+                                       : (config.placement_level == "SUBARRAY" ? config.num_banks * config.subarrays_per_bank : config.num_banks));
+    const uint64_t ppu = (uint64_t)std::max(1, config.pages_per_unit);
+    const uint64_t cap = units * ppu * 4096ull;
+    uint64_t h = 0;
+    if (L.shared) {
+        h = (s0 + units * 4096ull - 1) / (units * 4096ull);
+        if (h >= ppu) {
+            std::cerr << "[config] FATAL: os: linux with the device as the host's memory: the guest's first memory node (the"
+                         " host's memory, " << host.cfg_path << ".os_config.memory = " << m << ") is a share of the device's "
+                      << (cap >> 20) << " MiB (" << units << " units of " << (ppu * 4) << " KiB), and it leaves the device no"
+                         " memory for the second node. Give os_config.memory less, or declare the host's own memory under"
+                         " system.memories[]." << std::endl;
+            std::exit(2);
+        }
+    }
+    uint64_t s1 = units * (ppu - h) * 4096ull;
+    s1 &= ~((1ull << 20) - 1);   // whole MiB, as QEMU's memory backends take it
+    if (s1 < (16ull << 20)) {
+        std::cerr << "[config] FATAL: os: linux: the device's memory gives the guest's second memory node only " << (s1 >> 10)
+                  << " KiB; the guest kernel needs at least 16 MiB for a node of its own." << std::endl;
+        std::exit(2);
+    }
+    const uint64_t g4 = 1ull << 32, low = std::min<uint64_t>(s0, 3ull << 30);
+    L.on = true;
+    L.node0 = s0; L.node0_low = low; L.node1 = s1; L.node1_base = g4 + (s0 - low);
+    L.host_pages_per_unit = h; L.node1_pages_per_unit = ppu - h; L.units = units; L.pages_per_unit = ppu;
+    const double host_freq = (host.frequency_mhz > 0.0) ? host.frequency_mhz : config.reference_frequency_mhz;
+    out << "    // the guest's physical memory (os: linux): node 0 the host's memory, node 1 the device's\n";
+    out << "    guestMemory = {\n";
+    out << "        shared = " << (L.shared ? 1 : 0) << ";\n";
+    out << "        node0Size = " << s0 << "L;\n";
+    out << "        node0Low = " << low << "L;\n";
+    out << "        node1Base = " << L.node1_base << "L;\n";
+    out << "        node1Size = " << s1 << "L;\n";
+    out << "        hostPagesPerUnit = " << h << ";\n";
+    out << "        node1PagesPerUnit = " << (ppu - h) << ";\n";
+    if (L.shared && config.link_load_store_ns >= 0.0)
+        std::cout << "  [link] NOTE: " << config.link_load_store_path << " is read for a guest's loads and stores to the"
+                     " device's memory over the host-device link; here the device is the host's memory, behind the host's"
+                     " own controller, so it changes nothing." << std::endl;
+    if (!L.shared) {
+        /* the link between the host and node 1: what a host load or store of a line there adds over the same access to
+         * the host's own memory (the link's round trip and its protocol and port logic), from the link class's row of
+         * the link record (params/link/load_store.yaml) or power.link.load_store_ns */
+        const std::string cls = config.pcie_link_type;
+        double add_ns = config.link_load_store_ns;
+        std::string src = config.link_load_store_path;
+        if (add_ns < 0.0) {
+            pimid::params::LinkLoadStoreRecord rec;
+            std::string err;
+            if (!pimid::params::loadLinkLoadStoreRecord(rec, err)) {
+                std::cerr << "[config] FATAL: os: linux reaches the device's memory node over the host-device link, and " << err
+                          << "." << std::endl;
+                std::exit(2);
+            }
+            const auto it = rec.classes.find(cls);
+            if (it == rec.classes.end()) {
+                std::cerr << "[config] FATAL: the link record " << rec.file << " has no row for the link class '" << cls << "'."
+                          << std::endl;
+                std::exit(2);
+            }
+            add_ns = it->second.added_ns;
+            src = rec.file + ", " + cls + ": " + it->second.source;
+        }
+        const long long add_cyc = std::llround(add_ns * host_freq / 1000.0);
+        out << "        linkClass = \"" << cls << "\";\n";
+        out << "        linkLoadStoreCycles = " << add_cyc << ";\n";
+        std::cout << "  [guest] node 1 over the " << cls << " link: a host load or store of a line there adds " << add_ns
+                  << " ns (" << add_cyc << " host cycles) over one of node 0 (" << src << ")" << std::endl;
+        /* node 1's port before the device's first replayed epoch: the device memory's zero-load latency (tRCD + tCAS) at
+         * the host's clock and the bandwidth a host controller has on it (as when the device is the host's memory) */
+        const int dlat = std::max(1, getMemoryLatencyCycles(dev->memory_tech, host_freq, dev->tech_node_nm, false, 0.0, -999,
+                                                            config.temperature_k, config.cache_line_size, config.dram_device_width,
+                                                            config.ddr5_speed_grade));
+        const HostMemBW bw = getHostMemBandwidth(dev->memory_tech, config.num_banks, config.cache_line_size, dev->tech_node_nm,
+                                                 config.temperature_k, host_freq, false, config.ddr5_speed_grade);
+        const long long agg = std::max(1LL, (long long)bw.per_channel_mbs * (long long)bw.channels);
+        out << "        deviceLatency = " << dlat << ";\n";
+        out << "        deviceBandwidth = " << agg << ";\n";
+    }
+    out << "    };\n";
+    std::cout << "  [guest] memory: node 0, the host's memory (" << (s0 >> 20) << " MiB, "
+              << (L.shared ? "a share of the device's array: the lowest " + std::to_string(h) + " pages of every unit"
+                           : std::string("the declared host memory"))
+              << "), with the guest CPUs; node 1, the device's memory (" << (s1 >> 20) << " MiB, "
+              << (ppu - h) << " pages in each of " << units << " units), without CPUs" << std::endl;
 }
 
 static std::string generateSystemConfig(UnifiedConfig& config) {
@@ -22207,6 +22590,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
         }
         if (host_node) {
             emitHostMemBlock(cfg, config, *host_node);
+            if (config.guest_os == "linux") emitGuestMemoryBlock(cfg, config, *host_node);   // os: linux: the guest's two memory nodes
             cfg << "\n";
         } else {
             // No host node (pure device system scope): legacy device-MC emit.
@@ -22384,6 +22768,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
             // crossings for the cmd/ack packets are priced by the same `bd`
             // resolved above, so DDR5 vs HBM3 differ only in the bridge component.
             emitZSimLaunchBlock(cfg, config, bd, host_clk);   // (1.12.283): the host's clock
+            emitZSimPeFaultBlock(cfg, config, host_clk);      // OS mode, faults: replay only
         }
     }
 
@@ -22555,6 +22940,195 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
 // Main Entry Point
 //=============================================================================
 
+/* OS mode: how this run's MPI ranks run in the guest. "mpich" when the run is an MPI workload and the host's
+ * os_config.mpi_runtime is mpich (the image's MPICH starts the ranks as processes); "pimid" for an MPI workload
+ * otherwise (PIMID's MPI library: threads of one process); "" for a run that is not OS mode or not an MPI workload. */
+static std::string hostMpiRuntime(const UnifiedConfig& config) {
+    if (config.guest_os != "linux" || config.workload_type != "mpi" || config.mpi_ranks <= 0) return "";
+    for (const auto& n : config.system_nodes)
+        if (n.role == UnifiedConfig::SystemNode::HOST && n.os == "linux") return n.os_mpi_runtime;
+    return "pimid";
+}
+
+/* OS mode, an MPI workload: the program must be built for the runtime that starts its ranks. A program linked with
+ * MPICH's library (libmpi.so.12) makes its ranks with MPICH's mpiexec: under PIMID's library each of its processes
+ * would be a one-rank job. A program built with PIMID's MPI library (the image's `_mpi` kernels, static) makes its ranks
+ * as threads itself: under mpiexec every process would be a whole job. Either mismatch is refused before the run. */
+static void checkHostMpiRuntime(const UnifiedConfig& config) {
+    const std::string rt = hostMpiRuntime(config);
+    if (config.guest_os == "linux" && config.workload_type != "mpi") {
+        for (const auto& n : config.system_nodes)
+            if (n.role == UnifiedConfig::SystemNode::HOST && n.os == "linux" && n.os_mpi_runtime == "mpich")
+                std::cout << "[guest] NOTE: " << n.cfg_path << ".os_config.mpi_runtime: mpich applies to MPI workloads"
+                             " (--workload-type mpi); this run's workload type is " << config.workload_type
+                          << ", so the program runs as one process." << std::endl;
+        return;
+    }
+    if (rt.empty()) return;
+    bool mpich = false;
+    for (const auto& l : binaryNeededLibraries(config.workload_binary))
+        if (l == "libmpi.so.12" || l == "libmpich.so.12") mpich = true;
+    if (rt == "mpich" && !mpich) {
+        std::cerr << "[config] FATAL: os_config.mpi_runtime is mpich: the guest's MPICH mpiexec starts " << config.mpi_ranks
+                  << " processes of the program, and " << config.workload_binary << " is not linked with MPICH's library"
+                     " (libmpi.so.12). Build it with MPICH's compiler wrapper (external/mpich/bin/mpicc or mpicxx, from"
+                     " guest/mpich/build_mpich.sh); a program built with PIMID's MPI library (the image's _mpi kernels) runs"
+                     " with mpi_runtime: pimid." << std::endl;
+        std::exit(2);
+    }
+    if (rt == "pimid" && mpich) {
+        std::cerr << "[config] FATAL: " << config.workload_binary << " is linked with MPICH's library (libmpi.so.12): its ranks"
+                     " are processes that MPICH's mpiexec starts. Set os_config.mpi_runtime: mpich on the host, or build the"
+                     " program with PIMID's MPI library for ranks that are threads of one process." << std::endl;
+        std::exit(2);
+    }
+}
+
+/* os: linux -- execs guest/run/pimid-guest in the launch child, in place of qemu-x86_64. The runner boots the guest
+ * untimed or reuses a snapshot of that boot, resumes it under qemu-system-x86_64 with the plugin argument, copies the
+ * workload binary into the guest and runs it there with these arguments and this environment: the OpenMP runtime's
+ * variables, the guest-read PIMID_* variables and workload.env (it wins), in name order, plus LD_BIND_NOW=1 as in user
+ * mode. The simulator's own variables (PIMID_*, ZSIM_*) reach QEMU through the runner, which passes them explicitly. */
+static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu, const std::string& pluginArg,
+                           const std::string& outDir) {
+    const UnifiedConfig::SystemNode* host = nullptr;
+    for (const auto& n : config.system_nodes)
+        if (n.role == UnifiedConfig::SystemNode::HOST) { host = &n; break; }
+    if (!host) { std::cerr << "[guest] FATAL: os: linux without a host" << std::endl; _exit(2); }
+    if (binaryHasRoiMarkers(config.workload_binary)) setenv("PIMID_ROI_EXPECTED", "1", 1);
+    else unsetenv("PIMID_ROI_EXPECTED");
+    std::map<std::string, std::string> genv;
+    genv["LD_BIND_NOW"] = "1";
+    for (char** e = environ; e && *e; ++e) {
+        const std::string kv(*e);
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string name = kv.substr(0, eq);
+        bool take = guestOmpVar(name);
+        for (const char* v : kGuestPimidVars) if (name == v) take = true;
+        if (take) genv[name] = kv.substr(eq + 1);
+    }
+    for (const auto& kv : config.workload_env) genv[kv.first] = kv.second;
+    /* PIMID_GUEST_RUNNER: another runner, executed as it is; default: python3 -I <pimid>/guest/run/pimid-guest */
+    const char* other = getenv("PIMID_GUEST_RUNNER");
+    const std::string runner = (other && other[0]) ? std::string(other) : getPimidRoot() + "/guest/run/pimid-guest";
+    std::vector<std::string> v;
+    if (!(other && other[0])) { v.push_back("python3"); v.push_back("-I"); }
+    const std::vector<std::string> head = {runner, "run", "--qemu", qemu, "--plugin", pluginArg, "--workdir", outDir + "/guest",
+                                           "--cpus", std::to_string(host->os_cpus > 0 ? host->os_cpus : host->num_cores)};
+    v.insert(v.end(), head.begin(), head.end());
+    const std::pair<const char*, const std::string*> opts[] = {
+        {"--kernel-profile", &host->os_kernel_profile}, {"--kernel", &host->os_kernel}, {"--initrd", &host->os_initrd},
+        {"--cmdline", &host->os_cmdline}, {"--cpu-model", &host->os_cpu_model},
+        {"--snapshot", &host->os_snapshot}, {"--profile", &host->os_profile}};
+    for (const auto& o : opts)
+        if (!o.second->empty()) { v.push_back(o.first); v.push_back(*o.second); }
+    /* os_config.perturb_seed (PIMID_PERTURB_SEED overrides it, for scripts/perturb_seeds.py): k > 0 gives the guest image
+     * a padding member of its own, a small repeatable change of the guest's initial state (its own snapshot key) */
+    {
+        int seed = host->os_perturb_seed;
+        const char* ps = getenv("PIMID_PERTURB_SEED");
+        if (ps && ps[0]) {
+            char* end = nullptr;
+            const long k = strtol(ps, &end, 10);
+            if (*end || k < 0 || k > 4096) { std::cerr << "[guest] FATAL: PIMID_PERTURB_SEED=" << ps << " is outside 0 .. 4096" << std::endl; _exit(2); }
+            seed = (int)k;
+        }
+        if (seed > 0) {
+            v.push_back("--perturb-seed"); v.push_back(std::to_string(seed));
+            std::cout << "[guest] perturbation seed " << seed << (ps && ps[0] ? " (PIMID_PERTURB_SEED)" : " (os_config.perturb_seed)")
+                      << ": the guest image gets a padding member of " << 4 * seed << " KiB; seed 0 is the image as built" << std::endl;
+        }
+    }
+    /* os_config.untimed_turn_insns: the untimed schedule's turn, to the plugin as PIMID_SYS_UNTIMED_TURN_INSNS (0, or the
+     * word adaptive: adaptive turns); a variable already set in the environment is kept */
+    if (!host->os_turn.empty()) {
+        const char* name = "PIMID_SYS_UNTIMED_TURN_INSNS";
+        const std::string val = host->os_turn == "adaptive" ? "0" : std::to_string(strtoull(host->os_turn.c_str(), nullptr, 10));
+        if (getenv(name)) {
+            std::cout << "[guest] os_config.untimed_turn_insns = " << host->os_turn << ": " << name << "=" << getenv(name)
+                      << " kept from the environment" << std::endl;
+        } else {
+            setenv(name, val.c_str(), 1);
+            std::cout << "[guest] os_config.untimed_turn_insns = " << host->os_turn << ": " << name << "=" << val
+                      << (val == "0" ? " (adaptive turns)" : "") << std::endl;
+        }
+    }
+    if (host->os_snapshot_det) {   // the boot runs under the plugin that owns the guest clock (libpimid_detboot.so)
+        v.push_back("--snapshot-deterministic");
+        v.push_back("--boot-plugin"); v.push_back(findQemuPlugin("libpimid_detboot.so", "pimid_detboot"));
+    } else {
+        v.push_back("--no-snapshot-deterministic");   // a host-timed snapshot (the runner's default is deterministic)
+    }
+    /* the guest's two memory nodes (generateSystemConfig laid them out, emitGuestMemoryBlock): node 0, the host's memory,
+     * with the CPUs; node 1, the device's memory, without CPUs. The runner gives QEMU one backend per node. */
+    const auto& gl = config.guest_layout;
+    if (!gl.on) { std::cerr << "[guest] FATAL: os: linux without the guest's memory layout" << std::endl; _exit(2); }
+    v.push_back("--memory"); v.push_back(std::to_string(gl.node0 >> 20) + "M");
+    if (!gl.single) { v.push_back("--device-memory"); v.push_back(std::to_string(gl.node1 >> 20) + "M"); }   // a host alone: one node
+    /* the PE device (QEMU's pimid-pe, guest/driver): the device's PEs are the guest's accelerator, /dev/pimid0, on
+     * which a program built for it (guest/libpimid) runs its PIM regions; a no-offload baseline runs without it */
+    if (!gl.single && config.num_pes > 0 && !getenv("PIMID_COSIM_NO_OFFLOAD")) {   // a host alone has no device, so no PEs
+        static const char* const kLevels[] = {"", "CHANNEL", "RANK", "CHIP", "BANK_GROUP", "BANK", "SUBARRAY", "LOGIC_DIE"};
+        std::string lvl = config.placement_level;
+        for (auto& c : lvl) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        int code = 0;
+        for (int i = 1; i < 8; i++) if (lvl == kLevels[i]) code = i;
+        const int guestCpus = host->os_cpus > 0 ? host->os_cpus : host->num_cores;
+        if (config.num_pes + guestCpus > 2048) {
+            std::cerr << "[guest] FATAL: os: linux runs at most 2048 CPUs, the guest's and the PE device's together; this run"
+                      << " has " << guestCpus << " guest CPU(s) and " << config.num_pes << " PEs" << std::endl;
+            _exit(2);
+        }
+        /* the PE device's page faults: pin (the device's default, nothing added) or replay (system.devices[].faults) */
+        const UnifiedConfig::SystemNode* pdev = nullptr;
+        for (const auto& n : config.system_nodes)
+            if (n.role == UnifiedConfig::SystemNode::DEVICE && n.num_pes > 0) { pdev = &n; break; }
+        const bool replay = pdev && pdev->pe_faults == "replay";
+        const bool onFault = replay && pdev->pe_migrate == "on_fault";
+        /* a context per PE (one process or MPI rank on each), at least 8, at most the device's 1024 */
+        const int contexts = std::min(std::max(config.num_pes, 8), 1024);
+        v.push_back("--qemu-arg=-device");
+        /* the device memory node's layout (emitGuestMemoryBlock): units of unit-pages frames each, from its first frame;
+         * the driver places a PE's local memory in that PE's units */
+        std::string units;
+        if (config.guest_layout.on && !config.guest_layout.single && config.guest_layout.units > 0)
+            units = ",units=" + std::to_string(config.guest_layout.units) + ",unit-pages=" +
+                    std::to_string(config.guest_layout.node1_pages_per_unit);
+        v.push_back("--qemu-arg=pimid-pe,pes=" + std::to_string(config.num_pes) + ",contexts=" + std::to_string(contexts) +
+                    ",placement=" + std::to_string(code) + units + (replay ? ",faults=replay" : "") +
+                    (onFault ? ",migrate=on_fault" : ""));
+        std::cout << "[guest] PE device: " << config.num_pes << " PEs (" << (lvl.empty() ? "no placement level" : lvl)
+                  << "), " << contexts << " contexts, /dev/pimid0 in the guest" << std::endl;
+        if (replay)
+            std::cout << "[guest] PE page faults: replayed (a PE stalls, the driver resolves the fault, the PE runs the access"
+                         " again)" << (onFault ? "; faulted pages placed on the device's memory node" : "") << std::endl;
+    }
+    v.push_back("--program"); v.push_back(config.workload_binary);
+    if (hostMpiRuntime(config) == "mpich") {   // the ranks are processes started by the image's MPICH mpiexec
+        v.push_back("--mpiexec"); v.push_back(std::to_string(config.mpi_ranks));
+        v.push_back("--mpi-bind"); v.push_back(host->os_mpi_bind);   // core (default): each rank on one guest CPU
+    }
+    for (const auto& kv : genv) { v.push_back("--env"); v.push_back(kv.first + "=" + kv.second); }
+    v.push_back("--");
+    v.insert(v.end(), config.workload_args.begin(), config.workload_args.end());
+    if (!host->host_preset.empty()) {   /* the preset's TLB geometry and user-mode instruction cycles reach the plugin as
+                                          * PIMID_SYS_* variables; one already set in the environment is kept */
+        std::string set, kept;
+        for (const auto& kv : pimid::params::hostPresetSystemVariables(host->preset)) {
+            if (getenv(kv.first.c_str())) { kept += (kept.empty() ? "" : ", ") + kv.first; continue; }
+            setenv(kv.first.c_str(), kv.second.c_str(), 0);
+            set += (set.empty() ? "" : ", ") + kv.first + "=" + kv.second;
+        }
+        if (!set.empty() || !kept.empty())
+            std::cout << "[guest] host preset " << host->host_preset << ": " << (set.empty() ? std::string("nothing set") : set)
+                      << (kept.empty() ? std::string() : "; kept from the environment: " + kept) << std::endl;
+    }
+    std::cout << "[guest] os: linux on host " << host->name << ": " << runner << " runs the workload in a Linux guest under "
+              << qemu << std::endl << std::flush;
+    execGuestQemu(v);
+}
+
 void printUsage(const char* program_name) {
     std::cout << "PIMID - Unified Processing-In-Memory Simulator" << std::endl;
     std::cout << "\nUsage: " << program_name << " --method <method> [options]" << std::endl;
@@ -22586,6 +23160,17 @@ void printUsage(const char* program_name) {
     std::cout << "  --cache MODE         Warehouse mode: rw (default), ro, wo, off" << std::endl;
     std::cout << "  --no-cache           Disable the characterization cache (alias for --cache off)" << std::endl;
     std::cout << "  --cache-dir PATH     Warehouse root directory for cached characterizations" << std::endl;
+    std::cout << "\nGuest Operating System:" << std::endl;
+    std::cout << "  --os OS              none: SE mode (syscall emulation), the program alone under qemu-x86_64;" << std::endl;
+    std::cout << "                       QEMU and the host's kernel serve its system calls (default);" << std::endl;
+    std::cout << "                       linux: OS mode, the program in a Linux guest under qemu-system-x86_64" << std::endl;
+    std::cout << "                       (overrides system.hosts[].os; needs a host; docs/modes.md)" << std::endl;
+    std::cout << "\nRegion of Interest:" << std::endl;
+    std::cout << "  --roi-start START    cold (default): at roi_begin the caches, TLBs, branch predictors, prefetchers," << std::endl;
+    std::cout << "                       DRAM row buffers and controller queues are as if nothing had run before;" << std::endl;
+    std::cout << "                       warm: SE mode keeps what the program left there, OS mode warms them" << std::endl;
+    std::cout << "                       functionally while it runs untimed to the region" << std::endl;
+    std::cout << "                       (overrides simulation.roi_start; docs/yaml_reference.md)" << std::endl;
     std::cout << "\nSystem Scope Options:" << std::endl;
     std::cout << "  --scope SCOPE        Retired (1.12.9): ignored with a warning; the nodes decide" << std::endl;
     std::cout << "                       (system.hosts[] present = co-simulation, none = device run)" << std::endl;
@@ -24591,6 +25176,7 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
 }
 
 int main(int argc, char** argv) {
+    installTermForwarding();   // a signal to pimid reaches its QEMU (forkLaunchChild)
     (void)pimid::debugChecks();   // latch the internal diagnostic switch once, at startup
     setenv("PIMID_MPI_PAIR_WINDOW", "8", 1);   // (1.12.237): noc.mpi_pair_window_epochs's default; only the key changes it
     UnifiedConfig config;
@@ -24604,6 +25190,8 @@ int main(int argc, char** argv) {
     // Precedence (CLI > env > YAML > default) is resolved inside cache::configure().
     std::string cli_cache_mode;
     std::string cli_cache_dir;
+    std::string cli_os;   // --os none|linux: every host's os (overrides system.hosts[].os)
+    std::string cli_roi_start;   // --roi-start cold|warm: the region's start (overrides simulation.roi_start)
     // YAML-provided warehouse mode/dir (top-level `cache:` block; empty = unset).
     std::string yaml_cache_mode;
     std::string yaml_cache_dir;
@@ -24623,7 +25211,7 @@ int main(int argc, char** argv) {
                 arg == "--method" || arg == "--scope" ||
                 arg == "--trace-file" || arg == "--power" || arg == "--no-power" ||
                 arg == "--power-report" || arg == "--cache" || arg == "--no-cache" ||
-                arg == "--cache-dir" || arg == "--help" || arg == "-h") {
+                arg == "--cache-dir" || arg == "--os" || arg == "--roi-start" || arg == "--help" || arg == "-h") {
                 parsing_workload_args = false;
                 // Fall through to normal flag parsing below
             } else {
@@ -24646,6 +25234,7 @@ int main(int argc, char** argv) {
             findPimidMpiLib();
             findQemuPlugin("libzsim_qemu.so", "zsim_qemu");
             findQemuPlugin("libpimid_trace.so", "pimid_trace");
+            findQemuPlugin("libpimid_detboot.so", "pimid_detboot");   // the boot plugin of a deterministic snapshot
             return 0;
         } else if (arg == "--print-mem-info" && i + 1 < argc) {
             /* Composer helper: print the simulator's own per-tech memory
@@ -24718,6 +25307,20 @@ int main(int argc, char** argv) {
             cli_cache_mode = "off";
         } else if (arg == "--cache-dir" && i + 1 < argc) {
             cli_cache_dir = argv[++i];
+        } else if (arg == "--roi-start" && i + 1 < argc) {
+            cli_roi_start = argv[++i];
+            for (auto& ch : cli_roi_start) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (cli_roi_start != "cold" && cli_roi_start != "warm") {
+                std::cerr << "Invalid --roi-start value: " << argv[i] << " (expected: cold, warm)" << std::endl;
+                return 1;
+            }
+        } else if (arg == "--os" && i + 1 < argc) {
+            cli_os = argv[++i];
+            for (auto& ch : cli_os) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (cli_os != "none" && cli_os != "linux") {
+                std::cerr << "Invalid --os value: " << argv[i] << " (expected: none, linux)" << std::endl;
+                return 1;
+            }
         } else if (arg[0] != '-' && config_file.empty()) {
             // Positional argument - treat as config file
             config_file = arg;
@@ -24727,6 +25330,11 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+
+    /* the region's start (simulation.roi_start, --roi-start): cold unless the command line or the YAML (below) says warm;
+     * a value in the environment of the pimid process itself is not taken */
+    setenv("PIMID_ROI_START", cli_roi_start.empty() ? "cold" : cli_roi_start.c_str(), 1);
+    unsetenv("PIMID_WARM_INSTRUCTIONS");
 
     // Save CLI-specified values before YAML loading (CLI overrides YAML)
     // We track which fields were explicitly set on the command line
@@ -25174,6 +25782,7 @@ int main(int argc, char** argv) {
             // Load simulation parameters
             if (yaml_cfg["simulation"]) {
                 config.phase_length = yamlInt(yaml_cfg["simulation"]["phase_length"], config.phase_length, "simulation.phase_length");
+                config.phase_length_given = (bool)yaml_cfg["simulation"]["phase_length"];
 
                 /* 1.11.94 (28): run settings that lived only in
                  * environment variables become config keys; the value is handed
@@ -25191,6 +25800,7 @@ int main(int argc, char** argv) {
                     const long long pl = config.phase_length > 0 ? config.phase_length : 10000;
                     int ep = 1;
                     if (hasPh) {
+                        config.dram_epoch_phases_given = true;
                         ep = yamlInt(yaml_cfg["simulation"]["dram_epoch_phases"], 1, "simulation.dram_epoch_phases");
                         if (ep < 1) { std::cerr << "Error: simulation.dram_epoch_phases must be >= 1" << std::endl; return 1; }
                         std::cout << "[config] NOTE: simulation.dram_epoch_phases = " << ep << " sets the DRAM epoch in phases: "
@@ -25199,6 +25809,7 @@ int main(int argc, char** argv) {
                     } else {
                         const int cy = hasCy ? yamlInt(yaml_cfg["simulation"]["dram_epoch_cycles"], 10000, "simulation.dram_epoch_cycles") : 10000;
                         if (cy < 1) { std::cerr << "Error: simulation.dram_epoch_cycles must be >= 1" << std::endl; return 1; }
+                        config.dram_epoch_cycles_cfg = cy;
                         long long n = ((long long)cy + pl / 2) / pl;
                         if (n < 1) n = 1;
                         ep = (int)n;
@@ -25234,6 +25845,28 @@ int main(int argc, char** argv) {
                 if (yaml_cfg["simulation"]["lock_sync"]) {
                     const bool ls = yamlBool(yaml_cfg["simulation"]["lock_sync"], true, "simulation.lock_sync");
                     setenv("PIMID_LOCK_SYNC", ls ? "1" : "0", 1);
+                }
+                /* simulation.roi_start: cold (default) | warm -- the timing models' state at roi_begin (docs/
+                 * yaml_reference.md); --roi-start overrides it. simulation.warm_instructions: OS mode, warm, only the
+                 * untimed phase's last N instructions warm the models (0 = all). Handed to the timing plugin as
+                 * PIMID_ROI_START / PIMID_WARM_INSTRUCTIONS. */
+                if (yaml_cfg["simulation"]["roi_start"]) {
+                    std::string rs = yamlString(yaml_cfg["simulation"]["roi_start"], "cold", "simulation.roi_start");
+                    for (auto& ch : rs) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (rs != "cold" && rs != "warm") {
+                        std::cerr << "[config] FATAL: simulation.roi_start must be cold or warm (got " << rs << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    if (cli_roi_start.empty()) setenv("PIMID_ROI_START", rs.c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["warm_instructions"]) {
+                    long long wi = -1;
+                    try { wi = yaml_cfg["simulation"]["warm_instructions"].as<long long>(); } catch (...) { wi = -1; }
+                    if (wi < 0) {
+                        std::cerr << "[config] FATAL: simulation.warm_instructions must be >= 0 (0: the whole untimed phase)" << std::endl;
+                        std::exit(2);
+                    }
+                    setenv("PIMID_WARM_INSTRUCTIONS", std::to_string(wi).c_str(), 1);
                 }
 
                 /* 1.12.18: PIM runtime primitives. The
@@ -25846,13 +26479,25 @@ int main(int argc, char** argv) {
             auto pimidLinkHasTimingKeys = [](const YAML::Node& n) {
                 if (!n || !n.IsMap()) return false;
                 for (const auto& kv : n)
-                    if (kv.first.as<std::string>() != "process_node_nm") return true;
+                    if (kv.first.as<std::string>() != "process_node_nm" && kv.first.as<std::string>() != "load_store_ns") return true;
                 return false;
             };
             if (yaml_cfg["power"] && (yaml_cfg["power"]["link"] || yaml_cfg["power"]["pcie"])) {
                 const bool has_link = static_cast<bool>(yaml_cfg["power"]["link"]);
                 const YAML::Node pn = has_link ? yaml_cfg["power"]["link"] : yaml_cfg["power"]["pcie"];
                 const std::string pn_path = has_link ? "power.link" : "power.pcie";
+                /* os: linux: the latency a host load or store of a line in the device's memory node adds over the link,
+                 * replacing the link class's row of params/link/load_store.yaml. Read here, like process_node_nm: it
+                 * changes no other link timing, so it alone does not mark the section as configured timing. */
+                if (pn && pn.IsMap() && pn["load_store_ns"]) {
+                    config.link_load_store_ns = yamlDouble(pn["load_store_ns"], -1.0, pn_path + ".load_store_ns");
+                    config.link_load_store_path = pn_path + ".load_store_ns";
+                    if (!(config.link_load_store_ns >= 0.0 && config.link_load_store_ns <= 100000.0)) {
+                        std::cerr << "[config] FATAL: " << pn_path << ".load_store_ns = " << config.link_load_store_ns
+                                  << ": the latency a load or store over the link adds is 0 to 100000 ns." << std::endl;
+                        std::exit(2);
+                    }
+                }
                 if (pn && pn.IsMap() && pn["process_node_nm"]) {
                     config.link_process_node_nm = yamlInt(pn["process_node_nm"], 0, pn_path + ".process_node_nm");
                     /* (1.12.293): 3 to 90 nm (was 22 or 3): the rows are measured at 22 and 3 nm, another
@@ -26018,6 +26663,161 @@ int main(int argc, char** argv) {
                             node.inorder_branch_predictor_src = hpath + ".branch_predictor";
                         }
                         node.num_cores = yamlInt(h["num_cores"], 4, hpath + ".num_cores");
+                        {   /* the host's operating system: none (user mode, the default) or linux (a Linux guest under
+                             * qemu-system-x86_64). os_config is checked against the final os after --os (below the YAML). */
+                            std::string os = yamlString(h["os"], "none", hpath + ".os");
+                            for (auto& ch : os) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (os != "none" && os != "linux") {
+                                std::cerr << "[config] FATAL: " << hpath << ".os is '" << os << "'; the values are `none` (the workload"
+                                             " runs under qemu-x86_64, the default) and `linux` (it runs in a Linux guest under"
+                                             " qemu-system-x86_64)." << std::endl;
+                                std::exit(2);
+                            }
+                            node.os = os;
+                            if (h["os_config"]) {
+                                const YAML::Node oc = h["os_config"];
+                                const std::string op = hpath + ".os_config";
+                                if (!oc.IsMap()) {
+                                    std::cerr << "[config] FATAL: " << op << " must be a map (kernel_profile, kernel, initrd, cmdline,"
+                                                 " cpus, memory, cpu_model, profile, snapshot)." << std::endl;
+                                    std::exit(2);
+                                }
+                                node.os_config_given = true;
+                                /* kernel_profile picks the shipped kernel: default (guest/out/bzImage) or trimmed
+                                 * (guest/out/bzImage-trimmed, without DRM, sound and USB); kernel, a path, overrides it */
+                                node.os_kernel_profile = yamlString(oc["kernel_profile"], "", op + ".kernel_profile");
+                                for (auto& ch : node.os_kernel_profile) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                if (!node.os_kernel_profile.empty() && node.os_kernel_profile != "default" && node.os_kernel_profile != "trimmed") {
+                                    std::cerr << "[config] FATAL: " << op << ".kernel_profile is '" << node.os_kernel_profile << "'; the values"
+                                                 " are `default` (the kernel guest/kernel/build.sh builds by default) and `trimmed` (the same"
+                                                 " without graphics, sound and USB). os_config.kernel, a path, overrides it." << std::endl;
+                                    std::exit(2);
+                                }
+                                node.os_kernel = yamlString(oc["kernel"], "", op + ".kernel");
+                                node.os_initrd = yamlString(oc["initrd"], "", op + ".initrd");
+                                node.os_cmdline = yamlString(oc["cmdline"], "", op + ".cmdline");
+                                node.os_cpu_model = yamlString(oc["cpu_model"], "", op + ".cpu_model");
+                                node.os_snapshot = yamlString(oc["snapshot"], "", op + ".snapshot");
+                                /* snapshot_deterministic (default true): the snapshot's boot runs under the clock PIMID
+                                 * owns (the boot plugin), so the same guest machine gives the same snapshot file on every
+                                 * host; false: a host-timed snapshot, booted on QEMU's own clock */
+                                node.os_snapshot_det = yamlBool(oc["snapshot_deterministic"], true, op + ".snapshot_deterministic");
+                                /* mpi_runtime: how an MPI program's ranks run in the guest (--workload-type mpi). pimid (the
+                                 * default): PIMID's MPI library, the ranks threads of one process, as in SE mode; mpich: the
+                                 * image's MPICH, the ranks processes that its mpiexec starts (a program built with MPICH's mpicc) */
+                                node.os_mpi_runtime = yamlString(oc["mpi_runtime"], "pimid", op + ".mpi_runtime");
+                                for (auto& ch : node.os_mpi_runtime) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                if (node.os_mpi_runtime != "pimid" && node.os_mpi_runtime != "mpich") {
+                                    std::cerr << "[config] FATAL: " << op << ".mpi_runtime is '" << node.os_mpi_runtime << "'; the values are"
+                                                 " `pimid` (PIMID's MPI library: the ranks are threads of one process, the default) and"
+                                                 " `mpich` (the guest image's MPICH: the ranks are processes started by its mpiexec)." << std::endl;
+                                    std::exit(2);
+                                }
+                                /* mpi_bind (mpi_runtime: mpich): core (the default) binds each rank to one guest CPU (Hydra's
+                                 * -bind-to core), so the guest kernel cannot stack two spinning ranks on one CPU; none leaves the
+                                 * ranks to its scheduler. With PIMID's thread ranks there is nothing to bind: refused. */
+                                if (oc["mpi_bind"]) {
+                                    node.os_mpi_bind = yamlString(oc["mpi_bind"], "core", op + ".mpi_bind");
+                                    for (auto& ch : node.os_mpi_bind) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                    if (node.os_mpi_bind != "core" && node.os_mpi_bind != "none") {
+                                        std::cerr << "[config] FATAL: " << op << ".mpi_bind is '" << node.os_mpi_bind << "'; the values are `core`"
+                                                     " (each MPICH rank bound to one guest CPU, the default) and `none` (the ranks left to the"
+                                                     " guest kernel's scheduler)." << std::endl;
+                                        std::exit(2);
+                                    }
+                                    if (node.os_mpi_runtime != "mpich") {
+                                        std::cerr << "[config] FATAL: " << op << ".mpi_bind is given, and " << op << ".mpi_runtime is "
+                                                  << node.os_mpi_runtime << ": the key binds MPICH's ranks, and PIMID's thread ranks have"
+                                                     " nothing to bind, so it would change nothing. Remove it, or set mpi_runtime: mpich."
+                                                  << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                /* phase_ns: the simulator's phase in ns of guest time; the guest clock (and so every guest timer)
+                                 * steps once per phase inside the ROI. Checked against the host clock below, with the final os */
+                                if (oc["phase_ns"]) {
+                                    node.os_phase_ns = yamlDouble(oc["phase_ns"], 0.0, op + ".phase_ns");
+                                    if (!(node.os_phase_ns >= 100.0 && node.os_phase_ns <= 1000000.0)) {
+                                        std::cerr << "[config] FATAL: " << op << ".phase_ns = " << node.os_phase_ns << " is outside 100 .. 1000000"
+                                                     " (ns: from 0.1 us to the guest's 1 ms tick)." << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                /* untimed_turn_insns: the untimed schedule's turn (det_sched.h): 0 or "adaptive" (short turns
+                                 * while a program runs, long ones while the guest boots without a snapshot), or a number of
+                                 * instructions for the whole run; absent = params/os (0) */
+                                if (oc["untimed_turn_insns"]) {
+                                    node.os_turn = yamlString(oc["untimed_turn_insns"], "", op + ".untimed_turn_insns");
+                                    char* end = nullptr;
+                                    const unsigned long long t = strtoull(node.os_turn.c_str(), &end, 10);
+                                    if (node.os_turn != "adaptive" && (node.os_turn.empty() || *end || t > 100000000ull)) {
+                                        std::cerr << "[config] FATAL: " << op << ".untimed_turn_insns = " << node.os_turn << " is neither"
+                                                     " a number of instructions (0: adaptive turns; 1 .. 100000000) nor `adaptive`." << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                /* perturb_seed: 0 runs the image as built; k > 0 appends a padding member of 4 x k KiB to it
+                                 * (guest/run/pimid-guest), a small, repeatable change of the guest's initial state */
+                                node.os_perturb_seed = yamlInt(oc["perturb_seed"], 0, op + ".perturb_seed");
+                                if (node.os_perturb_seed < 0 || node.os_perturb_seed > 4096) {
+                                    std::cerr << "[config] FATAL: " << op << ".perturb_seed = " << node.os_perturb_seed
+                                              << " is outside 0 .. 4096." << std::endl;
+                                    std::exit(2);
+                                }
+                                /* profile: the kernel event-cost profile, a file params/os/profiles/<name>.yaml; absent = the one
+                                 * fitted for the CPU model (the guest runner chooses it and says which) */
+                                node.os_profile = yamlString(oc["profile"], "", op + ".profile");
+                                if (!node.os_profile.empty()) {
+                                    const std::string pdir = pimid::params::paramsDir() + "/os/profiles";
+                                    const bool bad = node.os_profile.find('/') != std::string::npos || node.os_profile.find("..") != std::string::npos;
+                                    std::ifstream pf(pdir + "/" + node.os_profile + ".yaml");
+                                    if (bad || !pf.good()) {
+                                        std::string names;
+                                        if (DIR* d = opendir(pdir.c_str())) {
+                                            std::vector<std::string> v;
+                                            while (struct dirent* e = readdir(d)) {
+                                                const std::string f = e->d_name;
+                                                if (f.size() > 5 && f.compare(f.size() - 5, 5, ".yaml") == 0) v.push_back(f.substr(0, f.size() - 5));
+                                            }
+                                            closedir(d);
+                                            std::sort(v.begin(), v.end());
+                                            for (const auto& x : v) names += (names.empty() ? "" : ", ") + x;
+                                        }
+                                        std::cerr << "[config] FATAL: " << op << ".profile is '" << node.os_profile << "', and " << pdir
+                                                  << " has no such profile; the profiles shipped are: " << (names.empty() ? std::string("none") : names) << "." << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                node.os_memory = yamlString(oc["memory"], "", op + ".memory");
+                                if (!node.os_memory.empty()) {   // QEMU -m: a number of MiB, or a number with K, M, G or T
+                                    const std::string& m = node.os_memory;
+                                    size_t d = 0;
+                                    while (d < m.size() && std::isdigit(static_cast<unsigned char>(m[d]))) ++d;
+                                    const bool ok = d > 0 && (d == m.size() || (d + 1 == m.size() && std::strchr("KkMmGgTt", m[d])));
+                                    if (!ok) {
+                                        std::cerr << "[config] FATAL: " << op << ".memory is '" << m << "'; give the guest's RAM as"
+                                                     " a number of MiB or a number with K, M, G or T (for example 2G)." << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                if (oc["cpus"]) {
+                                    node.os_cpus = yamlInt(oc["cpus"], 0, op + ".cpus");
+                                    if (node.os_cpus < 1 || node.os_cpus > node.num_cores) {
+                                        std::cerr << "[config] FATAL: " << op << ".cpus = " << node.os_cpus << " is outside 1.."
+                                                  << node.num_cores << ": each guest CPU runs on one of the host's num_cores"
+                                                     " simulated cores." << std::endl;
+                                        std::exit(2);
+                                    }
+                                }
+                                if (!node.os_snapshot.empty() && node.os_snapshot != "auto" && node.os_snapshot != "none"
+                                    && node.os_snapshot.find('/') == std::string::npos && node.os_snapshot.find('.') == std::string::npos) {
+                                    std::cerr << "[config] FATAL: " << op << ".snapshot is '" << node.os_snapshot << "'; the values are"
+                                                 " `auto` (made once per guest machine, then reused), `none` (the boot is simulated)"
+                                                 " or a snapshot file path." << std::endl;
+                                    std::exit(2);
+                                }
+                            }
+                        }
                         if (h["address"]) {   // 1.12.12
                             std::cerr << "[config] FATAL: " << hpath << ".address is given, but a host has no window of its own in the"
                                          " node map (it reaches the nodes through the system network). The memory a host owns is the"
@@ -26026,7 +26826,17 @@ int main(int argc, char** argv) {
                         }
                         if (h["allowed_address_ranges"])   // 1.12.12: what the host may address; checked against the node map in the layout step
                             parseAllowedRanges(h["allowed_address_ranges"], hpath + ".allowed_address_ranges", node);
-                        node.frequency_mhz = yamlDouble(h["frequency_mhz"], 3000.0, hpath + ".frequency_mhz");
+                        if (h["preset"]) {   /* a named host preset (params/host/<name>.yaml): a processor's clock, L3 size and
+                                              * caches, taken for every key this host does not give */
+                            node.host_preset = yamlString(h["preset"], "", hpath + ".preset");
+                            std::string perr;
+                            if (!pimid::params::loadHostPreset(node.host_preset, node.preset, perr)) {
+                                std::cerr << "[config] FATAL: " << hpath << ".preset: " << perr << std::endl;
+                                std::exit(2);
+                            }
+                        }
+                        node.frequency_mhz = yamlDouble(h["frequency_mhz"], node.host_preset.empty() ? 3000.0 : node.preset.frequency_mhz,
+                                                        hpath + ".frequency_mhz");
                         // Host node process node: explicit YAML wins; else the
                         // resolved host default (power.host_tech_node_nm if set, else
                         // the device node -- uniform process). Replaces the old
@@ -26088,6 +26898,15 @@ int main(int argc, char** argv) {
                                 *w = yamlInt(h["cache"][std::string(lv) + "_ways"], *w, hpath + ".cache." + lv + "_ways");
                                 *b = yamlInt(h["cache"][std::string(lv) + "_banks"], *b, hpath + ".cache." + lv + "_banks");
                             }
+                        }
+                        if (!node.host_preset.empty()) {   // the preset's L3 total, unless the host gives l3_kb or l3: none
+                            const bool l3_given = h["cache"] && (h["cache"]["l3_kb"] || h["cache"]["l3"]);
+                            if (!l3_given && node.preset.l3_kb > 0) { node.l3_kb = node.preset.l3_kb; node.enable_l3 = true; }
+                            std::cout << "[config] " << hpath << ": host preset " << node.host_preset << " (" << node.preset.record << ", "
+                                      << node.preset.file << "): " << (h["frequency_mhz"] ? std::string("frequency_mhz given") : "clock " + std::to_string(static_cast<int>(node.preset.frequency_mhz)) + " MHz")
+                                      << ", caches " << node.preset.host.l1d.kb << "/" << node.preset.host.l1i.kb << "/" << node.preset.host.l2.kb << " KB L1D/L1I/L2"
+                                      << (l3_given ? ", L3 given" : node.preset.l3_kb > 0 ? ", L3 " + std::to_string(node.preset.l3_kb) + " KB" : ", L3 one slice per core")
+                                      << "; the keys this host gives replace the preset's" << std::endl;
                         }
                         if (h["memory"]) {
                             node.memory_tech = canonicalMemTech(
@@ -26539,6 +27358,54 @@ int main(int argc, char** argv) {
                             node.num_cores = 0;
                             node.num_pes = 0;
                         }
+                        if (d["faults"] || d["fault_config"]) {   // the PE device's page faults in OS mode (checked with the final os)
+                            if (!compute) {
+                                std::cerr << "[config] FATAL: " << dpath << ".faults / fault_config are the PE device's; this device has"
+                                             " no PEs." << std::endl;
+                                std::exit(2);
+                            }
+                            node.pe_faults_given = true;
+                            node.pe_faults = yamlString(d["faults"], "pin", dpath + ".faults");
+                            for (auto& ch : node.pe_faults) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (node.pe_faults != "pin" && node.pe_faults != "replay") {
+                                std::cerr << "[config] FATAL: " << dpath << ".faults is '" << node.pe_faults << "'; the values are `pin` (the"
+                                             " driver pins the process's present pages for a launch; a PE touching a missing page ends the"
+                                             " launch, the default) and `replay` (the PE stalls, the driver resolves the fault and the PE"
+                                             " runs the access again)." << std::endl;
+                                std::exit(2);
+                            }
+                            if (d["fault_config"]) {
+                                const YAML::Node fc = d["fault_config"];
+                                const std::string fp = dpath + ".fault_config";
+                                if (node.pe_faults != "replay") {
+                                    std::cerr << "[config] FATAL: " << fp << " is given, and " << dpath << ".faults is pin: the keys"
+                                                 " would change nothing. Remove them, or set faults: replay." << std::endl;
+                                    std::exit(2);
+                                }
+                                if (!fc.IsMap()) {
+                                    std::cerr << "[config] FATAL: " << fp << " must be a map (migrate, report_ns, replay_ns)." << std::endl;
+                                    std::exit(2);
+                                }
+                                node.pe_migrate = yamlString(fc["migrate"], "none", fp + ".migrate");
+                                for (auto& ch : node.pe_migrate) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                if (node.pe_migrate != "none" && node.pe_migrate != "on_fault") {
+                                    std::cerr << "[config] FATAL: " << fp << ".migrate is '" << node.pe_migrate << "'; the values are `none`"
+                                                 " (a faulted page goes where the kernel places it, the default) and `on_fault` (on the"
+                                                 " device's memory node)." << std::endl;
+                                    std::exit(2);
+                                }
+                                for (const char* k : {"report_ns", "replay_ns"}) {
+                                    if (!fc[k]) continue;
+                                    const double v = yamlDouble(fc[k], -1.0, fp + "." + k);
+                                    if (!(v >= 0.0 && v <= 1.0e7)) {
+                                        std::cerr << "[config] FATAL: " << fp << "." << k << " = " << v << " is outside 0 .. 10000000"
+                                                     " (ns)." << std::endl;
+                                        std::exit(2);
+                                    }
+                                    (std::string(k) == "report_ns" ? node.pe_fault_report_ns : node.pe_fault_replay_ns) = v;
+                                }
+                            }
+                        }
                         nodeLeafTexts(d, "", node.dev_keys);
                         node.dev = dev;
                         /* 1.12.12 (the address configuration layer): the node's window and, for a device, what it may address.
@@ -26817,6 +27684,164 @@ int main(int argc, char** argv) {
                          " neither the file's nor the defaults'. Fix the config"
                          " and re-run." << std::endl;
             std::exit(2);
+        }
+    }
+
+    /* The guest operating system. --os overrides every host's os. os: linux runs the workload in a Linux guest
+     * under qemu-system-x86_64 (guest/run/pimid-guest): one host, the exec method, one QEMU process. */
+    {
+        int nhosts = 0, nlinux = 0;
+        for (auto& n : config.system_nodes) {
+            if (n.role != UnifiedConfig::SystemNode::HOST) continue;
+            ++nhosts;
+            if (!cli_os.empty()) n.os = cli_os;
+            if (n.os == "linux") ++nlinux;
+            else if (n.os_config_given) {
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".os_config is given, and the host's os is none"
+                          << (cli_os.empty() ? "" : " (--os none)") << ": the keys would change nothing. Remove them, or set"
+                             " os: linux." << std::endl;
+                std::exit(2);
+            }
+        }
+        for (const auto& n : config.system_nodes) {   // the PE device's page faults exist in OS mode only
+            if (n.role == UnifiedConfig::SystemNode::DEVICE && n.pe_faults_given && nlinux == 0) {
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".faults is given, and no host runs os: linux"
+                          << (cli_os.empty() ? "" : " (--os none)") << ": PE page faults exist in OS mode only (in SE mode the"
+                             " PEs run in the simulator's address space and never fault), so the keys would change nothing. Remove"
+                             " them, or set os: linux." << std::endl;
+                std::exit(2);
+            }
+        }
+        if (nlinux == 0 && config.link_load_store_ns >= 0.0)
+            std::cout << "  [link] NOTE: " << config.link_load_store_path << " is read for a guest kernel's (os: linux) loads and"
+                         " stores to the device's memory over the host-device link; this run has no guest kernel, so it changes"
+                         " nothing." << std::endl;
+        if (cli_os == "linux" && nhosts == 0) {
+            std::cerr << "[config] FATAL: --os linux needs a host: this is a device run (no system.hosts[] entry), and a guest"
+                         " operating system runs on a host. Add a host under system.hosts[], or drop --os." << std::endl;
+            std::exit(2);
+        }
+        if (nlinux > 0) {
+            if (nhosts != 1) {
+                std::cerr << "[config] FATAL: os: linux runs one guest, on one host; this configuration has " << nhosts
+                          << " hosts." << std::endl;
+                std::exit(2);
+            }
+            if (config.method != "exec") {
+                std::cerr << "[config] FATAL: os: linux runs with --method exec; this run's method is '" << config.method
+                          << "'." << std::endl;
+                std::exit(2);
+            }
+            if (needsMultiQemu(config)) {
+                std::cerr << "[config] FATAL: os: linux runs one program in one guest; this configuration gives nodes"
+                             " different workload binaries." << std::endl;
+                std::exit(2);
+            }
+            config.guest_os = "linux";
+            /* The guest's CPU limits, checked here, before any characterization: the guest kernel's NR_CPUS (from the
+             * shipped kernel's configuration, guest/kernel/config-6.8.12[-trimmed]; a kernel given by os_config.kernel is
+             * checked by the guest runner), and the 2,048 CPUs the guest's and the PE device's together may number. */
+            for (const auto& n : config.system_nodes) {
+                if (n.role != UnifiedConfig::SystemNode::HOST || n.os != "linux") continue;
+                const int cpus = n.os_cpus > 0 ? n.os_cpus : n.num_cores;
+                if (n.os_kernel.empty()) {
+                    const std::string kc = getPimidRoot() + "/guest/kernel/config-6.8.12" + (n.os_kernel_profile == "trimmed" ? "-trimmed" : "");
+                    std::ifstream in(kc);
+                    std::string line;
+                    int nr = 0;
+                    while (std::getline(in, line))
+                        if (line.rfind("CONFIG_NR_CPUS=", 0) == 0) { nr = std::atoi(line.c_str() + 15); break; }
+                    if (nr > 0 && cpus > nr) {
+                        std::cerr << "[config] FATAL: " << n.cfg_path << " gives the guest " << cpus << " CPUs ("
+                                  << (n.os_cpus > 0 ? "os_config.cpus" : "num_cores, the default of os_config.cpus")
+                                  << "), and the guest kernel runs at most " << nr << " (CONFIG_NR_CPUS in guest/kernel/config-6.8.12"
+                                  << (n.os_kernel_profile == "trimmed" ? "-trimmed" : "") << "). Give os_config.cpus " << nr
+                                  << " or fewer." << std::endl;
+                        std::exit(2);
+                    }
+                }
+                int pes = 0;
+                for (const auto& d : config.system_nodes)
+                    if (d.role == UnifiedConfig::SystemNode::DEVICE && d.device_type == UnifiedConfig::SystemNode::COMPUTE) pes += d.num_pes;
+                if (pes > 0 && !getenv("PIMID_COSIM_NO_OFFLOAD") && cpus + pes > 2048) {
+                    std::cerr << "[config] FATAL: os: linux runs at most 2048 CPUs, the guest's and the PE device's together;"
+                                 " this configuration has " << cpus << " guest CPU(s) and " << pes << " PEs." << std::endl;
+                    std::exit(2);
+                }
+            }
+            /* os_config.phase_ns: the phase in guest time. Inside the ROI the guest clock moves once per phase (the clock
+             * is the same on every CPU only there), so a guest timer interrupt arrives up to one phase after its
+             * deadline; a shorter phase is more punctual and slower (a phase barrier per phase). It sets
+             * simulation.phase_length to the host cycles of that time; the DRAM epoch stays at simulation.dram_epoch_cycles
+             * (the nearest whole number of phases). The snapshot is taken before any simulation, so it is not part of the
+             * snapshot key. */
+            for (const auto& n : config.system_nodes) {
+                if (n.role != UnifiedConfig::SystemNode::HOST || n.os_phase_ns <= 0.0) continue;
+                const long long cyc = llround(n.os_phase_ns * n.frequency_mhz / 1000.0);
+                if (cyc < 1000) {
+                    std::cerr << "[config] FATAL: " << n.cfg_path << ".os_config.phase_ns = " << n.os_phase_ns << " is " << cyc
+                              << " cycles of the host's " << n.frequency_mhz << " MHz clock; a phase is at least 1000 cycles (the"
+                                 " fixed thread order's turn), " << (1000.0 * 1000.0 / n.frequency_mhz) << " ns at this clock." << std::endl;
+                    std::exit(2);
+                }
+                if (config.phase_length_given && config.phase_length != cyc) {
+                    std::cerr << "[config] FATAL: " << n.cfg_path << ".os_config.phase_ns = " << n.os_phase_ns << " ns is " << cyc
+                              << " host cycles, and simulation.phase_length = " << config.phase_length << " sets the phase too;"
+                                 " give one of them." << std::endl;
+                    std::exit(2);
+                }
+                config.phase_length = static_cast<int>(cyc);
+                std::cout << "[config] os_config.phase_ns = " << n.os_phase_ns << ": a phase is " << cyc << " cycles of the host's "
+                          << n.frequency_mhz << " MHz clock; inside the ROI the guest clock steps once per phase" << std::endl;
+                if (!config.dram_epoch_phases_given) {
+                    const long long cy = config.dram_epoch_cycles_cfg;
+                    long long ep = (cy + cyc / 2) / cyc;
+                    if (ep < 1) ep = 1;
+                    setenv("PIMID_DRAM_EPOCH_PHASES", std::to_string(ep).c_str(), 1);
+                    std::cout << "[config] DRAM epoch: simulation.dram_epoch_cycles = " << cy << " -> " << ep << " phase(s) of "
+                              << cyc << " cycles = " << ep * cyc << " cycles" << std::endl;
+                }
+            }
+            if (config.page_placement == "standalone") {   // (1.12.165) is the simulator's own placement of a user-mode run
+                std::cerr << "[config] FATAL: system.page_placement: standalone has the simulator claim the pages a host thread"
+                             " touches for an element; under os: linux the guest kernel places every page itself (first touch,"
+                             " mbind, numactl) on the host's or the device's memory node. Remove the key, or run os: none."
+                          << std::endl;
+                std::exit(2);
+            }
+            /* os_config.cpu_model: any CPU model the full-system QEMU knows (its -cpu help list); options after a
+             * comma are QEMU's to check */
+            for (const auto& n : config.system_nodes) {
+                if (n.role != UnifiedConfig::SystemNode::HOST || n.os_cpu_model.empty()) continue;
+                const std::string model = n.os_cpu_model.substr(0, n.os_cpu_model.find(','));
+                const std::string qsys = findQemuSystemBinary();
+                if (qsys.empty()) {
+                    std::cerr << "[config] FATAL: " << n.cfg_path << ".os_config.cpu_model is checked against the CPU models"
+                                 " of qemu-system-x86_64, and none was found (PIMID_QEMU_SYSTEM, "
+                              << getPimidRoot() << "/external/qemu-system/bin/, PATH). Build it with scripts/build_qemu.sh"
+                                 " system." << std::endl;
+                    std::exit(2);
+                }
+                const std::set<std::string> models = qemuSystemCpuModels(qsys);
+                if (models.empty()) {
+                    std::cerr << "[config] FATAL: " << qsys << " -cpu help listed no CPU models; "
+                              << n.cfg_path << ".os_config.cpu_model cannot be checked." << std::endl;
+                    std::exit(2);
+                }
+                if (!models.count(model)) {
+                    std::string near;
+                    for (const auto& m : models) {
+                        std::string a = m.substr(0, 4), b = model.substr(0, 4);
+                        for (auto& ch : a) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        for (auto& ch : b) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (a == b) near += (near.empty() ? "" : ", ") + m;
+                    }
+                    std::cerr << "[config] FATAL: " << n.cfg_path << ".os_config.cpu_model is '" << model << "', a CPU model"
+                                 " this QEMU does not know (" << qsys << " -cpu help lists them)"
+                              << (near.empty() ? "" : "; similar: " + near) << "." << std::endl;
+                    std::exit(2);
+                }
+            }
         }
     }
 
@@ -27898,7 +28923,11 @@ int main(int argc, char** argv) {
     } else if (config.method == "trace-gen") {
         std::cout << " (QEMU trace recording)";
     }
-    std::cout << " | Scope: " << config.scope << std::endl;
+    std::cout << " | Scope: " << config.scope;
+    if (config.method == "exec" || config.method == "trace-gen")   // the two modes: docs/modes.md
+        std::cout << " | Mode: " << (config.guest_os == "linux" ? "OS mode (os: linux, qemu-system-x86_64)"
+                                                                 : "SE mode (os: none, qemu-x86_64)");
+    std::cout << std::endl;
     if (!config_file.empty()) {
         std::cout << "  Config: " << config_file << std::endl;
     }
@@ -28299,7 +29328,7 @@ int main(int argc, char** argv) {
                 std::vector<pid_t> child_pids;
                 child_pids.reserve(ranks);
                 for (int rank = 0; rank < ranks; rank++) {
-                    pid_t pid = fork();
+                    pid_t pid = forkLaunchChild();
                     if (pid < 0) {
                         std::cerr << "Error: fork() failed for rank " << rank << ": "
                                   << strerror(errno) << std::endl;
@@ -28344,13 +29373,14 @@ int main(int argc, char** argv) {
                 int worst_exit = 0;
                 for (pid_t cp : child_pids) {
                     int st = 0;
-                    waitpid(cp, &st, 0);
+                    waitLaunchChild(cp, &st);
                     int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
                     if (rc > worst_exit) worst_exit = rc;
                 }
 
                 // Unlink shared memory segment now that all ranks exited
                 shm_unlink(shm_name.c_str());
+                termExitIfSignalled();
 
                 std::cout << "----------------------------------------" << std::endl;
 
@@ -28399,7 +29429,7 @@ int main(int argc, char** argv) {
                 std::cout << "Running workload through QEMU trace generation..." << std::endl;
                 std::cout << "----------------------------------------" << std::endl;
 
-                pid_t pid = fork();
+                pid_t pid = forkLaunchChild();
                 if (pid < 0) {
                     std::cerr << "Error: Failed to fork process" << std::endl;
                     return 1;
@@ -28457,7 +29487,7 @@ int main(int argc, char** argv) {
 
                 // Parent -- wait for completion
                 int status;
-                waitpid(pid, &status, 0);
+                waitLaunchChild(pid, &status); termExitIfSignalled();
 
                 std::cout << "----------------------------------------" << std::endl;
 
@@ -28745,7 +29775,8 @@ int main(int argc, char** argv) {
             // deleted; per-rank processes remain only in the trace method.
             if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
                 std::cout << "MPI Mode: " << config.mpi_ranks
-                          << " ranks (serial deterministic simulation)"
+                          << (config.guest_os == "linux" ? " ranks (guest threads under the guest kernel)"
+                                                         : " ranks (serial deterministic simulation)")
                           << std::endl;
             }
             {
@@ -28794,7 +29825,7 @@ int main(int argc, char** argv) {
                 std::cout << "Running workload through QEMU+ZSim simulation..." << std::endl;
                 std::cout << "----------------------------------------" << std::endl;
 
-                pid_t pid = fork();
+                pid_t pid = forkLaunchChild();
                 if (pid < 0) {
                     std::cerr << "Error: Failed to fork process" << std::endl;
                     return 1;
@@ -28871,7 +29902,7 @@ int main(int argc, char** argv) {
 
                 // Parent -- wait for completion
                 int status;
-                waitpid(pid, &status, 0);
+                waitLaunchChild(pid, &status); termExitIfSignalled();
 
                 std::cout << "----------------------------------------" << std::endl;
 
@@ -29127,6 +30158,12 @@ int main(int argc, char** argv) {
                     std::cout << coreTypeLabel(n.core_type, "OOO");   // 1.12.1
                     std::cout << " @ " << static_cast<int>(n.frequency_mhz) << " MHz"
                               << ", " << n.memory_tech << std::endl;
+                    if (n.os == "linux")
+                        std::cout << "    OS: linux, " << (n.os_cpus > 0 ? n.os_cpus : n.num_cores) << " guest CPU"
+                                  << ((n.os_cpus > 0 ? n.os_cpus : n.num_cores) > 1 ? "s" : "")
+                                  << ", snapshot " << (n.os_snapshot.empty() ? std::string("auto") : n.os_snapshot)
+                                  << (n.os_snapshot != "none" ? (n.os_snapshot_det ? " (deterministic boot)" : " (host-timed boot)") : "")
+                                  << std::endl;
                 } else {
                     std::cout << "  Device " << n.name << ": ";
                     if (n.device_type == UnifiedConfig::SystemNode::COMPUTE) {
@@ -29196,10 +30233,11 @@ int main(int argc, char** argv) {
             }
 
             // Find QEMU and plugin
-            std::string qemu_binary = findQemuBinary();
-            noteGuestBindNow();   // 1.12.18
+            const bool guestLinux = (config.guest_os == "linux");   // os: linux: qemu-system-x86_64 through the guest runner
+            std::string qemu_binary = guestLinux ? findQemuSystemBinary() : findQemuBinary();
+            if (!guestLinux) noteGuestBindNow();   // 1.12.18
             if (qemu_binary.empty()) {
-                std::cerr << "Error: qemu-x86_64 not found" << std::endl;
+                std::cerr << "Error: " << (guestLinux ? "qemu-system-x86_64" : "qemu-x86_64") << " not found" << std::endl;
                 return 1;
             }
             std::string plugin_path = findQemuPlugin("libzsim_qemu.so", "zsim_qemu");   // exits 2 if missing (1.11.91)
@@ -29226,7 +30264,7 @@ int main(int argc, char** argv) {
                         while (access(sentinel.c_str(), F_OK) != 0) usleep(10000);
                     }
 
-                    pid_t pid = fork();
+                    pid_t pid = forkLaunchChild();
                     if (pid == 0) {
                         setenv("ZSIM_CFG_FILE", zsim_cfg_path.c_str(), 1);
                         setenv("ZSIM_OUTPUT_DIR", output_dir.c_str(), 1);
@@ -29301,7 +30339,7 @@ int main(int argc, char** argv) {
                 int worst = 0;   // (1.12.115): the first failing process's own code, not 1
                 for (pid_t p : pids) {
                     int s;
-                    waitpid(p, &s, 0);
+                    waitLaunchChild(p, &s);
                     const int rc = WIFEXITED(s) ? WEXITSTATUS(s) : 128 + (WIFSIGNALED(s) ? WTERMSIG(s) : 0);
                     if (rc != 0 && worst == 0) worst = rc;
                 }
@@ -29309,6 +30347,7 @@ int main(int argc, char** argv) {
 
                 // Clean up sentinel
                 unlink(sentinel.c_str());
+                termExitIfSignalled();
             } else {
                 // Single-QEMU: all nodes use the same binary
                 std::string plugin_arg = plugin_path
@@ -29323,13 +30362,19 @@ int main(int argc, char** argv) {
                 // (rank 0, size 1) -- host baselines and co-sim alike. Resolve
                 // before the fork so a missing library is a clean launcher error.
                 std::string sys_mpi_lib;
-                if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
+                checkHostMpiRuntime(config);   // OS mode: the program is built for the runtime that starts its ranks
+                const bool mpichRanks = (hostMpiRuntime(config) == "mpich");   // OS mode: MPICH's mpiexec starts the ranks
+                if (mpichRanks) {
+                    std::cout << "MPI Mode: " << config.mpi_ranks << " ranks (processes started by MPICH's mpiexec in the guest,"
+                                 " os_config.mpi_runtime: mpich)" << std::endl;
+                } else if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
                     sys_mpi_lib = findPimidMpiLib();   // exits 2 if missing (1.11.91)
                     std::cout << "MPI Mode: " << config.mpi_ranks
-                              << " ranks (serial deterministic simulation)"
+                              << (config.guest_os == "linux" ? " ranks (guest threads under the guest kernel)"
+                                                             : " ranks (serial deterministic simulation)")
                               << std::endl;
                 }
-                pid_t pid = fork();
+                pid_t pid = forkLaunchChild();
                 if (pid == 0) {
                     setenv("ZSIM_CFG_FILE", zsim_cfg_path.c_str(), 1);
                     setenv("ZSIM_OUTPUT_DIR", output_dir.c_str(), 1);
@@ -29393,8 +30438,9 @@ int main(int argc, char** argv) {
                     // OMP_NUM_THREADS=1 so each rank stays single-threaded.
                     // PIMID_MPI_RANKS is the internal launcher->shim channel.
                     if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
-                        setenv("PIMID_MPI_RANKS",
-                               std::to_string(config.mpi_ranks).c_str(), 1);
+                        if (!mpichRanks)   // OS mode with MPICH: its mpiexec starts the ranks (pimid-guest --mpiexec)
+                            setenv("PIMID_MPI_RANKS",
+                                   std::to_string(config.mpi_ranks).c_str(), 1);
                         setenv("OMP_NUM_THREADS", "1", 0);
                     }
                     setWorkloadEnv(config.workload_env);   // (1.12.120): LD_* entries reach the guest only
@@ -29402,8 +30448,13 @@ int main(int argc, char** argv) {
                     std::vector<std::string> guest_set = {kGuestBindNowEnv};   // 1.12.18: bind at load
                     // LD_PRELOAD must be GUEST-scoped (qemu -E): a host-env preload
                     // would load the interposer into QEMU itself.
-                    if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
+                    if (config.workload_type == "mpi" && config.mpi_ranks > 0 && !mpichRanks) {
                         guestShimEnv(sys_mpi_lib, guestUserLibPath(config.workload_env), &guest_set);   // (1.12.122); (1.12.157): fixed path
+                    }
+                    if (guestLinux) {   // os: linux
+                        execGuestLinux(config, qemu_binary, plugin_arg, output_dir);
+                        std::cerr << "Error: Failed to execute the guest runner (python3): " << strerror(errno) << std::endl;
+                        _exit(1);
                     }
                     // (1.12.62): the guest's layout, environment and AT_RANDOM are fixed by the launch (guestQemuArgv)
                     execGuestQemu(guestQemuArgv(qemu_binary, guest_set, plugin_arg, config.workload_binary,
@@ -29412,7 +30463,7 @@ int main(int argc, char** argv) {
                     _exit(1);
                 }
 
-                waitpid(pid, &status, 0);
+                waitLaunchChild(pid, &status); termExitIfSignalled();
                 status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);   // (1.12.115)
             }
 
@@ -29469,6 +30520,12 @@ int main(int argc, char** argv) {
                     std::cout << coreTypeLabel(n.core_type, "OOO");   // 1.12.1
                     std::cout << " @ " << static_cast<int>(n.frequency_mhz) << " MHz"
                               << ", " << n.memory_tech << std::endl;
+                    if (n.os == "linux")
+                        std::cout << "    OS: linux, " << (n.os_cpus > 0 ? n.os_cpus : n.num_cores) << " guest CPU"
+                                  << ((n.os_cpus > 0 ? n.os_cpus : n.num_cores) > 1 ? "s" : "")
+                                  << ", snapshot " << (n.os_snapshot.empty() ? std::string("auto") : n.os_snapshot)
+                                  << (n.os_snapshot != "none" ? (n.os_snapshot_det ? " (deterministic boot)" : " (host-timed boot)") : "")
+                                  << std::endl;
                 } else {
                     std::cout << "  Device " << n.name << ": ";
                     if (n.device_type == UnifiedConfig::SystemNode::COMPUTE) {

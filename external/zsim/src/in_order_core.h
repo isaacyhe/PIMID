@@ -286,9 +286,15 @@ class InOrderCore : public Core {
         void pimidRewindCycles(uint64_t delta) override { pimidPhantomWait += delta; }
         uint64_t pimidRawCycle() const override { return curCycle; }   // 1.12.18
         uint64_t getCycles() const {
-            uint64_t c = cRec.getUnhaltedCycles(curCycle);
+            uint64_t c = pimidElapsed ? cRec.getElapsedCycles(curCycle) : cRec.getUnhaltedCycles(curCycle);
             return (c > pimidPhantomWait) ? (c - pimidPhantomWait) : 0;
         }
+        /* OS mode (the plugin sets it on the guest CPUs' cores): the core's clock is its elapsed time, as on the
+         * out-of-order core (ooo_core.h, pimidElapsed): a halted CPU keeps its time, and the join that ends a halt
+         * moves it to the time of the interrupt that woke it. The "cycles" statistic stays the unhalted count. */
+        bool pimidElapsed = false;
+        void pimidSetElapsedClock() override { pimidElapsed = true; }
+        bool pimidElapsedClock() const override { return pimidElapsed; }
 
         void contextSwitch(int32_t gid);
         virtual void join();
@@ -331,7 +337,8 @@ class InOrderCore : public Core {
 
         // Snapshot current counters as the ROI baseline (called on roi_begin).
         void markRoiBegin() override {
-            roiBaseInstrs = instrs; roiBaseCycle = getCycles();  // adjusted clock: pre-ROI phantom excluded
+            roiBaseInstrs = instrs;   // the unhalted clock (the "cycles" statistic's base), pre-ROI phantom excluded
+            { const uint64_t u = cRec.getUnhaltedCycles(curCycle); roiBaseCycle = (u > pimidPhantomWait) ? (u - pimidPhantomWait) : 0; }
             roiBaseUops = uops; roiBaseBbls = bbls;              // 1.9.33
             roiBaseIfetchChunks = ifetchChunks;                  // PIMID (1.12.71)
             roiBaseBranches = branches; roiBaseMispred = mispredBranches;
@@ -362,6 +369,23 @@ class InOrderCore : public Core {
 
         // Virtual type check for use without RTTI (Pin 4.x requires -fno-rtti)
         InOrderCore* asInOrderCore() override { return this; }
+        void coldReset() override { branchPred.coldReset(); indirPred.coldReset(); }   // Core::coldReset
+        /* Core::warmBranch: the predictors' updates of branch() and ctrlFlow(), nothing counted or charged */
+        void warmBranch(uint32_t kind, uint64_t pc, uint64_t target, uint64_t retAddr) override {
+            if (staticNotTaken) return;   // branchPredictor none: no prediction structure
+            switch (kind) {
+                case CF_COND_NT: case CF_COND_T:
+                    branchPred.predict(pc, kind == CF_COND_T);
+                    if (kind == CF_COND_T && target) indirPred.indirect(pc, target);
+                    break;
+                case CF_DIR_CALL: indirPred.indirect(pc, target); indirPred.push(retAddr); break;
+                case CF_IND_CALL: indirPred.indirect(pc, target); indirPred.push(retAddr); break;
+                case CF_IND_JMP: indirPred.indirect(pc, target); break;
+                case CF_RET: indirPred.ret(target); break;
+                default: break;
+            }
+        }
+        FilterCache* warmL1(bool insn) override { return insn ? l1i : l1d; }
 
         // Contention simulation interface. The bound->weave transitions drain
         // the pipeline first so the CoreRecorder taper covers all outstanding

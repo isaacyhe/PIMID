@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+config PIMID_PE
+	tristate "PIMID PIM processing elements (pimid-pe)"
+	depends on PCI && X86_64
+	select MMU_NOTIFIER
+	help
+	  The driver of the PE device of the PIMID simulator's QEMU
+	  (pimid-pe). It provides /dev/pimid0: a process creates a context
+	  that owns some of the device's processing elements and launches
+	  functions on them, which run in the process's own address space
+	  (libpimid is the user-space library over it).
+
+	  Say Y only for a guest kernel that runs under PIMID.

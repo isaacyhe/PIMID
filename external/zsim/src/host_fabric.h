@@ -120,6 +120,7 @@ class HostFabric : public GlobAlloc {
 
         /* Extra latency of one fabric access between two stops, and its
          * counts. PUTS (clean writeback) is not a real access. */
+        void coldReset() { busFree = 0; }   // the region's cold start: no bus booking carries into the region
         uint64_t charge(uint32_t a, uint32_t b, const MemReq& req, bool cleanCarriesLine = false) {
             if (req.type == PUTS && !cleanCarriesLine) return 0;
             const bool get = (req.type == GETS || req.type == GETX);
@@ -190,7 +191,13 @@ class HostFabricPort : public MemObject {
                        bool _cleanLines = false)
             : fab(_fab), next(_next), memSide(_memSide), core(_core), comp(_comp), cleanLines(_cleanLines), name(_name) {}
 
+        /* functional warming: an L2's port to the L3 passes the access on, uncharged; the port to memory is not called */
+        bool warmPassThrough() const override { return !memSide; }
+        /* MemObject::coldReset: the bus is free, as built (the fabric is shared: every port resets it the same way) */
+        uint64_t coldReset() override { fab->coldReset(); return 0; }
+
         uint64_t access(MemReq& req) {
+            if (__builtin_expect(t_pimidWarm, 0)) return next->access(req);   // functional warming (see warmPassThrough)
             const Address line = req.lineAddr;
             uint64_t resp = next->access(req);
             uint32_t a, b;

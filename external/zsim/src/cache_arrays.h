@@ -64,6 +64,10 @@ class CacheArray : public GlobAlloc {
         virtual Address getLineAddr(uint32_t lineId) const = 0;
 
         virtual void initStats(AggregateStat* parent) {}
+
+        /* the region's cold start (MemObject::coldReset): every tag as built (the coherence controller holds the
+         * lines' states; the replacement policy is reset by the cache) */
+        virtual void coldReset();   // the arrays PIMID does not emit have none: the run stops (cache_arrays.cpp)
 };
 
 class ReplPolicy;
@@ -87,6 +91,7 @@ class SetAssocArray : public CacheArray {
         uint32_t preinsert(const Address lineAddr, const MemReq* req, Address* wbLineAddr);
         void postinsert(const Address lineAddr, const MemReq* req, uint32_t candidate);
         Address getLineAddr(uint32_t lineId) const {return array[lineId];}  // 1.11.57 (D002)
+        void coldReset() { for (uint32_t i = 0; i < numLines; i++) array[i] = 0; }
 };
 
 /* The cache array that started this simulator :) */
@@ -122,6 +127,10 @@ class ZArray : public CacheArray {
         uint32_t getLastCandIdx() const {return lastCandIdx;}
 
         Address getLineAddr(uint32_t lineId) const {return array[lineId];}  // 1.11.57 (D002)
+        void coldReset() {
+            for (uint32_t i = 0; i < numLines; i++) { array[i] = 0; lookupArray[i] = i; }
+            swapArrayLen = 0; lastCandIdx = 0;
+        }
 
         void initStats(AggregateStat* parentStat);
 };

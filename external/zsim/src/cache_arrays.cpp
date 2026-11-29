@@ -29,6 +29,8 @@
 
 /* Set-associative array implementation */
 
+void CacheArray::coldReset() { panic("this cache array type has no cold start (simulation.roi_start: cold); use SetAssoc or Z"); }
+
 SetAssocArray::SetAssocArray(uint32_t _numLines, uint32_t _assoc, ReplPolicy* _rp, HashFamily* _hf) : rp(_rp), hf(_hf), numLines(_numLines), assoc(_assoc)  {
     array = gm_calloc<Address>(numLines);
     numSets = numLines/assoc;

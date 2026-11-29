@@ -63,6 +63,15 @@ uint64_t Cache::flushDirtyLines(std::unordered_set<Address>& distinctDirty, std:
     return (uint64_t)ids.size();
 }
 
+uint64_t Cache::coldReset() {
+    cc->flushLock();   // the bottom controller's lock, as the flush walk takes it
+    const uint64_t dirty = cc->coldReset();
+    array->coldReset();
+    rp->coldReset();
+    cc->flushUnlock();
+    return dirty;
+}
+
 void Cache::setParents(uint32_t childId, const g_vector<MemObject*>& parents, Network* network) {
     cc->setParents(childId, parents, network);
 }
@@ -117,7 +126,7 @@ uint64_t Cache::access(MemReq& req) {
         const bool shared = (base[0] == 'l') &&
                             (base[1] == '2' || base[1] == '3' ||
                              (base[1] == 'l' && base[2] == 'c'));
-        if (shared) zinfo->pgres.sharedCache.touch(zinfo->numPhases);
+        if (shared && !t_pimidWarm) zinfo->pgres.sharedCache.touch(zinfo->numPhases);   // functional warming is not activity
     }
     uint64_t respCycle = req.cycle;
     bool skipAccess = cc->startAccess(req); //may need to skip access due to races (NOTE: may change req.type!)

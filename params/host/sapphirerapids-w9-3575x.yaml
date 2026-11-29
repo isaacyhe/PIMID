@@ -1,0 +1,32 @@
+# PIMID host preset: an Intel Xeon w9-3575X core (Sapphire Rapids, Golden Cove cores) at its base clock with turbo off.
+# A host with `preset: sapphirerapids-w9-3575x` takes the clock, the L3 size and the caches below for every key its
+# configuration does not give (docs/yaml_reference.md, system.hosts[].preset). The caches are in the cache record's
+# `host` format (params/cache/default.yaml) and equal its host core, the Golden Cove core of the same generation (the
+# sources are given there and in docs/cores.md). The out-of-order core itself stays the core record's.
+#
+# frequency_mhz 2200: the processor's base clock (Intel product page for the Xeon w9-3575X: 2.20 GHz base, 4.8 GHz
+#   maximum turbo); the preset is the processor with turbo off, where every core runs at the base clock.
+# l3_kb 98304: the processor's L3 is 97.5 MB (Intel product page), 52 slices of 1.875 MB, 15-way. 97.5 MB cannot be
+#   built with a power-of-two number of sets at any associativity from 8 to 30; 96 MB is the nearest size that can (the
+#   run builds it 12-way and says so).
+# l1d 48 KB 12-way 5 cycles, l1i 32 KB 8-way, l2 2 MB 16-way 16 cycles, l3 15-way 33 ns non-inclusive: the cache
+#   record's host core. slice_kb 1920 (1.875 MB per core) applies only when a configuration builds the L3 per core.
+# system_mode (read only with os: linux; handed to the plugin's os record fields as PIMID_SYS_* variables):
+#   tlb: the Golden Cove L1 data TLB holds 96 entries for 4 KB pages, 6-way (16 sets x 6 ways), and the second-level TLB
+#     2048, 16-way (128 sets x 16 ways) (AnandTech, "Golden Cove Microarchitecture (P-Core) Examined": the L1 DTLB grows
+#     from 64 to 96 entries, the L2 TLB is not changed; WikiChip, "Intel Details Golden Cove": 96 entries 6-way;
+#     WikiChip, Sunny Cove: the 2048-entry STLB is 16-way). The model's first level serves data and instructions with
+#     one geometry; it takes the data TLB's.
+#   user_instruction_cycles: measured with guest/calib (group hw) on the Xeon w9-3575X at 2.2 GHz: iretq 331, xsave
+#     549, xrstor 173, verw 28 cycles, less the 4, 3, 3 and 3 the core model charges for them (the os record's defaults).
+record: pimid host sapphirerapids-w9-3575x
+frequency_mhz: 2200
+l3_kb: 98304
+host:
+  l1d: { kb: 48,   ways: 12, load_to_use_cycles: 5 }
+  l1i: { kb: 32,   ways: 8 }
+  l2:  { kb: 2048, ways: 16, load_to_use_cycles: 16 }
+  l3:  { slice_kb: 1920, ways: 15, load_to_use_ns: 33, inclusion: non-inclusive }
+system_mode:
+  tlb: { l1_sets: 16, l1_ways: 6, l2_sets: 128, l2_ways: 16 }
+  user_instruction_cycles: { iret: 327, xsave: 546, xrstor: 170, verw: 25 }

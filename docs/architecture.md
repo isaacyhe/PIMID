@@ -6,8 +6,9 @@
 PNG for this page.)*
 
 PIMID is an execution-driven, cycle-accurate simulator for Processing-in-Memory
-architectures. A workload binary runs under QEMU user-mode emulation; a TCG
-plugin (`libzsim_qemu.so`) intercepts every instruction and drives ZSim
+architectures. A workload binary runs in SE mode under QEMU's user-mode
+emulator, or in OS mode in a Linux guest under QEMU's system emulator
+([modes.md](modes.md)); a TCG plugin (`libzsim_qemu.so`) intercepts every instruction and drives ZSim
 microarchitectural models (cores, caches, memory controllers, NoC), which are
 backed by Ramulator2, CACTI, NVSim, McPAT, and Garnet.
 
@@ -15,7 +16,7 @@ backed by Ramulator2, CACTI, NVSim, McPAT, and Garnet.
 
 ```
 workload binary
-   `- QEMU user-mode (TCG)
+   `- QEMU (TCG): qemu-x86_64 in SE mode, qemu-system-x86_64 in OS mode
         `- libzsim_qemu.so plugin -- every instruction/memory access
              `- ZSim core model (alu / in_order / ooo / null)
                   `- caches -> PE memory interface
@@ -120,8 +121,8 @@ result moves with it while the instruction stream stays the same. Through
 
 Measured over six jobs of the same configurations: a serial device cell
 spread by up to 4.9% in cycles, and none of 40 single-core host baselines
-repeated bit for bit. PIMID now launches QEMU with these options (QEMU's own
-user-mode options):
+repeated bit for bit. PIMID now launches QEMU with these options (the SE-mode
+emulator's own options):
 
 | option | effect |
 |---|---|
@@ -380,7 +381,7 @@ runtime, so applying them unconditionally costs nothing.
 
 | variable | value | why |
 |---|---|---|
-| `OMP_NUM_THREADS` | PE count (`system.hosts[].num_cores` for a `PIMID_COSIM_NO_OFFLOAD` host baseline, where the host runs the kernel) | Without it libgomp sizes its team from `omp_get_num_procs()`, which under user-mode emulation reports the **host machine's** core count. The team would then depend on which machine the job landed on. |
+| `OMP_NUM_THREADS` | PE count (`system.hosts[].num_cores` for a `PIMID_COSIM_NO_OFFLOAD` host baseline, where the host runs the kernel) | Without it libgomp sizes its team from `omp_get_num_procs()`, which in SE mode reports the **host machine's** core count. The team would then depend on which machine the job landed on. |
 | `OMP_DYNAMIC` | `FALSE` | Permits the runtime to resize the team at run time. With it enabled the runtime, not the configuration, chooses the team size and therefore the work each thread does. |
 | `OMP_WAIT_POLICY` | `PASSIVE` | Threads sleep at a barrier instead of spinning. A spinning thread executes instructions, and the simulator charges cycles for them -- so the reported time would include spinning whose duration the host kernel decides. |
 | `GOMP_SPINCOUNT` | `0` | Removes the residual spin before a thread sleeps, for the same reason. |

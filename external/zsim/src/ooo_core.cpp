@@ -26,12 +26,16 @@
 #include "ooo_core.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <queue>
 #include <string>
 #include "bithacks.h"
 #include "decoder_simple.h"
+#include "dram_epoch_replay.h"   // system mode: the REP throttle mark (repLineAccess)
 #include "filter_cache.h"
 #include "zsim.h"
+
+bool (*OOOCore::wrongPathXlate)(Address vaddr, Address* paddr) = nullptr;
 
 /* Uncomment to induce backpressure to the IW when the load/store buffers fill up. In theory, more detailed,
  * but sometimes much slower (as it relies on range poisoning in the IW, potentially O(n^2)), and in practice
@@ -124,6 +128,9 @@ OOOCore::OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
 
     lastStoreCommitCycle = 0;
     lastStoreAddrCommitCycle = 0;
+    memset(tlbLat, 0, sizeof(tlbLat)); memset(tlbPte, 0, sizeof(tlbPte)); memset(tlbIsWalk, 0, sizeof(tlbIsWalk));   // system mode
+    memset(tlbWalkerFree, 0, sizeof(tlbWalkerFree)); tlbNotes = 0; tlbWalkers = 0;
+    repFillsMax = 0; repFills.setSize(1); repPace = 0; repCursor = 0; repThrottleMark = false;
     curCycleRFReads = 0;
     curCycleIssuedUops = 0;
     branchPc = 0;
@@ -346,6 +353,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         prevBbl = bblInfo;
         // Kill lingering ops from previous BBL
         loads = stores = 0;
+        if (unlikely(tlbNotes)) { memset(tlbLat, 0, sizeof(tlbLat)); tlbNotes = 0; }   // system mode
         return;
     }
 
@@ -468,6 +476,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         Address addr;
                         if (loadIdx < loads) { addr = loadAddrs[loadIdx++]; }
                         else { addr = (Address)-1L; memMismatchLoads++; }
+                        if (unlikely(tlbNotes) && loadIdx && tlbLat[0][loadIdx - 1]) dispatchCycle = tlbMissStart(0, loadIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
                         if (addr != ((Address)-1L)) {
                             const uint64_t rc0 = l1d->replaceCount();
@@ -507,6 +516,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         Address addr;
                         if (storeIdx < stores) { addr = storeAddrs[storeIdx++]; }
                         else { addr = (Address)-1L; memMismatchStores++; }
+                        if (unlikely(tlbNotes) && storeIdx && tlbLat[1][storeIdx - 1]) dispatchCycle = tlbMissStart(1, storeIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
                         if (addr != ((Address)-1L)) {
                             const uint64_t rc0 = l1d->replaceCount();
@@ -569,8 +579,13 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             Address a = loadAddrs[loadIdx++];
             if (repBbl) repDrainedLoads++; else memMismatchLoads++;
             if (a != (Address)-1L) {
-                uint64_t r = l1d->load(a, drainCycle) + l1d->getHitLatency();
-                cRec.record(curCycle, drainCycle, r);
+                const uint64_t dc = (unlikely(tlbNotes) && tlbLat[0][loadIdx - 1]) ? tlbMissStart(0, loadIdx - 1, drainCycle) : drainCycle;   // system mode
+                uint64_t r;
+                if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, false);   // system mode: a REP string's line read
+                else {
+                    r = l1d->load(a, dc) + l1d->getHitLatency();
+                    cRec.record(curCycle, dc, r);
+                }
                 lastCommitCycle = MAX(lastCommitCycle, r);
             }
         }
@@ -578,8 +593,13 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             Address a = storeAddrs[storeIdx++];
             if (repBbl) repDrainedStores++; else memMismatchStores++;
             if (a != (Address)-1L) {
-                uint64_t r = l1d->store(a, drainCycle) + l1d->getHitLatency();
-                cRec.record(curCycle, drainCycle, r);
+                const uint64_t dc = (unlikely(tlbNotes) && tlbLat[1][storeIdx - 1]) ? tlbMissStart(1, storeIdx - 1, drainCycle) : drainCycle;   // system mode
+                uint64_t r;
+                if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, true);   // system mode: a REP string's line write
+                else {
+                    r = l1d->store(a, dc) + l1d->getHitLatency();
+                    cRec.record(curCycle, dc, r);
+                }
                 lastCommitCycle = MAX(lastCommitCycle, r);
             }
         }
@@ -596,6 +616,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         for (uint32_t i = 0; i < cappedLoads; i++) {
             Address addr = loadAddrs[i];
             if (addr != (Address)-1L) {
+                if (unlikely(tlbNotes) && tlbLat[0][i]) commitCycle = tlbMissStart(0, i, commitCycle);   // system mode
                 uint64_t respCycle = l1d->load(addr, commitCycle) + l1d->getHitLatency();
                 cRec.record(curCycle, commitCycle, respCycle);
                 commitCycle = MAX(commitCycle, respCycle);
@@ -603,6 +624,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         }
         for (uint32_t i = 0; i < cappedStores; i++) {
             Address addr = storeAddrs[i];
+            if (unlikely(tlbNotes) && tlbLat[1][i]) commitCycle = tlbMissStart(1, i, commitCycle);   // system mode
             uint64_t respCycle = l1d->store(addr, commitCycle) + l1d->getHitLatency();
             cRec.record(curCycle, commitCycle, respCycle);
             commitCycle = MAX(commitCycle, respCycle);
@@ -658,6 +680,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 #endif
 
     loads = stores = 0;
+    if (unlikely(tlbNotes)) { memset(tlbLat, 0, sizeof(tlbLat)); tlbNotes = 0; }   // system mode
 
 
     /* Simulate frontend for branch pred + fetch of this BBL
@@ -723,7 +746,9 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         uint64_t reqCycle = fetchCycle;
         const uint32_t wrongPathLines = (wrongPathBytes + lineSize - 1) / lineSize;
         for (uint32_t i = 0; i < wrongPathLines; i++) {
-            uint64_t fetchLat = l1i->load(wrongPathAddr + lineSize*i, curCycle) - curCycle;
+            Address fetchAddr = wrongPathAddr + lineSize*i;
+            if (wrongPathXlate && !wrongPathXlate(fetchAddr, &fetchAddr)) break;   // system mode: see ooo_core.h
+            uint64_t fetchLat = l1i->load(fetchAddr, curCycle) - curCycle;
             cRec.record(curCycle, curCycle, curCycle + fetchLat);
             ifetchChunks += lineSize / fetchBytesPerCycle;   // PIMID (1.12.71): a wrong-path line, read chunk by chunk
             uint64_t respCycle = reqCycle + fetchLat;
@@ -848,6 +873,66 @@ uint64_t OOOCore::syncToLock(uint64_t t) {   /* 1.12.18 (model the lock word), s
     cRec.pimidAddWait(skip);   // 1.12.21: waiting, not unhalted (as the ALU PE)
     lockSyncCycles += skip; lockSyncs++;
     return skip;
+}
+
+/* System mode: the access at position i of the block (kind 0 loads, 1 stores) took a TLB miss; t = the cycle it could
+ * otherwise start. Returns the cycle it starts. A second-level hit adds its latency; a page walk waits for a free page
+ * walker, takes its latency when the leaf entry's line is in the L1D, and reads that line through the hierarchy. */
+uint64_t OOOCore::tlbMissStart(uint32_t kind, uint32_t i, uint64_t t) {
+    const uint32_t lat = tlbLat[kind][i];
+    tlbLat[kind][i] = 0;
+    if (!tlbIsWalk[kind][i]) return t + lat;
+    uint32_t w = 0;
+    if (tlbWalkers) {
+        for (uint32_t k = 1; k < tlbWalkers; k++) if (tlbWalkerFree[k] < tlbWalkerFree[w]) w = k;
+        if (tlbWalkerFree[w] > t) t = tlbWalkerFree[w];
+    }
+    uint64_t done = t + lat;
+    const uint64_t pte = tlbPte[kind][i];
+    if (pte) {
+        const uint64_t hl = l1d->getHitLatency(), req = lat > hl ? done - hl : done;
+        const uint64_t r = l1d->load(pte, req) + hl;
+        cRec.record(curCycle, req, r);
+        if (r > done) done = r;
+    }
+    if (tlbWalkers) tlbWalkerFree[w] = done;
+    return done;
+}
+
+/* System mode: one line access of a REP string, drained at dc. It waits for a load- or store-queue entry; a line it
+ * fetches waits for one of the string's fill slots and arrives no later than repPace after the string's previous
+ * missing line; the queue entry and a ROB entry are held until the line arrives (a store's ROB entry until it
+ * commits, when the core has a store buffer). With the REP throttle the access's DRAM records are marked. Returns its
+ * completion. */
+uint64_t OOOCore::repLineAccess(Address a, uint64_t dc, bool store) {
+    const uint64_t q = store ? storeQueue.minAllocCycle() : loadQueue.minAllocCycle();
+    if (q > dc) dc = q;
+    const uint64_t rc0 = l1d->replaceCount();
+    if (repThrottleMark) DramEpochReplay::repStringLine(true);
+    uint64_t resp = store ? l1d->store(a, dc) : l1d->load(a, dc);
+    if (repThrottleMark) DramEpochReplay::repStringLine(false);
+    const uint64_t own = resp;   // the hierarchy's own response (the recorder's)
+    if (l1d->replaceCount() != rc0 && resp > dc + l1d->getHitLatency()) {
+        const uint64_t fb = repFills.minAllocCycle();
+        if (fb > dc) resp += fb - dc;
+        if (repPace) {
+            const uint64_t pace = MAX(dc, repCursor) + repPace;
+            if (resp > pace) resp = pace;
+            repCursor = resp;
+        }
+        repFills.markLeave(resp);
+    }
+    const uint64_t r = resp + l1d->getHitLatency();
+    cRec.record(curCycle, dc, MAX(r, own + l1d->getHitLatency()));
+    if (store) {
+        storeQueue.markRetire(r);
+        rob.markRetire(storesDrainAfterRetire ? dc + 1 : r);
+        if (r > lastStoreCommitCycle) lastStoreCommitCycle = r;
+    } else {
+        loadQueue.markRetire(r);
+        rob.markRetire(r);
+    }
+    return r;
 }
 
 void OOOCore::addDelay(uint32_t cycles) {   /* 1.11.97 */

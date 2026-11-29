@@ -66,6 +66,7 @@ class CrossbarSwitch : public Consumer
     }
 
     inline double get_crossbar_activity() { return m_crossbar_activity; }
+    inline bool allEmpty() { for (auto& b : switchBuffers) if (!b.isEmpty()) return false; return true; }
 
     bool functionalRead(Packet *pkt, WriteMask &mask);
     uint32_t functionalWrite(Packet *pkt);

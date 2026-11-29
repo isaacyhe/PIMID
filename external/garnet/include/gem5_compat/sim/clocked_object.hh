@@ -13,6 +13,8 @@
 #include <functional>
 #include <memory>
 #include <queue>
+#include <map>
+#include <algorithm>
 #include <set>
 #include <string>
 #include <vector>
@@ -142,7 +144,7 @@ public:
         // changed-key-in-heap bug) -> buried events that never fire -> the NI
         // credit-return deadlock. With a snapshot key the heap is always valid;
         // superseded entries are detected lazily on pop (when != live when).
-        events_.push(QEntry{when, (int)e->getPriority(), seq_++, e});
+        push(QEntry{when, (int)e->getPriority(), seq_++, e});
     }
 
     void deschedule(Event* e) {
@@ -163,26 +165,26 @@ public:
     }
 
     bool empty() const {
-        auto& q = const_cast<EventQueue*>(this)->events_;
-        while (!q.empty() && !entryLive(q.top())) q.pop();
-        return q.empty();
+        auto* q = const_cast<EventQueue*>(this);
+        while (!q->q_.empty() && !entryLive(q->front())) q->pop();
+        return q->q_.empty();
     }
 
     Tick nextEventTime() const {
-        auto& q = const_cast<EventQueue*>(this)->events_;
-        while (!q.empty()) {
-            if (entryLive(q.top())) return q.top().when;
-            q.pop();
+        auto* q = const_cast<EventQueue*>(this);
+        while (!q->q_.empty()) {
+            if (entryLive(q->front())) return q->front().when;
+            q->pop();
         }
         return MaxTick;
     }
 
     void processEvents(Tick until) {
-        while (!events_.empty()) {
-            QEntry top = events_.top();
-            if (!entryLive(top)) { events_.pop(); continue; }
+        while (!q_.empty()) {
+            QEntry top = front();
+            if (!entryLive(top)) { pop(); continue; }
             if (top.when > until) break;
-            events_.pop();
+            pop();
             curTickRef() = top.when;
             top.e->setScheduled(false);
             top.e->process();
@@ -191,9 +193,9 @@ public:
 
     // Process one event
     bool processOneEvent() {
-        while (!events_.empty()) {
-            QEntry top = events_.top();
-            events_.pop();
+        while (!q_.empty()) {
+            QEntry top = front();
+            pop();
             if (!entryLive(top)) continue;   // descheduled or superseded
             curTickRef() = top.when;
             top.e->setScheduled(false);
@@ -204,12 +206,38 @@ public:
     }
 
     void clear() {
-        while (!events_.empty()) events_.pop();
+        q_.clear();
     }
 
 private:
     EventQueue() = default;
-    std::priority_queue<QEntry, std::vector<QEntry>, QEntryCompare> events_;
+    /* The entries by tick: one bucket per tick, its entries in (priority, sequence) order from its head, so the
+     * queue's order is the heap's (when, priority, sequence) order exactly, and the same events run in the same order.
+     * A NoC replay schedules almost every event for the current or the next few ticks: a bucket's push is an append
+     * (sequence numbers only grow; an entry of a lower priority value is inserted in place) and its pop advances the
+     * head, where a heap of every pending entry (stale ones too, see deschedule) paid two logarithmic sifts. */
+    struct Bucket {
+        std::vector<QEntry> v;
+        size_t head = 0;
+    };
+    static bool before(const QEntry& a, const QEntry& b) {
+        return a.pri != b.pri ? a.pri < b.pri : a.seq < b.seq;
+    }
+    void push(const QEntry& x) {
+        Bucket& b = q_[x.when];
+        std::vector<QEntry>& v = b.v;
+        if (b.head == v.size() || !before(x, v.back())) v.push_back(x);
+        else v.insert(std::upper_bound(v.begin() + (long)b.head, v.end(), x, before), x);
+    }
+    const QEntry& front() const {
+        const Bucket& b = q_.begin()->second;
+        return b.v[b.head];
+    }
+    void pop() {
+        auto it = q_.begin();
+        if (++it->second.head == it->second.v.size()) q_.erase(it);
+    }
+    std::map<Tick, Bucket> q_;
     uint64_t seq_ = 0;
 };
 

@@ -725,6 +725,37 @@ public:
     };
     static void roiInc(Counter& c, uint64_t d = 1) { if (!inTail()) c.atomicInc(d); }
 
+    /* System mode: the region's element accesses by the guest memory node of their line (0: the host's memory, or no
+     * node; 1: the device's) and by their path: in the element's own unit, with no network hop (the routed path's
+     * source and destination the same node, or a local path), or through the in-memory network. For the [pe] summary
+     * line; the statistics are the counters above, in both modes. Zeroed at the region's start. */
+    struct SysPathCount { std::atomic<uint64_t> n[2][2]; };
+    static SysPathCount& sysPathCount() { static SysPathCount c; return c; }
+    static void sysPathNote(Address lineAddr, bool own) {
+        if (!zinfo->guestMem.on || inTail() || zinfo->terminationConditionMet) return;
+        const int node = guestNodeOf((uint64_t)lineAddr << 6, nullptr);
+        sysPathCount().n[node == 1 ? 1 : 0][own ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    }
+    static void sysPathReset() {
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) sysPathCount().n[i][j].store(0, std::memory_order_relaxed);
+    }
+    /* the summary line, empty when no element access was counted */
+    static std::string sysPathLine() {
+        const SysPathCount& c = sysPathCount();
+        uint64_t v[2][2];
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) v[i][j] = c.n[i][j].load(std::memory_order_relaxed);
+        const uint64_t own = v[0][0] + v[1][0], net = v[0][1] + v[1][1];
+        if (own + net == 0) return std::string();
+        char b[400];
+        snprintf(b, sizeof(b), "[pe] PE memory accesses: %lu in the PE's own unit (no network hop), %lu through the in-memory"
+                 " network; in the device's memory node %lu own unit / %lu network, in the host's memory node %lu own unit /"
+                 " %lu network (ROI)", (unsigned long)own, (unsigned long)net, (unsigned long)v[1][0], (unsigned long)v[1][1],
+                 (unsigned long)v[0][0], (unsigned long)v[0][1]);
+        return std::string(b);
+    }
+
     /* 1.12.17 (M1): see access(). */
     static bool mpiTransportAccess(const MemReq& req) {
         if (req.srcId < zinfo->numCores && zinfo->cores[req.srcId] &&
@@ -956,6 +987,25 @@ public:
         static inline std::atomic<uint64_t> writes{0};
     };
 
+    /* MemObject::coldReset (simulation.roi_start: cold): the interface's queues and measured load as built -- the local
+     * bus's bookings, the write buffer (its posted writes complete, untimed), the banks' busy times and this
+     * interface's measured use of them, the write-power slot, the M/D/1 load estimate and the open-row registers. */
+    uint64_t coldReset() override {
+        futex_lock(&bankLock_);
+        busBusy_.clear();
+        wb_.clear(); wbByDone_.clear(); wbLines_.clear(); wbBank_.clear();
+        wbLast_ = ~0ull; wbPostThis_ = false;
+        bankFree_.clear(); bankOwn_.clear(); bankOwnR_.clear();
+        writeSlotFree_ = 0.0;
+        futex_unlock(&bankLock_);
+        futex_lock(&updateLock_);
+        lastPhase_ = 0; smoothedPhaseAccesses_ = 0.0; curPhaseAccesses_ = 0; curLatency_ = localLatency_;
+        futex_unlock(&updateLock_);
+        for (uint64_t& r : lastRow_) __atomic_store_n(&r, ~0ull, __ATOMIC_RELAXED);
+        DqMix::reads.store(0); DqMix::writes.store(0);
+        return 0;
+    }
+
     uint64_t access(MemReq& req) override {
         /* 1.11.97: a CLEAN eviction (PUTS) moves no data to the
          * array and is not an access: it returns at once, uncounted. For a
@@ -1051,6 +1101,7 @@ public:
                 if (wbDbg_) roiInc(profWbFwd_);
                 roiInc(profLocalAccesses_);
                 roiInc(profLocalLatency_, lat);
+                sysPathNote(req.lineAddr, true);
                 return req.cycle + lat;
             }
         }
@@ -1103,6 +1154,7 @@ public:
             roiInc(profLocalAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profLocalLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
+            sysPathNote(req.lineAddr, true);
             return req.cycle + lat;
         } else {
             // Remote: route through network to destination MI
@@ -1143,6 +1195,7 @@ public:
                     noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                     roiInc(profRemoteLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
+                    sysPathNote(req.lineAddr, true);
                     return req.cycle + lat;
                 }
                 // E16 site 2: past the degenerate check, every access here is a
@@ -1420,6 +1473,7 @@ public:
                 noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                 roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
+                sysPathNote(req.lineAddr, srcNode == dstNode);
                 return req.cycle + totalLat;
             }
 
@@ -1648,6 +1702,7 @@ public:
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
+            sysPathNote(req.lineAddr, false);
             return req.cycle + totalLat;
         }
     }
@@ -2116,9 +2171,9 @@ protected:
             uint32_t slot = 0; uint64_t row;
             if (rowStrideBytes_ > 0) {
                 uint64_t whole;
-                rowOf((uint64_t)req.lineAddr << 6, slot, row, whole);   // (1.12.268): the one row rule
+                rowOf(rowByteAddr(req.lineAddr), slot, row, whole);   // (1.12.268): the one row rule
             } else {
-                row = (uint64_t)(req.lineAddr << 6) / 1024;   // no row model armed: 1 KB rows, stated
+                row = rowByteAddr(req.lineAddr) / 1024;   // no row model armed: 1 KB rows, stated
             }
             /* (1.12.153): priced first, so the record carries its charge (the record joins epoch curEpoch, which no read
              * of this access looks at) */
@@ -2379,7 +2434,8 @@ protected:
      * lock. 1.12.18: they are atomic now (atomicInc), as every
      * PE-MI counter: shared interfaces lost counts under parallel bound phases. */
     /* (1.12.268): THE ONE ROW RULE. The bank slot and row of a byte address, for the row count (noteRowAccess), the
-     * timing replay's records and the host's accesses to the device array (hostTarget). The stripe is the
+     * timing replay's records and the host's accesses to the device array (hostTarget, which hands the replay the
+     * unfolded number `whole`: the replay folds a host row after splitting it over a rank's lock-step chips). The stripe is the
      * system bytes one ACT makes resident; a unit coarser than a bank spreads consecutive stripes over its
      * banks; the row number folds onto the bank's rows, as the replay's address composition does
      * (DramEpochReplay::composeAddr takes it modulo the organisation's rows per bank). Two places used to
@@ -2397,7 +2453,7 @@ protected:
     inline void noteRowAccess(uint32_t unit, Address lineAddr) {
         if (rowStrideBytes_ == 0 || lastRow_.empty()) return;
         uint32_t bank; uint64_t row, whole;
-        rowOf((uint64_t)lineAddr << 6, bank, row, whole);
+        rowOf(rowByteAddr(lineAddr), bank, row, whole);
         const size_t slot = (size_t)unit * rowSlotsPerUnit_ + bank;
         if (slot >= lastRow_.size()) return;   // out-of-range unit: claim nothing
         /* the register holds the whole number of the open row (~0ull = none yet); a hit compares the folded rows */
@@ -2553,6 +2609,7 @@ protected:
     }
 
     void hostTarget(Address lineAddr, uint32_t& unit, uint32_t& slot, uint64_t& row, uint64_t& colLine) const {
+        if (zinfo->guestMem.on) { guestTarget(lineAddr, unit, slot, row, colLine); return; }   // system mode: the guest's NUMA layout
         colLine = lineAddr;   // (1.12.282): the column's line address (moved below when a host page is interleaved)
         uint64_t rowAddr = (uint64_t)lineAddr << 6;   // (1.12.282): the byte address the row rule reads
         const uint32_t ppu = (zinfo->hierarchy.pagesPerUnit > 0) ? zinfo->hierarchy.pagesPerUnit : 1;
@@ -2597,50 +2654,125 @@ protected:
          * pages per unit), which put a host baseline's whole working set on one channel and a few banks
          * (ctrlMaxChannelPermille 1000 on every DDR5 and HBM3 host baseline): a 16-core pointer chase on
          * DDR5 measured 12 705 host cycles per request in the replayed controller, 160 with the pages spread. */
-        if (!placed && totalUnits_ > 0) {
-            const auto& hh = zinfo->hierarchy;
-            const uint64_t g = hh.hostInterleaveBytes;
-            if (g >= 64 && g < 4096 && hh.placementLevel <= 2) {
-                /* (1.12.282): memory.controller.host_interleave_bytes -- a host controller spreads consecutive lines over the
-                 * bank groups (consecutive column commands then pay tCCD_S, not tCCD_L, and a write drain is not one bank
-                 * group's), then the banks, then the ranks and channels. Chunk c of g bytes goes to bank group c mod BG,
-                 * bank (c / BG) mod B, then rank and channel; on a DDR rank chip 0 (a host access drives every chip of
-                 * a lock-step rank, so the chips name no banks of their own), on HBM every chip (a channel) right after
-                 * the bank groups; at SUBARRAY placement subarray 0 of that bank. The
-                 * unit keeps the chunks it receives in order (chunk k of the unit at byte k x g), so a row of a bank
-                 * holds consecutive chunks of that bank and the row-buffer locality of a stream is kept. */
-                const uint64_t nsa = std::max<uint32_t>(1, hh.subarraysPerBank), nb = std::max<uint32_t>(1, hh.banksPerBG),
-                               nbg = std::max<uint32_t>(1, hh.bgPerChip), nchip = std::max<uint32_t>(1, hh.chipsPerRank),
-                               nrk = std::max<uint32_t>(1, hh.ranksPerChannel);
-                const uint64_t lv = hh.placementLevel;   // 0 subarray, 1 bank, 2 bank group
-                const uint64_t perChip = (lv == 0) ? nsa * nb * nbg : (lv == 1) ? nb * nbg : nbg;
-                const uint64_t perCh = perChip * nchip * nrk;
-                const uint64_t nch = std::max<uint64_t>(1, (uint64_t)totalUnits_ / perCh);
-                /* HBM folds its channels into the chips (the chip IS the channel, no lock step): the chips are spread over
-                 * too, right after the bank groups; the chips of a DDR rank work in lock step: chip 0 */
-                const bool folded = hh.dramChannels > 1 && hh.chipsPerRank == hh.dramChannels;
-                const uint64_t nc = folded ? nchip : 1;
-                const uint64_t spread = ((lv == 2) ? nbg : nbg * nb) * nc * nrk * nch;   // the host-visible banks
-                const uint64_t c = byteAddr / g;
-                uint64_t x = c % spread;
-                const uint64_t bg = x % nbg; x /= nbg;
-                const uint64_t chip = x % nc; x /= nc;
-                const uint64_t b = (lv == 2) ? 0 : x % nb; if (lv != 2) x /= nb;
-                const uint64_t rk = x % nrk; x /= nrk;
-                const uint64_t chn = x % nch;
-                const uint64_t inChip = (lv == 0) ? (bg * nb + b) * nsa : (lv == 1) ? bg * nb + b : bg;
-                unit = (uint32_t)((((chn * nrk + rk) * nchip + chip) * perChip + inChip) % (uint64_t)totalUnits_);
-                rowAddr = (c / spread) * g + (byteAddr % g);
-                colLine = rowAddr >> 6;
-            } else unit = page % totalUnits_;
-        }
+        if (!placed && totalUnits_ > 0) hostSpread(byteAddr, unit, rowAddr, colLine);
         slot = 0;
         if (rowStrideBytes_ > 0) {
             uint64_t whole;
             rowOf(placed ? byteAddr : rowAddr, slot, row, whole);   // (1.12.268): the one row rule; (1.12.282): an interleaved page's place in its unit
+            /* The host's row leaves here unfolded. Where the replay splits a host row over a rank's lock-step chips
+             * (DramEpochReplay::hostAccess, chipSplit_), one host row spans chips_ per-chip stripes: the replay divides
+             * the number by the chips first, and composeAddr then folds the host row onto the bank's rows, the one
+             * fold of a host access. Folded here, before that division, a host reached only 1 / chips of each bank's
+             * rows, and host addresses aliased at 1 / chips of the fold's period (the interleaved host pages of a
+             * 16 GiB DDR5 x8 device, 4 chips per rank: 4 GiB apart instead of 16 GiB). Without a split, composeAddr's
+             * fold gives the row rowOf gives (one rows-per-bank count). */
+            row = whole;
         } else {
             row = (placed ? byteAddr : rowAddr) / 1024;   // no row model armed: 1 KB rows, as localAccessLatency states
         }
+    }
+    /* The host's own page of byte address byteAddr on the device's units (hostTarget, a page no element placed; system
+     * mode: node 0 of the guest's memory): its unit, and with the interleave its place in that unit (rowAddr, colLine;
+     * left as they are page by page). */
+    void hostSpread(uint64_t byteAddr, uint32_t& unit, uint64_t& rowAddr, uint64_t& colLine) const {
+        const auto& hh = zinfo->hierarchy;
+        const uint64_t g = hh.hostInterleaveBytes;
+        if (g >= 64 && g < 4096 && hh.placementLevel <= 2) {
+            /* (1.12.282): memory.controller.host_interleave_bytes -- a host controller spreads consecutive lines over the
+             * bank groups (consecutive column commands then pay tCCD_S, not tCCD_L, and a write drain is not one bank
+             * group's), then the banks, then the ranks and channels. Chunk c of g bytes goes to bank group c mod BG,
+             * bank (c / BG) mod B, then rank and channel; on a DDR rank chip 0 (a host access drives every chip of
+             * a lock-step rank, so the chips name no banks of their own), on HBM every chip (a channel) right after
+             * the bank groups; at SUBARRAY placement subarray 0 of that bank. The
+             * unit keeps the chunks it receives in order (chunk k of the unit at byte k x g), so a row of a bank
+             * holds consecutive chunks of that bank and the row-buffer locality of a stream is kept. */
+            const uint64_t nsa = std::max<uint32_t>(1, hh.subarraysPerBank), nb = std::max<uint32_t>(1, hh.banksPerBG),
+                           nbg = std::max<uint32_t>(1, hh.bgPerChip), nchip = std::max<uint32_t>(1, hh.chipsPerRank),
+                           nrk = std::max<uint32_t>(1, hh.ranksPerChannel);
+            const uint64_t lv = hh.placementLevel;   // 0 subarray, 1 bank, 2 bank group
+            const uint64_t perChip = (lv == 0) ? nsa * nb * nbg : (lv == 1) ? nb * nbg : nbg;
+            const uint64_t perCh = perChip * nchip * nrk;
+            const uint64_t nch = std::max<uint64_t>(1, (uint64_t)totalUnits_ / perCh);
+            /* HBM folds its channels into the chips (the chip IS the channel, no lock step): the chips are spread over
+             * too, right after the bank groups; the chips of a DDR rank work in lock step: chip 0 */
+            const bool folded = hh.dramChannels > 1 && hh.chipsPerRank == hh.dramChannels;
+            const uint64_t nc = folded ? nchip : 1;
+            const uint64_t spread = ((lv == 2) ? nbg : nbg * nb) * nc * nrk * nch;   // the host-visible banks
+            const uint64_t c = byteAddr / g;
+            uint64_t x = c % spread;
+            const uint64_t bg = x % nbg; x /= nbg;
+            const uint64_t chip = x % nc; x /= nc;
+            const uint64_t b = (lv == 2) ? 0 : x % nb; if (lv != 2) x /= nb;
+            const uint64_t rk = x % nrk; x /= nrk;
+            const uint64_t chn = x % nch;
+            const uint64_t inChip = (lv == 0) ? (bg * nb + b) * nsa : (lv == 1) ? bg * nb + b : bg;
+            unit = (uint32_t)((((chn * nrk + rk) * nchip + chip) * perChip + inChip) % (uint64_t)totalUnits_);
+            rowAddr = (c / spread) * g + (byteAddr % g);
+            colLine = rowAddr >> 6;
+        } else unit = (uint32_t)(byteAddr >> 12) % totalUnits_;
+    }
+
+    /* System mode (os: linux): hostTarget for a guest-physical line, by the NUMA node it lands in (zsim.h,
+     * GlobSimInfo::guestMem). The guest kernel placed the page; nothing is claimed. Node 0, the host's own memory: the
+     * host's pages, spread over the units by the host's interleave (hostSpread) at their offset in the node. Node 1, the
+     * device's memory: the device's address map (guestNode1Place). A line outside both nodes takes node 0's rule at its
+     * own address. The row is left unfolded, as hostTarget leaves it. */
+    void guestTarget(Address lineAddr, uint32_t& unit, uint32_t& slot, uint64_t& row, uint64_t& colLine) const {
+        const uint64_t a = (uint64_t)lineAddr << 6;
+        uint64_t off = a, rowAddr;
+        unit = 0;
+        if (guestNodeOf(a, &off) == 1) {
+            rowAddr = guestNode1Place(off, &unit);
+            colLine = rowAddr >> 6;
+        } else {
+            rowAddr = off; colLine = off >> 6;
+            if (totalUnits_ > 0) hostSpread(off, unit, rowAddr, colLine);
+        }
+        slot = 0;
+        if (rowStrideBytes_ > 0) {
+            uint64_t whole;
+            rowOf(rowAddr, slot, row, whole);
+            row = whole;
+        } else {
+            row = rowAddr / 1024;   // no row model armed: 1 KB rows, as localAccessLatency states
+        }
+    }
+
+    /* System mode: the device's address map of node 1. Frame f of the node (byte offset off) lives in unit
+     * (f / node1PagesPerUnit) mod units, at page hostPagesPerUnit + f mod node1PagesPerUnit of that unit: each unit holds a
+     * contiguous block of the node's frames, above the host's share of the unit (shared array; none with a declared host
+     * memory), as the device's address map lays a unit's capacity out in one block. Returns the byte's address in its
+     * unit, the address the one row rule reads. */
+    uint64_t guestNode1Place(uint64_t off, uint32_t* unit) const {
+        const auto& gm = zinfo->guestMem;
+        const uint64_t f = off >> 12, p1 = std::max<uint32_t>(1, gm.node1PagesPerUnit);
+        *unit = (totalUnits_ > 0) ? (uint32_t)((f / p1) % totalUnits_) : 0;
+        return ((uint64_t)gm.hostPagesPerUnit + f % p1) * 4096ull + (off & 4095ull);
+    }
+
+    /* The byte address the row rule reads for an element's access to line lineAddr: the line's own address, and in system
+     * mode its address in its unit by the guest's NUMA layout (the same place a host access to it reaches). */
+    uint64_t rowByteAddr(Address lineAddr) const {
+        const uint64_t a = (uint64_t)lineAddr << 6;
+        if (!zinfo->guestMem.on) return a;
+        uint64_t off = a, rowAddr, colLine;
+        uint32_t unit = 0;
+        if (guestNodeOf(a, &off) == 1) return guestNode1Place(off, &unit);
+        rowAddr = off; colLine = off >> 6;
+        if (totalUnits_ > 0) hostSpread(off, unit, rowAddr, colLine);
+        return rowAddr;
+    }
+
+    /* System mode: the unit of an element's access to line lineAddr by the guest's NUMA layout (addrToUnit; no first
+     * touch: the guest kernel placed the page) */
+    uint32_t guestUnitOf(Address lineAddr) const {
+        const uint64_t a = (uint64_t)lineAddr << 6;
+        uint64_t off = a, rowAddr, colLine;
+        uint32_t unit = 0;
+        if (guestNodeOf(a, &off) == 1) { (void)guestNode1Place(off, &unit); return unit; }
+        rowAddr = off; colLine = off >> 6;
+        if (totalUnits_ > 0) hostSpread(off, unit, rowAddr, colLine);
+        return unit;
     }
   protected:
 
@@ -2659,6 +2791,7 @@ protected:
     }
 
     uint32_t addrToUnit(Address lineAddr) const {
+        if (zinfo->guestMem.on) return guestUnitOf(lineAddr);   // system mode: the guest kernel placed the page (its NUMA node)
         // Device-local CONTIGUOUS block mapping (point-1 fix): each unit owns a
         // contiguous address range (pagesPerUnit 4KB-pages, sized by subarray
         // capacity x subarrays-per-unit), so a PE's contiguous working set lands

@@ -25,6 +25,9 @@
 #define ZSIM_MAGIC_OP_MPI_COMM_END   (2056)
 /* Phase-2 cross-rank NoC contention: charge sender queueing wait. */
 #define ZSIM_MAGIC_OP_MPI_CONTEND    (2057)
+/* System mode (a guest kernel under qemu-system): a marker, op | id << 32; the simulator prints the running
+ * kernel-event totals of the guest CPUs, so a program can bracket one operation. */
+#define ZSIM_MAGIC_OP_SYS_MARK       (3099)
 
 #ifdef __x86_64__
 #define HOOKS_STR  "HOOKS"
@@ -48,6 +51,41 @@ static inline void zsim_magic_op(uint64_t op) {
  * program has an ROI. */
 static const char zsim_roi_marker[] __attribute__((used)) = "[" HOOKS_STR "] ROI begin";
 
+#ifdef PIMID_FULL_SYSTEM
+/* A full-system build (the program runs in a Linux guest; compiled with -DPIMID_FULL_SYSTEM and linked with
+ * libpimid, guest/libpimid): the ROI is also a PIM region on the PE device (/dev/pimid0). In an OpenMP program its
+ * parallel constructs are launches on the PEs, and the region's setup comes before the begin marker, untimed. In a
+ * serial or MPI kernel the thread continues on a PE (every rank on its own), and the markers run there. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+int pimid_fs_roi_begin(void);
+int pimid_fs_roi_close(void);
+void pimid_fs_roi_end(void);
+int pimid_fs_rank_roi_begin(int rank, int nranks);
+int pimid_fs_rank_roi_end(int rank, int nranks);
+#ifdef __cplusplus
+}
+#endif
+
+static inline void zsim_roi_begin() {
+    if (!pimid_fs_roi_begin())
+        zsim_magic_op(ZSIM_MAGIC_OP_ROI_BEGIN);
+}
+
+static inline void zsim_roi_end() {
+    if (!pimid_fs_roi_close()) {
+        zsim_magic_op(ZSIM_MAGIC_OP_ROI_END);
+        pimid_fs_roi_end();
+    }
+}
+
+/* An MPI kernel's region: every rank calls these with its rank and the number of ranks. */
+#define PIMID_MPI_ROI_BEGIN(rank, nranks) \
+    do { if (!pimid_fs_rank_roi_begin((rank), (nranks)) && (rank) == 0) zsim_magic_op(ZSIM_MAGIC_OP_ROI_BEGIN); } while (0)
+#define PIMID_MPI_ROI_END(rank, nranks) \
+    do { if (!pimid_fs_rank_roi_end((rank), (nranks)) && (rank) == 0) zsim_magic_op(ZSIM_MAGIC_OP_ROI_END); } while (0)
+#else
 static inline void zsim_roi_begin() {
     zsim_magic_op(ZSIM_MAGIC_OP_ROI_BEGIN);
 }
@@ -56,10 +94,49 @@ static inline void zsim_roi_end() {
     zsim_magic_op(ZSIM_MAGIC_OP_ROI_END);
 }
 
+#if defined(PIMID_MPI_EVERY_RANK)
+/* An MPI kernel's region in OS mode, its ranks MPICH processes or PIMID's thread ranks (the guest image's builds):
+ * every rank marks it. At the begin the ranks have just left the kernel's barrier; at the end they meet at a barrier
+ * first, so every rank has begun before any ends. The simulator's region runs from the first roi_begin to the roi_end
+ * that closes the last open region: from the barrier's release to the last rank's arrival at the end, the region
+ * PIMID's MPI ROI rule gives in SE mode and on the PEs. */
+#if defined(PIMID_MPI_WARMUP)
+/* The MPICH builds (<kernel>_mpich, -DPIMID_MPI_WARMUP): before its region each rank keeps 16 receives and 16 sends to
+ * itself outstanding at once, then the ranks meet at a barrier. MPICH preallocates 8 requests; the first time a rank
+ * has more alive it allocates 4,096 more and touches them all (about 4.5 MB, a thousand page faults), so without this
+ * that can happen inside the region, on whichever rank first needs a ninth request. */
+#define PIMID_MPI_ROI_BEGIN(rank, nranks) \
+    do { \
+        (void)(nranks); \
+        int pimid_w_b_[16], pimid_w_c_[16]; \
+        MPI_Request pimid_w_r_[32]; \
+        for (int pimid_w_i_ = 0; pimid_w_i_ < 16; pimid_w_i_++) \
+            MPI_Irecv(&pimid_w_b_[pimid_w_i_], 1, MPI_INT, (rank), 32700 + pimid_w_i_, MPI_COMM_WORLD, &pimid_w_r_[pimid_w_i_]); \
+        for (int pimid_w_i_ = 0; pimid_w_i_ < 16; pimid_w_i_++) { \
+            pimid_w_c_[pimid_w_i_] = pimid_w_i_; \
+            MPI_Isend(&pimid_w_c_[pimid_w_i_], 1, MPI_INT, (rank), 32700 + pimid_w_i_, MPI_COMM_WORLD, &pimid_w_r_[16 + pimid_w_i_]); \
+        } \
+        MPI_Waitall(32, pimid_w_r_, MPI_STATUSES_IGNORE); \
+        MPI_Barrier(MPI_COMM_WORLD); \
+        zsim_roi_begin(); \
+    } while (0)
+#else
+#define PIMID_MPI_ROI_BEGIN(rank, nranks) do { (void)(rank); (void)(nranks); zsim_roi_begin(); } while (0)
+#endif
+#define PIMID_MPI_ROI_END(rank, nranks) \
+    do { (void)(rank); (void)(nranks); MPI_Barrier(MPI_COMM_WORLD); zsim_roi_end(); } while (0)
+#else
+/* An MPI kernel's region: every rank calls these; rank 0 marks the ROI (the simulator applies the MPI ROI rules). */
+#define PIMID_MPI_ROI_BEGIN(rank, nranks) do { (void)(nranks); if ((rank) == 0) zsim_roi_begin(); } while (0)
+#define PIMID_MPI_ROI_END(rank, nranks)   do { (void)(nranks); if ((rank) == 0) zsim_roi_end(); } while (0)
+#endif
+#endif
+
 static inline void zsim_heartbeat() {
     zsim_magic_op(ZSIM_MAGIC_OP_HEARTBEAT);
 }
 
+static inline void zsim_sys_mark(uint32_t id) { zsim_magic_op(((uint64_t)id << 32) | ZSIM_MAGIC_OP_SYS_MARK); }
 static inline void zsim_work_begin() { zsim_magic_op(ZSIM_MAGIC_OP_WORK_BEGIN); }
 static inline void zsim_work_end() { zsim_magic_op(ZSIM_MAGIC_OP_WORK_END); }
 

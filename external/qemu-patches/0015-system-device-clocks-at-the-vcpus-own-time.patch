@@ -1,0 +1,155 @@
+PIMID: OS mode: device clocks read at the accessing vCPU's own time
+
+Under a plugin-owned clock (patch 0010) the guest clock moves in steps: by
+instruction count at the end of each untimed turn, by phase in the timed
+simulation. The time stamp counter a vCPU reads is its own simulated time
+at the instruction (qemu_plugin_pimid_time_source), but the device timers
+it reads (the PIT, the HPET, the ACPI PM timer, the local APIC timer) read
+the clock and stood still between steps. The guest kernel calibrates its TSC
+against the PIT edge by edge: on a deterministic boot it found two untimed
+turns (200 us of TSC) per 256 PIT ticks (214.5 us), 932 MHz for a counter
+that counts 1000 MHz, and the refined calibration, more than 1 % away, was
+discarded. Every duration the guest then measured was 7.3 % long.
+
+With this patch a device register access by a vCPU (a port or MMIO read or
+write, through memory_region_dispatch_read/write) reads the virtual clock at
+that vCPU's own time, the value its time stamp counter reads there: never
+before the clock, never before any earlier read on any vCPU. The guest's
+clocks agree; a timer a vCPU arms counts from the time of its write, and the
+timers still fire as the clock passes their deadlines. Accesses by other
+threads (the main loop, a device's own thread) and every run without a
+plugin-owned clock and time source are unchanged.
+
+Applies after 0001-0013 (there is no 0014; written against 0001-0011, whose lines it does not
+touch). The code is in files only the OS-mode binary (qemu-system-x86_64)
+compiles: the user-mode qemu-x86_64 is byte-identical. Apply inside
+external/qemu:
+    git apply ../qemu-patches/0015-system-device-clocks-at-the-vcpus-own-time.patch
+
+diff --git a/include/system/cpu-timers.h b/include/system/cpu-timers.h
+index 6cae34d..297dbd5 100644
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -48,6 +48,8 @@ void cpu_pimid_clock_rebase(int64_t now_ns);
+ bool pimid_clock_owned(void);
+ void pimid_clock_take_at_start(int64_t stopped_ns);
+ void pimid_clock_stopped(int64_t *ticks_offset, int64_t *clock_offset);
++/* PIMID patch 0015: a device register access by a vCPU reads the clock at that vCPU's own time */
++void pimid_dev_access(bool begin);
+ int64_t cpus_get_elapsed_ticks(void);
+ 
+ #endif /* SYSTEM_CPU_TIMERS_H */
+diff --git a/system/cpus.c b/system/cpus.c
+index 146cd7e..fc02fc4 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -410,6 +410,46 @@ static int64_t pimid_tsc_read(void)
+     return last;
+ }
+ 
++/*
++ * PIMID patch 0015: the guest's device clocks agree with its time stamp
++ * counter. A device register access by a vCPU (a port or MMIO read or write:
++ * the PIT, the HPET, the ACPI PM timer, the local APIC timer) reads the
++ * virtual clock at that vCPU's own time, the value its time stamp counter
++ * reads there (pimid_tsc_read: never before the clock, never before any
++ * earlier read). Under an owned clock that moves in steps (by instruction
++ * count between the plugin's turns, by phase in the timed simulation) the
++ * device counters stood still between steps while the counter ran on: the
++ * guest kernel, calibrating its TSC against the PIT edge by edge, found
++ * 932 MHz for 1000. A timer armed by such a write counts from that time; the
++ * timers still fire as the clock passes their deadlines.
++ */
++static __thread int pimid_dev_depth;
++
++void pimid_dev_access(bool begin)
++{
++    pimid_dev_depth += begin ? 1 : -1;
++}
++
++static int64_t pimid_dev_clock(void)
++{
++    int64_t t = qatomic_read(&pimid_clock_ns);
++    int64_t own = pimid_time_source(current_cpu->cpu_index);
++    int64_t last;
++
++    if (own > t) {
++        t = own;
++    }
++    last = qatomic_read(&pimid_tsc_last);
++    while (t > last) {
++        int64_t seen = qatomic_cmpxchg(&pimid_tsc_last, last, t);
++        if (seen == last) {
++            return t;
++        }
++        last = seen;
++    }
++    return last;
++}
++
+ /* cpu_interrupt(), BQL held */
+ static void pimid_note_interrupt(CPUState *cpu)
+ {
+@@ -542,6 +582,9 @@ void pimid_clock_idle_warp(void)
+ int64_t cpus_get_virtual_clock(void)
+ {
+     if (qatomic_read(&pimid_clock_on)) {
++        if (pimid_dev_depth > 0 && current_cpu && pimid_own_req && pimid_time_source) {
++            return pimid_dev_clock();   /* PIMID patch 0015 */
++        }
+         return qatomic_read(&pimid_clock_ns);
+     }
+     /*
+diff --git a/system/memory.c b/system/memory.c
+index 5fc3670..2986d82 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -35,6 +35,7 @@
+ #include "hw/core/boards.h"
+ #include "migration/vmstate.h"
+ #include "system/address-spaces.h"
++#include "system/cpu-timers.h"   /* PIMID patch 0015 */
+ 
+ #include "memory-internal.h"
+ 
+@@ -1485,7 +1486,9 @@ MemTxResult memory_region_dispatch_read(MemoryRegion *mr,
+         return MEMTX_DECODE_ERROR;
+     }
+ 
++    pimid_dev_access(true);   /* PIMID patch 0015: system/cpus.c */
+     r = memory_region_dispatch_read1(mr, addr, pval, size, attrs);
++    pimid_dev_access(false);
+     adjust_endianness(mr, pval, op);
+     return r;
+ }
+@@ -1546,20 +1549,23 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
+         return MEMTX_OK;
+     }
+ 
++    MemTxResult r;
++    pimid_dev_access(true);   /* PIMID patch 0015: system/cpus.c */
+     if (mr->ops->write) {
+-        return access_with_adjusted_size(addr, &data, size,
+-                                         mr->ops->impl.min_access_size,
+-                                         mr->ops->impl.max_access_size,
+-                                         memory_region_write_accessor, mr,
+-                                         attrs);
++        r = access_with_adjusted_size(addr, &data, size,
++                                      mr->ops->impl.min_access_size,
++                                      mr->ops->impl.max_access_size,
++                                      memory_region_write_accessor, mr,
++                                      attrs);
+     } else {
+-        return
+-            access_with_adjusted_size(addr, &data, size,
++        r = access_with_adjusted_size(addr, &data, size,
+                                       mr->ops->impl.min_access_size,
+                                       mr->ops->impl.max_access_size,
+                                       memory_region_write_with_attrs_accessor,
+                                       mr, attrs);
+     }
++    pimid_dev_access(false);
++    return r;
+ }
+ 
+ static void memory_region_set_ops(MemoryRegion *mr,
