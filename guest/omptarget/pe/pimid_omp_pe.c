@@ -102,6 +102,111 @@ static void bar_wait(volatile uint32_t *count, volatile uint32_t *sense, uint32_
     }
 }
 
+/* ---- (1.13.2) synchronization on PE-local flags (system.devices[].pe_sync: local, the default) ----
+ * Every wait spins on a flag in the waiting PE's own memory, at the bottom of its stack block, above libpimid's 128 bytes
+ * of the 512-byte sync area (libpimid.c, struct pe_sync; the PE's stack starts above the area). A barrier is a
+ * dissemination barrier (round k: member m signals member m + 2^k and waits for member m - 2^k), and a job is handed
+ * down a binomial tree from the group's member 0 (member m forwards it to m + d for each power of two d > m): the
+ * algorithms SE mode prices. pe_sync: central keeps the shared-word versions (bar_wait, a job epoch every member
+ * polls), as from 1.13.0 to 1.13.1. A flag carries the launch number and the job, so a flag of an earlier launch or job
+ * never releases a wait. A group is the members base .. base + n - 1 (a team: its PEs; the league: every PE). */
+#define SYNC_OFF 128
+#define SYNC_ROUNDS 12
+struct sync_set { uint64_t key, ep; volatile uint64_t f[SYNC_ROUNDS]; };
+struct omp_sync {
+    struct sync_set league;          /* the league's barrier at the end of a league job */
+    struct sync_set team;            /* the barriers of a team's parallel region */
+    struct sync_set lpar;            /* the barriers of a parallel region outside teams */
+    volatile uint64_t lg_job;        /* the league's jobs, handed down the league's binomial tree */
+    volatile uint64_t tm_job;        /* a team's jobs, handed down the team's binomial tree */
+};
+_Static_assert(SYNC_OFF + sizeof(struct omp_sync) <= 512, "the PE sync area is 512 bytes (libpimid.c PE_FLAGS)");
+#define SET_LEAGUE offsetof(struct omp_sync, league)
+#define SET_TEAM   offsetof(struct omp_sync, team)
+#define SET_LPAR   offsetof(struct omp_sync, lpar)
+#define FLAG_LG    offsetof(struct omp_sync, lg_job)
+#define FLAG_TM    offsetof(struct omp_sync, tm_job)
+
+static inline char *sync_of(int32_t p)
+{
+    return (char *)(uintptr_t)(CUR->stk_base + (uint64_t)p * CUR->stk_stride + SYNC_OFF);
+}
+
+static inline int sync_local(void)
+{
+    return CUR->sync_local != 0;
+}
+
+/* a dissemination barrier of the group base .. base + n - 1, this PE member m, in the given job */
+static void dis_barrier(size_t set, int32_t base, uint32_t n, uint32_t m, uint32_t job)
+{
+    struct sync_set *s = (struct sync_set *)(sync_of(base + (int32_t)m) + set);
+    const uint64_t key = (CUR->launch_no << 40) | ((uint64_t)job << 16);
+    uint64_t e;
+    uint32_t k, d;
+
+    if (n <= 1)
+        return;
+    if (s->key != key) {
+        s->key = key;
+        s->ep = 0;
+    }
+    if (++s->ep > 0xFFFFu)
+        unsupported(PIMID_OMP_ERR_NONE);
+    e = key | s->ep;
+    for (k = 0, d = 1; d < n; k++, d <<= 1) {
+        struct sync_set *t = (struct sync_set *)(sync_of(base + (int32_t)((m + d) % n)) + set);
+
+        __atomic_store_n(&t->f[k], e, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&s->f[k], __ATOMIC_ACQUIRE) < e)
+            relax();
+    }
+}
+
+/* member m of the group base .. base + n - 1 hands job value v to its children in the binomial tree */
+static void job_forward(size_t flag, int32_t base, uint32_t n, uint32_t m, uint64_t v)
+{
+    uint32_t d;
+
+    for (d = 1; d < n; d <<= 1)
+        if (m < d && m + d < n)
+            __atomic_store_n((volatile uint64_t *)(sync_of(base + (int32_t)(m + d)) + flag), v, __ATOMIC_RELEASE);
+}
+
+/* a waiting member: this launch's next job after `seen`, from its own flag, handed on to its children */
+static uint32_t job_wait(size_t flag, int32_t base, uint32_t n, uint32_t m, uint32_t seen)
+{
+    volatile uint64_t *f = (volatile uint64_t *)(sync_of(base + (int32_t)m) + flag);
+    const uint64_t no = CUR->launch_no;
+    uint64_t v;
+
+    while (((v = __atomic_load_n(f, __ATOMIC_ACQUIRE)) >> 32) != no || (uint32_t)v == seen)
+        relax();
+    job_forward(flag, base, n, m, v);
+    return (uint32_t)v;
+}
+
+/* a team's new job: the epoch every member polls (central), or down the team's tree (local); member 0 publishes */
+static void team_publish(struct pimid_omp_team *tm, int32_t base, uint32_t n)
+{
+    __atomic_store_n(&tm->epoch, tm->epoch + 1, __ATOMIC_RELEASE);
+    if (sync_local())
+        job_forward(FLAG_TM, base, n, 0, (CUR->launch_no << 32) | tm->epoch);
+}
+
+/* the barrier of the parallel region this PE runs in (its team's, or a region's outside teams) */
+static void region_barrier(struct pimid_omp_pe *me)
+{
+    if (me->nth <= 1)
+        return;
+    if (!sync_local())
+        bar_wait(&me->tm->bar_count, &me->tm->bar_sense, (uint32_t)me->nth);
+    else if (me->in_teams)
+        dis_barrier(SET_TEAM, me->gtid - me->tid, (uint32_t)me->nth, (uint32_t)me->tid, me->tm->epoch);
+    else
+        dis_barrier(SET_LPAR, me->gtid - me->tid, (uint32_t)me->nth, (uint32_t)me->tid, CUR->lg_epoch);
+}
+
 static void spin_lock(volatile uint32_t *l)
 {
     while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE))
@@ -114,10 +219,19 @@ static void spin_unlock(volatile uint32_t *l)
     __atomic_store_n(l, 0u, __ATOMIC_RELEASE);
 }
 
-/* microtask(&gtid, &btid, args...) */
+/* the entries an array of a region's arguments takes: its arguments and six more (__pimid_omp_invoke reads six), an
+ * argument count out of range taking none (collect refuses it) */
+static inline int32_t fork_slots(int32_t argc)
+{
+    return (argc >= 0 && argc <= PIMID_OMP_MAX_FORK_ARGS ? argc : 0) + 6;
+}
+
+/* microtask(&gtid, &btid, args...). (1.13.2) The arrays of arguments are sized by the region's argument count, not
+ * by the largest one allowed: a PE's stack may be a 4 KB share of its scratchpad (pim.pe.stack), and three arrays of
+ * 64 arguments held 1.7 KB of it in a teams region's parallel region. */
 static void invoke_micro(void *fn, int32_t gtid, int32_t btid, int32_t argc, void *const *args)
 {
-    void *a[PIMID_OMP_MAX_FORK_ARGS + 8];
+    void *a[fork_slots(argc) + 2];
     int32_t g = gtid, b = btid;
     int32_t i;
 
@@ -146,8 +260,11 @@ static void team_job_worker(struct pimid_omp_pe *me, struct pimid_omp_team *tm, 
     for (;;) {
         uint32_t e;
 
-        while ((e = __atomic_load_n(&tm->epoch, __ATOMIC_ACQUIRE)) == me->seen_team)
-            relax();
+        if (sync_local())
+            e = job_wait(FLAG_TM, me->gtid - k, (uint32_t)team_size, (uint32_t)k, me->seen_team);
+        else
+            while ((e = __atomic_load_n(&tm->epoch, __ATOMIC_ACQUIRE)) == me->seen_team)
+                relax();
         me->seen_team = e;
         if (tm->kind == 2)
             return;
@@ -162,7 +279,7 @@ static void team_job_worker(struct pimid_omp_pe *me, struct pimid_omp_team *tm, 
             me->single = 0;
             me->tm = tm;
             invoke_micro(tm->fn, me->gtid, k, tm->argc, tm->args);
-            bar_wait(&tm->bar_count, &tm->bar_sense, (uint32_t)tm->nth);
+            region_barrier(me);
             me->level = 0;
             me->tid = 0;
             me->nth = 1;
@@ -172,7 +289,13 @@ static void team_job_worker(struct pimid_omp_pe *me, struct pimid_omp_team *tm, 
 
 static void league_barrier(void)
 {
-    bar_wait(&CUR->lg_bar_count, &CUR->lg_bar_sense, CUR->n_pes);
+    if (sync_local()) {   /* in the league job that just ended: PE 0 published it, the others saw it */
+        const int32_t p = pe_from_sp();
+
+        dis_barrier(SET_LEAGUE, 0, CUR->n_pes, (uint32_t)p, p == 0 ? CUR->lg_epoch : CUR->pe[p].seen_league);
+    } else {
+        bar_wait(&CUR->lg_bar_count, &CUR->lg_bar_sense, CUR->n_pes);
+    }
 }
 
 /* a teams job on PE p (the league job published by __kmpc_fork_teams) */
@@ -200,7 +323,7 @@ static void run_teams(int32_t p)
                 invoke_micro(l->lg_fn, p, 0, l->lg_argc, l->lg_args);
             }
             tm->kind = 2;
-            __atomic_store_n(&tm->epoch, tm->epoch + 1, __ATOMIC_RELEASE);
+            team_publish(tm, g * S, (uint32_t)S);
         } else {
             team_job_worker(me, tm, k, S);
         }
@@ -241,6 +364,8 @@ static void publish_league(uint32_t kind)
 {
     CUR->lg_kind = kind;
     __atomic_store_n(&CUR->lg_epoch, CUR->lg_epoch + 1, __ATOMIC_RELEASE);
+    if (sync_local())   /* (1.13.2): down the league's tree from PE 0 */
+        job_forward(FLAG_LG, 0, CUR->n_pes, 0, (CUR->launch_no << 32) | CUR->lg_epoch);
 }
 
 /* where every PE starts */
@@ -268,8 +393,11 @@ API void __pimid_omp_pe_main(void *arg)
     for (;;) {
         uint32_t e;
 
-        while ((e = __atomic_load_n(&l->lg_epoch, __ATOMIC_ACQUIRE)) == me->seen_league)
-            relax();
+        if (sync_local())
+            e = job_wait(FLAG_LG, 0, l->n_pes, (uint32_t)p, me->seen_league);
+        else
+            while ((e = __atomic_load_n(&l->lg_epoch, __ATOMIC_ACQUIRE)) == me->seen_league)
+                relax();
         me->seen_league = e;
         switch (l->lg_kind) {
         case 1:
@@ -321,7 +449,7 @@ API void __kmpc_push_proc_bind(ident_t *loc, int32_t gtid, int proc_bind)
 API void __kmpc_fork_teams(ident_t *loc, int32_t argc, void *microtask, ...)
 {
     struct pimid_omp_launch *l = CUR;
-    void *args[PIMID_OMP_MAX_FORK_ARGS + 6];
+    void *args[fork_slots(argc)];
     struct pimid_omp_pe *me = me_sp();
     int32_t P, T, S, G, p;
     va_list ap;
@@ -453,13 +581,13 @@ static void fork_parallel(void *microtask, int32_t argc, void *const *args)
         tm->nteams = me->nteams;
         tm->single = 0;
         tm->kind = 1;
-        __atomic_store_n(&tm->epoch, tm->epoch + 1, __ATOMIC_RELEASE);
+        team_publish(tm, me->gtid, (uint32_t)me->team_size);
         me->level = 1;
         me->tid = 0;
         me->nth = nth;
         me->single = 0;
         invoke_micro(microtask, me->gtid, 0, argc, args);
-        bar_wait(&tm->bar_count, &tm->bar_sense, (uint32_t)nth);
+        region_barrier(me);
         me->level = 0;
         me->tid = 0;
         me->nth = 1;
@@ -468,7 +596,7 @@ static void fork_parallel(void *microtask, int32_t argc, void *const *args)
 
 API void __kmpc_fork_call(ident_t *loc, int32_t argc, void *microtask, ...)
 {
-    void *args[PIMID_OMP_MAX_FORK_ARGS + 6];
+    void *args[fork_slots(argc)];
     va_list ap;
 
     (void)loc;
@@ -585,7 +713,7 @@ API void __kmpc_barrier(ident_t *loc, int32_t gtid)
 
     (void)loc;
     if (me && me->nth > 1)
-        bar_wait(&me->tm->bar_count, &me->tm->bar_sense, (uint32_t)me->nth);
+        region_barrier(me);
 }
 
 API int32_t __kmpc_cancel_barrier(ident_t *loc, int32_t gtid)

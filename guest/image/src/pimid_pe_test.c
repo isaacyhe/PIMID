@@ -145,14 +145,17 @@ static unsigned x2apic_id(void)
     return __get_cpuid_count(0xb, 0, &a, &b, &c, &d) ? d : 0;
 }
 
-/* the continuation: the thread computes on a PE, on its own stack, with its own x87 / SSE state */
+/* the continuation: the thread computes on a PE, on its own stack, with its own x87 / SSE state. (1.13.2) The array
+ * it computes on is 1 KiB: a PE's stack may be the 4 KiB stack share of its scratchpad (pim.pe.stack), and the 4 KiB
+ * array of 1.13.1 alone filled it. */
+#define CONT_LOCAL 128
 static __attribute__((noinline)) int cont_test(pimid_t *d, unsigned flags, const char *tag)
 {
     const unsigned host_id = x2apic_id();
     const unsigned csr = _mm_getcsr();
     volatile float one = 1.0f, three = 3.0f;
     unsigned pe_id, pe_csr, idx, cnt;
-    volatile uint64_t local[512];
+    volatile uint64_t local[CONT_LOCAL];
     uint64_t s = 0;
     unsigned short fcw, fcw_set, pe_fcw;
     float r;
@@ -174,15 +177,15 @@ static __attribute__((noinline)) int cont_test(pimid_t *d, unsigned flags, const
     __asm__ volatile("fnstcw %0" : "=m"(pe_fcw));
     idx = (unsigned)pimid_pe_index();
     cnt = (unsigned)pimid_pe_count();
-    for (unsigned i = 0; i < 512; i++)
+    for (unsigned i = 0; i < CONT_LOCAL; i++)
         local[i] = (uint64_t)i * i;
-    for (unsigned i = 0; i < 512; i++)
+    for (unsigned i = 0; i < CONT_LOCAL; i++)
         s += local[i];
     r = one / three;                             /* toward zero: 0.33333331, not 0.33333334 */
     pimid_return();
     /* on the host again */
     ok = pe_id >= 0x100000u && host_id < 0x100000u && x2apic_id() < 0x100000u && (pe_csr & 0x6000u) == 0x6000u &&
-         (pe_fcw & 0x0c00u) == 0x0c00u && idx == 0 && cnt == 1 && s == 44608256ull && r < 0.33333334f && !pimid_on_pe();
+         (pe_fcw & 0x0c00u) == 0x0c00u && idx == 0 && cnt == 1 && s == 690880ull && r < 0.33333334f && !pimid_on_pe();
     snprintf(buf, sizeof(buf), "x2APIC ID on the PE 0x%x, on the host 0x%x; MXCSR 0x%x and x87 control 0x%x on the PE; "
              "PE %u of %u; sum %llu; 1/3 rounded toward zero %.9g; %s", pe_id, host_id, pe_csr, pe_fcw, idx, cnt,
              (unsigned long long)s, (double)r,

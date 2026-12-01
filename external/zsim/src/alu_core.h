@@ -141,6 +141,10 @@ class ALUCore : public Core {
         double   spmCarry_ = 0.0;
         uint64_t spmReads_ = 0, spmWrites_ = 0, dmaOps_ = 0, dmaLines_ = 0, dmaCycles_ = 0;
         uint64_t roiSpmReads_ = 0, roiSpmWrites_ = 0, roiDmaOps_ = 0, roiDmaLines_ = 0, roiDmaCycles_ = 0;
+        /* (1.13.2): the message engine (pim.pe.mpi_copy, mpiEngine): 1 the scratchpad's DMA engine moves messages,
+         * 2 the PE copies them itself; its commands, lines and the cycles the PE waited on them */
+        uint32_t mpiCopy_ = 2;
+        uint64_t engOps_ = 0, engLines_ = 0, engCycles_ = 0, roiEngOps_ = 0, roiEngLines_ = 0, roiEngCycles_ = 0;
         inline bool inSpm(ADDRINT a) const { return (uint64_t)a - spmLo_ < spmHi_ - spmLo_; }
         /* 1.12.18: where the PE's own stack lives (pim.pe.stack). Its stack is
          * the registered guest stack it owns (the 1.12.17 first-touch claim);
@@ -155,6 +159,7 @@ class ALUCore : public Core {
         uint64_t stkReserve_ = 0;
         uint64_t stkLo_ = 0, stkHi_ = 0;
         uint64_t stkMinT_ = ~0ull, stkMaxT_ = 0;
+        uint64_t stkSpanPrev_ = 0;   // (1.13.2) OS mode: the largest span of the PE's earlier stacks (spmClaimStack)
         /* (1.12.199): the ROI has begun on this PE (markRoiBegin): the stack-reserve check applies. It was keyed on a
          * nonzero roiBaseCycle, so a PE whose baseline fell at its clock 0 (every co-simulation PE: it runs nothing
          * before its rank enters) was never checked. */
@@ -220,6 +225,7 @@ class ALUCore : public Core {
             roiSyncSkip_ = syncSkip_; roiWakeSyncs_ = wakeSyncs_;              // 1.12.18 (sync to waker)
             roiSpmReads_ = spmReads_; roiSpmWrites_ = spmWrites_;            // 1.12.18
             roiDmaOps_ = dmaOps_; roiDmaLines_ = dmaLines_; roiDmaCycles_ = dmaCycles_;
+            roiEngOps_ = engOps_; roiEngLines_ = engLines_; roiEngCycles_ = engCycles_;   // (1.13.2)
             roiCmdReads_ = cmdReads_; roiCmdWrites_ = cmdWrites_;
             roiStkReads_ = stkReads_; roiStkWrites_ = stkWrites_;
             stkMinT_ = ~0ull; stkMaxT_ = 0; roiBegun_ = true;
@@ -253,6 +259,12 @@ class ALUCore : public Core {
         bool spmBind(uint64_t lo, uint64_t bytes, uint64_t cmd) override;
         bool spmDma(uint64_t dst, uint64_t src, uint64_t bytes, bool toDram) override;
         void spmOwnStack(uint64_t sp) override;
+        void spmClaimStack(uint64_t lo, uint64_t hi) override;   // (1.13.2)
+        bool spmStackInSpm() const override { return stkInSpm_; }
+        void setMpiCopy(uint32_t m) { mpiCopy_ = m; }   // (1.13.2)
+        uint32_t mpiCopyMode() const override { return mpiCopy_; }
+        bool mpiEngine(uint32_t kind, uint64_t dst, uint64_t src, uint64_t bytes, uint64_t desc,
+                       const PEMemoryInterface* srcOwner, uint64_t (*xl)(uint64_t) = nullptr) override;
 
     protected:
         inline void bbl(BblInfo* bblInstrs);

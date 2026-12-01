@@ -61,5 +61,11 @@ $(BENCHDIR)/$(1)/$(1)_mpi: $(BENCHDIR)/$(1)/$(1)_mpi.c
 endef
 $(foreach k,$(KERNELS),$(eval $(call MPI_RULE,$(k))))
 
+# (1.13.2) the one-copy transport microbenchmarks (MPI only)
+MICRO_BINS := $(BENCHDIR)/mpi_micro/mpi_micro_mpi
+mpi: $(MICRO_BINS)
+$(BENCHDIR)/mpi_micro/mpi_micro_mpi: $(BENCHDIR)/mpi_micro/mpi_micro_mpi.c
+	$(MPICXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+
 clean:
-	rm -f $(SERIAL_BINS) $(OMP_BINS) $(MPI_BINS)
+	rm -f $(SERIAL_BINS) $(OMP_BINS) $(MPI_BINS) $(MICRO_BINS)

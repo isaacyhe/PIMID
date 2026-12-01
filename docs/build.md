@@ -30,6 +30,7 @@ git apply ../qemu-patches/0011-system-pimid-pe-device.patch
 git apply ../qemu-patches/0012-system-pimid-pe-many-contexts.patch
 git apply ../qemu-patches/0013-system-pimid-pe-replayable-faults.patch
 git apply ../qemu-patches/0015-system-device-clocks-at-the-vcpus-own-time.patch
+git apply ../qemu-patches/0016-system-pimid-pe-launch-models.patch
 mkdir build && cd build
 ../configure --target-list=x86_64-linux-user --enable-plugins --enable-tcg \
              --disable-docs --disable-werror
@@ -47,7 +48,7 @@ ninja -j$(nproc) qemu-x86_64
 > development headers (found through `pkg-config glib-2.0`), which building QEMU needs anyway.
 >
 > **Every patch in `external/qemu-patches/` is applied to the one source tree.** 0001-0008 are required by
-> `qemu-x86_64`; 0009 to 0013 and 0015 change only the OS-mode binary ([below](#os-mode-qemu)). 0001: QEMU 10 and later run a `REP`
+> `qemu-x86_64`; 0009 to 0013, 0015 and 0016 change only the OS-mode binary ([below](#os-mode-qemu)). 0001: QEMU 10 and later run a `REP`
 > string instruction (`memset`, `memcpy`) for up to 65535 iterations inside one block execution;
 > ZSim ends a phase only at a block boundary, so a long one piled its timing events into one phase
 > and overflowed ZSim's global heap. With a plugin loaded the patch runs one iteration per block
@@ -161,6 +162,15 @@ cp ../pc-bios/{bios-256k.bin,linuxboot_dma.bin,kvmvapic.bin,vgabios-stdvga.bin} 
   guest kernel that calibrated its counter against the PIT on a deterministic boot found 932 MHz for 1000, and every
   duration it measured was 7 % long. A timer a CPU arms counts from the time of its write; timers fire as the clock
   passes their deadlines. Without a plugin-owned clock and time source, nothing changes.
+- **Patch 0016** adds the PE device's launch models, the device property `launch` (`system.devices[].launch`), which
+  a new register reports to the driver. `launch=driver`, the default, is the device of 0011-0013 unchanged: the same
+  PCI configuration, registers and saved state. `launch=user_ring` gives each context a command ring in guest memory,
+  which the driver sets up, and a doorbell page in a new BAR, which the driver maps into the process: the process
+  writes a launch command into the ring and its tail into the doorbell page from user mode, without a system call;
+  the device reads the command, starts it as it starts a driver's descriptor, and writes a completion record into the
+  ring as the launch ends (`ring-irq=on` also raises the context's interrupt). `launch=resident` is only reported:
+  the driver and its library keep one launch running as a resident team of PEs. The patch's description has the
+  registers, the command and the record. It changes only the device's files; `qemu-x86_64` is unchanged.
 
 ### OpenMP target toolchain
 

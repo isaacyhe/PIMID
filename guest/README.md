@@ -260,6 +260,15 @@ the guest gets the device's PEs as an accelerator it drives through a driver:
     their pools, its own unit first), by the kernel's page migration: present
     pages of anonymous memory the process alone maps, not pinned, not huge
     pages; the others stay where they are.
+  - the launch model (`system.devices[].launch`, QEMU patch 0016; QUERY's
+    `launch_mode`): with `user_ring` each context gets a command ring when it
+    is created, and `mmap` at `PIMID_MAP_RING` and `PIMID_MAP_DOORBELL` maps
+    the ring and the context's doorbell page into the process; a launch is
+    then a command written into the ring and a store to the doorbell, and its
+    end a completion record the device writes into the ring (`RING_WAIT`
+    sleeps on the completion interrupt instead); with `resident` libpimid
+    makes one launch, and the PEs take each later region from memory
+    ([docs/os_mode.md](../docs/os_mode.md#46-launch-models)).
   A context belongs to the process that created it: LAUNCH, WAIT and
   DESTROY from any other process (one that inherited the file, say) are
   refused. When the creator closes the file, execs or exits, a running launch

@@ -491,6 +491,15 @@ class Core : public GlobAlloc {
         virtual bool spmBind(uint64_t /*lo*/, uint64_t /*bytes*/, uint64_t /*cmd*/) { return false; }
         virtual bool spmDma(uint64_t /*dst*/, uint64_t /*src*/, uint64_t /*bytes*/, bool /*toDram*/) { return false; }
         virtual void spmOwnStack(uint64_t /*sp*/) {}
+        /* (1.13.2) OS mode: the PE's own stack for this run of the PE, [lo, hi), as libpimid declares it at the PE's entry */
+        virtual void spmClaimStack(uint64_t /*lo*/, uint64_t /*hi*/) {}
+        virtual bool spmStackInSpm() const { return false; }   // (1.13.2): the PE's own stack lives in its scratchpad
+        /* (1.13.2): how this element copies a message (pimid_mpi.cpp's transport, pim.pe.mpi_copy): 1 its message engine,
+         * 2 its own copy loop (an element without an engine) */
+        virtual uint32_t mpiCopyMode() const { return 2; }
+        /* (1.13.2): one command of the element's message engine (ALUCore::mpiEngine); false: no engine here */
+        virtual bool mpiEngine(uint32_t /*kind*/, uint64_t /*dst*/, uint64_t /*src*/, uint64_t /*bytes*/, uint64_t /*desc*/,
+                               const PEMemoryInterface* /*srcOwner*/, uint64_t (* /*xl*/)(uint64_t) = nullptr) { return false; }
 };
 
 #endif  // CORE_H_

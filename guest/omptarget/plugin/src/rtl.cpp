@@ -45,6 +45,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -533,6 +534,15 @@ Error PimidKernelTy::launchImpl(GenericDeviceTy &GenericDevice,
   L->thread_limit = (uint32_t)TH;
   L->stk_base = D.StkBase;
   L->stk_stride = D.StkStride;
+  {   /* (1.13.2): the PEs' sync (system.devices[].pe_sync, PIMID_PE_SYNC) and the flags' launch key */
+    static const uint32_t SyncLocal = [] {
+      const char *E = getenv("PIMID_PE_SYNC");
+      return (uint32_t)!(E && !strcmp(E, "central"));
+    }();
+    static std::atomic<uint64_t> LaunchNo{0};   /* every device of the process */
+    L->sync_local = SyncLocal;
+    L->launch_no = ++LaunchNo;
+  }
   L->kernel = Func;
   L->nargs = NArgs;
   L->pe = reinterpret_cast<struct pimid_omp_pe *>(D.Block +

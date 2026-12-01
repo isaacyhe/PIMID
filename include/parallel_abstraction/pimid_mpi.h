@@ -28,12 +28,13 @@ extern "C" {
 typedef int MPI_Comm;
 typedef int MPI_Datatype;
 typedef int MPI_Op;
-typedef int MPI_Status;
+/* (1.13.2): MPICH's layout (the workloads are MPICH builds and the guest loads this library under MPICH's name) */
+typedef struct MPI_Status { int count_lo, count_hi_and_cancelled, MPI_SOURCE, MPI_TAG, MPI_ERROR; } MPI_Status;
 typedef int MPI_Request;
 
 #define MPI_COMM_WORLD  0
-#define MPI_STATUS_IGNORE ((MPI_Status*)0)
-#define MPI_STATUSES_IGNORE ((MPI_Status*)0)
+#define MPI_STATUS_IGNORE ((MPI_Status*)1)      /* MPICH's values */
+#define MPI_STATUSES_IGNORE ((MPI_Status*)1)
 #define MPI_REQUEST_NULL 0
 
 /* Datatypes */
@@ -59,7 +60,8 @@ typedef int MPI_Request;
 #define MPI_BOR   8
 
 /* Any source/tag */
-#define MPI_ANY_SOURCE  (-1)
+#define MPI_ANY_SOURCE  (-2)   /* (1.13.2): MPICH's value */
+#define MPI_PROC_NULL   (-1)
 #define MPI_ANY_TAG     (-1)
 
 /* Success code */

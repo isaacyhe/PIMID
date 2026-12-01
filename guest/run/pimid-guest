@@ -546,15 +546,35 @@ def choose_profile(cpu_model, name):
     die("%s holds no event-cost profile for CPU model %s and no fallback profile" % (d, base))
 
 
-def apply_profile(env, m, name):
+def parse_event_cycles(spec):
+    """--event-cycles CLASS=CYCLES[,CLASS=CYCLES...] (os_config.event_cycles): per-class overrides of the profile's costs."""
+    out = {}
+    for item in (spec or "").split(","):
+        if not item:
+            continue
+        k, sep, v = item.partition("=")
+        if not sep or k not in PRICED_EVENTS or not v.isdigit():
+            die("--event-cycles %s: give CLASS=CYCLES, a class among %s and a whole number of cycles"
+                % (item, ", ".join(PRICED_EVENTS)))
+        out[k] = str(int(v))
+    return out
+
+
+def apply_profile(env, m, name, overrides=None):
     """The profile's event costs as PIMID_SYS_<CLASS>_CYCLES in QEMU's environment (the plugin replaces the os record's
-    event_cycles with them). A variable already set (this process's environment or --qemu-env) is kept."""
+    event_cycles with them). OVERRIDES (os_config.event_cycles, --event-cycles) replace a class's cost; a variable
+    already set (this process's environment or --qemu-env) is kept over both."""
     pname, path, prof, note = choose_profile(m.cpu_model, name)
-    kept = []
+    kept, by_config = [], []
+    overrides = overrides or {}
     for k in PRICED_EVENTS:
         var = "PIMID_SYS_%s_CYCLES" % k.upper()
         if var in env:
             kept.append(var)
+            continue
+        if k in overrides:
+            env[var] = overrides[k]
+            by_config.append("%s=%s" % (k, overrides[k]))
             continue
         v = prof["event_cycles"].get(k)
         if v is None or not v.isdigit():
@@ -571,7 +591,7 @@ def apply_profile(env, m, name):
         if v not in ("true", "false"):
             die("profile %s: %s.enabled is %s (true or false)" % (path, sec, v))
         env[var] = "1" if v == "true" else "0"
-    return {"name": pname, "file": path, "note": note, "kept_from_environment": kept}
+    return {"name": pname, "file": path, "note": note, "kept_from_environment": kept, "set_by_config": by_config}
 
 
 def qemu_environment(m):
@@ -945,7 +965,7 @@ def cmd_run(a):
         # -d plugin: the plugin's system-mode report ([system] lines) goes through QEMU's plugin log
         argv += ["-plugin", a.plugin, "-d", "plugin"]
     env, sim = qemu_environment(m)
-    prof = apply_profile(env, m, a.profile) if a.plugin else None
+    prof = apply_profile(env, m, a.profile, parse_event_cycles(a.event_cycles)) if a.plugin else None
     pti = None   # the guest kernel's page-table isolation, from its CPU flags at the snapshot boot (a booted run: unknown)
     if a.plugin and man and man.get("guest_cpu_flags") is not None:
         pti = "pti" in man["guest_cpu_flags"]
@@ -984,8 +1004,9 @@ def cmd_run(a):
         % (", ".join("%s=%s" % (k, sim[k]) for k in sorted(sim)) if sim else "none"))
     say("plugin: %s" % (a.plugin or "none (the guest runs untimed)"))
     if prof:
-        say("kernel event costs: profile %s (%s)%s%s"
+        say("kernel event costs: profile %s (%s)%s%s%s"
             % (prof["name"], prof["file"], "; " + prof["note"] if prof["note"] else "",
+               "; set by os_config.event_cycles: " + ", ".join(prof["set_by_config"]) if prof["set_by_config"] else "",
                "; kept from the environment: " + ", ".join(prof["kept_from_environment"]) if prof["kept_from_environment"] else ""))
     if man:                                        # the snapshot boot's flags; a booted run's are read after it
         report_guest_cpu(m, man.get("guest_cpu_flags"))
@@ -1188,6 +1209,9 @@ def main():
     r.add_argument("--timeout", type=int, help="seconds before the run is killed")
     r.add_argument("--profile", help="kernel event-cost profile, params/os/profiles/NAME.yaml (default: the one fitted for "
                                      "the CPU model, else the fallback profile); applies with --plugin")
+    r.add_argument("--event-cycles", help="per-class overrides of the profile's event costs, CLASS=CYCLES[,CLASS=CYCLES...] "
+                                          "(os_config.event_cycles); a PIMID_SYS_<CLASS>_CYCLES variable still wins; "
+                                          "applies with --plugin")
     r.add_argument("args", nargs="*", help="the program's arguments (after --)")
     s = sub.add_parser("snapshot", help="boot untimed and save a snapshot")
     machine_options(s)

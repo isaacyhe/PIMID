@@ -767,14 +767,19 @@ struct GlobSimInfo {
 
     // Per-thread MPI parameter block addresses (registered via magic op)
     uint64_t mpiParamsAddr[MAX_THREADS] = {};
-    /* 1.12.17 (M1): address ranges of the MPI emulation transport's own memory
-     * (mailboxes, staging), registered by libpimid_mpi through
-     * ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE. A PE access inside one is transport
-     * and is not priced (PEMemoryInterface::mpiTransportAccess). */
-    static constexpr uint32_t kMaxMpiTransportRanges = 8;
-    uint64_t mpiTransportLo[kMaxMpiTransportRanges] = {};
-    uint64_t mpiTransportHi[kMaxMpiTransportRanges] = {};
-    volatile uint32_t mpiTransportRanges = 0;
+    /* (1.13.2): the message-passing endpoints of pimid_mpi.cpp's thread mode (its one-copy transport): one region
+     * [mpiPlaceLo, mpiPlaceHi) of mpiPlaceSlice bytes per rank, slice r rank r's (the message headers the other ranks
+     * write to it, its FIN lines). A line of slice r is in the memory of the PE that runs rank r: mpiPlaceCovLo[r] and
+     * mpiPlaceCovN[r] are that PE's coverage (0: not placed; a host rank's endpoint is host memory). The emulation
+     * transport's registered ranges (1.12.17, op 2060) are retired with that transport. */
+    static const uint32_t kMaxMpiPlaceRanks = 1024;
+    volatile uint64_t mpiPlaceLo = 0, mpiPlaceHi = 0, mpiPlaceSlice = 0;
+    uint32_t mpiPlaceCovLo[kMaxMpiPlaceRanks] = {};
+    volatile uint32_t mpiPlaceCovN[kMaxMpiPlaceRanks] = {};
+    /* (1.13.2): the device's PE memory interfaces (PEMemoryInterface*), in their order: a cache-based element's home
+     * interface is (element / PEs per interface) mod their number (HomeRoutedMemory, init.cpp) */
+    void** peMiList = nullptr;
+    uint32_t peMiN = 0;
 
     /* 1.12.17: guest thread stacks [stackLo, stackHi), registered by the plugin
      * (thread stacks at clone, the main stack at roi_begin). stackSp is the
@@ -789,6 +794,11 @@ struct GlobSimInfo {
     uint32_t stackCovLo[kMaxStackRanges] = {};
     uint32_t stackCovN[kMaxStackRanges] = {};
     volatile int32_t stackOwner[kMaxStackRanges] = {};
+    /* (1.13.2): the top of a stack's frames, for the PE's own stack (its span, and pim.pe.stack in the scratchpad): a
+     * thread's initial stack pointer, above which glibc keeps the thread's TLS block and control block, which are not
+     * stack (a rank's thread-local data stays in its memory); 0: the range's end (the main stack, registered at its
+     * roi_begin with main's frames above that stack pointer) */
+    uint64_t stackTop[kMaxStackRanges] = {};
     volatile uint32_t stackRanges = 0;
     volatile uint64_t stackMin = ~0ull, stackMax = 0;
 

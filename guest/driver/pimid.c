@@ -67,6 +67,24 @@
  * the mapping wants, the PE's own unit (its first) first and the next when
  * that pool is empty (else, the PE's pools empty, a page of the node
  * elsewhere), and a released mapping's pages go back to their pools.
+ *
+ * The device's launch model (its configuration; QUERY's launch_mode):
+ * - driver: the above; every launch is a LAUNCH system call.
+ * - user_ring: each context also gets a command ring (one page of coherent
+ *   memory) and its own doorbell page (a page of the device's BAR 4), both
+ *   given to the device and mapped into the creating process once, when the
+ *   context is made (mmap at PIMID_MAP_RING and PIMID_MAP_DOORBELL). The
+ *   process then launches with no system call: it writes a command into the
+ *   ring and its count to the doorbell; the device runs the command's PEs on
+ *   the process's page table and on the ranges the context's last LAUNCH
+ *   (PIN_ONLY included) declared and pinned, and writes the completion record
+ *   at the start of the ring page. The MMU notifier works as for a LAUNCH;
+ *   the address space's release aborts a running ring launch first. With the
+ *   device's ring interrupt (or a command's PIMID_RING_CMD_IRQ) a completion
+ *   also raises the context's vector, and RING_WAIT sleeps on it.
+ * - resident: launches are LAUNCH system calls as with the driver model; the
+ *   library keeps one long launch per process (a team of PEs) and hands it
+ *   its later launches in memory.
  */
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -102,6 +120,7 @@
 #include <linux/mm_inline.h>
 #include <linux/swap.h>
 #include <linux/vmstat.h>
+#include <linux/delay.h>
 #include <asm/pgtable.h>
 #include <asm/cpufeature.h>
 #include <asm/trap_pf.h>
@@ -162,6 +181,10 @@ struct pimid_ctx {
 	struct page **fpages;
 	unsigned long n_fpages, fpages_cap;
 	u32 faults, faults_on_node;
+	/* user ring: the ring page (coherent memory, kept for the device's lifetime, reused by later contexts) */
+	struct pimid_pe_ring_done *uring;
+	dma_addr_t uring_dma;
+	bool uring_on;                  /* this context's ring is given to the device */
 };
 
 struct pimid_dev {
@@ -171,6 +194,8 @@ struct pimid_dev {
 	int nvec;
 	bool ranges_ok, flush_ok;       /* the device enforces declared ranges; it has FLUSH */
 	bool replay, place;             /* the device's fault mode */
+	u32 launch_mode;                /* PIMID_LAUNCH_* (pimid.h) */
+	resource_size_t db_phys;        /* user ring: BAR 4, a doorbell page per context */
 	int dev_node;                   /* the device's memory node (the first without CPUs), NUMA_NO_NODE: none */
 	struct mempolicy dev_pol;       /* "preferred: dev_node", for the pages a fault brings in */
 	struct mutex lock;              /* the contexts and the PEs they own */
@@ -223,6 +248,8 @@ struct pimid_map {
 
 static struct pimid_dev *pimid_dev;
 
+static u64 pimid_user_pgd_pa(struct mm_struct *mm);
+
 static void __iomem *creg(struct pimid_ctx *c, unsigned int off)
 {
 	return c->dev->regs + PIMID_PE_CTX_BASE + c->id * PIMID_PE_CTX_STRIDE + off;
@@ -255,6 +282,12 @@ static bool pimid_collect(struct pimid_ctx *c)
 	return true;
 }
 
+/* user ring: the device runs a launch of the context's ring */
+static bool pimid_ring_running(struct pimid_ctx *c)
+{
+	return READ_ONCE(c->uring_on) && (readl(creg(c, PIMID_PE_CTX_STATUS)) & 0xff) == PIMID_ST_RUNNING;
+}
+
 static void pimid_check_ctx(struct pimid_ctx *c)
 {
 	unsigned long fl;
@@ -270,6 +303,9 @@ static void pimid_check_ctx(struct pimid_ctx *c)
 	else if (c->dev->replay && c->ring && READ_ONCE(c->running) && !READ_ONCE(c->ended) &&
 		 readl(creg(c, PIMID_PE_CTX_FAULT_PUT)) != READ_ONCE(c->fault_get))
 		queue_work(system_highpri_wq, &c->fault_work);
+	/* user ring: a completion record (RING_WAIT reads it) */
+	if (READ_ONCE(c->uring_on))
+		wake_up(&c->wq);
 }
 
 static irqreturn_t pimid_irq_vec(int irq, void *data)
@@ -320,7 +356,7 @@ static void pimid_mn_invalidate(struct mmu_notifier *mn, struct mm_struct *mm, u
 		c->inval_hi = max(c->inval_hi, end);
 	}
 	spin_unlock_irqrestore(&c->inval_lock, fl);
-	if (READ_ONCE(c->running) && !READ_ONCE(c->ended) && c->dev->flush_ok)
+	if (((READ_ONCE(c->running) && !READ_ONCE(c->ended)) || pimid_ring_running(c)) && c->dev->flush_ok)
 		pimid_pe_flush(c);
 }
 
@@ -330,6 +366,11 @@ static void pimid_mn_release(struct mmu_notifier *mn, struct mm_struct *mm)
 {
 	struct pimid_ctx *c = container_of(mn, struct pimid_ctx, mn);
 
+	if (pimid_ring_running(c)) {    /* user ring: its launch ends before the page tables go */
+		writel(PIMID_PE_DB_ABORT, creg(c, PIMID_PE_CTX_DOORBELL));
+		while (pimid_ring_running(c))
+			cpu_relax();
+	}
 	if (!READ_ONCE(c->running) || READ_ONCE(c->ended))
 		return;
 	writel(PIMID_PE_DB_ABORT, creg(c, PIMID_PE_CTX_DOORBELL));
@@ -1145,6 +1186,13 @@ static int pimid_ctx_create(struct pimid_file *pf, struct pimid_context_req *req
 			goto out;
 		}
 	}
+	if ((d->launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_USER_RING && !c->uring) {   /* kept for the device's lifetime, as dranges */
+		c->uring = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE, &c->uring_dma, GFP_KERNEL);
+		if (!c->uring) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
 	if (d->replay) {        /* the fault ring: a PE has one fault at most in it, so one entry per PE */
 		c->ring = dma_alloc_coherent(&d->pdev->dev, (size_t)n * sizeof(*c->ring), &c->ring_dma, GFP_KERNEL);
 		if (!c->ring) {
@@ -1183,6 +1231,13 @@ static int pimid_ctx_create(struct pimid_file *pf, struct pimid_context_req *req
 		lo_hi_writeq(c->ring_dma, creg(c, PIMID_PE_CTX_FAULT_RING));
 		writel(n, creg(c, PIMID_PE_CTX_FAULT_SIZE));
 	}
+	if (c->uring) {         /* user ring: the ring and the process's page table, given to the device once */
+		memset(c->uring, 0, PAGE_SIZE);
+		writel(0, creg(c, PIMID_PE_CTX_RING_NRANGES));
+		lo_hi_writeq(pimid_user_pgd_pa(c->mm), creg(c, PIMID_PE_CTX_RING_CR3));
+		lo_hi_writeq(c->uring_dma, creg(c, PIMID_PE_CTX_RING_BASE));
+		c->uring_on = true;
+	}
 	pf->ctx = c;
 	req->ctx = c->id;
 	req->pe_first = first;
@@ -1195,6 +1250,13 @@ out:
 /* the launch in progress ends (abort, then wait for the device), and is reaped */
 static void pimid_ctx_quiesce(struct pimid_ctx *c)
 {
+	if (pimid_ring_running(c)) {    /* user ring: its launch ends where its PEs are */
+		unsigned int i;
+
+		writel(PIMID_PE_DB_ABORT, creg(c, PIMID_PE_CTX_DOORBELL));
+		for (i = 0; i < 10000 && pimid_ring_running(c); i++)
+			msleep(1);
+	}
 	if (!c->running)
 		return;
 	if (!READ_ONCE(c->ended)) {
@@ -1226,6 +1288,11 @@ static void pimid_ctx_destroy(struct pimid_file *pf)
 		c->mn_on = false;
 	}
 	mutex_lock(&d->lock);
+	if (c->uring_on) {      /* user ring: the device lets go of it (the page stays for a later context) */
+		c->uring_on = false;
+		lo_hi_writeq(0, creg(c, PIMID_PE_CTX_RING_BASE));
+		writel(0, creg(c, PIMID_PE_CTX_RING_NRANGES));
+	}
 	if (c->ring) {
 		cancel_work_sync(&c->fault_work);
 		writel(0, creg(c, PIMID_PE_CTX_FAULT_SIZE));
@@ -1452,12 +1519,35 @@ static const struct vm_operations_struct pimid_map_ops = {
 	.fault = pimid_map_fault,
 };
 
+/* user ring: the context's ring page (PIMID_MAP_RING) or its doorbell page (PIMID_MAP_DOORBELL), one page, shared */
+static int pimid_mmap_ring(struct pimid_file *pf, struct vm_area_struct *vma, bool doorbell)
+{
+	struct pimid_dev *d = pimid_dev;
+	struct pimid_ctx *c = READ_ONCE(pf->ctx);
+
+	if (!d || !c || !READ_ONCE(c->uring_on) || !(vma->vm_flags & VM_SHARED) ||
+	    vma->vm_end - vma->vm_start != PAGE_SIZE)
+		return -EINVAL;
+	if (current->mm != c->mm)
+		return -EPERM;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+	if (doorbell) {
+		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+		return io_remap_pfn_range(vma, vma->vm_start, (d->db_phys >> PAGE_SHIFT) + c->id, PAGE_SIZE,
+					  vma->vm_page_prot);
+	}
+	vma->vm_pgoff = 0;
+	return dma_mmap_coherent(&d->pdev->dev, vma, c->uring, c->uring_dma, PAGE_SIZE);
+}
+
 static int pimid_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	struct pimid_file *pf = f->private_data;
 	struct pimid_dev *d = pimid_dev;
 	struct pimid_map *m;
 
+	if (vma->vm_pgoff == (PIMID_MAP_RING >> PAGE_SHIFT) || vma->vm_pgoff == (PIMID_MAP_DOORBELL >> PAGE_SHIFT))
+		return pimid_mmap_ring(pf, vma, vma->vm_pgoff == (PIMID_MAP_DOORBELL >> PAGE_SHIFT));
 	if (!d || !d->pool)
 		return -ENODEV;
 	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff)
@@ -1657,6 +1747,7 @@ static long pimid_query(void __user *arg)
 	q.local_pfn_lo = (u32)d->n1_pfn;
 	q.local_pfn_hi = (u32)((u64)d->n1_pfn >> 32);
 	q.local_elsewhere = (u32)d->fallback;
+	q.launch_mode = d->launch_mode;
 	return copy_to_user(arg, &q, sizeof(q)) ? -EFAULT : 0;
 }
 
@@ -1684,7 +1775,7 @@ static long pimid_launch(struct pimid_ctx *c, void __user *arg)
 
 	if (copy_from_user(&req, arg, sizeof(req)))
 		return -EFAULT;
-	if (c->running)
+	if (c->running || pimid_ring_running(c))
 		return -EBUSY;
 	if (current->mm != c->mm)
 		return -EPERM;
@@ -1732,6 +1823,10 @@ static long pimid_launch(struct pimid_ctx *c, void __user *arg)
 		ndr = pimid_device_ranges(c, ranges, req.n_ranges, mapped, n_mapped);
 		if (ndr < 0)
 			ret = ndr;
+	}
+	if (!ret && ndr > 0 && c->uring_on) {   /* user ring: its launches run on the ranges declared last */
+		lo_hi_writeq(c->dranges_dma, creg(c, PIMID_PE_CTX_RING_RANGES));
+		writel(ndr, creg(c, PIMID_PE_CTX_RING_NRANGES));
 	}
 	kfree(ranges);
 	kvfree(mapped);
@@ -1786,12 +1881,21 @@ static long pimid_wait(struct pimid_ctx *c, void __user *arg)
 		return -EFAULT;
 	if (current->mm != c->mm)
 		return -EPERM;
-	if (req.flags & ~PIMID_WAIT_POLL)
+	if (req.flags & ~(PIMID_WAIT_POLL | PIMID_WAIT_PEEK))
 		return -EINVAL;
 	if (!c->running) {
 		memset(&req, 0, sizeof(req));
 		req.status = PIMID_ST_IDLE;
 		return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+	}
+	if (req.flags & PIMID_WAIT_PEEK) {      /* the launch runs on: nothing is reaped */
+		if (!READ_ONCE(c->ended))
+			pimid_check_ctx(c);
+		if (!READ_ONCE(c->ended)) {
+			memset(&req, 0, sizeof(req));
+			req.status = PIMID_ST_RUNNING;
+			return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+		}
 	}
 	if (req.flags & PIMID_WAIT_POLL) {
 		while (!READ_ONCE(c->ended)) {
@@ -1828,9 +1932,45 @@ static long pimid_wait(struct pimid_ctx *c, void __user *arg)
 	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
 }
 
+/* user ring: until seq commands have completed (the completion interrupt wakes the wait), then the completion record */
+static long pimid_ring_wait(struct pimid_ctx *c, void __user *arg)
+{
+	struct pimid_ring_wait req;
+	struct pimid_pe_ring_done *dn = c->uring;
+	long ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (current->mm != c->mm)
+		return -EPERM;
+	if (!c->uring_on)
+		return -EINVAL;
+#define PIMID_RING_DONE(c, s) ((s32)(le32_to_cpu(READ_ONCE((c)->uring->seq)) - (s)) >= 0)
+	while (!PIMID_RING_DONE(c, req.seq)) {  /* a second's timeout: the record is read again (a missed interrupt) */
+		ret = wait_event_interruptible_timeout(c->wq, PIMID_RING_DONE(c, req.seq), HZ);
+		if (ret < 0)
+			return ret;
+	}
+#undef PIMID_RING_DONE
+	rmb();
+	req.seq = le32_to_cpu(READ_ONCE(dn->seq));
+	req.status = le32_to_cpu(READ_ONCE(dn->status));
+	req.fault_pe = le32_to_cpu(READ_ONCE(dn->fault_pe));
+	req.fault_vector = le32_to_cpu(READ_ONCE(dn->fault_vector));
+	req.fault_error = le32_to_cpu(READ_ONCE(dn->fault_error));
+	req.reserved = 0;
+	req.fault_addr = le64_to_cpu(READ_ONCE(dn->fault_addr));
+	req.fault_rip = le64_to_cpu(READ_ONCE(dn->fault_rip));
+	return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
+}
+
 /* the launch in progress ends where its PEs are; WAIT returns PIMID_ST_ABORTED (or how it ended before) */
 static long pimid_abort(struct pimid_ctx *c)
 {
+	if (!c->running && pimid_ring_running(c)) {     /* user ring: the ring's launch, its record then says so */
+		writel(PIMID_PE_DB_ABORT, creg(c, PIMID_PE_CTX_DOORBELL));
+		return 0;
+	}
 	if (!c->running)
 		return -ENOENT;
 	if (!READ_ONCE(c->ended))
@@ -1883,6 +2023,9 @@ static long pimid_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		break;
 	case PIMID_IOC_PIN:
 		ret = pf->ctx ? pimid_pin_ioctl(pf->ctx, up) : -ENOENT;
+		break;
+	case PIMID_IOC_RING_WAIT:
+		ret = pf->ctx ? pimid_ring_wait(pf->ctx, up) : -ENOENT;
 		break;
 	default:
 		ret = -ENOTTY;
@@ -2005,6 +2148,20 @@ static int pimid_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			d->dev_pol.home_node = NUMA_NO_NODE;
 		}
 	}
+	/* the launch model; the user ring needs the device's rings and its doorbell pages (BAR 4) */
+	d->launch_mode = readl(d->regs + PIMID_PE_REG_LAUNCH_MODE) &
+			 (PIMID_LAUNCH_MODE_MASK | PIMID_LAUNCH_RING_IRQ);
+	if ((d->launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_USER_RING) {
+		if (!(feat & PIMID_PE_FEAT_RING) || !(pci_resource_flags(pdev, 4) & IORESOURCE_MEM) ||
+		    pci_resource_len(pdev, 4) < (resource_size_t)d->num_ctx * PAGE_SIZE) {
+			dev_err(&pdev->dev, "pimid0: user ring without the device's rings or doorbell pages; launches by system call\n");
+			d->launch_mode = PIMID_LAUNCH_DRIVER;
+		} else {
+			d->db_phys = pci_resource_start(pdev, 4);
+		}
+	} else if ((d->launch_mode & PIMID_LAUNCH_MODE_MASK) != PIMID_LAUNCH_RESIDENT) {
+		d->launch_mode = PIMID_LAUNCH_DRIVER;
+	}
 	dvec = readl(d->regs + PIMID_PE_REG_VECTORS);
 	/* local memory: the first memory node without CPUs, laid out unit by unit from its first frame */
 	{
@@ -2104,6 +2261,11 @@ static int pimid_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_info(&pdev->dev, "pimid0: %u PEs, %u contexts, %d MSI-X vectors\n", d->num_pes, d->num_ctx, d->nvec);
 	else
 		dev_info(&pdev->dev, "pimid0: %u PEs, %u contexts, one shared interrupt\n", d->num_pes, d->num_ctx);
+	if ((d->launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_USER_RING)
+		dev_info(&pdev->dev, "pimid0: launches by a user ring and doorbell per context%s\n",
+			 (d->launch_mode & PIMID_LAUNCH_RING_IRQ) ? ", completions also by interrupt" : "");
+	else if ((d->launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_RESIDENT)
+		dev_info(&pdev->dev, "pimid0: launches by system call; the library keeps a resident team of PEs\n");
 	if (d->replay)
 		dev_info(&pdev->dev, "pimid0: PE page faults replayed%s\n",
 			 !d->place ? "" : d->dev_node != NUMA_NO_NODE ? ", faulted pages on the device's memory node" :

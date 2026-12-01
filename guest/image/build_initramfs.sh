@@ -200,6 +200,12 @@ for k in "${KERNELS[@]}"; do
       "$KDIR/$k/${k}_mpi.c" "$WORK/pimid_mpi_fs.o" "$WORK/mpi_static_start.o" "$OUT/lib/libpimid.a" \
       "${MPIWRAP[@]}" "${HEAPWRAP[@]}" "${LDSTATIC[@]}"
 done
+# (1.13.2) the one-copy transport's microbenchmarks (MPI only): ranks on the host CPUs and on the PEs
+"$CXX" "${CXXFLAGS[@]}" -DPIMID_MPI_EVERY_RANK -I"$MPICH_INC" -DMPICH_SKIP_MPICXX -o "$OUT/bin/mpi_micro_mpi" \
+    "$KDIR/mpi_micro/mpi_micro_mpi.c" "$WORK/pimid_mpi.o" "$WORK/mpi_static_start.o" "${MPIWRAP[@]}" "${LDSTATIC[@]}"
+"$CXX" "${CXXFLAGS[@]}" -DPIMID_FULL_SYSTEM -I"$MPICH_INC" -DMPICH_SKIP_MPICXX -o "$OUT/bin/mpi_micro_mpi_pe" \
+    "$KDIR/mpi_micro/mpi_micro_mpi.c" "$WORK/pimid_mpi_fs.o" "$WORK/mpi_static_start.o" "$OUT/lib/libpimid.a" \
+    "${MPIWRAP[@]}" "${HEAPWRAP[@]}" "${LDSTATIC[@]}"
 # OpenMP's constructs on the PEs (schedules, sections, single, critical, atomic, and the refused ones), and Rodinia's
 # lavaMD (schedule(dynamic)) on the PEs and, for its checksum, on the host
 "$CXX" "${CXXFLAGS[@]}" -DPIMID_FULL_SYSTEM -fopenmp -I"$LP" -o "$OUT/bin/pimid-omp-pe-test" \

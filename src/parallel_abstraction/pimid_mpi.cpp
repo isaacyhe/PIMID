@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cerrno>
 #include <vector>
+#include <deque>
 
 /* ---- ZSim/QEMU magic ops (only effective under instrumentation) ---- */
 
@@ -92,6 +93,9 @@ struct __attribute__((aligned(64))) PimidMpiParams {
      * carrying the rate lets the consumer convert. Uses the former padding
      * word, so the layout is unchanged. 0 = unknown -> same-domain. */
     uint32_t sim_now_freq_mhz;
+    /* (1.13.2) thread mode: what a SEND / RECV marker is (MF_*, the one-copy transport); the plugin's flags */
+    uint32_t flags;
+    uint32_t pad_;
 };
 
 static thread_local PimidMpiParams tl_mpi_params;
@@ -118,6 +122,8 @@ static inline void zsim_magic_op(uint64_t op) {
  * their predicate), a signal or broadcast wakes no one (while the ranks run on their PEs no rank sleeps on the
  * host), and usleep is a pause loop. On the host they are the C library's. */
 extern "C" int pimid_on_pe(void);
+extern "C" void* pimid_map_local(size_t bytes, size_t slot_bytes, unsigned first_pe);   /* (1.13.2): the endpoints */
+extern "C" int pimid_page_in(void* p, int write);                                       /* (1.13.2): an engine's page */
 static int fs_mutex_lock(pthread_mutex_t* m) {
     if (!pimid_on_pe()) return pthread_mutex_lock(m);
     while (pthread_mutex_trylock(m)) __asm__ __volatile__("pause");
@@ -129,7 +135,11 @@ static int fs_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
     for (int i = 0; i < 16; i++) __asm__ __volatile__("pause");
     return fs_mutex_lock(m);
 }
-static int fs_cond_signal(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_signal(c); }
+static int fs_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
+    if (!pimid_on_pe()) return pthread_cond_timedwait(c, m, t);
+    return fs_cond_wait(c, m);
+}
+static __attribute__((unused)) int fs_cond_signal(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_signal(c); }
 static int fs_cond_broadcast(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_broadcast(c); }
 static int fs_usleep(useconds_t us) {
     if (!pimid_on_pe()) return usleep(us);
@@ -138,6 +148,7 @@ static int fs_usleep(useconds_t us) {
 }
 #define pthread_mutex_lock fs_mutex_lock
 #define pthread_cond_wait fs_cond_wait
+#define pthread_cond_timedwait fs_cond_timedwait
 #define pthread_cond_signal fs_cond_signal
 #define pthread_cond_broadcast fs_cond_broadcast
 #define usleep fs_usleep
@@ -158,7 +169,6 @@ static int fs_usleep(useconds_t us) {
 
 #define PIMID_MPI_MAX_MSG_BYTES   (64 * 1024)   /* 64 KB per slot */
 #define PIMID_MPI_RING_SLOTS      16            /* per mailbox */
-#define ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE 2060   /* 1.12.17 (M1): register transport memory */
 
 struct MessageSlot {
     int       src;
@@ -277,7 +287,6 @@ static inline void mb_unlock(Mailbox* mb) {
  *                              points => more shared => more collisions). Keyed
  *                              per destination (dst_pe % points).
  *   PIMID_DEBUG_CONTEND        1=print each reservation (point/wait/busy) */
-static int      g_ext_state = 0;   /* (1.12.196) staging extension (end of this file): 0 unmapped, 1 being mapped, 2 mapped */
 static uint32_t g_contend_points = 64;
 static int      g_contend_dbg = 0;
 
@@ -373,7 +382,10 @@ struct CollScope { CollScope() { tl_coll++; } ~CollScope() { tl_coll--; } };
 static inline void rt_event(int kind, uint32_t participants) {
     if (g_rt_env && tl_rt_on) rt_op_rdx(ZSIM_MAGIC_OP_RT_EVENT, (uint64_t)(uint32_t)kind | ((uint64_t)participants << 32));
 }
-static inline void priced_memcpy(void* d, const void* src, size_t n) { RtPriced p; memcpy(d, src, n); }
+/* (1.13.2): a copy of user data by the rank (the collectives' packing, unpacking and own blocks): its message engine,
+ * or its copy loop, or the host's memcpy (data_copy, with the transport below) */
+static void data_copy(void* d, const void* s, size_t n);
+static inline void priced_memcpy(void* d, const void* src, size_t n) { data_copy(d, src, n); }
 /* Per-rank scratch for the collectives' data temporaries, preallocated by each
  * rank in MPI_Init and reused (no malloc/free per call). It holds message
  * payload and reduction operands, so it is NOT transport memory: the
@@ -565,120 +577,8 @@ static void register_mpi_params(void) {
 #endif
 }
 
-/* 1.12.17: the transport's own memory is registered with
- * the simulator, and PE accesses inside it are not priced: a message costs one
- * read of the sender's buffer, the injected Garnet transfer and one write of the
- * receiver's buffer. Thread mode only (the exec-method MPI model). */
-static void register_transport_range(const void* base, size_t bytes) {
-#ifdef __x86_64__
-    static volatile uint64_t r[2];
-    r[0] = (uint64_t)(uintptr_t)base;
-    r[1] = (uint64_t)bytes;
-    COMPILER_BARRIER();
-    __asm__ __volatile__("xchg %%rcx, %%rcx;"
-                         : : "c"((uint64_t)ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE), "d"((void*)r)
-                         : "memory");
-    COMPILER_BARRIER();
-#else
-    (void)base; (void)bytes;
-#endif
-}
-
-/* 1.12.17 (M1): thread-mode staging (messages evicted from a full ring while the
- * receiver waits for another source) lives in one transport arena, so it is
- * registered transport memory too: per rank, cap slots, an arrival-order list
- * and a used map. Capacity: every other rank's full ring. Overflow refuses. */
-static MessageSlot* g_stage_slots = nullptr;
-static int32_t*     g_stage_order = nullptr;   /* [rank][cap]: slot index, arrival order */
-static uint32_t*    g_stage_n     = nullptr;   /* [rank]: staged count */
-static uint8_t*     g_stage_used  = nullptr;   /* [rank][cap] */
-/* (1.12.177): one chunk-sized copy buffer per rank, in the same transport arena: a send reads the
- * sender's buffer into it (priced) before it takes the receiver's mailbox lock, a receive moves
- * the chunk into it under the lock and writes the user buffer from it (priced) after the lock is
- * released, so no mailbox lock is held across priced work */
-static char*        g_copy_bufs   = nullptr;   /* [rank][PIMID_MPI_MAX_MSG_BYTES] */
-static inline char* copy_buf(int r) { return g_copy_bufs + (size_t)r * PIMID_MPI_MAX_MSG_BYTES; }
-static void*        g_stage_arena = nullptr;
-static size_t       g_stage_arena_bytes = 0;
-static uint32_t     g_stage_cap = 0;
-/* (1.12.196): staging that cannot fill, at the end of this file */
-struct RecvRef;
-static uint32_t     stage_ext_n(int r);
-static void         stage_ext_push(int r, const MessageSlot* src);
-static MessageSlot* stage_ext_find(int r, int want_src, RecvRef* ref);
-static void         stage_ext_release(int r, const RecvRef* ref);
-
-static bool stage_arena_create(int nranks) {
-    g_stage_cap = (uint32_t)PIMID_MPI_RING_SLOTS * (uint32_t)nranks;
-    const size_t ns = (size_t)nranks * g_stage_cap;
-    const size_t b_slots = ns * sizeof(MessageSlot);
-    const size_t b_order = ns * sizeof(int32_t);
-    const size_t b_n     = (size_t)nranks * sizeof(uint32_t);
-    const size_t b_used  = ns;
-    const size_t b_copy  = (size_t)nranks * PIMID_MPI_MAX_MSG_BYTES;   /* (1.12.177) */
-    g_stage_arena_bytes = b_slots + b_copy + b_order + b_n + b_used;
-#ifdef PIMID_FULL_SYSTEM
-    /* a full-system build: reserved, not committed (the guest refuses a commitment of nranks^2 slots); the parts
-     * after the slots, which every send and receive writes, are touched now, so a rank on a PE finds them present */
-    g_stage_arena = mmap(nullptr, g_stage_arena_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (g_stage_arena == MAP_FAILED) g_stage_arena = nullptr;
-    else memset((char*)g_stage_arena + b_slots, 0, g_stage_arena_bytes - b_slots);
-#else
-    g_stage_arena = calloc(1, g_stage_arena_bytes);
-#endif
-    if (!g_stage_arena) {
-        fprintf(stderr, "[pimid_mpi] thread-mode staging arena alloc failed (%zu bytes)\n", g_stage_arena_bytes);
-        return false;
-    }
-    char* p = (char*)g_stage_arena;
-    g_stage_slots = (MessageSlot*)p; p += b_slots;
-    g_copy_bufs   = p;               p += b_copy;
-    g_stage_order = (int32_t*)p;     p += b_order;
-    g_stage_n     = (uint32_t*)p;    p += b_n;
-    g_stage_used  = (uint8_t*)p;
-    return true;
-}
-
 static size_t shared_bytes_for(int nranks) {
     return sizeof(SharedHeader) + (size_t)nranks * sizeof(Mailbox);
-}
-
-/* 1.6 thread mode: the "shared" region is plain process memory -- all ranks
- * live in this address space, so the mailbox/barrier/occupancy layout is used
- * verbatim with no shm object, no attach race, no cross-process lifetime. */
-static bool create_heap_region(int nranks) {
-    g_shared_bytes = shared_bytes_for(nranks);
-    void* p = calloc(1, g_shared_bytes);
-    if (!p) {
-        fprintf(stderr, "[pimid_mpi] thread-mode region alloc failed (%zu bytes)\n",
-                g_shared_bytes);
-        return false;
-    }
-    g_shared = (SharedHeader*)p;
-    g_shared->barrier_count = 0;
-    g_shared->nranks        = nranks;
-    g_shared->occ_lk        = 0;
-    for (int i = 0; i < PIMID_MPI_CONTEND_MAX_POINTS; i++)
-        g_shared->busy_until[i] = 0;
-    pthread_mutex_init(&g_shared->bar_mtx, nullptr);
-    pthread_cond_init(&g_shared->bar_cv, nullptr);
-    g_shared->bar_max_arr = 0;
-    g_shared->bar_release = 0;
-    for (int i = 0; i < nranks; i++) {
-        Mailbox* mb = &g_shared->mailboxes[i];
-        mb->lk = 0;
-        mb->head = mb->tail = mb->count = 0;
-        memset((void*)mb->consumed, 0, sizeof(mb->consumed));
-        pthread_mutex_init(&mb->mtx, nullptr);
-        pthread_cond_init(&mb->can_recv, nullptr);
-        pthread_cond_init(&mb->can_send, nullptr);
-    }
-    __sync_synchronize();
-    g_shared->barrier_gen = 1;   /* >0 == initialized (same sentinel as shm) */
-    if (!stage_arena_create(nranks)) return false;
-    register_transport_range(g_shared, g_shared_bytes);
-    register_transport_range(g_stage_arena, g_stage_arena_bytes);
-    return true;
 }
 
 /* Rank 0 creates and initializes the shm segment; other ranks attach.
@@ -783,9 +683,8 @@ static void trace_init(int rank) {
 
 /* ---- Send / Recv core ---- */
 
-static void ring_evict_head(Mailbox* mb, int r);   /* 1.12.17, below */
 
-/* Push one chunk to the dest mailbox. A full ring moves its oldest message to the receiver staging (1.12.17). */
+/* Push one chunk to the dest mailbox (process mode). */
 static int send_chunk(int dest, int tag, const char* data, uint32_t size,
                       uint32_t chunk_idx, uint32_t n_chunks, uint32_t msg_id,
                       uint64_t send_time, uint64_t contend_wait, uint64_t msg_bytes) {
@@ -793,46 +692,6 @@ static int send_chunk(int dest, int tag, const char* data, uint32_t size,
     MPITRACE("send_enter dest=%d tag=%d chunk=%u/%u", dest, tag, chunk_idx, n_chunks);
     /* Bracket the transport (poll + payload copy) so the simulator keeps the
      * core attached without counting the wall-clock poll as compute. */
-    if (g_thread_mode) {
-        /* Thread mode: cond-parked wait (OMP discipline). The parked thread
-         * leaves its simulated core; the wait costs zero simulated cycles. */
-        /* v5 wait discipline: ACTIVE PHASE-LOCKSTEP SPIN. No syscalls, no
-         * scheduler leave, no comm window: the spinning core advances through
-         * simulated phases in lockstep with all cores, so the wait ends at
-         * the peer's DETERMINISTIC publish phase -- wall time cannot vote.
-         * (cond parking rejoined at wall-dependent phases; window-frozen
-         * cores deadlocked the phase barrier. Spin instrs are counted,
-         * deterministically; purity refinement tracked for 1.6.1.) */
-        /* 1.12.17 (M1): outside the comm window, so the read of the sender's
-         * buffer is priced; the copy buffer is registered transport memory, so
-         * the write into it is not. (1.12.177): done before the receiver's mailbox
-         * lock is taken -- a sender no longer holds that lock across priced work,
-         * and a rank blocked on the lock no longer waits on another rank's copy. */
-        char* cb = copy_buf(g_rank);
-        if (data && size > 0) priced_memcpy(cb, data, size);   /* 1.12.18: RtPriced */
-        mpi_comm_begin();   /* frozen-clock bracket: plugin rewinds at END */
-        pthread_mutex_lock(&mb->mtx);
-        while (mb->count >= PIMID_MPI_RING_SLOTS)
-            ring_evict_head(mb, dest);   /* 1.12.17: never block on a full ring */
-        MessageSlot* slot = &mb->slots[mb->tail];
-        slot->src           = g_rank;
-        slot->tag           = tag;
-        slot->size          = size;
-        slot->chunk_idx     = chunk_idx;
-        slot->n_chunks      = n_chunks;
-        slot->msg_id           = msg_id;
-        slot->sim_send_time    = send_time;
-        slot->sim_contend_wait = contend_wait;
-        slot->msg_bytes        = msg_bytes;
-        if (data && size > 0) memcpy(slot->payload, cb, size);   /* transport to transport, in the window */
-        mb->tail = (mb->tail + 1) % PIMID_MPI_RING_SLOTS;
-        mb->count++;
-        pthread_cond_signal(&mb->can_recv);
-        pthread_mutex_unlock(&mb->mtx);
-        mpi_comm_end();
-        MPITRACE("send_done dest=%d", dest);
-        return 0;
-    }
     mpi_comm_begin();
     bool waited = false;
     for (;;) {
@@ -862,222 +721,13 @@ static int send_chunk(int dest, int tag, const char* data, uint32_t size,
     return 0;
 }
 
-/* Pop one message from the local mailbox. Blocks if empty. Thread mode
- * matches want_src (MPI_ANY_SOURCE = any); process mode keeps its historical
- * FIFO-pop and ignores want_src. */
-/* 1.12.17 (M1): thread-mode receive in two halves around the payload copy.
- * recv_acquire_thread finds the next message from want_src (staging first, then
- * the ring, evicting the ring head to staging when the ring is full and the
- * wanted source is absent -- the same matching and FIFO order as recv_slot) and
- * returns its slot with the comm window CLOSED and the mailbox mutex HELD
- * (staging included, since 1.12.17 senders also evict into it).
- * recv_release_thread frees it. */
-struct RecvRef { bool staged; int pos; uint32_t ring_idx; };
-
-static MessageSlot* stage_slot_at(int r, uint32_t i) {
-    return &g_stage_slots[(size_t)r * g_stage_cap + i];
-}
-
-static void stage_push(int r, const MessageSlot* src) {
-    uint32_t n = g_stage_n[r];
-    if (n >= g_stage_cap || stage_ext_n(r)) { stage_ext_push(r, src); return; }   /* (1.12.196): never full */
-    uint32_t i = 0;
-    uint8_t* used = &g_stage_used[(size_t)r * g_stage_cap];
-    while (used[i]) i++;
-    used[i] = 1;
-    MessageSlot* d = stage_slot_at(r, i);
-    d->src = src->src; d->tag = src->tag; d->size = src->size;
-    d->chunk_idx = src->chunk_idx; d->n_chunks = src->n_chunks; d->msg_id = src->msg_id;
-    d->sim_send_time = src->sim_send_time; d->sim_contend_wait = src->sim_contend_wait;
-    d->msg_bytes = src->msg_bytes;
-    if (src->size > 0) memcpy(d->payload, src->payload, src->size);
-    g_stage_order[(size_t)r * g_stage_cap + n] = (int32_t)i;
-    g_stage_n[r] = n + 1;
-}
-
-/* Move the ring head -- the oldest message -- of rank r's mailbox to r's
- * staging (mailbox mutex held). Staging stays older than the ring, so each
- * source's messages keep their order. Used by the receiver and, when the ring
- * is full, by a sender (1.12.17), so a send never blocks on a full ring. */
-static void ring_evict_head(Mailbox* mb, int r) {
-    stage_push(r, &mb->slots[mb->head]);
-    mb->consumed[mb->head] = 0;
-    mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-    mb->count--;
-    while (mb->count > 0 && mb->consumed[mb->head]) {
-        mb->consumed[mb->head] = 0;
-        mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-        mb->count--;
-    }
-    pthread_cond_broadcast(&mb->can_send);
-}
-
-static MessageSlot* recv_acquire_thread(int want_src, RecvRef* ref, bool more = false) {
-    Mailbox* mb = &g_shared->mailboxes[g_rank];
-    int32_t* order = &g_stage_order[(size_t)g_rank * g_stage_cap];
-    mpi_comm_begin();   /* frozen-clock bracket: plugin rewinds at END */
-    pthread_mutex_lock(&mb->mtx);
-    for (;;) {
-        /* Staging first (it is older than the ring); a sender may have moved
-         * the wanted message there while this rank waited. */
-        for (uint32_t k = 0; k < g_stage_n[g_rank]; k++) {
-            MessageSlot* s = stage_slot_at(g_rank, (uint32_t)order[k]);
-            if (want_src < 0 || s->src == want_src) {
-                ref->staged = true; ref->pos = (int)k; ref->ring_idx = 0;
-                mpi_comm_end();
-                MPITRACE("recv_done src=%d tag=%d (stage)", s->src, s->tag);
-                return s;   /* mailbox mutex held */
-            }
-        }
-        if (MessageSlot* s = stage_ext_find(g_rank, want_src, ref)) { mpi_comm_end(); return s; }   /* (1.12.196) */
-        int found = -1;
-        for (uint32_t k = 0; k < mb->count; k++) {
-            uint32_t idx = (mb->head + k) % PIMID_MPI_RING_SLOTS;
-            if (mb->consumed[idx]) continue;
-            if (want_src < 0 || mb->slots[idx].src == want_src) { found = (int)idx; break; }
-        }
-        if (found >= 0) {
-            ref->staged = false; ref->pos = -1; ref->ring_idx = (uint32_t)found;
-            mpi_comm_end();
-            return &mb->slots[found];   /* mailbox mutex held */
-        }
-        if (mb->count >= PIMID_MPI_RING_SLOTS) {
-            ring_evict_head(mb, g_rank);
-            MPITRACE("recv_EVICT_to_stage want=%d", want_src);
-            continue;
-        }
-        MPITRACE("recv_WAIT_src=%d", want_src);
-        /* (1.12.177): a later chunk of a message already received carries no new arrival -- the rank
-         * goes on from its own clock -- so that wait is not announced as a wait on a peer */
-        if (!more) mpi_wait_peer(1, want_src);
-        pthread_cond_wait(&mb->can_recv, &mb->mtx);
-    }
-}
-
-struct RecvTiming { int src; uint64_t size; uint64_t send_time; uint64_t contend_wait; };
-static void recv_release_thread(const RecvRef* ref, char* keep = nullptr, const char* from = nullptr, size_t n = 0,
-                                const RecvTiming* tm = nullptr) {
-    Mailbox* mb = &g_shared->mailboxes[g_rank];
-    mpi_comm_begin();
-    if (keep && n > 0) memcpy(keep, from, n);   /* (1.12.177): the chunk leaves the slot before the slot is freed */
-    /* (1.12.177): the rendezvous parameters are written here, in the window: between the end of the wait
-     * and the arrival the rank does nothing that is priced, so no access is stamped before the data */
-    if (tm) set_timing_recv(tm->src, g_rank, tm->size, tm->send_time, tm->contend_wait);
-    if (ref->staged && ref->pos < 0) {   /* (1.12.196): an extension entry */
-        stage_ext_release(g_rank, ref);
-        pthread_mutex_unlock(&mb->mtx);
-    } else if (ref->staged) {
-        int32_t* order = &g_stage_order[(size_t)g_rank * g_stage_cap];
-        const uint32_t i = (uint32_t)order[ref->pos];
-        g_stage_used[(size_t)g_rank * g_stage_cap + i] = 0;
-        const uint32_t n = g_stage_n[g_rank];
-        for (uint32_t k = (uint32_t)ref->pos; k + 1 < n; k++) order[k] = order[k + 1];
-        g_stage_n[g_rank] = n - 1;
-        pthread_mutex_unlock(&mb->mtx);
-    } else {
-        mb->consumed[ref->ring_idx] = 1;
-        while (mb->count > 0 && mb->consumed[mb->head]) {
-            mb->consumed[mb->head] = 0;
-            mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-            mb->count--;
-            pthread_cond_signal(&mb->can_send);
-        }
-        pthread_mutex_unlock(&mb->mtx);
-    }
-    mpi_comm_end();
-}
-
-static void recv_slot(MessageSlot* out, int want_src = -1) {
+/* Pop one message from the local mailbox (process mode: FIFO). Blocks if empty. */
+static void recv_slot(MessageSlot* out) {
     Mailbox* mb = &g_shared->mailboxes[g_rank];
     MPITRACE("recv_enter");
     /* Bracket the transport (poll + payload copy): the simulator keeps the core
      * attached across the polling sleeps without counting them, so the post-recv
      * compute is counted and cycles do not depend on wall-clock poll duration. */
-    if (g_thread_mode) {
-        /* SOURCE-MATCHED receive: scan from head for the earliest unconsumed
-         * slot from want_src (or any). Popping in wall-arrival order made the
-         * rendezvous consume varying send_time stamps run-to-run -- the 6%
-         * determinism jitter. Matching by source makes the consumed stamp a
-         * pure function of the program's communication pattern.
-         *
-         * UNEXPECTED-MESSAGE STAGING (1.9.6 deadlock fix). The mailbox ring holds
-         * only PIMID_MPI_RING_SLOTS (16) slots. A source-matched receiver that
-         * wants a specific source can head-of-line block: an all-to-root
-         * collective (MPI_Gather/Reduce, the shape bfs runs every frontier level)
-         * fills this mailbox with 16 senders the receiver has not asked for yet
-         * while the source it IS waiting for is a sender BLOCKED in send_chunk
-         * (ring full) and thus can never enqueue -> deadlock. It fires precisely
-         * once nranks > RING_SLOTS (bfs 8/16 ranks are safe, 32/64 hang) and grows
-         * more likely the more per-level gathers a kernel runs (bfs, not the
-         * one-shot-reduce kernels). CURE: this rank keeps a private staging queue;
-         * when the ring is full and the wanted source is absent, EVICT the
-         * head-most message into staging (freeing a slot, waking a blocked
-         * sender). Messages are still matched by source when consumed -- from
-         * staging (older) before the ring (newer) so per-source FIFO and the
-         * consumed sim_send_time stamp are unchanged -> determinism preserved;
-         * only the transport buffering depth changes. Deadlock-free: the receiver
-         * always drains the ring, so every sender eventually enqueues. */
-        static thread_local std::vector<MessageSlot> tl_stage;
-        for (size_t i = 0; i < tl_stage.size(); i++) {
-            if (want_src < 0 || tl_stage[i].src == want_src) {
-                *out = tl_stage[i];
-                tl_stage.erase(tl_stage.begin() + (long)i);
-                MPITRACE("recv_done src=%d tag=%d (stage)", out->src, out->tag);
-                return;
-            }
-        }
-        mpi_comm_begin();   /* frozen-clock bracket: plugin rewinds at END */
-        pthread_mutex_lock(&mb->mtx);
-        for (;;) {
-            int found = -1;
-            for (uint32_t k = 0; k < mb->count; k++) {
-                uint32_t idx = (mb->head + k) % PIMID_MPI_RING_SLOTS;
-                if (mb->consumed[idx]) continue;
-                if (want_src < 0 || mb->slots[idx].src == want_src) {
-                    found = (int)idx;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                *out = mb->slots[found];
-                mb->consumed[found] = 1;
-                /* Advance head over the consumed prefix. */
-                while (mb->count > 0 && mb->consumed[mb->head]) {
-                    mb->consumed[mb->head] = 0;
-                    mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-                    mb->count--;
-                    pthread_cond_signal(&mb->can_send);
-                }
-                break;
-            }
-            /* No match in the ring. If it is FULL, evict the head-most message to
-             * staging to break a possible head-of-line deadlock (see above). The
-             * head is unconsumed and, since the scan above found no want_src, is
-             * never the message we want, so eviction cannot drop it. */
-            if (mb->count >= PIMID_MPI_RING_SLOTS) {
-                tl_stage.push_back(mb->slots[mb->head]);
-                mb->consumed[mb->head] = 0;
-                mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-                mb->count--;
-                pthread_cond_signal(&mb->can_send);
-                while (mb->count > 0 && mb->consumed[mb->head]) {
-                    mb->consumed[mb->head] = 0;
-                    mb->head = (mb->head + 1) % PIMID_MPI_RING_SLOTS;
-                    mb->count--;
-                    pthread_cond_signal(&mb->can_send);
-                }
-                MPITRACE("recv_EVICT_to_stage src=%d want=%d", tl_stage.back().src, want_src);
-                continue;   /* re-scan: ring now has space, blocked sender can enqueue */
-            }
-            MPITRACE("recv_WAIT_src=%d", want_src);
-            mpi_wait_peer(1, want_src);
-            pthread_cond_wait(&mb->can_recv, &mb->mtx);
-        }
-        pthread_mutex_unlock(&mb->mtx);
-        mpi_comm_end();
-        MPITRACE("recv_done src=%d tag=%d", out->src, out->tag);
-        return;
-    }
     mpi_comm_begin();
     bool waited = false;
     for (;;) {
@@ -1096,6 +746,405 @@ static void recv_slot(MessageSlot* out, int want_src = -1) {
     MPITRACE("recv_done src=%d tag=%d count_now=%u", out->src, out->tag, cnow);
 }
 
+/* ==== (1.13.2) THREAD MODE: THE ONE-COPY TRANSPORT ====
+ * A message moves once, from the sender's memory to the receiver's, over the device's own datapaths, as a PIM device
+ * with an in-memory network moves it (the user's ruling of 2026-11-29: the emulation transport -- copy buffers, mailbox
+ * slots, staging, all unpriced -- is gone, and with it the latency charged for a message by the simulator).
+ *  - Endpoints. Each rank owns a slice of one region (g_ep), placed in the memory of the PE that runs the rank
+ *    (MPI_PLACE): a ring of kRing header lines per source (the source's k-th message to it in line k mod kRing) and a
+ *    ring of kRing FIN lines per peer. A line's address is a function of the program alone, never of wall-clock order.
+ *  - Protocol, by size alone. A message of at most kInline bytes rides in its header line (inline). A larger one is a
+ *    request to send: the header carries the buffer's address and the receiver pulls the bytes, then writes a FIN line
+ *    back into the sender's endpoint; the sender's MPI_Send / MPI_Wait completes at the FIN. Per source, messages are
+ *    received in the order they were sent; tags are not matched (as before).
+ *  - Who copies. A PE with a message engine (pim.pe.mpi_copy: engine; the scratchpad's DMA engine) has it write the
+ *    header and FIN lines and make the copies (MPI_ENGINE): one command each, its lines priced by the PE's memory
+ *    interface. Any other PE runs the fixed 8-byte-word copy loop below (pe_copy), its loads and stores priced as the
+ *    PE's own. A host rank copies a message twice through host memory (its caches), into a copy the receiver reads,
+ *    and writes the header with its own stores, priced as any host access (the user's ruling of 2026-11-30).
+ *  - Timing. The SEND marker after the header line is written stamps the message with the sender's clock; the RECV
+ *    marker places the receiver no earlier than that stamp; a FIN is a marker pair of its own channel. Waits are comm
+ *    windows (wall-clock only, their time erased), as before. A receive from any source (MPI_ANY_SOURCE) takes the
+ *    message the simulator decides by the stamps (MPI_ANYSRC): the earliest one, once no rank can still send an
+ *    earlier one.
+ *  - Bookkeeping (the header's fields, the counters, the requests) is runtime work, not executed on the PE (RtScope),
+ *    as before; on the host it is the host's. */
+#define ZSIM_MAGIC_OP_MPI_PLACE   2070   /* {base, slice, nranks, rank} */
+#define ZSIM_MAGIC_OP_MPI_ENGINE  2071   /* {kind, peer, dst, src, bytes, desc, ret} */
+#define ZSIM_MAGIC_OP_MPI_OWNER   2072   /* {rank + 1, lo, hi} */
+#define ZSIM_MAGIC_OP_MPI_QUERY   2074   /* {onPe, copy} */
+#define ZSIM_MAGIC_OP_MPI_ANYSRC  2075   /* {rank, ret} */
+enum { MF_FIN = 1, MF_INLINE = 2, MF_PULL = 4, MF_HOST = 8, MF_PELOOP = 16 };   /* = the plugin's kMpiFlag* */
+static const uint64_t kRing   = 256;   /* header lines per source, FIN lines per peer, in an endpoint */
+static const size_t   kInline = 32;    /* the payload a header line carries */
+
+struct __attribute__((aligned(64))) TxHdr {   /* a header line, in the receiver's endpoint */
+    volatile uint64_t seq;     /* k + 1 of the message it holds, written last; 0: free */
+    volatile uint64_t stamp;   /* the message's stamp (the SEND marker's) */
+    uint32_t bytes; uint16_t tag; uint8_t kind; uint8_t flags;   /* kind MF_INLINE / MF_PULL; flags MF_* */
+    uint64_t src;              /* MF_PULL: where the receiver pulls from (the sender's buffer, or a host sender's copy) */
+    char inl[kInline];         /* MF_INLINE: the payload */
+};
+struct __attribute__((aligned(64))) TxFin { volatile uint64_t seq; volatile uint64_t stamp; uint64_t w[6]; };
+static_assert(sizeof(TxHdr) == 64 && sizeof(TxFin) == 64, "a header and a FIN are one line each");
+
+struct __attribute__((aligned(64))) TxDoor { pthread_mutex_t mu; pthread_cond_t cv; };
+struct TxShared {   /* thread mode's state besides the endpoints: the barrier and each rank's doorbell */
+    pthread_mutex_t bar_mtx;
+    pthread_cond_t  bar_cv;
+    int      barrier_count, barrier_gen;
+    uint64_t bar_max_arr, bar_release;   /* the max-arrival rendezvous (see MPI_Barrier) */
+    TxDoor   door[];
+};
+static TxShared* g_tx = nullptr;
+static char*     g_ep = nullptr;         /* the endpoints: g_nranks slices of g_ep_slice bytes */
+static size_t    g_ep_slice = 0;
+static char*     g_hbar = nullptr;       /* a host rank's barrier flags: [rank][round] lines */
+static const int kHbarRounds = 32;
+
+static inline TxHdr* hdr_at(int owner, int src, uint64_t k) {
+    return (TxHdr*)(g_ep + (size_t)owner * g_ep_slice) + (size_t)src * kRing + (k % kRing);
+}
+static inline TxFin* fin_at(int owner, int peer, uint64_t j) {
+    return (TxFin*)(g_ep + (size_t)owner * g_ep_slice + (size_t)g_nranks * kRing * 64) + (size_t)peer * kRing + (j % kRing);
+}
+
+/* A rank's own transport state (its thread's). The transport's functions are not inlined into the MPI calls: their
+ * frames then exist only inside the runtime window (not executed on the PE), and the PE's stack span (what
+ * pim.pe.spm_stack_bytes must hold) stays the program's and the calls' own (1.12.211, recv_bytes_process). */
+struct TxReq { int kind; int peer; int tag; char* buf; size_t bytes; uint64_t fin1; bool done; size_t got; int src, rtag; };
+struct TxRank {
+    std::vector<uint64_t> sseq, rseq;     /* per peer: messages sent to it, received from it */
+    std::vector<uint64_t> fpost, fsent, fdone;   /* per peer: FINs it owes me (my pulled sends), FINs I sent it, FINs taken */
+    std::vector<TxReq> req;               /* the requests (MPI_Request = index + 1) */
+    std::vector<int> freeReq;
+    std::deque<int> pendRecv;             /* posted receives not completed, in posting order */
+    uint64_t barGen = 0;                  /* a host rank's barriers */
+};
+static thread_local TxRank* tl_tx = nullptr;
+
+/* where this rank runs and how it copies (the plugin; natively: the host). sim: a simulator times this rank's waits
+ * (SE mode, or a rank on a PE of an OS-mode guest); not on a host CPU of an OS-mode guest, or natively, where a wait
+ * is real time and a poster wakes its waiter (tx_ring) */
+struct TxWhere { bool pe; int copy; bool sim; };   /* copy: 1 the message engine, 2 the PE's copy loop; 0 on the host */
+static TxWhere tx_here(void) {
+    volatile uint64_t q[3] = {0, 0, 0};
+    rt_op_rdx(ZSIM_MAGIC_OP_MPI_QUERY, (uint64_t)(uintptr_t)q);
+    TxWhere w; w.pe = (q[0] == 1); w.copy = w.pe ? (int)q[1] : 0; w.sim = (q[2] == 1);
+    return w;
+}
+/* one message-engine command (the plugin moves the bytes; natively, here). OS mode: a page of it not present answers
+ * 3 with the page (its low bit: written), which the PE brings in (pimid_page_in) before it issues the command again */
+static void tx_engine(int kind, int peer, void* dst, const void* src, size_t bytes, const void* desc) {
+    for (;;) {
+        volatile uint64_t m[8] = { (uint64_t)kind, (uint64_t)peer, (uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src,
+                                   (uint64_t)bytes, (uint64_t)(uintptr_t)desc, 2, 0 };
+        rt_op_rdx(ZSIM_MAGIC_OP_MPI_ENGINE, (uint64_t)(uintptr_t)m);
+#ifdef PIMID_FULL_SYSTEM
+        if (m[6] == 3) {
+            if (pimid_page_in((void*)(uintptr_t)(m[7] & ~(uint64_t)4095), (int)(m[7] & 1)) != 0) {
+                fprintf(stderr, "[pimid_mpi] rank %d: the message engine's page 0x%llx cannot be brought in\n", g_rank,
+                        (unsigned long long)(m[7] & ~(uint64_t)4095));
+                abort();
+            }
+            continue;
+        }
+#endif
+        if (m[6] == 2 && bytes && dst != src) memmove(dst, src, bytes);   /* no simulator */
+        return;
+    }
+}
+/* the fixed 8-byte-word copy loop of a PE without a message engine (the user's ruling of 2026-11-29: never the C
+ * library's memcpy, whose code differs between the user-mode and the system-mode guest): volatile word accesses, so the
+ * compiler neither calls memcpy for it nor widens it */
+typedef uint64_t __attribute__((aligned(1), may_alias)) tx_u64u;
+static __attribute__((noinline, optimize("no-tree-loop-distribute-patterns"))) void pe_copy(char* d, const char* s, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) *(volatile tx_u64u*)(d + i) = *(const volatile tx_u64u*)(s + i);
+    for (; i < n; i++) *(volatile char*)(d + i) = *(const volatile char*)(s + i);
+}
+/* the PE copy loop reads another rank's buffer: [lo, lo + n) is that rank's copy of the program's own data
+ * (workload.mpi_image_data per_rank); rank -1 ends it */
+static void tx_owner(int rank, const void* lo, size_t n) {
+    volatile uint64_t m[3] = { (uint64_t)(rank + 1), (uint64_t)(uintptr_t)lo, (uint64_t)(uintptr_t)lo + n };
+    rt_op_rdx(ZSIM_MAGIC_OP_MPI_OWNER, (uint64_t)(uintptr_t)m);
+}
+/* a copy of user data by the rank itself (the collectives' packing, the root's own block): priced */
+static __attribute__((noinline)) void data_copy(void* d, const void* s, size_t n) {
+    if (!n || d == s) return;
+    const TxWhere w = tx_here();
+    if (w.pe && w.copy == 1) { tx_engine(3, g_rank, d, s, n, nullptr); return; }
+    RtPriced p;   /* executed and priced: the PE's copy loop, or the host's memcpy */
+    if (w.pe) pe_copy((char*)d, (const char*)s, n); else memcpy(d, s, n);
+}
+
+/* the waits: inside a comm window, the time erased, parked until the poster rings the waiter's doorbell. A poster
+ * rings from its runtime window (a PE rank: not executed on the PE) or else from a comm window of its own (a host rank
+ * in SE mode: how often a waiter sleeps and wakes is wall-clock, and inside the window it is neither priced nor timed,
+ * as the emulation transport signalled; on a host CPU of an OS-mode guest the window is nothing and the ring is the
+ * guest's own). A wait for any source polls instead (its decision waits for the other ranks' clocks, not for a post). */
+static void tx_ring(int peer) {
+    const bool rt = tl_rt_on && tl_rt_depth > 0 && !tl_rt_priced;
+    if (!rt) mpi_comm_begin();
+    TxDoor& d = g_tx->door[peer];
+    pthread_mutex_lock(&d.mu);
+    pthread_cond_broadcast(&d.cv);
+    pthread_mutex_unlock(&d.mu);
+    if (!rt) mpi_comm_end();
+}
+template <class Ready> static void tx_wait(int peer, Ready ready) {   /* in a comm window */
+    TxDoor& d = g_tx->door[g_rank];
+    pthread_mutex_lock(&d.mu);
+    while (!ready()) {
+        mpi_wait_peer(1, peer);
+        pthread_cond_wait(&d.cv, &d.mu);
+    }
+    pthread_mutex_unlock(&d.mu);
+}
+static inline void tx_marker(uint64_t op, int src, int dst, uint64_t bytes, uint32_t flags, uint64_t stamp) {
+    tl_mpi_params.src_pe = (uint32_t)src;
+    tl_mpi_params.dst_pe = (uint32_t)dst;
+    tl_mpi_params.msg_size = bytes;
+    tl_mpi_params.flags = flags;
+    if (op == ZSIM_MAGIC_OP_MPI_SEND) tl_mpi_params.msg_id++;
+    else { tl_mpi_params.sim_send_time = stamp; tl_mpi_params.sim_contend_wait = 0; }
+    zsim_magic_op(op);
+}
+
+/* Post a message to dst: its header line in dst's endpoint. Returns the FIN to wait for (its index + 1; 0: none). */
+static __attribute__((noinline)) uint64_t tx_post(int dst, const void* buf, size_t n, int tag) {
+    TxRank& R = *tl_tx;
+    const uint64_t k = R.sseq[dst]++;
+    TxHdr* h = hdr_at(dst, g_rank, k);
+    if (h->seq != 0) {
+        fprintf(stderr, "[pimid_mpi] rank %d: rank %d has not received %llu of this rank's messages (a header ring holds %llu); "
+                "refusing to overwrite one\n", g_rank, dst, (unsigned long long)kRing, (unsigned long long)kRing);
+        abort();
+    }
+    const TxWhere w = tx_here();
+    uint8_t flags = (uint8_t)(!w.pe ? MF_HOST : (w.copy == 1 ? 0 : MF_PELOOP));
+    uint8_t kind;
+    uint64_t src = 0, fin1 = 0;
+    if (n <= kInline) {
+        kind = MF_INLINE;
+    } else {
+        kind = MF_PULL;
+        if (w.pe) {
+            src = (uint64_t)(uintptr_t)buf;   /* the receiver pulls the user's buffer, then FINs */
+            fin1 = ++R.fpost[dst];
+        } else {
+            char* copy = (char*)malloc(n);    /* a host rank: copy 1, into host memory the receiver reads */
+            if (!copy) { fprintf(stderr, "[pimid_mpi] rank %d: %zu-byte message copy failed\n", g_rank, n); abort(); }
+            memcpy(copy, buf, n);
+            src = (uint64_t)(uintptr_t)copy;
+        }
+    }
+    flags |= kind;
+    const uint64_t meta = (uint64_t)(uint32_t)n | ((uint64_t)(uint16_t)tag << 32) | ((uint64_t)kind << 48) | ((uint64_t)flags << 56);
+    if (w.pe && w.copy == 1) {   /* the engine writes the line (and reads an inline payload first) */
+        struct { uint64_t meta, src; char inl[kInline]; } img;
+        img.meta = meta; img.src = src;
+        if (kind == MF_INLINE && n) memcpy(img.inl, buf, n);   /* the image: runtime work; the engine prices the read */
+        tx_engine(1, dst, (char*)h + 16, &img, kind == MF_INLINE ? 16 + n : 16, (kind == MF_INLINE && n) ? buf : nullptr);
+    } else {   /* the rank's own stores (and loads of an inline payload) */
+        RtPriced p;
+        ((volatile uint64_t*)h)[2] = meta;
+        ((volatile uint64_t*)h)[3] = src;
+        if (kind == MF_INLINE && n) { if (w.pe) pe_copy(h->inl, (const char*)buf, n); else memcpy(h->inl, buf, n); }
+    }
+    tx_marker(ZSIM_MAGIC_OP_MPI_SEND, g_rank, dst, n, flags, 0);   /* the stamp: the sender's clock now */
+    h->stamp = tl_mpi_params.sim_now;
+    __atomic_store_n(&h->seq, k + 1, __ATOMIC_RELEASE);
+    tx_ring(dst);
+    return fin1;
+}
+
+/* Write the FIN of the pulled message just received from peer, into peer's endpoint. */
+static __attribute__((noinline)) void tx_fin(int peer) {
+    TxRank& R = *tl_tx;
+    const uint64_t j = R.fsent[peer]++;
+    TxFin* f = fin_at(peer, g_rank, j);
+    if (f->seq != 0) {
+        fprintf(stderr, "[pimid_mpi] rank %d: rank %d has not completed %llu sends to this rank (a FIN ring holds %llu)\n",
+                g_rank, peer, (unsigned long long)kRing, (unsigned long long)kRing);
+        abort();
+    }
+    const TxWhere w = tx_here();
+    if (w.pe && w.copy == 1) tx_engine(1, peer, (char*)f + 16, (char*)f + 16, 0, nullptr);   /* one line write */
+    else { RtPriced p; f->w[0] = j + 1; }   /* the rank's own store to the line */
+    tx_marker(ZSIM_MAGIC_OP_MPI_SEND, g_rank, peer, 0, MF_FIN, 0);
+    f->stamp = tl_mpi_params.sim_now;
+    __atomic_store_n(&f->seq, j + 1, __ATOMIC_RELEASE);
+    tx_ring(peer);
+}
+
+/* Wait until the sends to dst up to FIN index fin1 - 1 have completed (their FINs, in order). */
+static __attribute__((noinline)) void tx_complete(int dst, uint64_t fin1) {
+    TxRank& R = *tl_tx;
+    while (R.fdone[dst] < fin1) {
+        const uint64_t j = R.fdone[dst];
+        TxFin* f = fin_at(g_rank, dst, j);
+        mpi_comm_begin();
+        if (__atomic_load_n(&f->seq, __ATOMIC_ACQUIRE) != j + 1)
+            tx_wait(dst, [&]() { return __atomic_load_n(&f->seq, __ATOMIC_ACQUIRE) == j + 1; });
+        const uint64_t stamp = f->stamp;
+        f->seq = 0;
+        tl_mpi_params.flags = MF_FIN;
+        set_timing_recv(dst, g_rank, 0, stamp, 0);
+        mpi_comm_end();
+        zsim_magic_op(ZSIM_MAGIC_OP_MPI_RECV);   /* the sender goes on no earlier than the FIN */
+        R.fdone[dst]++;
+    }
+}
+
+/* Receive the next message from src into buf (at most n bytes). Returns the bytes; *tag_out its tag. */
+static __attribute__((noinline)) size_t tx_recv(int src, void* buf, size_t n, int* tag_out) {
+    TxRank& R = *tl_tx;
+    const uint64_t k = R.rseq[src]++;
+    TxHdr* h = hdr_at(g_rank, src, k);
+    mpi_comm_begin();
+    if (__atomic_load_n(&h->seq, __ATOMIC_ACQUIRE) != k + 1)
+        tx_wait(src, [&]() { return __atomic_load_n(&h->seq, __ATOMIC_ACQUIRE) == k + 1; });
+    tl_mpi_params.flags = h->flags;
+    set_timing_recv(src, g_rank, h->bytes, h->stamp, 0);   /* in the window: nothing priced before the arrival */
+    mpi_comm_end();
+    zsim_magic_op(ZSIM_MAGIC_OP_MPI_RECV);   /* the receiver goes on no earlier than the stamp */
+    const size_t m = (h->bytes < n) ? h->bytes : n;
+    if (tag_out) *tag_out = h->tag;
+    const TxWhere w = tx_here();
+    if (h->kind == MF_INLINE) {
+        if (w.pe && w.copy == 1) tx_engine(3, g_rank, buf, h->inl, m, nullptr);
+        else { RtPriced p; if (w.pe) pe_copy((char*)buf, h->inl, m); else memcpy(buf, h->inl, m); }
+    } else {
+        const char* from = (const char*)(uintptr_t)h->src;
+        if (w.pe && w.copy == 1) {
+            tx_engine(2, src, buf, from, m, h);   /* the one copy: the engine reads the header, then pulls */
+        } else {
+            RtPriced p;
+            (void)((volatile uint64_t*)h)[3];   /* the header's address word */
+            if (w.pe) { tx_owner(src, from, m); pe_copy((char*)buf, from, m); tx_owner(-1, nullptr, 0); }
+            else memcpy(buf, from, m);          /* a host rank: copy 2 from a host sender */
+        }
+        if (h->flags & MF_HOST) free((void*)from);   /* a host sender's copy */
+        else tx_fin(src);                            /* the sender's buffer is free */
+    }
+    h->seq = 0;   /* the line is free */
+    return m;
+}
+
+/* MPI_ANY_SOURCE: the source whose message this receive takes (inside the comm window it opens). */
+static __attribute__((noinline)) int tx_any(void) {
+    int src = -1;
+    mpi_comm_begin();
+    TxDoor& d = g_tx->door[g_rank];
+    pthread_mutex_lock(&d.mu);
+    for (;;) {
+        volatile int64_t q[2] = { (int64_t)g_rank, -2 };
+        rt_op_rdx(ZSIM_MAGIC_OP_MPI_ANYSRC, (uint64_t)(uintptr_t)q);
+        if (q[1] >= 0) { src = (int)q[1]; break; }
+        if (q[1] == -2) {   /* no simulator: the lowest source whose next message is posted */
+            for (int s = 0; s < g_nranks && src < 0; s++)
+                if (s != g_rank && __atomic_load_n(&hdr_at(g_rank, s, tl_tx->rseq[s])->seq, __ATOMIC_ACQUIRE) == tl_tx->rseq[s] + 1) src = s;
+            if (src >= 0) break;
+        }
+        mpi_wait_peer(1, -1);
+#ifdef PIMID_FULL_SYSTEM
+        if (pimid_on_pe()) { pthread_cond_wait(&d.cv, &d.mu); continue; }   /* a PE: a pause loop (no system call, no vDSO) */
+#endif
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&d.cv, &d.mu, &ts);
+    }
+    pthread_mutex_unlock(&d.mu);
+    mpi_comm_end();
+    return src;
+}
+
+/* MPI_Status: MPICH's layout (the workloads are MPICH builds; include/parallel_abstraction/pimid_mpi.h matches it) */
+static void tx_status(MPI_Status* st, int src, int tag, size_t bytes) {
+    if (!st || (uintptr_t)st == 1) return;   /* MPI_STATUS_IGNORE (MPICH: 1) */
+    st->count_lo = (int)bytes;
+    st->count_hi_and_cancelled = 0;
+    st->MPI_SOURCE = src;
+    st->MPI_TAG = tag;
+    st->MPI_ERROR = MPI_SUCCESS;
+}
+
+/* The receives posted (MPI_Irecv) and not completed complete before this rank waits for anything else, in the order
+ * they were posted: a receive's messages are matched in posting order, and a send waiting for its FIN never waits on
+ * a peer that waits for this rank's receive. */
+static __attribute__((noinline)) void tx_do_recv(TxReq& r) {
+    int src = r.peer;
+    if (src == MPI_ANY_SOURCE) src = tx_any();
+    int tag = 0;
+    r.got = tx_recv(src, r.buf, r.bytes, &tag);
+    r.src = src; r.rtag = tag; r.done = true;
+}
+static __attribute__((noinline)) void tx_drain_recvs(void) {
+    TxRank& R = *tl_tx;
+    while (!R.pendRecv.empty()) {
+        const int id = R.pendRecv.front();
+        R.pendRecv.pop_front();
+        tx_do_recv(R.req[(size_t)id]);
+    }
+}
+static int tx_new_req(const TxReq& r) {
+    TxRank& R = *tl_tx;
+    int id;
+    if (!R.freeReq.empty()) { id = R.freeReq.back(); R.freeReq.pop_back(); R.req[(size_t)id] = r; }
+    else { id = (int)R.req.size(); R.req.push_back(r); }
+    return id + 1;
+}
+
+/* the thread-mode state, built by the harness before any rank starts (pimid_thread_main) */
+static bool tx_create(int nranks) {
+    g_ep_slice = ((size_t)2 * (size_t)nranks * kRing * 64 + 4095) & ~(size_t)4095;
+    const size_t bytes = g_ep_slice * (size_t)nranks;
+#ifdef PIMID_FULL_SYSTEM
+    /* OS mode: PE-local memory, rank r's slice in the units of PE r (the rank's PE), each page at its first touch */
+    g_ep = (char*)pimid_map_local(bytes, g_ep_slice, 0);
+    if (!g_ep) fprintf(stderr, "[pimid_mpi] the endpoints in PE-local memory: %s; in the process's memory instead\n", strerror(errno));
+    /* every page present now, before the region: a rank's continuation reaches the endpoints through the page table
+     * while their pages are present, and only the calling thread's contexts pin them (libpimid.h, pimid_map_local); each
+     * page still goes to its rank's PE (the slot rule) */
+    else memset(g_ep, 0, bytes);
+#endif
+    if (!g_ep) {   /* reserved, committed only where written (a header ring per source pair) */
+        void* ep = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (ep == MAP_FAILED) { fprintf(stderr, "[pimid_mpi] endpoint region of %zu bytes failed\n", bytes); return false; }
+        g_ep = (char*)ep;
+    }
+    const size_t txb = (sizeof(TxShared) + (size_t)nranks * sizeof(TxDoor) + 63) & ~(size_t)63;
+    g_tx = (TxShared*)aligned_alloc(64, txb);
+    g_hbar = (char*)aligned_alloc(64, (size_t)nranks * kHbarRounds * 64);
+    if (!g_tx || !g_hbar) { fprintf(stderr, "[pimid_mpi] thread-mode state alloc failed\n"); return false; }
+    memset((void*)g_tx, 0, txb);
+    memset(g_hbar, 0, (size_t)nranks * kHbarRounds * 64);
+    pthread_mutex_init(&g_tx->bar_mtx, nullptr);
+    pthread_cond_init(&g_tx->bar_cv, nullptr);
+    g_tx->barrier_gen = 1;
+    for (int i = 0; i < nranks; i++) {
+        pthread_mutex_init(&g_tx->door[i].mu, nullptr);
+        pthread_cond_init(&g_tx->door[i].cv, nullptr);
+    }
+    return true;
+}
+/* each rank's thread, before its program starts: the endpoints and the rank this thread runs (MPI_PLACE) */
+static void tx_place(int rank) {
+    volatile uint64_t m[4] = { (uint64_t)(uintptr_t)g_ep, (uint64_t)g_ep_slice, (uint64_t)g_nranks, (uint64_t)rank };
+    rt_op_rdx(ZSIM_MAGIC_OP_MPI_PLACE, (uint64_t)(uintptr_t)m);
+}
+static void tx_rank_init(void) {
+    if (tl_tx) return;
+    tl_tx = new TxRank();
+    TxRank& R = *tl_tx;
+    R.sseq.assign((size_t)g_nranks, 0); R.rseq.assign((size_t)g_nranks, 0);
+    R.fpost.assign((size_t)g_nranks, 0); R.fsent.assign((size_t)g_nranks, 0); R.fdone.assign((size_t)g_nranks, 0);
+}
+/* ==== end of the one-copy transport ==== */
+
 /* ---- MPI API ---- */
 
 extern "C" {
@@ -1109,6 +1158,7 @@ int MPI_Init(int *argc, char ***argv) {
     if (g_thread_mode) {
         trace_init(g_rank);
         register_mpi_params();
+        tx_rank_init();   /* (1.13.2) */
         /* 1.12.18: the rank's collective scratch is NOT
          * allocated or zeroed here (in co-sim this runs on the host before
          * offload); scratch_or_vec allocates it device-side at first use, inside
@@ -1209,10 +1259,11 @@ int MPI_Comm_size(MPI_Comm comm, int *size) {
 /* 1.12.17: byte-level point-to-point under MPI_Send / MPI_Recv / MPI_Sendrecv
  * and the collectives. send_bytes and recv_bytes are the former bodies of
  * MPI_Send and MPI_Recv; xchg_bytes is the exchange step of the collective
- * algorithms (and of MPI_Sendrecv). */
+ * algorithms (and of MPI_Sendrecv). (1.13.2): in thread mode they run the one-copy
+ * transport (tx_*); the process-mode transport is unchanged. */
 struct SendStamp { uint64_t send_time; uint64_t contend_wait; uint32_t msg_id; };
 
-static SendStamp send_prelude(int dest, size_t nbytes) {
+static SendStamp send_prelude(int dest, size_t nbytes) {   /* process mode */
     /* Emit the SEND timing op FIRST: it charges send latency on this core and
      * (under instrumentation) writes the current simulated time into
      * tl_mpi_params.sim_now, which we then stamp onto every chunk so the
@@ -1259,43 +1310,17 @@ static void send_chunk_at(int dest, int tag, const char* p, size_t nbytes,
 static int send_bytes(const void* buf, size_t nbytes, int dest, int tag) {
     if (g_nranks <= 1) return MPI_SUCCESS;
     if (dest < 0 || dest >= g_nranks) return MPI_SUCCESS;
-    RtScope rs;   /* 1.12.18: the send's bookkeeping is runtime */
-    /* 1.12.18: the protocol primitive, charged BEFORE the send stamp, so the
-     * receiver's rendezvous arrival includes it */
-    rt_event(tl_coll ? RTK_MPI_COLL_STEP : RTK_MPI_P2P, 2);
+    if (g_thread_mode) {
+        RtScope rs;   /* 1.12.18: the send's bookkeeping is runtime */
+        const uint64_t fin1 = tx_post(dest, buf, nbytes, tag);
+        tx_drain_recvs();   /* see tx_drain_recvs */
+        if (fin1) tx_complete(dest, fin1);
+        return MPI_SUCCESS;
+    }
     const SendStamp st = send_prelude(dest, nbytes);
     const uint32_t n = chunks_of(nbytes);
     for (uint32_t i = 0; i < n; i++) send_chunk_at(dest, tag, (const char*)buf, nbytes, i, n, st);
     return MPI_SUCCESS;
-}
-
-/* Receive progress of one message (thread mode). */
-struct RecvState { int want; int src; size_t written; uint64_t send_time; uint64_t contend_wait; bool done; bool timed; };
-
-/* 1.12.17 (M1): only the message bytes move, straight from the slot
- * (registered transport memory, not priced) into the user buffer
- * (the receiver's write, priced, outside the comm window). The old
- * path copied the whole 64 KB MessageSlot onto the stack per chunk. */
-static void recv_chunk_thread(RecvState* r, char* p, size_t nbytes) {
-    RecvRef ref;
-    MessageSlot* s = recv_acquire_thread(r->want, &ref, r->timed);
-    if (r->src < 0) { r->src = s->src; r->want = s->src; }
-    r->send_time    = s->sim_send_time;     /* all chunks share the stamp */
-    r->contend_wait = s->sim_contend_wait;  /* and the contention wait */
-    size_t space = (nbytes > r->written) ? (nbytes - r->written) : 0;
-    size_t take = (s->size < space) ? s->size : space;
-    const size_t total = (s->msg_bytes < nbytes) ? (size_t)s->msg_bytes : nbytes;   /* what the whole receive writes */
-    r->done = (s->chunk_idx + 1 >= s->n_chunks);
-    char* cb = copy_buf(g_rank);
-    const RecvTiming tm = { r->src, (uint64_t)total, r->send_time, r->contend_wait };
-    recv_release_thread(&ref, cb, s->payload, take, r->timed ? nullptr : &tm);   /* the mailbox lock is released here */
-    /* (1.12.177): the rendezvous comes first -- the clock moves to the message's arrival -- and the
-     * payload is written after it: a receive's copy cannot precede the data. It used to copy at
-     * the clock it had when it blocked, then advance; those writes were stamped before the
-     * message existed (and behind the DRAM replay's cut once the other ranks had moved on). */
-    if (!r->timed) { zsim_magic_op(ZSIM_MAGIC_OP_MPI_RECV); r->timed = true; }   /* parameters set in the window */
-    if (p && take > 0) priced_memcpy(p + r->written, cb, take);   /* 1.12.18: RtPriced */
-    r->written += take;
 }
 
 /* (1.12.211): the process-mode receive, in its own frame. Its MessageSlot (a 64 KB payload) used to be a local of
@@ -1314,7 +1339,7 @@ static __attribute__((noinline)) size_t recv_bytes_process(char* p, size_t nbyte
     uint64_t contend_wait = 0;
     MessageSlot slot;
     do {
-        recv_slot(&slot, -1);
+        recv_slot(&slot);
         if (last_src < 0) last_src = slot.src;
         send_time    = slot.sim_send_time;     /* all chunks share the stamp */
         contend_wait = slot.sim_contend_wait;  /* and the contention wait */
@@ -1328,50 +1353,52 @@ static __attribute__((noinline)) size_t recv_bytes_process(char* p, size_t nbyte
     return written;
 }
 
-/* Returns the bytes received. */
-static size_t recv_bytes(void* buf, size_t nbytes, int source) {
+/* Returns the bytes received. source: a rank or MPI_ANY_SOURCE (thread mode). */
+static size_t recv_bytes(void* buf, size_t nbytes, int source, MPI_Status* status = nullptr) {
     if (g_nranks <= 1) return 0;
     /* MPI_PROC_NULL (-1) recv is a no-op in real MPI; without this guard an
      * edge rank (e.g. stencil halo exchange) blocks forever on a mailbox no
-     * rank will ever send to. Mirrors the dest guard in MPI_Send. */
-    if (source < 0 || source >= g_nranks) return 0;
+     * rank will ever send to. Mirrors the dest guard in MPI_Send. (1.13.2):
+     * MPI_ANY_SOURCE (-2, MPICH's value, as pimid_mpi.h) receives from any source,
+     * in thread mode. */
     char* p = (char*)buf;
-    if (g_thread_mode) {   /* thread mode: honor source */
+    if (g_thread_mode) {
+        if (source != MPI_ANY_SOURCE && (source < 0 || source >= g_nranks)) return 0;
         RtScope rs;   /* 1.12.18 */
-        RecvState r = { source, -1, 0, 0, 0, false };
-        do recv_chunk_thread(&r, p, nbytes); while (!r.done);
-        if (!r.timed) inject_timing_recv(r.src, g_rank, r.written, r.send_time, r.contend_wait);   /* (1.12.177): done at the first chunk */
-        /* 1.12.18: the protocol primitive, AFTER the rendezvous (added to the ordering) */
-        rt_event(tl_coll ? RTK_MPI_COLL_STEP : RTK_MPI_P2P, 2);
-        return r.written;
+        tx_drain_recvs();   /* the receives posted earlier come first */
+        if (source == MPI_ANY_SOURCE) source = tx_any();
+        int tag = 0;
+        const size_t got = tx_recv(source, p, nbytes, &tag);
+        tx_status(status, source, tag, got);
+        return got;
     }
+    if (source < 0 || source >= g_nranks) return 0;
     return recv_bytes_process(p, nbytes);   /* (1.12.211): see recv_bytes_process */
 }
 
-/* One exchange step: send to dest and receive from source, chunk by chunk in
- * a fixed order (send chunk i, then receive chunk i). A step in which every
- * rank sends before it receives (ring, recursive doubling, pairwise) can then
- * never fill a peer's ring and deadlock, and the order does not depend on wall
- * time. The timing ops are those of MPI_Send followed by MPI_Recv. Returns the
- * bytes received. */
+/* One exchange step: send to dest and receive from source. Thread mode: post the
+ * send, receive, then complete the send (its FIN), so any pairing of steps is
+ * deadlock-free. Returns the bytes received. */
 static size_t xchg_bytes(const void* sbuf, size_t sbytes, int dest,
-                         void* rbuf, size_t rbytes, int source) {
+                         void* rbuf, size_t rbytes, int source, MPI_Status* status = nullptr) {
     if (g_nranks <= 1) return 0;
-    if (!g_thread_mode || dest < 0 || dest >= g_nranks || source < 0 || source >= g_nranks) {
+    if (!g_thread_mode) {
         send_bytes(sbuf, sbytes, dest, 0);
         return recv_bytes(rbuf, rbytes, source);
     }
-    RtScope rs;   /* 1.12.18: one exchange step, one primitive, before the send stamp */
-    rt_event(tl_coll ? RTK_MPI_COLL_STEP : RTK_MPI_P2P, 2);
-    const SendStamp st = send_prelude(dest, sbytes);
-    const uint32_t ns = chunks_of(sbytes);
-    RecvState r = { source, -1, 0, 0, 0, false };
-    for (uint32_t i = 0; i < ns || !r.done; i++) {
-        if (i < ns) send_chunk_at(dest, 0, (const char*)sbuf, sbytes, i, ns, st);
-        if (!r.done) recv_chunk_thread(&r, (char*)rbuf, rbytes);
+    RtScope rs;   /* 1.12.18 */
+    tx_drain_recvs();
+    const bool sOk = dest >= 0 && dest < g_nranks;
+    const uint64_t fin1 = sOk ? tx_post(dest, sbuf, sbytes, 0) : 0;
+    size_t got = 0;
+    if (source == MPI_ANY_SOURCE) source = tx_any();
+    if (source >= 0 && source < g_nranks) {
+        int tag = 0;
+        got = tx_recv(source, rbuf, rbytes, &tag);
+        tx_status(status, source, tag, got);
     }
-    if (!r.timed) inject_timing_recv(r.src, g_rank, r.written, r.send_time, r.contend_wait);   /* (1.12.177): done at the first chunk */
-    return r.written;
+    if (fin1) tx_complete(dest, fin1);
+    return got;
 }
 
 int MPI_Send(const void *buf, int count, MPI_Datatype datatype,
@@ -1385,11 +1412,10 @@ int MPI_Send(const void *buf, int count, MPI_Datatype datatype,
 
 int MPI_Recv(void *buf, int count, MPI_Datatype datatype,
              int source, int tag, MPI_Comm comm, MPI_Status *status) {
-    (void)comm; (void)status; (void)tag;
+    (void)comm; (void)tag;
     RtScope rs;   /* 1.12.18: argument bookkeeping is runtime */
     if (g_nranks <= 1) return MPI_SUCCESS;
-    if (source < 0 || source >= g_nranks) return MPI_SUCCESS;
-    recv_bytes(buf, (size_t)count * dtype_size(datatype), source);
+    recv_bytes(buf, (size_t)count * dtype_size(datatype), source, status);
     return MPI_SUCCESS;
 }
 
@@ -1398,38 +1424,82 @@ int MPI_Sendrecv(const void *sendbuf, int sendcount, MPI_Datatype sendtype,
                  void *recvbuf, int recvcount, MPI_Datatype recvtype,
                  int source, int recvtag,
                  MPI_Comm comm, MPI_Status *status) {
-    (void)sendtag; (void)recvtag; (void)comm; (void)status;
+    (void)sendtag; (void)recvtag; (void)comm;
     RtScope rs;   /* 1.12.18: argument bookkeeping is runtime */
     if (g_nranks <= 1) return MPI_SUCCESS;
     const size_t sb = (dest >= 0 && dest < g_nranks) ? (size_t)sendcount * dtype_size(sendtype) : 0;
-    const size_t rb = (source >= 0 && source < g_nranks) ? (size_t)recvcount * dtype_size(recvtype) : 0;
-    xchg_bytes(sendbuf, sb, dest, recvbuf, rb, source);
+    const size_t rb = ((source >= 0 && source < g_nranks) || source == MPI_ANY_SOURCE) ? (size_t)recvcount * dtype_size(recvtype) : 0;
+    xchg_bytes(sendbuf, sb, dest, recvbuf, rb, source, status);
     return MPI_SUCCESS;
 }
 
-/* ---- Non-blocking (synchronous semantics -- shm is fast enough) ---- */
-
+/* ---- Non-blocking (1.13.2, thread mode: real requests) ----
+ * MPI_Isend posts the message's header and returns; its MPI_Wait waits for the FIN of a pulled message. MPI_Irecv
+ * records the receive; it completes when the rank next waits (see tx_drain_recvs). MPI_Waitall completes the posted
+ * receives, then the sends, in posting order. Process mode keeps blocking calls. */
 int MPI_Isend(const void *buf, int count, MPI_Datatype datatype,
               int dest, int tag, MPI_Comm comm, MPI_Request *request) {
-    MPI_Send(buf, count, datatype, dest, tag, comm);
-    *request = g_next_request.fetch_add(1);
+    if (!g_thread_mode || g_nranks <= 1 || dest < 0 || dest >= g_nranks) {
+        MPI_Send(buf, count, datatype, dest, tag, comm);
+        *request = g_next_request.fetch_add(1);
+        return MPI_SUCCESS;
+    }
+    RtScope rs;
+    TxReq r = {};
+    r.kind = 1; r.peer = dest; r.tag = tag;
+    r.fin1 = tx_post(dest, buf, (size_t)count * dtype_size(datatype), tag);
+    r.done = (r.fin1 == 0);
+    *request = tx_new_req(r);
     return MPI_SUCCESS;
 }
 
 int MPI_Irecv(void *buf, int count, MPI_Datatype datatype,
               int source, int tag, MPI_Comm comm, MPI_Request *request) {
-    MPI_Recv(buf, count, datatype, source, tag, comm, MPI_STATUS_IGNORE);
-    *request = g_next_request.fetch_add(1);
+    if (!g_thread_mode || g_nranks <= 1) {
+        MPI_Recv(buf, count, datatype, source, tag, comm, MPI_STATUS_IGNORE);
+        *request = g_next_request.fetch_add(1);
+        return MPI_SUCCESS;
+    }
+    RtScope rs;
+    TxReq r = {};
+    r.kind = 2; r.peer = source; r.tag = tag; r.buf = (char*)buf; r.bytes = (size_t)count * dtype_size(datatype);
+    r.done = (source != MPI_ANY_SOURCE && (source < 0 || source >= g_nranks));   /* MPI_PROC_NULL */
+    if (r.done) { r.src = source; r.got = 0; }
+    const int id = tx_new_req(r);
+    if (!r.done) tl_tx->pendRecv.push_back(id - 1);
+    *request = id;
     return MPI_SUCCESS;
 }
 
+static __attribute__((noinline)) void tx_wait_req(MPI_Request* request, MPI_Status* status) {
+    const int id = *request;
+    if (id <= 0 || (size_t)id > tl_tx->req.size()) return;
+    TxReq& r = tl_tx->req[(size_t)id - 1];
+    if (r.kind == 2) {
+        if (!r.done) tx_drain_recvs();   /* it, and the receives posted before it */
+        tx_status(status, r.src, r.rtag, r.got);
+    } else if (r.kind == 1) {
+        tx_drain_recvs();
+        if (!r.done) { tx_complete(r.peer, r.fin1); r.done = true; }
+    }
+    r.kind = 0;
+    tl_tx->freeReq.push_back(id - 1);
+    *request = MPI_REQUEST_NULL;
+}
+
 int MPI_Wait(MPI_Request *request, MPI_Status *status) {
-    (void)request; (void)status;
+    if (!g_thread_mode || !tl_tx || !request) return MPI_SUCCESS;
+    RtScope rs;
+    tx_wait_req(request, status);
     return MPI_SUCCESS;
 }
 
 int MPI_Waitall(int count, MPI_Request requests[], MPI_Status statuses[]) {
-    (void)count; (void)requests; (void)statuses;
+    if (!g_thread_mode || !tl_tx || !requests) return MPI_SUCCESS;
+    RtScope rs;
+    tx_drain_recvs();
+    const bool ign = !statuses || (uintptr_t)statuses == 1;   /* MPI_STATUSES_IGNORE (MPICH: 1) */
+    for (int i = 0; i < count; i++) tx_wait_req(&requests[i], ign ? nullptr : &statuses[i]);
     return MPI_SUCCESS;
 }
 
@@ -1443,9 +1513,6 @@ int MPI_Barrier(MPI_Comm comm) {
     }
 
     MPITRACE("barrier_enter");
-    /* Lock-free generation barrier: snapshot gen BEFORE arriving; the last
-     * arriver resets the count and bumps the generation; everyone else
-     * polls the generation. No mutex, no condvar, no kernel waits. */
     if (g_thread_mode) {
         RtScope rs;   /* 1.12.18: the barrier's bookkeeping is runtime */
         /* Cond-parked generation barrier + MAX-ARRIVAL RENDEZVOUS: every rank
@@ -1453,36 +1520,49 @@ int MPI_Barrier(MPI_Comm comm) {
          * the release time; every rank then ADVANCEs its core clock to that
          * release before the (deterministically priced) BARRIER op. Exit time
          * = f(arrivals) only -- futex wake order cannot touch it. */
+        tx_drain_recvs();
         zsim_magic_op(ZSIM_MAGIC_OP_MPI_TIME);
         uint64_t my_arr = tl_mpi_params.sim_now;
-        pthread_mutex_lock(&g_shared->bar_mtx);
-        int gen = g_shared->barrier_gen;
-        if (my_arr > g_shared->bar_max_arr) g_shared->bar_max_arr = my_arr;
-        if (++g_shared->barrier_count >= g_nranks) {
-            g_shared->barrier_count = 0;
-            g_shared->bar_release = g_shared->bar_max_arr;
-            g_shared->bar_max_arr = 0;
-            g_shared->barrier_gen = gen + 1;
-            pthread_cond_broadcast(&g_shared->bar_cv);
-            tl_mpi_params.sim_send_time = g_shared->bar_release;
+        pthread_mutex_lock(&g_tx->bar_mtx);
+        int gen = g_tx->barrier_gen;
+        if (my_arr > g_tx->bar_max_arr) g_tx->bar_max_arr = my_arr;
+        if (++g_tx->barrier_count >= g_nranks) {
+            g_tx->barrier_count = 0;
+            g_tx->bar_release = g_tx->bar_max_arr;
+            g_tx->bar_max_arr = 0;
+            g_tx->barrier_gen = gen + 1;
+            pthread_cond_broadcast(&g_tx->bar_cv);
+            tl_mpi_params.sim_send_time = g_tx->bar_release;
         } else {
             mpi_comm_begin();   /* frozen-clock bracket */
-            while (g_shared->barrier_gen == gen) {
+            while (g_tx->barrier_gen == gen) {
                 mpi_wait_peer(2, -1);
-                pthread_cond_wait(&g_shared->bar_cv, &g_shared->bar_mtx);
+                pthread_cond_wait(&g_tx->bar_cv, &g_tx->bar_mtx);
             }
             /* (1.12.177): the release is taken in the window: a waiter does nothing priced between the end
              * of its wait and its advance to the release */
-            tl_mpi_params.sim_send_time = g_shared->bar_release;
+            tl_mpi_params.sim_send_time = g_tx->bar_release;
             mpi_comm_end();
         }
-        pthread_mutex_unlock(&g_shared->bar_mtx);
+        pthread_mutex_unlock(&g_tx->bar_mtx);
         zsim_magic_op(ZSIM_MAGIC_OP_MPI_ADVANCE);
         zsim_magic_op(ZSIM_MAGIC_OP_MPI_BARRIER);
+        const bool host = !tx_here().pe;   /* after the op: an offloading rank enters its PE at its first barrier */
         rs.close();
-        /* 1.12.18: the barrier primitive, after the release (every rank exits
-         * at the max arrival plus the primitive) */
-        rt_event(RTK_MPI_BARRIER, (uint32_t)g_nranks);
+        if (host) {
+            /* (1.13.2) a host rank: its barrier's dissemination rounds as flag stores and loads through the host caches,
+             * after the release (the rounds cannot end before the last arrival): round r stores into the flag line of
+             * rank + 2^r and loads its own. The BARRIER op prices no device network for it. */
+            const uint64_t g1 = ++tl_tx->barGen;
+            for (int s = 1, r = 0; s < g_nranks && r < kHbarRounds; s <<= 1, r++) {
+                const int to = (g_rank + s) % g_nranks;
+                *(volatile uint64_t*)(g_hbar + ((size_t)to * kHbarRounds + (size_t)r) * 64) = g1;
+                (void)*(volatile uint64_t*)(g_hbar + ((size_t)g_rank * kHbarRounds + (size_t)r) * 64);
+            }
+        } else {
+            /* 1.12.18: the barrier primitive of the ranks sharing one PE, after the release */
+            rt_event(RTK_MPI_BARRIER, (uint32_t)g_nranks);
+        }
         return MPI_SUCCESS;
     }
     int gen = g_shared->barrier_gen;
@@ -2229,9 +2309,14 @@ struct PimidRankThread {
     int    ret;
 };
 
+/* (1.13.2): every rank's thread places its endpoint (MPI_PLACE) before any rank's program starts, so no message
+ * reaches an endpoint not placed yet */
+static pthread_barrier_t g_start;
 static void* pimid_rank_trampoline(void* arg) {
     PimidRankThread* rt = (PimidRankThread*)arg;
     g_rank = rt->rank;   /* TLS: this thread IS rank r from before main() */
+    tx_place(rt->rank);
+    pthread_barrier_wait(&g_start);
     rt->ret = g_app_main(rt->argc, rt->argv, rt->envp);
     return nullptr;
 }
@@ -2244,7 +2329,7 @@ static int pimid_thread_main(int argc, char** argv, char** envp) {
 
     g_thread_mode = true;
     g_nranks = nranks;
-    if (!create_heap_region(nranks)) return 1;
+    if (!tx_create(nranks)) return 1;   /* (1.13.2): the endpoints, the barrier, the doorbells */
     {   /* 1.12.18: PIM runtime primitives (simulation.pim_runtime.enabled, default true) */
         const char* e = getenv("PIMID_PIM_RUNTIME");
         g_rt_env = !(e && strstr(e, "enabled=0"));
@@ -2255,7 +2340,7 @@ static int pimid_thread_main(int argc, char** argv, char** envp) {
     }
 
     fprintf(stderr, "[pimid_mpi] thread mode: %d ranks as threads of one "
-            "process (in-process transport, no shm)\n", nranks);
+            "process (the one-copy transport)\n", nranks);
 
     /* Rank 0 runs ON this (the process main) thread -- the OMP master-is-
      * worker-0 shape. Threads == simulated cores exactly: a separate harness
@@ -2264,6 +2349,7 @@ static int pimid_thread_main(int argc, char** argv, char** envp) {
      * precisely the hang the first smoke hit. */
     static PimidRankThread rt[PIMID_MPI_MAX_RANKS];
     static pthread_t       th[PIMID_MPI_MAX_RANKS];
+    pthread_barrier_init(&g_start, nullptr, (unsigned)nranks);
     for (int r = 1; r < nranks; r++) {
         rt[r].rank = r; rt[r].argc = argc; rt[r].argv = argv;
         rt[r].envp = envp; rt[r].ret = 0;
@@ -2275,13 +2361,13 @@ static int pimid_thread_main(int argc, char** argv, char** envp) {
         }
     }
     g_rank = 0;
+    tx_place(0);
+    pthread_barrier_wait(&g_start);
     int worst = g_app_main(argc, argv, envp);
     for (int r = 1; r < nranks; r++) {
         pthread_join(th[r], nullptr);
         if (rt[r].ret > worst) worst = rt[r].ret;
     }
-    free(g_shared);
-    g_shared = nullptr;
     return worst;
 }
 
@@ -2323,79 +2409,3 @@ const char pimid_mpi_component_stamp[] = "@(#)PIMID_COMPONENT libpimid_mpi.so " 
 extern "C" __attribute__((visibility("default")))
 const char* pimid_mpi_component_version(void) { return PIMID_VERSION; }
 
-/* (1.12.196): staging that cannot fill. A sender never waits on a full ring (two ranks sending to each other would
- * wait forever once a third rank filled their rings, 1.12.17), so the messages a receiver has not taken yet move
- * to its staging, and how many wait there depends only on how fast the host runs the receiving thread. The arena
- * holds PIMID_MPI_RING_SLOTS x nranks of them per rank; the extension holds the rest. It is one address range at a
- * fixed address, below the guest mmap base under -R and below a native process's heap, so it moves no other
- * mapping. It is mapped and registered as transport memory at the first message an arena cannot hold, and its
- * pages are committed only where written. Each rank owns an equal share, a queue in arrival order: head, tail,
- * count, the slots. A receive takes the earliest match and marks it taken; the head moves past taken slots and
- * the queue restarts at slot 0 once empty. While a rank's extension holds messages its new ones go there too, so
- * the arena, the extension and the ring stay in arrival order and a receive matches what it matched before. Only
- * a full share stops the run, with the arena's message. */
-#define PIMID_MPI_EXT_BASE  0x1000000000ull   /* 64 GiB */
-#define PIMID_MPI_EXT_BYTES 0x1000000000ull   /* 64 GiB of address space */
-#define EXT_FN __attribute__((noinline, optimize("Os"))) static
-
-/* at the base: the share of a rank and the slots in it; a rank's queue at base + 4096 + rank x share:
- * head, tail, count, then (64 bytes in) its slots; a taken slot's src is -1 */
-struct ExtHdr { uint64_t share; uint32_t cap; };
-struct ExtQ   { uint32_t head, tail, n; };
-static inline ExtQ* ext_q(int r) {
-    return (ExtQ*)(PIMID_MPI_EXT_BASE + 4096 + (uint64_t)r * ((const ExtHdr*)PIMID_MPI_EXT_BASE)->share);
-}
-static inline MessageSlot* ext_slot(ExtQ* q, uint32_t k) { return (MessageSlot*)((char*)q + 64) + k; }
-
-EXT_FN uint32_t stage_ext_n(int r) {
-    return __atomic_load_n(&g_ext_state, __ATOMIC_ACQUIRE) == 2 ? ext_q(r)->n : 0;
-}
-
-/* rank r's mailbox mutex held */
-EXT_FN void stage_ext_push(int r, const MessageSlot* src) {
-    int st = 0;
-    ExtHdr* h = (ExtHdr*)PIMID_MPI_EXT_BASE;
-    if (__atomic_compare_exchange_n(&g_ext_state, &st, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        if (mmap(h, PIMID_MPI_EXT_BYTES, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void*)h)
-            goto full;   /* no extension: the arena's limit stands */
-        h->share = ((PIMID_MPI_EXT_BYTES - 4096) / (uint64_t)g_nranks) & ~(uint64_t)4095;
-        h->cap   = (uint32_t)((h->share - 64) / sizeof(MessageSlot));
-        register_transport_range(h, PIMID_MPI_EXT_BYTES);
-        __atomic_store_n(&g_ext_state, 2, __ATOMIC_RELEASE);
-    }
-    while (__atomic_load_n(&g_ext_state, __ATOMIC_ACQUIRE) != 2) { }   /* another rank is mapping it */
-    {
-        ExtQ* q = ext_q(r);
-        if (q->tail < h->cap) {
-            memcpy((void*)ext_slot(q, q->tail), src, offsetof(MessageSlot, payload) + src->size);
-            q->tail++; q->n++;
-            return;
-        }
-    }
-full:
-    fprintf(stderr, "[pimid_mpi] rank %d: message staging full (%u messages evicted from a full ring and not yet "
-            "received); refusing to drop or reorder a message\n", r, g_stage_n[r]);
-    abort();
-}
-
-/* rank r's mailbox mutex held; r's earliest extension entry from want_src (any if < 0), position -1 - k */
-EXT_FN MessageSlot* stage_ext_find(int r, int want_src, RecvRef* ref) {
-    if (__atomic_load_n(&g_ext_state, __ATOMIC_ACQUIRE) != 2) return nullptr;
-    ExtQ* q = ext_q(r);
-    for (uint32_t k = q->head; k < q->tail; k++) {
-        MessageSlot* s = ext_slot(q, k);
-        if (s->src >= 0 && (want_src < 0 || s->src == want_src)) {
-            ref->staged = true; ref->pos = -1 - (int)k;
-            return s;
-        }
-    }
-    return nullptr;
-}
-
-EXT_FN void stage_ext_release(int r, const RecvRef* ref) {
-    ExtQ* q = ext_q(r);
-    ext_slot(q, (uint32_t)(-1 - ref->pos))->src = -1;
-    if (--q->n == 0) { q->head = q->tail = 0; return; }
-    while (ext_slot(q, q->head)->src < 0) q->head++;
-}

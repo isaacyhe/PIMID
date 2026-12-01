@@ -88,14 +88,15 @@ the device run's:
 - the host initialises the data, so by default the elements place it by first
   touch inside the measured region, where a device run's elements claim it while
   initialising, before the region (`system.page_placement`, below);
-- the host's dirty lines are flushed to the shared memory as the region opens
-  and compete with the elements' first accesses;
+- the host's dirty lines are flushed to the shared memory as the region opens,
+  and the elements start once the flush's writebacks are in their banks (since
+  1.13.2; before, the writebacks competed with the elements' first accesses);
 - the region includes the kernel launch and the coherence flush, and under
   message passing each rank enters with its own flush and launch, so the ranks
   start staggered; the message-passing window also carries memory accesses a
   device run does not make (about twice the device run's in the cells below).
 
-Measured with 8 `alu_core` elements at BANK, 2 GHz, one in-order host core,
+Measured in 1.12.165 with 8 `alu_core` elements at BANK, 2 GHz, one in-order host core,
 HBM3 and DDR4, on histogram, gemv, stream_triad and bfs, default placement: the
 OpenMP element busy cycles of a co-simulation lie 8% to 84% above the device
 run's, and the message-passing kernel windows (`roiCycles`, the window without
@@ -524,21 +525,70 @@ single-rank and must be regenerated. Device runs were never affected (changelog,
 
 ## MPI semantics
 
-`libpimid_mpi.so` provides the MPI ABI (Init, Send/Recv, Sendrecv, Bcast,
-Reduce/Allreduce, Barrier, Scatter/Gather, Allgather/Allgatherv, Alltoall)
-over a POSIX shared-memory mailbox. `MPI_PROC_NULL` send/recv are no-ops per
-the standard, so halo-exchange patterns run without deadlock. Collectives run
+`libpimid_mpi.so` provides the MPI ABI (Init, Send/Recv, Sendrecv, Isend/Irecv,
+Wait/Waitall, Bcast, Reduce/Allreduce, Barrier, Scatter/Gather/Gatherv,
+Allgather/Allgatherv, Alltoall). `MPI_PROC_NULL` send/recv are no-ops per the
+standard, so halo-exchange patterns run without deadlock. Collectives run
 MPICH's algorithms, chosen as MPICH's intra-communicator selection does with its
 default thresholds (binomial, scatter-allgather, recursive doubling, Bruck,
 ring, Rabenseifner, pairwise; Thakur, Rabenseifner and Gropp, IJHPCA 2005), and
-reduce-style ops apply the builtin reduction operators. The shim's own transport
-memory (mailboxes, staging) is not priced: a message costs the sender's read of
-its buffer, the Garnet transfer and the receiver's write (1.12.17). The receiver
-writes its buffer after the message has arrived, and no mailbox lock is held
-across priced work (1.12.177). A send never
-waits for the receiver; messages the receiver has not taken yet wait in its
-staging, which grows as needed, so how fast the host runs a rank's thread
-neither stops a run nor changes its results (since 1.12.196).
+reduce-style ops apply the builtin reduction operators.
+
+**The one-copy transport (since 1.13.2).** A message moves once, from the
+sender's memory to the receiver's, over the device's own datapaths, as a PIM
+device with an in-memory network moves it:
+
+- **Endpoints.** Each rank owns an endpoint in the memory of the PE that runs
+  it: a ring of 256 header lines per source and a ring of 256 FIN lines per
+  peer. The k-th message from rank s to rank r uses line k mod 256 of r's ring
+  for s, so where a message lands is a function of the program alone. A
+  receiver more than 256 messages behind one sender stops the run with a
+  message.
+- **Protocol, by size alone.** A message of at most 32 bytes rides in its
+  header line. A larger one is a request to send: its header holds the
+  buffer's address, the receiver pulls the bytes into its own buffer and then
+  writes a FIN line into the sender's endpoint. `MPI_Send` of such a message,
+  and `MPI_Wait` on its `MPI_Isend`, complete at the FIN, as a synchronous send
+  does: a program that counts on MPI buffering a large message it has not
+  received yet (two ranks sending to each other before either receives) waits
+  forever. `MPI_Sendrecv` and every collective step post the send, receive,
+  and then wait for the FIN, so they never do.
+- **Who copies.** A PE with a message engine (`pim.pe.mpi_copy`; by default a
+  compute-unit PE with a scratchpad and DMA staging, whose DMA engine is the
+  message engine) has it write the header and FIN lines and make the copy; any
+  other PE (an in-order or out-of-order PE, or `mpi_copy: pe`) runs a fixed
+  8-byte-word copy loop. Each line is priced as one of the PE's memory accesses
+  (DRAM in the epoch replay; a line in another PE's memory crosses the device
+  network as a request and a response), and so are the collectives' copies of
+  user data. A host rank (a baseline run without offload) copies a message
+  twice through host memory, into a copy the receiver reads, and writes the
+  header with its own stores: its messages and its barrier (flag stores and
+  loads) are priced through the host's caches and reach no device network.
+- **Timing.** The sender's clock when its header line is written stamps the
+  message; the receiver goes on no earlier than the stamp; a FIN is a message
+  of its own back to the sender. A wait is not timed: the rank parks until the
+  peer posts and its clock moves to the stamp. No latency is charged beyond
+  the lines (the emulation transport of 1.12.17 to 1.13.1 copied through
+  unpriced buffers and charged each message the hierarchy path and a network
+  round trip instead).
+- **Matching.** Per source, messages are received in the order sent; tags are
+  not matched. A receive from `MPI_ANY_SOURCE` takes the message with the
+  earliest stamp once no rank can still send it an earlier one (ties: the
+  lowest rank), so its choice depends on simulated time alone and a run
+  repeats exactly. `MPI_Isend` posts its header and returns; an `MPI_Irecv`
+  is received when the rank next waits (`MPI_Wait`, `MPI_Waitall` or a
+  blocking call), the posted receives first and in the order they were
+  posted. `MPI_Status` has MPICH's layout.
+- **The library's own work** (its bookkeeping, the header's fields, the
+  requests) is not executed on a PE (`simulation.pim_runtime`); an
+  `MPI_Barrier` among PE ranks is a dissemination barrier among their PEs over
+  the network.
+
+The run log prints `[mpi] one-copy transport:` with the messages (inline,
+pulled; by message engines, PE copy loops, host ranks), the FIN lines, the
+engine's commands and bytes and the `MPI_ANY_SOURCE` decisions; a PE with a
+message engine reports `mpiEngOps`, `mpiEngLines` and `mpiEngCycles` in
+`zsim.out`, and its lines count with the DMA engine's in the power report.
 
 Under `noc.model: detailed`, all ranks drive one logical Garnet network:
 message payloads and every rank's memory traffic contend on the same tree.

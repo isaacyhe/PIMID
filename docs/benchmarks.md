@@ -84,7 +84,7 @@ The core kernels come in **three data-model variants**:
 |---------|---------------------------------|--------|
 | `serial` | (no parallelism -- single worker) | baseline reference |
 | `shared_memory` (`_omp` / `_sm`) | one address space -- workers read/write the **same buffers** (zero-copy) | a coherent, shared-memory machine |
-| `message_passing` (`_mpi` / `_mp`) | **explicit copies** between disjoint buffers via a mailbox | a non-coherent / distributed machine |
+| `message_passing` (`_mpi` / `_mp`) | **explicit copies** between disjoint buffers, one per message (the one-copy transport) | a non-coherent / distributed machine |
 
 > **Naming is by *data model*, not by API.** "shared_memory" and
 > "message_passing" describe how data moves, not which threading library is
@@ -95,7 +95,7 @@ The core kernels come in **three data-model variants**:
 
 | folder | `shared_memory` | `message_passing` |
 |--------|-----------------|-------------------|
-| **pim_kernels**, **host** | OpenMP threads over one address space (`#pragma omp`, `g++ -fopenmp`) | MPI ranks, built with `mpicxx`. Under `--method exec` the ranks run as threads of one process with `libpimid_mpi.so` loaded in place of the host's MPI library and a shared-memory mailbox transport (thread-MPI); the trace method runs them as processes. |
+| **pim_kernels**, **host** | OpenMP threads over one address space (`#pragma omp`, `g++ -fopenmp`) | MPI ranks, built with `mpicxx`. Under `--method exec` the ranks run as threads of one process with `libpimid_mpi.so` loaded in place of the host's MPI library and its one-copy transport (thread-MPI, [cosim.md](cosim.md#mpi-semantics)); the trace method runs them as processes. |
 
 > **Build note.** The `message_passing` variants need an MPI C++ wrapper for
 > `<mpi.h>`; the Makefile auto-discovers `mpicxx` and skips those targets with a
@@ -211,6 +211,32 @@ wrlat` over `rd + wr`, which includes the host-path adder printed as
 the memory simulator's own mean (`dramReplay` `hostLatencySum / hostRequests`,
 `latencySum / ctrlRequests`).
 
+## The message-passing microbenchmarks
+
+`pim_kernels/mpi_micro/mpi_micro_mpi` (since 1.13.2, MPI only; in the OS-mode
+root image `mpi_micro_mpi_pe` with its ranks on the PEs and `mpi_micro_mpi` on
+the host CPUs) exercises the one-copy transport
+([cosim.md](cosim.md#mpi-semantics)) one pattern at a time:
+
+| `--test` | What it does |
+|---|---|
+| `pingpong` | ranks 0 and P-1 (the farthest pair) bounce one message of `--size` bytes, `--iters` round trips; the other ranks only take the region's barriers |
+| `exchange` | every rank sends `--size` bytes to every other rank and receives as much from each (`MPI_Isend`, `MPI_Irecv`, `MPI_Waitall`), `--iters` times |
+| `any` | every rank but 0 sends `--iters` messages of `--size` bytes to rank 0, rank r after r units of work before each; rank 0 receives them with `MPI_ANY_SOURCE` and folds each message's source into the checksum in the order it received them |
+
+A message of at most 32 bytes rides in its header line; a larger one is pulled
+by the receiver, so `--size 8` and `--size 4096` exercise the two protocols.
+`BENCH_CHECKSUM` covers the bytes received and, for `any`, the order of the
+sources: the message engine and the PE copy loop (`pim.pe.mpi_copy`) give the
+same checksum for `pingpong` and `exchange`, and a repeated `any` run the same
+order. The run log's `[mpi] one-copy transport:` line counts the messages, FIN
+lines, engine commands and `MPI_ANY_SOURCE` decisions.
+
+```bash
+./build/pimid --method exec --config <a device config> --workload-type mpi --mpi-ranks 8 \
+  --workload benchmarks/pim_kernels/mpi_micro/mpi_micro_mpi --test pingpong --size 4096 --iters 16
+```
+
 ## Parallel runtime on PEs (PIM runtime primitives)
 
 1.12.18. On a device PE the OpenMP and MPI runtimes
@@ -288,7 +314,7 @@ place it with the master's PE, as they would on a real non-uniform machine.
 ## The PE scratchpad
 
 Since 1.12.18 the compute unit (`alu_core`) has a small data RAM of its own,
-`pim.pe.spm_bytes` (default 4096; the published reference point is UPMEM's
+`pim.pe.spm_bytes` (default 8192 since 1.13.2; the published reference point is UPMEM's
 64 KB WRAM). A load or store inside it costs the RAM's CACTI access time; every
 other access still goes to the device memory, one access at a time. As on real
 PIM hardware nothing enters the RAM by itself: the kernel moves blocks in and
@@ -311,14 +337,26 @@ directly. Outside the simulator, `PIMID_SPM_CHECK_BYTES=<n>` runs the tiled path
 natively with the PE copying, to check a kernel's tiling against its untiled
 result.
 
-The PE's own stack is in its DRAM by default (`pim.pe.stack: dram`), so a
-register the compiler spills in a tiled loop costs a memory access. With
-`pim.pe.stack: spm` the stack lives in the scratchpad instead, as on UPMEM,
-and keeps `pim.pe.spm_stack_bytes` of it (default 8192): `pimid_spm_open`
-then reports `spm_bytes - spm_stack_bytes` for the buffers. Each PE reports
-the stack span it touched in the ROI as `stackSpanBytes`, which is what the
-reserve must hold. The default reserve holds the ROI stack of every shipped
-kernel (at most 3,736 bytes, a message-passing rank's).
+The PE's own stack lives in the scratchpad by default (`pim.pe.stack: auto`,
+since 1.13.2), as on UPMEM, and keeps `pim.pe.spm_stack_bytes` of it (default
+4096 of the default 8192): `pimid_spm_open` then reports
+`spm_bytes - spm_stack_bytes` for the buffers (4096 bytes by default, the
+buffers of earlier releases). Each PE reports the stack span it touched in the
+ROI as `stackSpanBytes`, which is what the reserve must hold. The default
+reserve holds the ROI stack of every shipped kernel (at most 2,500 bytes, a
+message-passing rank's in OS mode).
+
+Without a scratchpad (`spm_bytes: 0`), or with `pim.pe.stack: dram` (the
+default before 1.13.2), the stack is in the PE's DRAM: a register the compiler
+spills in a tiled loop costs a memory access, and because the PE has no cache
+the run time then depends on where each thread's stack starts within a DRAM
+row. The hot stack lines of a loop may sit in one row or straddle two, which a
+change of a library's thread-local storage or frame sizes can decide: 64 bytes
+more thread-local storage in the MPI library moved BFS on 16 HBM3 bank PEs by
++6.4 % with the same work (each rank took 20 % more row misses, all of them
+between stack rows), and over the 16 positions of the thread stacks within a
+1 KB row, 13 lie within 0.2 % of one another and 2 or 3 lie 6.2-6.4 % above
+them. Compare such runs against references with the same stack layout.
 
 The eight PIM kernels other than `pointer_chase`, in their serial, shared-memory
 and message-passing forms,

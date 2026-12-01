@@ -95,6 +95,10 @@ class SimpleMemory : public MemObject {
         SimpleMemory(uint32_t lineSize, uint32_t megacyclesPerSecond, uint32_t megabytesPerSecond, uint32_t _zeroLoadLatency, g_string& _name);
         void setHostReplay(DramEpochReplay* r, uint32_t mi, uint32_t pathCycles) { hostReplay = r; hostReplayMi = mi; hostPathCycles = pathCycles; }
         void setAddrSplit(uint32_t idx, uint32_t n) { splitN = (n < 1) ? 1 : n; splitIdx = idx; }   // (1.12.147)
+        /* (1.13.2): the replayed controller behind this one, and a line's own address there (the flush drain probe) */
+        DramEpochReplay* replayOf() const { return hostReplay; }
+        uint32_t replayMiOf() const { return hostReplayMi; }
+        Address globalLineOf(Address lineAddr) const { return globalLine(lineAddr); }
         Counter* rdCounter() { return &profReads; }    // 1.12.18: bound to the replay
         Counter* wrCounter() { return &profWrites; }
         DqDataStats& dqData() { return dqStats; }

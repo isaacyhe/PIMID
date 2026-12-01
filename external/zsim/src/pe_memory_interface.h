@@ -404,6 +404,18 @@ public:
      * bandwidth at the PE clock): the issue interval of a scratchpad DMA
      * transfer. 0 = no bandwidth configured. */
     double lineIssueGapCycles() const { return (maxRequestsPerCycle_ > 0.0) ? 1.0 / maxRequestsPerCycle_ : 0.0; }
+    /* (1.13.2): this interface's coverage [*lo, *lo + *n) when it is contiguous; false: none, or not contiguous */
+    bool contiguousCoverage(uint32_t* lo, uint32_t* n) const {
+        if (nonContiguous_ || coverageEnd_ <= coverageStart_) return false;
+        *lo = coverageStart_;
+        *n = coverageEnd_ - coverageStart_;
+        return true;
+    }
+    /* (1.13.2): while set, the calling thread's accesses in [lo, hi) read element mi's copy of the program's own data
+     * (workload.mpi_image_data per_rank): a message engine pulling another rank's buffer, or a PE copying from it
+     * (pimid_mpi.cpp, op MPI_OWNER). mi nullptr: every access reads the accessing element's own copy. */
+    struct ImgOwner { const PEMemoryInterface* mi = nullptr; uint64_t lo = 0, hi = 0; };
+    static ImgOwner& imgOwner() { static thread_local ImgOwner o; return o; }
     /* (1.12.90): the array write's extra service time (see localWriteExtra_), and
      * the unit a line lives in, for the DMA engine's per-unit write spacing. */
     void setWriteExtraCycles(uint32_t c) { localWriteExtra_ = c; }
@@ -414,7 +426,8 @@ public:
 
     /* 1.12.18: the registered guest stack holding byteAddr, if this PE owns
      * it. addrToUnit makes the first-touch claim (1.12.17) as for any access,
-     * so a stack priced in the PE's scratchpad is owned exactly as before. */
+     * so a stack priced in the PE's scratchpad is owned exactly as before.
+     * (1.13.2): [*lo, *hi) are the stack's frames (zsim.h stackTop). */
     bool ownsStack(uint64_t byteAddr, uint64_t* lo, uint64_t* hi) {
         if (!zinfo->stackRanges || byteAddr < zinfo->stackMin || byteAddr >= zinfo->stackMax) return false;
         (void)addrToUnit((Address)(byteAddr >> 6));
@@ -426,7 +439,7 @@ public:
         const uint32_t n = zinfo->stackRanges;
         for (uint32_t i = 0; i < n; i++)
             if (byteAddr >= zinfo->stackLo[i] && byteAddr < zinfo->stackHi[i]) {
-                *lo = zinfo->stackLo[i]; *hi = zinfo->stackHi[i];
+                *lo = zinfo->stackLo[i]; *hi = zinfo->stackTop[i] ? zinfo->stackTop[i] : zinfo->stackHi[i];   // (1.13.2): its frames
                 return true;
             }
         return false;
@@ -439,7 +452,7 @@ public:
         for (uint32_t i = 0; i < n; i++) {
             if (byteAddr < zinfo->stackLo[i] || byteAddr >= zinfo->stackHi[i]) continue;
             if (zinfo->stackOwner[i] != (int32_t)mcId_ + 1) return false;
-            *lo = zinfo->stackLo[i]; *hi = zinfo->stackHi[i];
+            *lo = zinfo->stackLo[i]; *hi = zinfo->stackTop[i] ? zinfo->stackTop[i] : zinfo->stackHi[i];   // (1.13.2): its frames
             return true;
         }
         return false;
@@ -560,11 +573,17 @@ public:
         // (1.8.3): active whenever the launcher requested >1 rank and this
         // is not a per-rank trace-gen process. MUST match the plugin's
         // g_mpi_thread_mode resolution -- pricing and scheduling semantics
-        // have to flip together.
+        // have to flip together. OS mode (PIMID_SYSTEM_MODE, set by the plugin
+        // under a guest kernel) runs an MPI program as one process (the plugin's
+        // g_mpi_thread_mode is off there), so it is priced as one: the
+        // single-process cut, folded and reconciled at every phase barrier.
+        // Before, its ranks were priced for thread-MPI while no barrier folded
+        // or reconciled them: their accesses kept the replay's first prices and
+        // took no reconciliation.
         static int v = -1;
         if (v < 0) {
             const char* r = getenv("PIMID_MPI_RANKS");
-            v = (r && atoi(r) > 1 && !getenv("PIMID_MPI_RANK")) ? 1 : 0;
+            v = (r && atoi(r) > 1 && !getenv("PIMID_MPI_RANK") && !getenv("PIMID_SYSTEM_MODE")) ? 1 : 0;
         }
         return v == 1;
     }
@@ -757,16 +776,8 @@ public:
     }
 
     /* 1.12.17 (M1): see access(). */
-    static bool mpiTransportAccess(const MemReq& req) {
-        if (req.srcId < zinfo->numCores && zinfo->cores[req.srcId] &&
-            zinfo->cores[req.srcId]->pimidCommParked)
-            return true;
-        const uint32_t n = zinfo->mpiTransportRanges;
-        if (n == 0) return false;
-        const uint64_t a = (uint64_t)req.lineAddr << 6;
-        for (uint32_t i = 0; i < n; i++)
-            if (a >= zinfo->mpiTransportLo[i] && a < zinfo->mpiTransportHi[i]) return true;
-        return false;
+    static bool mpiCommWindowAccess(const MemReq& req) {
+        return req.srcId < zinfo->numCores && zinfo->cores[req.srcId] && zinfo->cores[req.srcId]->pimidCommParked;
     }
 
     /* (1.12.283): a device record's phase-mode stamp on the device's grid: phases x the device's phase plus the core's offset
@@ -1016,14 +1027,11 @@ public:
          * PUTS was an access and every GETX a write, so a cached element's
          * read stream was priced with the row-miss and energy of writes. */
         if (req.type == PUTS) { *req.state = I; return req.cycle; }
-        /* 1.12.17: a message-passing message costs one
-         * read of the sender's buffer, the injected Garnet transfer and one
-         * write of the receiver's buffer. The emulation transport's own work --
-         * any access made while the core is parked in an MPI comm window (its
-         * time is rewound at COMM_END) and any access to the registered
-         * transport memory (mailboxes, staging) -- is not PE memory traffic:
-         * it returns at once, unpriced and uncounted. */
-        if (mpiTransportAccess(req)) {
+        /* 1.12.17: an access made while the core is parked in an MPI comm window (a wait for a peer, its time rewound at
+         * COMM_END) is not PE memory traffic: it returns at once, unpriced and uncounted. (1.13.2): the emulation
+         * transport's registered memory is gone with that transport; a message's lines are its message engine's or the
+         * PE's own accesses, priced as any. */
+        if (mpiCommWindowAccess(req)) {
             switch (req.type) {
                 case PUTX: *req.state = I; break;
                 case GETS: *req.state = req.is(MemReq::NOEXCL) ? S : E; break;
@@ -2599,6 +2607,7 @@ protected:
     /* (1.12.165): system.page_placement: standalone. Claim the page of byteAddr for this interface, as the first
      * access of this interface's element would; a registered stack keeps its own rule. */
     void claimForPlacement(uint64_t byteAddr) const {
+        if (zinfo->mpiPlaceSlice && byteAddr >= zinfo->mpiPlaceLo && byteAddr < zinfo->mpiPlaceHi) return;   // (1.13.2): placed by its rank
         if (zinfo->stackRanges && byteAddr >= zinfo->stackMin && byteAddr < zinfo->stackMax) {
             for (uint32_t i = 0; i < zinfo->stackRanges; i++)
                 if (byteAddr >= zinfo->stackLo[i] && byteAddr < zinfo->stackHi[i]) return;
@@ -2616,8 +2625,8 @@ protected:
         const uint32_t page = (uint32_t)(lineAddr >> 6);
         unit = (totalUnits_ > 0) ? blockUnitOf(page, ppu, totalUnits_) : 0;
         const uint64_t byteAddr = (uint64_t)lineAddr << 6;
-        bool placed = false;
-        if (zinfo->stackRanges && byteAddr >= zinfo->stackMin && byteAddr < zinfo->stackMax) {
+        bool placed = mpiPlaceUnit(byteAddr, &unit);   // (1.13.2): a message-passing endpoint
+        if (!placed && zinfo->stackRanges && byteAddr >= zinfo->stackMin && byteAddr < zinfo->stackMax) {
             for (uint32_t i = 0; i < zinfo->stackRanges; i++) {
                 const uint64_t lo = zinfo->stackLo[i];
                 if (byteAddr < lo || byteAddr >= zinfo->stackHi[i]) continue;
@@ -2789,6 +2798,20 @@ protected:
     static uint32_t rowUnitOf(uint64_t o, uint32_t n) {
         return (uint32_t)((o / zinfo->hierarchy.slotRowBytes) % (n ? n : 1));
     }
+    /* (1.13.2): the unit of byte address a in a placed message-passing endpoint (zsim.h mpiPlaceLo): slice r in the
+     * coverage of rank r's PE, laid out as a registered stack is; false: not in one, or the slice is not placed */
+    static bool mpiPlaceUnit(uint64_t a, uint32_t* u) {
+        const uint64_t slice = zinfo->mpiPlaceSlice, lo = zinfo->mpiPlaceLo;
+        if (!slice || a < lo || a >= zinfo->mpiPlaceHi) return false;
+        const uint64_t r = (a - lo) / slice;
+        if (r >= GlobSimInfo::kMaxMpiPlaceRanks) return false;
+        const uint32_t n = zinfo->mpiPlaceCovN[r];
+        if (!n) return false;
+        const uint64_t o = a - lo - r * slice;
+        const uint32_t ppu = (zinfo->hierarchy.pagesPerUnit > 0) ? zinfo->hierarchy.pagesPerUnit : 1;
+        *u = zinfo->mpiPlaceCovLo[r] + (zinfo->hierarchy.slotRowBytes > 0 ? rowUnitOf(o, n) : blockUnitOf(o >> 12, ppu, n));
+        return true;
+    }
 
     uint32_t addrToUnit(Address lineAddr) const {
         if (zinfo->guestMem.on) return guestUnitOf(lineAddr);   // system mode: the guest kernel placed the page (its NUMA node)
@@ -2798,6 +2821,10 @@ protected:
         // in its contiguous coverage and is served locally -- instead of the
         // host's page-interleaved layout (page % totalUnits) that scattered every
         // PE's data across all units (the flat-placement bug).
+        {   // (1.13.2): a message-passing endpoint's line is in the memory of its rank's PE
+            uint32_t pu;
+            if (mpiPlaceUnit((uint64_t)lineAddr << 6, &pu)) return pu;
+        }
         uint32_t page = (uint32_t)(lineAddr >> 6);
         uint32_t ppu = (zinfo->hierarchy.pagesPerUnit > 0)
                        ? zinfo->hierarchy.pagesPerUnit : 1;
@@ -2808,12 +2835,15 @@ protected:
          * program does. Set only with more than one rank (GlobSimInfo::imgRanges). */
         if (zinfo->imgRanges) {
             uint64_t off;
-            if (imageOffset((uint64_t)lineAddr << 6, &off)) {
-                const uint32_t covN = nonContiguous_ ? (uint32_t)coverageSet_.size()
-                                                     : (coverageEnd_ > coverageStart_ ? coverageEnd_ - coverageStart_ : 0);
+            const ImgOwner& io = imgOwner();   // (1.13.2): another rank's copy, read by a message
+            const uint64_t ba = (uint64_t)lineAddr << 6;
+            const PEMemoryInterface* own = (io.mi && ba >= io.lo && ba < io.hi) ? io.mi : this;
+            if (own->imageOffset((uint64_t)lineAddr << 6, &off)) {
+                const uint32_t covN = own->nonContiguous_ ? (uint32_t)own->coverageSet_.size()
+                                                          : (own->coverageEnd_ > own->coverageStart_ ? own->coverageEnd_ - own->coverageStart_ : 0);
                 if (covN > 0) {
                     const uint32_t i = (zinfo->hierarchy.slotRowBytes > 0) ? rowUnitOf(off, covN) : blockUnitOf(off >> 12, ppu, covN);
-                    return nonContiguous_ ? coverageSet_[i] : coverageStart_ + i;
+                    return own->nonContiguous_ ? own->coverageSet_[i] : own->coverageStart_ + i;
                 }
             }
         }

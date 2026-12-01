@@ -86,8 +86,9 @@ A co-simulation system has **two fabrics joined by one bridge**:
   Garnet network (real cross-thread contention).
 - **MPI**: in the exec method the N ranks are threads of one process
   (thread-MPI, since 1.8.3) with `libpimid_mpi.so` loaded in place of the
-  host's MPI library (1.12.122); ranks exchange data over a shared-memory
-  mailbox (no external mpirun) and drive one logical Garnet network. The trace
+  host's MPI library (1.12.122); ranks exchange data through the one-copy
+  transport (each rank's endpoint in its PE's memory; no external mpirun) and
+  drive one logical Garnet network. The trace
   method runs the ranks as processes that replay one merged record log (see
   [network.md](network.md)).
 
@@ -332,7 +333,7 @@ in every run: the ranks keep the simulator's own order, one rank at a time for a
 whole phase in the order of a seeded shuffle drawn at each phase end, and that
 order is made repeatable the same way (a rank that joins mid-phase takes its place
 by its position in the shuffle; a turn passes on only once the ranks it woke have
-joined and the ranks it put to sleep are queued in the kernel; a mailbox wait
+joined and the ranks it put to sleep are queued in the kernel; a message wait
 leaves the core at once). The ranks' clocks stay where the transport puts them,
 so which message a receive takes first and the order of the contention
 reservations no longer come from the host. Since 1.12.179 the ranks one turn wakes

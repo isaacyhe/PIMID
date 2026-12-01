@@ -305,7 +305,11 @@ void pimid_omp_run(void (*fn)(void *), void *data, unsigned num_threads, const s
     unsigned n;
 
     n = num_threads ? num_threads : (unsigned)omp_get_max_threads();
-    pimid_query(d, &i);
+    /* the context's PEs: a query to the driver, except under a launch model that launches without it (no system call
+     * in the region) */
+    pimid_info_of(d, &i);
+    if ((i.launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_DRIVER)
+        pimid_query(d, &i);
     if (n > i.ctx_pes)
         n = i.ctx_pes;
     omp_get_schedule(&k, &ch);

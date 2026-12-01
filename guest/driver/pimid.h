@@ -33,6 +33,25 @@
  * process's address space (and, with PIMID_FAULTS_PLACE_DEVICE, allocates
  * the page on the device's memory node), and the PE runs the access again.
  * A fault the driver cannot resolve ends the launch with PIMID_ST_FAULT.
+ *
+ * The launch model (QUERY's launch_mode) is the device's configuration:
+ * - PIMID_LAUNCH_DRIVER: every launch is a LAUNCH system call; the driver
+ *   pins the declared ranges (its pin cache) and rings the device's doorbell,
+ *   and WAIT sleeps on the completion interrupt or polls the device.
+ * - PIMID_LAUNCH_USER_RING: a context also has a command ring in the
+ *   process's memory and a doorbell page of its own, both mapped into the
+ *   process once (mmap at PIMID_MAP_RING and PIMID_MAP_DOORBELL). The process
+ *   writes a command (struct pimid_ring_cmd) into the ring and its count to
+ *   the doorbell, with no system call; the device reads the command, starts
+ *   the PEs on the process's page table and the ranges the context's last
+ *   LAUNCH or PIN_ONLY launch declared, and writes the completion record
+ *   (struct pimid_ring_done) at the start of the ring page, which the
+ *   process polls. With PIMID_LAUNCH_RING_IRQ (or a command's
+ *   PIMID_RING_CMD_IRQ) a completion also raises the context's interrupt,
+ *   and RING_WAIT sleeps on it.
+ * - PIMID_LAUNCH_RESIDENT: launches go through LAUNCH as with the driver
+ *   model; libpimid then starts one team of PEs at a process's first launch
+ *   and hands it each later launch in memory.
  */
 #ifndef _UAPI_LINUX_PIMID_H
 #define _UAPI_LINUX_PIMID_H
@@ -58,8 +77,14 @@ struct pimid_query {
 	__u32 local_pfn_lo;     /* the node's first frame (unit 0 starts there) */
 	__u32 local_pfn_hi;
 	__u32 local_elsewhere;  /* local pages placed outside their PE's units (its units' pools were empty) */
-	__u32 reserved[2];
+	__u32 launch_mode;      /* PIMID_LAUNCH_*: the device's launch model */
+	__u32 reserved[1];
 };
+#define PIMID_LAUNCH_DRIVER        0          /* every launch a system call (LAUNCH) */
+#define PIMID_LAUNCH_USER_RING     1          /* a command ring and a doorbell in the process's memory */
+#define PIMID_LAUNCH_RESIDENT      2          /* one team of PEs per process, handed each launch in memory */
+#define PIMID_LAUNCH_MODE_MASK     0xffu
+#define PIMID_LAUNCH_RING_IRQ      (1u << 8)  /* user ring: every completion also raises the interrupt */
 #define PIMID_FAULTS_REPLAY        (1u << 0)  /* a PE's page fault is resolved and replayed */
 #define PIMID_FAULTS_PLACE_DEVICE  (1u << 1)  /* the faulted pages go on the device's memory node */
 
@@ -144,6 +169,8 @@ struct pimid_wait_req {
 	__u32 reserved[1];
 };
 #define PIMID_WAIT_POLL (1u << 0)
+/* return at once: status PIMID_ST_RUNNING while the launch runs (nothing is reaped), else as WAIT */
+#define PIMID_WAIT_PEEK (1u << 1)
 
 /* a page fault's error code (fault_error) bit: the address is outside the launch's declared ranges */
 #define PIMID_FAULT_ERR_RANGE (1u << 30)
@@ -214,5 +241,65 @@ struct pimid_place_req {
 	__u64 left;             /* out: pages left where they are */
 };
 #define PIMID_IOC_PLACE           _IOWR(PIMID_IOC_MAGIC, 9, struct pimid_place_req)
+
+/*
+ * The user ring (PIMID_LAUNCH_USER_RING). A context's ring is one page: the
+ * completion record at offset 0, written by the device as a command's launch
+ * ends, and PIMID_RING_ENTRIES commands from PIMID_RING_CMD_OFF, written by
+ * the process: command number i (counted from 0 since the context was made)
+ * goes to entry i % PIMID_RING_ENTRIES. Writing the number of commands
+ * written so far to offset 0 of the doorbell page (32 bits) hands them to the
+ * device, which runs them one after the other. A command's PEs start as a
+ * LAUNCH's do (entry, arg, stacks, FS and GS base), on the process's page
+ * table and the ranges the context's last LAUNCH (PIN_ONLY included)
+ * declared. mmap offsets: the ring at PIMID_MAP_RING (read and write), the
+ * doorbell at PIMID_MAP_DOORBELL (write); both MAP_SHARED, one page each.
+ */
+#define PIMID_MAP_RING            (1ull << 32)
+#define PIMID_MAP_DOORBELL        ((1ull << 32) + 4096)
+#define PIMID_RING_ENTRIES        16
+#define PIMID_RING_CMD_OFF        256
+
+struct pimid_ring_cmd {
+	__u64 entry;
+	__u64 arg;
+	__u64 exit_rip;
+	__u64 stack_base;
+	__u64 stack_stride;
+	__u64 stack_pad;
+	__u64 fs_base;
+	__u64 fs_stride;
+	__u64 gs_base;
+	__u32 n_pes;
+	__u32 flags;            /* PIMID_RING_CMD_* */
+	__u32 seq;              /* the command's number */
+	__u32 reserved[11];
+};
+#define PIMID_RING_CMD_PER_PE_FS  (1u << 0)
+#define PIMID_RING_CMD_IRQ        (1u << 1)  /* this command's completion raises the context's interrupt */
+
+struct pimid_ring_done {
+	__u32 seq;              /* commands completed */
+	__u32 status;           /* PIMID_ST_* of the last one, its refusal reason in bits 15:8 */
+	__u32 fault_pe;
+	__u32 fault_vector;
+	__u32 fault_error;
+	__u32 reserved;
+	__u64 fault_addr;
+	__u64 fault_rip;
+};
+
+/* RING_WAIT: sleeps until seq commands have completed (the completion interrupt), then returns the completion record */
+struct pimid_ring_wait {
+	__u32 seq;              /* in: commands completed to wait for; out: the record's */
+	__u32 status;           /* out: as struct pimid_ring_done */
+	__u32 fault_pe;
+	__u32 fault_vector;
+	__u32 fault_error;
+	__u32 reserved;
+	__u64 fault_addr;
+	__u64 fault_rip;
+};
+#define PIMID_IOC_RING_WAIT       _IOWR(PIMID_IOC_MAGIC, 10, struct pimid_ring_wait)
 
 #endif

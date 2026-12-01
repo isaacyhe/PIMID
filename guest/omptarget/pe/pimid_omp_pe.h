@@ -14,7 +14,7 @@
 
 #include <stdint.h>
 
-#define PIMID_OMP_PE_ABI        1
+#define PIMID_OMP_PE_ABI        2   /* 2 (1.13.2): launch_no and sync_local */
 #define PIMID_OMP_MAX_ARGS      256     /* kernel arguments */
 #define PIMID_OMP_MAX_FORK_ARGS 64      /* arguments of a teams or parallel region */
 #define PIMID_OMP_SER_DEPTH     8       /* nested serialized parallel regions */
@@ -79,7 +79,8 @@ struct pimid_omp_launch {
     uint64_t stk_base, stk_stride;  /* PE i's stack is [stk_base + i * stk_stride, + stk_stride) */
     void *kernel;                   /* the outlined target region */
     uint32_t nargs;
-    uint32_t pad0;
+    uint32_t sync_local;            /* (1.13.2) 1: waits on PE-local flags (pe_sync: local), 0: on shared words (central) */
+    uint64_t launch_no;             /* (1.13.2) the process's launches, counted: the PE flags' key */
     struct pimid_omp_pe *pe;        /* n_pes records */
     struct pimid_omp_team *team;    /* n_pes + 1 records */
     void *args[PIMID_OMP_MAX_ARGS];

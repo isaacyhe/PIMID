@@ -82,6 +82,8 @@ pimid_t *pimid_fs_region_dev(void);
 /* pimid_omp.c */
 /* a parallel construct of a PIM region: a launch on the PEs, then its end; the program stops if it fails */
 void pimid_omp_run(void (*fn)(void *), void *data, unsigned num_threads, const struct pimid_omp_ws *first);
+/* libpimid.c: the context's information without a system call */
+int pimid_info_of(pimid_t *d, struct pimid_info *info);
 /* on a PE: the PE ends the launch, which the program reports naming the construct */
 void pimid_omp_pe_refuse(const char *what) __attribute__((noreturn));
 

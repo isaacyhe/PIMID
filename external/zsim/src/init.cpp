@@ -1442,6 +1442,9 @@ static void InitSystem(Config& config) {
             rawMIs[i] = static_cast<PEMemoryInterface*>(mems[i]);
             rawMIs[i]->dqData().setBeatBytes(config.get<uint32_t>("sys.hierarchy.dqBeatBytes", 8));   // measured DQ data: the device channel's bytes per beat
         }
+        zinfo->peMiList = gm_calloc<void*>(mcCount);   // (1.13.2): see zsim.h
+        for (uint32_t i = 0; i < mcCount; i++) zinfo->peMiList[i] = rawMIs[i];
+        zinfo->peMiN = mcCount;
 
         /* 1.11.98: ONE Ramulator2 instance per device
          * replays every interface's DRAM requests at the epoch boundary; the
@@ -2182,6 +2185,13 @@ static void InitSystem(Config& config) {
                 if (spmBytes && (spmLatency <= 0.0 || (spmMode != 1 && spmMode != 2)))
                     panic("%s: scratchpad of %lu bytes without its access time (%f) or staging mode (%u)",
                           group, (unsigned long)spmBytes, spmLatency, spmMode);
+                /* (1.13.2): pim.pe.mpi_copy, how a PE copies a message (main.cpp resolves auto): 1 the scratchpad's DMA
+                 * engine (a scratchpad with DMA staging), 2 the PE's own copy loop */
+                uint32_t mpiCopy = config.get<uint32_t>(prefix + "mpiCopy", 2);
+                if (mpiCopy != 1 && mpiCopy != 2) panic("%s: mpiCopy %u (1 engine, 2 the PE's copy loop)", group, mpiCopy);
+                if (mpiCopy == 1 && (!spmBytes || spmMode != 1))
+                    panic("%s: the message engine is the scratchpad's DMA engine, and this PE has none (spmBytes %lu, staging %u)",
+                          group, (unsigned long)spmBytes, spmMode);
                 for (uint32_t j = 0; j < cores; j++) {
                     stringstream ss;
                     ss << group << "-" << j;
@@ -2224,6 +2234,7 @@ static void InitSystem(Config& config) {
                                                              mi, coreIdx, bitSerial);
                     acore->setFpuCapability(grpHasFpu, grpFpEmul);   // 1.11.43 (E23)
                     acore->setScratchpad(spmBytes, spmMode, spmLatency, spmStack, spmStackB);   // 1.12.18
+                    acore->setMpiCopy(mpiCopy);   // (1.13.2)
                     Core* core = acore;
                     coreMap[group].push_back(core);
                     coreIdx++;

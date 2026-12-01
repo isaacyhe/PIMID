@@ -2868,6 +2868,8 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
                 else if (key == "spmReads")  { out.spm_reads += val;  if (grp) grp->spm_reads += val; }
                 else if (key == "spmWrites") { out.spm_writes += val; if (grp) grp->spm_writes += val; }
                 else if (key == "dmaLines")  { out.dma_lines += val;  if (grp) grp->dma_lines += val; }
+                /* (1.13.2): the message engine is the DMA engine: its lines through the line buffer at the same energy */
+                else if (key == "mpiEngLines") { out.dma_lines += val;  if (grp) grp->dma_lines += val; }
                 else if (key == "dmaCmdReads")  { out.dma_cmd_reads += val;  if (grp) grp->dma_cmd_reads += val; }
                 else if (key == "dmaCmdWrites") { out.dma_cmd_writes += val; if (grp) grp->dma_cmd_writes += val; }
                 /* 1.9.28: accumulate measured activity across cores.
@@ -3477,7 +3479,7 @@ static const char* kSchemaPaths[] = {
     "pim.mc.groups", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
     "pim.pe.access_factor", "pim.pe.arch_fp_regs", "pim.pe.arch_int_regs", "pim.pe.bit_serial", "pim.pe.branch_predictor", "pim.pe.compute_factor", "pim.pe.core_type", "pim.pe.count", "pim.pe.element_bits",
     "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.issue_width", "pim.pe.lanes",
-    "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
+    "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
     "power.models.clock_network", "power.models.dram_activates_counted", "power.models.dram_bank_open_measured", "power.models.dram_dbi", "power.models.dram_data_pattern", "power.models.dram_refresh_counted", "power.models.mc_command_ops",
@@ -3529,6 +3531,8 @@ static const char* kSchemaPaths[] = {
     /* the PE device's page faults in OS mode (an os: linux host): pin or replay, and replay's settings */
     "system.devices[].faults", "system.devices[].fault_config.migrate", "system.devices[].fault_config.report_ns",
     "system.devices[].fault_config.replay_ns",
+    /* the PE device's OpenMP launch model in OS mode: driver, user_ring or resident, and user_ring's completion */
+    "system.devices[].launch", "system.devices[].launch_config.completion", "system.devices[].pe_sync",
     /* PIMID 1.12.18 (per-die process): one block per die the device has. */
     "system.devices[].process.logic_die.node_nm", "system.devices[].process.logic_die.device_type",
     "system.devices[].process.dram_die.generation", "system.devices[].process.dram_die.node_nm",
@@ -3558,7 +3562,7 @@ static const char* kSchemaPaths[] = {
     "system.hosts[].memory.channels", "system.hosts[].memory.dram_replay", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
     "system.hosts[].memory.host_path.phy_ns", "system.hosts[].memory.latency_adder_ns", "system.hosts[].memory.technology", "system.hosts[].memory.topology", "system.hosts[].name", "system.hosts[].noc.hop_cycles",
     "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].preset",
-    "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus",
+    "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus", "system.hosts[].os_config.event_cycles",
     "system.hosts[].os_config.initrd", "system.hosts[].os_config.kernel", "system.hosts[].os_config.kernel_profile", "system.hosts[].os_config.memory", "system.hosts[].os_config.mpi_bind", "system.hosts[].os_config.mpi_runtime", "system.hosts[].os_config.perturb_seed", "system.hosts[].os_config.phase_ns", "system.hosts[].os_config.profile", "system.hosts[].os_config.snapshot", "system.hosts[].os_config.snapshot_deterministic", "system.hosts[].os_config.untimed_turn_insns", "system.hosts[].tech_node_nm", "system.hosts[].workload.args",
     "system.hosts[].workload.binary", "system.hosts[].workload.env",
     "system.launch.ack_bytes", "system.launch.cmd_bytes", "system.launch.dispatch_ns", "system.launch.doorbell_ns",
@@ -3570,7 +3574,8 @@ static const char* kSchemaPaths[] = {
 };
 static const char* kSchemaFreeMaps[] = { "workload.env", "power.mcpat_overrides", "pim.mapping.map", "pim.mc.groups",
                                          "simulation.pim_runtime.barrier_table", "simulation.pim_runtime.reduction_table",   // 1.12.18
-                                         "system.hosts[].workload.env", "system.devices[].workload.env", "system.memories[].workload.env" };
+                                         "system.hosts[].workload.env", "system.devices[].workload.env", "system.memories[].workload.env",
+                                         "system.hosts[].os_config.event_cycles" };   // 1.13.2: its classes are checked where it is read
 /* 1.11.107 (ONE VOCABULARY): a system.devices[] node takes every device-scope key -- each
  * pim / memory / noc / cache / core / technology path above, under the node -- besides its node keys, and the two
  * device-scope free maps are free there too. Generated once from the lists above, so a key added to device scope
@@ -3701,6 +3706,27 @@ static void refuseUnknownKeys(const YAML::Node& root) { std::vector<std::string>
 //=============================================================================
 // Configuration Structure
 //=============================================================================
+
+/* (1.13.2): where an ALU PE's own stack lives. pim.pe.stack: auto (the default) puts it in the scratchpad when the PE has
+ * one that holds the stack's share (pim.pe.spm_stack_bytes, a positive multiple of 64) and leaves the kernel at least
+ * 128 bytes, and in the PE's DRAM otherwise; spm and dram choose. The user's ruling of 2026-11-30: a stack in DRAM
+ * makes an uncached PE's run time depend on where each thread's stack starts within a DRAM row. */
+static bool peStackInSpm(const std::string& stack, int spmBytes, int stackBytes) {
+    if (stack == "spm") return true;
+    if (stack != "auto") return false;
+    return spmBytes > 0 && stackBytes > 0 && stackBytes % 64 == 0 && spmBytes - stackBytes >= 128;
+}
+/* (1.13.2): whether a PE copies the messages of the one-copy MPI transport with its message engine (pim.pe.mpi_copy).
+ * The engine is the scratchpad's DMA engine moving memory to memory (the same line buffer, address counters and adder,
+ * priced by McPAT as pimid_dma_engine), so a compute-unit PE with a scratchpad and DMA staging has one: auto takes it
+ * there and the library's fixed 8-byte-word copy loop, executed by the PE, everywhere else (the user's ruling of
+ * 2026-11-29). */
+static bool peHasMsgEngine(const std::string& type, int spmBytes, const std::string& staging) {
+    return type == "alu_core" && spmBytes > 0 && staging == "dma";
+}
+static bool mpiCopyEngine(const std::string& mode, const std::string& type, int spmBytes, const std::string& staging) {
+    return mode != "pe" && peHasMsgEngine(type, spmBytes, staging);
+}
 
 struct UnifiedConfig {
     // Simulation dimensions
@@ -3887,19 +3913,28 @@ struct UnifiedConfig {
     int  pe_imem_bytes = 4096;
     /* 1.12.18: the compute unit's scratchpad -- a private RAM beside the
      * datapath that the kernel fills and drains a block at a time (UPMEM's
-     * WRAM, an HBM-PIM register file). 4096 bytes is the user's default
-     * (2026-10-23); the published reference point is UPMEM's 64 KB WRAM.
+     * WRAM, an HBM-PIM register file). 8192 bytes since 1.13.2 (the user,
+     * 2026-11-30: the stack in the scratchpad by default): the default stack
+     * share plus the 4096 bytes the kernel had (4096 was the user's default of
+     * 2026-10-23); the published reference point is UPMEM's 64 KB WRAM.
      * 0 = none, only when given. spm_staging: "dma" (a per-PE DMA engine moves
      * the blocks) or "core" (the PE copies them with its own loads/stores). */
-    int  pe_spm_bytes = 4096;
+    int  pe_spm_bytes = 8192;
     std::string pe_spm_staging = "dma";
-    /* pim.pe.stack: where the PE's own stack lives. "dram" (default): its
-     * DRAM, as in 1.12.17. "spm": in the scratchpad, as UPMEM keeps tasklet
-     * stacks in WRAM; the stack then takes pe_spm_stack_bytes of spm_bytes
-     * and the kernel's buffers the rest (8192 =
-     * the largest ROI stack measured over the 24 PIM kernels, 8,040 B). */
-    std::string pe_stack = "dram";
-    int  pe_spm_stack_bytes = 8192;
+    /* pim.pe.stack: where the PE's own stack lives (peStackInSpm). "auto" (the
+     * default since 1.13.2): in the scratchpad when the PE has one that holds
+     * pe_spm_stack_bytes, else in its DRAM. "dram": its DRAM, as in 1.12.17 to
+     * 1.13.1. "spm": in the scratchpad, as UPMEM keeps tasklet stacks in WRAM;
+     * the stack then takes pe_spm_stack_bytes of spm_bytes and the kernel's
+     * buffers the rest (4096 since 1.13.2: every shipped kernel's ROI stack
+     * fits, at most 3,736 B, a message-passing rank's; 8192 before). */
+    std::string pe_stack = "auto";
+    int  pe_spm_stack_bytes = 4096;
+    /* (1.13.2) pim.pe.mpi_copy: how a PE copies a message of the one-copy MPI transport: "engine", its message engine
+     * (the scratchpad's DMA engine: a compute-unit PE with a scratchpad and spm_staging: dma); "pe", the library's fixed
+     * 8-byte-word copy loop, executed by the PE; "auto" (the default), the engine where the PE has it, else pe
+     * (mpiCopyEngine). */
+    std::string pe_mpi_copy = "auto";
     /* 1.12.18:
      * the measured-energy additions of this release, each switchable, all on
      * by default. Off restores the earlier pricing and the report says so. */
@@ -4699,10 +4734,11 @@ struct UnifiedConfig {
          * node that gives none takes the top-level values, as before. */
         int  pe_lanes = 1;
         int  pe_imem_bytes = 4096;
-        int  pe_spm_bytes = 4096;            // 1.12.18: pim.pe.spm_bytes
+        int  pe_spm_bytes = 8192;            // 1.12.18: pim.pe.spm_bytes (8192 since 1.13.2)
         std::string pe_spm_staging = "dma";  // 1.12.18: pim.pe.spm_staging
-        std::string pe_stack = "dram";       // 1.12.18: pim.pe.stack
-        int  pe_spm_stack_bytes = 8192;      // 1.12.18: pim.pe.spm_stack_bytes
+        std::string pe_stack = "auto";       // 1.12.18: pim.pe.stack (auto since 1.13.2: peStackInSpm)
+        int  pe_spm_stack_bytes = 4096;      // 1.12.18: pim.pe.spm_stack_bytes (4096 since 1.13.2)
+        std::string pe_mpi_copy = "auto";    // (1.13.2): pim.pe.mpi_copy
         int  arch_int_regs = 16, arch_fp_regs = 16;
         /* 1.11.56: whether this node actually DECLARED a
          * pim.mc block. pe_mc_type defaults to "simple" and can only be
@@ -4811,6 +4847,7 @@ struct UnifiedConfig {
         bool os_config_given = false;
         std::string os_kernel, os_kernel_profile, os_initrd, os_cmdline, os_memory, os_cpu_model, os_snapshot;
         std::string os_profile;   // os_config.profile: the kernel event-cost profile (params/os/profiles/<name>.yaml); "" = the CPU model's
+        std::string os_event_cycles;   // os_config.event_cycles: "class=N,..." overrides of the profile's costs ("" = none)
         int os_cpus = 0;   // 0 = num_cores
         bool os_snapshot_det = true;    // os_config.snapshot_deterministic: the snapshot's boot repeats on every host
         double os_phase_ns = 0.0;       // os_config.phase_ns: the simulator's phase, in ns of guest time (0 = simulation.phase_length)
@@ -4823,7 +4860,22 @@ struct UnifiedConfig {
         bool pe_faults_given = false;
         std::string pe_migrate = "none";
         double pe_fault_report_ns = -1.0, pe_fault_replay_ns = -1.0;
-        std::string os_turn;            // os_config.untimed_turn_insns: a number (0 = adaptive), "adaptive", or "" (params/os/default.yaml)
+        /* A compute device's OpenMP launch model in OS mode (system.devices[].launch, its PE device in the guest): driver =
+         * each parallel region is a system call to the driver (pins, doorbell, the device's start, the completion
+         * interrupt and the wake); user_ring = a command ring in the process's memory and a doorbell page mapped into it,
+         * completion by polling a flag in memory (launch_config.completion: poll) or by the interrupt (interrupt);
+         * resident = one launch at the first region, after which the PEs wait on the device and each later region
+         * starts by a work-descriptor write. */
+        std::string pe_launch = "driver";
+        bool pe_launch_given = false;
+        /* (1.13.2) the OS-mode PE runtimes' synchronization (system.devices[].pe_sync): local = every wait spins on a flag
+         * in the waiting PE's own memory (a dissemination barrier, jobs down a binomial tree: the algorithms SE mode
+         * prices); central = every PE spins on one shared word (a sense-reversing barrier, a shared job epoch), as from
+         * 1.13.0 to 1.13.1. The guest's runtimes read it from PIMID_PE_SYNC (set only for central). */
+        std::string pe_sync = "local";
+        bool pe_sync_given = false;
+        std::string pe_ring_completion = "poll";
+        std::string os_turn;           // os_config.untimed_turn_insns: a number (0 = adaptive), "adaptive", or "" (params/os/default.yaml)
         int os_perturb_seed = 0;        // os_config.perturb_seed: 0 = the image as built; k > 0 = a k-dependent padding member
         std::string os_mpi_runtime = "pimid";   // os_config.mpi_runtime: an MPI program's ranks are threads of one process (pimid) or MPICH processes (mpich)
         std::string os_mpi_bind = "core";       // os_config.mpi_bind (mpich): each rank bound to one CPU (core) or left to the guest's scheduler (none)
@@ -10671,6 +10723,7 @@ static UnifiedConfig::SystemNode runConfigDeviceNode(const UnifiedConfig& config
     dev.pe_spm_staging = config.pe_spm_staging;
     dev.pe_stack = config.pe_stack;
     dev.pe_spm_stack_bytes = config.pe_spm_stack_bytes;
+    dev.pe_mpi_copy = config.pe_mpi_copy;   // (1.13.2)
     dev.arch_int_regs = config.arch_int_regs;
     dev.arch_fp_regs = config.arch_fp_regs;
     return dev;
@@ -21241,10 +21294,13 @@ public:
             cfg << std::defaultfloat;
             /* 1.12.18: the scratchpad (capacity, staging, CACTI access time). */
             cfg << "            spmBytes = " << config_.pe_spm_bytes << ";\n";
+            cfg << "            mpiCopy = " << (mpiCopyEngine(config_.pe_mpi_copy, "alu_core", config_.pe_spm_bytes,
+                                                              config_.pe_spm_staging) ? 1 : 2) << ";\n";   // (1.13.2)
             if (config_.pe_spm_bytes > 0) {
                 cfg << "            spmStaging = " << (config_.pe_spm_staging == "core" ? 2 : 1) << ";\n";
-                cfg << "            spmStack = " << (config_.pe_stack == "spm" ? 1 : 0) << ";\n";
-                if (config_.pe_stack == "spm")
+                const bool stkSpm = peStackInSpm(config_.pe_stack, config_.pe_spm_bytes, config_.pe_spm_stack_bytes);   // (1.13.2)
+                cfg << "            spmStack = " << (stkSpm ? 1 : 0) << ";\n";
+                if (stkSpm)
                     cfg << "            spmStackBytes = " << config_.pe_spm_stack_bytes << ";\n";
                 const double lat = getScratchpadLatencyCycles(config_.pe_spm_bytes, config_.frequency_mhz,
                                                               config_.tech_node_nm, "PE scratchpad");
@@ -22322,10 +22378,13 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
             cfg << std::defaultfloat;
             /* 1.12.18: the scratchpad, per node, as device scope emits it. */
             cfg << "            spmBytes = " << node.pe_spm_bytes << ";\n";
+            cfg << "            mpiCopy = " << (mpiCopyEngine(node.pe_mpi_copy, "alu_core", node.pe_spm_bytes,
+                                                              node.pe_spm_staging) ? 1 : 2) << ";\n";   // (1.13.2)
             if (node.pe_spm_bytes > 0) {
                 cfg << "            spmStaging = " << (node.pe_spm_staging == "core" ? 2 : 1) << ";\n";
-                cfg << "            spmStack = " << (node.pe_stack == "spm" ? 1 : 0) << ";\n";
-                if (node.pe_stack == "spm")
+                const bool stkSpm = peStackInSpm(node.pe_stack, node.pe_spm_bytes, node.pe_spm_stack_bytes);   // (1.13.2)
+                cfg << "            spmStack = " << (stkSpm ? 1 : 0) << ";\n";
+                if (stkSpm)
                     cfg << "            spmStackBytes = " << node.pe_spm_stack_bytes << ";\n";
                 const double nfreq = (node.frequency_mhz > 0.0) ? node.frequency_mhz : config.frequency_mhz;
                 const double lat = getScratchpadLatencyCycles(node.pe_spm_bytes, nfreq, node.tech_node_nm,
@@ -23044,6 +23103,8 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
         for (const char* v : kGuestPimidVars) if (name == v) take = true;
         if (take) genv[name] = kv.substr(eq + 1);
     }
+    for (const UnifiedConfig::SystemNode& n : config.system_nodes)   // (1.13.2): pe_sync: central, for the PE runtimes
+        if (n.role == UnifiedConfig::SystemNode::DEVICE && n.num_pes > 0 && n.pe_sync == "central") { genv["PIMID_PE_SYNC"] = "central"; break; }
     for (const auto& kv : config.workload_env) genv[kv.first] = kv.second;
     /* PIMID_GUEST_RUNNER: another runner, executed as it is; default: python3 -I <pimid>/guest/run/pimid-guest */
     const char* other = getenv("PIMID_GUEST_RUNNER");
@@ -23056,7 +23117,8 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
     const std::pair<const char*, const std::string*> opts[] = {
         {"--kernel-profile", &host->os_kernel_profile}, {"--kernel", &host->os_kernel}, {"--initrd", &host->os_initrd},
         {"--cmdline", &host->os_cmdline}, {"--cpu-model", &host->os_cpu_model},
-        {"--snapshot", &host->os_snapshot}, {"--profile", &host->os_profile}};
+        {"--snapshot", &host->os_snapshot}, {"--profile", &host->os_profile},
+        {"--event-cycles", &host->os_event_cycles}};
     for (const auto& o : opts)
         if (!o.second->empty()) { v.push_back(o.first); v.push_back(*o.second); }
     /* os_config.perturb_seed (PIMID_PERTURB_SEED overrides it, for scripts/perturb_seeds.py): k > 0 gives the guest image
@@ -23122,6 +23184,9 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
             if (n.role == UnifiedConfig::SystemNode::DEVICE && n.num_pes > 0) { pdev = &n; break; }
         const bool replay = pdev && pdev->pe_faults == "replay";
         const bool onFault = replay && pdev->pe_migrate == "on_fault";
+        /* the OpenMP launch model: driver (the device's default, nothing added), user_ring or resident */
+        const std::string launch = pdev ? pdev->pe_launch : std::string("driver");
+        const bool ringIrq = launch == "user_ring" && pdev->pe_ring_completion == "interrupt";
         /* a context per PE (one process or MPI rank on each), at least 8, at most the device's 1024 */
         const int contexts = std::min(std::max(config.num_pes, 8), 1024);
         v.push_back("--qemu-arg=-device");
@@ -23133,12 +23198,20 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
                     std::to_string(config.guest_layout.node1_pages_per_unit);
         v.push_back("--qemu-arg=pimid-pe,pes=" + std::to_string(config.num_pes) + ",contexts=" + std::to_string(contexts) +
                     ",placement=" + std::to_string(code) + units + (replay ? ",faults=replay" : "") +
-                    (onFault ? ",migrate=on_fault" : ""));
+                    (onFault ? ",migrate=on_fault" : "") + (launch != "driver" ? ",launch=" + launch : std::string()) +
+                    (ringIrq ? ",ring-irq=on" : ""));
         std::cout << "[guest] PE device: " << config.num_pes << " PEs (" << (lvl.empty() ? "no placement level" : lvl)
                   << "), " << contexts << " contexts, /dev/pimid0 in the guest" << std::endl;
         if (replay)
             std::cout << "[guest] PE page faults: replayed (a PE stalls, the driver resolves the fault, the PE runs the access"
                          " again)" << (onFault ? "; faulted pages placed on the device's memory node" : "") << std::endl;
+        if (launch == "user_ring")
+            std::cout << "[guest] PE launches: user_ring (a command ring in the process's memory and a doorbell page mapped into"
+                         " it; no system call per launch; completion by " << (ringIrq ? "the device's interrupt" : "polling a flag in"
+                         " memory") << ")" << std::endl;
+        else if (launch == "resident")
+            std::cout << "[guest] PE launches: resident (one launch at the first parallel region; the PEs then wait, and each"
+                         " later region starts by a work-descriptor write and ends at a barrier)" << std::endl;
     }
     v.push_back("--program"); v.push_back(config.workload_binary);
     if (hostMpiRuntime(config) == "mpich") {   // the ranks are processes started by the image's MPICH mpiexec
@@ -23349,20 +23422,53 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
                               << config.pe_spm_staging << "\").\n";
                     return 1;
                 }
+                /* (1.13.2) pim.pe.mpi_copy (see UnifiedConfig) */
+                config.pe_mpi_copy = yamlString(root["pim"]["pe"]["mpi_copy"], config.pe_mpi_copy, sc.pfx + "pim.pe.mpi_copy");
+                if (config.pe_mpi_copy != "auto" && config.pe_mpi_copy != "engine" && config.pe_mpi_copy != "pe") {
+                    std::cerr << "Error: " << sc.pfx << "pim.pe.mpi_copy must be \"auto\", \"engine\" or \"pe\" (got \""
+                              << config.pe_mpi_copy << "\").\n";
+                    return 1;
+                }
+                if (config.pe_mpi_copy == "engine" && !peHasMsgEngine(config.pe_type, b, config.pe_spm_staging)) {
+                    std::cerr << "Error: " << sc.pfx << "pim.pe.mpi_copy: engine needs the message engine, which is the "
+                                 "scratchpad's DMA engine: a compute-unit PE (pim.pe.type: alu_core) with a scratchpad "
+                                 "(pim.pe.spm_bytes > 0) and pim.pe.spm_staging: dma (here: type " << config.pe_type
+                              << ", spm_bytes " << b << ", staging " << config.pe_spm_staging << ").\n";
+                    return 1;
+                }
                 /* pim.pe.stack / spm_stack_bytes (see UnifiedConfig) */
                 const bool stk_given = (bool)root["pim"]["pe"]["stack"];
                 const bool stb_given = (bool)root["pim"]["pe"]["spm_stack_bytes"];
                 config.pe_stack = yamlString(root["pim"]["pe"]["stack"], config.pe_stack, sc.pfx + "pim.pe.stack");
                 config.pe_spm_stack_bytes = yamlInt(root["pim"]["pe"]["spm_stack_bytes"], config.pe_spm_stack_bytes, sc.pfx + "pim.pe.spm_stack_bytes");
-                if (config.pe_stack != "dram" && config.pe_stack != "spm") {
-                    std::cerr << "Error: " << sc.pfx << "pim.pe.stack must be \"dram\" or \"spm\" (got \""
+                if (config.pe_stack != "auto" && config.pe_stack != "dram" && config.pe_stack != "spm") {
+                    std::cerr << "Error: " << sc.pfx << "pim.pe.stack must be \"auto\", \"dram\" or \"spm\" (got \""
                               << config.pe_stack << "\").\n";
                     return 1;
                 }
-                if (stb_given && config.pe_stack != "spm") {
+                if (stb_given && config.pe_stack == "dram") {
                     std::cerr << "Error: " << sc.pfx << "pim.pe.spm_stack_bytes is the stack's share of the scratchpad; "
-                                 "it applies only with pim.pe.stack: spm (the stack is in DRAM here).\n";
+                                 "it applies only with pim.pe.stack: spm or auto (the stack is in DRAM here).\n";
                     return 1;
+                }
+                /* (1.13.2) auto: a share the user gave must fit, since giving it asks for the stack in the scratchpad */
+                if (config.pe_stack == "auto" && stb_given && config.pe_type == "alu_core" &&
+                    !peStackInSpm("auto", b, config.pe_spm_stack_bytes)) {
+                    std::cerr << "Error: " << sc.pfx << "pim.pe.spm_stack_bytes = " << config.pe_spm_stack_bytes << " in a " << b
+                              << "-byte scratchpad: with pim.pe.stack: auto it must be a positive multiple of 64 that leaves "
+                                 "the kernel at least 128 bytes (pim.pe.spm_bytes >= spm_stack_bytes + 128).\n";
+                    return 1;
+                }
+                if (config.pe_stack == "auto" && config.pe_type == "alu_core") {
+                    if (peStackInSpm("auto", b, config.pe_spm_stack_bytes))
+                        std::cout << "  [config] " << sc.pfx << "pim.pe.stack: auto: the PE's stack is in its scratchpad ("
+                                  << config.pe_spm_stack_bytes << " of " << b << " bytes; the kernel keeps "
+                                  << (b - config.pe_spm_stack_bytes) << ")" << std::endl;
+                    else
+                        std::cout << "  [config] " << sc.pfx << "pim.pe.stack: auto: the PE's stack is in its DRAM ("
+                                  << (b == 0 ? std::string("no scratchpad") : "a " + std::to_string(b) + "-byte scratchpad cannot hold the "
+                                      + std::to_string(config.pe_spm_stack_bytes) + "-byte stack share and the kernel's 128 bytes")
+                                  << ")" << std::endl;
                 }
                 if (config.pe_stack == "spm") {
                     const int r = config.pe_spm_stack_bytes;
@@ -23374,7 +23480,7 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
                         std::cerr << "Error: " << sc.pfx << "pim.pe.spm_stack_bytes = " << r << " in a " << b
                                   << "-byte scratchpad: it must be a positive multiple of 64 that leaves the kernel "
                                      "at least 128 bytes (pim.pe.spm_bytes >= spm_stack_bytes + 128; the default "
-                                     "reserve of 8192 needs spm_bytes of at least 16384).\n";
+                                     "reserve of 4096 needs spm_bytes of at least 8192).\n";
                         return 1;
                     }
                 }
@@ -25956,6 +26062,11 @@ int main(int argc, char** argv) {
                     static const char* const kRtTableKinds[] = { "omp_launch", "omp_barrier", "omp_reduction", "mpi_barrier" };
                     for (const char* k : kRtKinds) {
                         const std::string ck = std::string(k) + "_cycles", sk = std::string(k) + "_scaling";
+                        /* (1.13.2): the user's ruling of 2026-11-29: a message's handshake is the one-copy transport's
+                         * header and FIN lines, priced as the PE's accesses, so the two handshake primitives are gone */
+                        if ((!strcmp(k, "mpi_p2p_protocol") || !strcmp(k, "mpi_collective_step")) && (pr[ck] || pr[sk]))
+                            refuse(std::string(pr[ck] ? ck : sk) + " was removed in 1.13.2: a message's handshake is its header "
+                                   "and FIN lines of the one-copy MPI transport, priced as the PE's memory accesses");
                         if (pr[ck]) {
                             const double v = yamlDouble(pr[ck], 0.0, "simulation.pim_runtime." + ck);
                             if (v < 0) refuse(ck + " must be >= 0");
@@ -26824,6 +26935,42 @@ int main(int argc, char** argv) {
                                         std::exit(2);
                                     }
                                 }
+                                /* event_cycles (1.13.2): per-class overrides of the profile's kernel event costs, in host-core
+                                 * cycles ({wake: 3130}); the other classes keep the profile's. A PIMID_SYS_<CLASS>_CYCLES
+                                 * variable in the environment still replaces a class for one run (guest/run/pimid-guest). */
+                                if (oc["event_cycles"]) {
+                                    static const char* kPricedEvents[] = {"lock", "syscall", "sysret", "iret", "exception", "interrupt",
+                                        "kernel_ret", "kernel_indirect", "cr3_write", "invlpg", "swapgs", "xsave", "wrmsr", "verw",
+                                        "context_switch", "wake"};
+                                    std::string classes;
+                                    for (const char* c : kPricedEvents) classes += (classes.empty() ? "" : ", ") + std::string(c);
+                                    const YAML::Node ec = oc["event_cycles"];
+                                    if (!ec.IsMap()) {
+                                        std::cerr << "[config] FATAL: " << op << ".event_cycles must be a map of kernel event class to cycles"
+                                                     " (for example {wake: 3130}); the classes are " << classes << "." << std::endl;
+                                        std::exit(2);
+                                    }
+                                    std::map<std::string, long long> set;
+                                    for (const auto& kv : ec) {
+                                        const std::string k = kv.first.as<std::string>();
+                                        bool known = false;
+                                        for (const char* c : kPricedEvents) if (k == c) known = true;
+                                        if (!known) {
+                                            std::cerr << "[config] FATAL: " << op << ".event_cycles." << k << ": no such kernel event class;"
+                                                         " the classes are " << classes << "." << std::endl;
+                                            std::exit(2);
+                                        }
+                                        const long long n = yamlI64(kv.second, -1, op + ".event_cycles." + k);
+                                        if (n < 0 || n > 100000000LL) {
+                                            std::cerr << "[config] FATAL: " << op << ".event_cycles." << k << " = " << n
+                                                      << " is outside 0 .. 100000000 cycles." << std::endl;
+                                            std::exit(2);
+                                        }
+                                        set[k] = n;
+                                    }
+                                    for (const auto& kv : set)
+                                        node.os_event_cycles += (node.os_event_cycles.empty() ? "" : ",") + kv.first + "=" + std::to_string(kv.second);
+                                }
                                 node.os_memory = yamlString(oc["memory"], "", op + ".memory");
                                 if (!node.os_memory.empty()) {   // QEMU -m: a number of MiB, or a number with K, M, G or T
                                     const std::string& m = node.os_memory;
@@ -27367,6 +27514,7 @@ int main(int argc, char** argv) {
                             node.pe_spm_staging = dev->pe_spm_staging;
                             node.pe_stack = dev->pe_stack;
                             node.pe_spm_stack_bytes = dev->pe_spm_stack_bytes;
+                            node.pe_mpi_copy = dev->pe_mpi_copy;            // (1.13.2)
                             node.arch_int_regs = dev->arch_int_regs;
                             node.arch_fp_regs = dev->arch_fp_regs;
                             node.pe_mc_declared = dev->pe_mc_enabled;       // 1.11.56 (B055): the node declared a pim.mc block
@@ -27440,6 +27588,69 @@ int main(int argc, char** argv) {
                                     }
                                     (std::string(k) == "report_ns" ? node.pe_fault_report_ns : node.pe_fault_replay_ns) = v;
                                 }
+                            }
+                        }
+                        if (d["launch"] || d["launch_config"]) {   // the PE device's OpenMP launch model in OS mode (checked with the final os)
+                            if (!compute) {
+                                std::cerr << "[config] FATAL: " << dpath << ".launch / launch_config are the PE device's; this device has"
+                                             " no PEs." << std::endl;
+                                std::exit(2);
+                            }
+                            node.pe_launch_given = true;
+                            node.pe_launch = yamlString(d["launch"], "driver", dpath + ".launch");
+                            for (auto& ch : node.pe_launch) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (node.pe_launch != "driver" && node.pe_launch != "user_ring" && node.pe_launch != "resident") {
+                                std::cerr << "[config] FATAL: " << dpath << ".launch is '" << node.pe_launch << "'; the values are `driver`"
+                                             " (each parallel region is a system call to the driver, the default), `user_ring` (a command"
+                                             " ring in the process's memory and a doorbell mapped into it) and `resident` (one launch at"
+                                             " the first region; the PEs then wait for each later region)." << std::endl;
+                                std::exit(2);
+                            }
+                            if (d["launch_config"]) {
+                                const YAML::Node lc = d["launch_config"];
+                                const std::string lp = dpath + ".launch_config";
+                                if (node.pe_launch != "user_ring") {
+                                    std::cerr << "[config] FATAL: " << lp << " is given, and " << dpath << ".launch is " << node.pe_launch
+                                              << ": its key (completion) is user_ring's and would change nothing. Remove it, or set"
+                                                 " launch: user_ring." << std::endl;
+                                    std::exit(2);
+                                }
+                                if (!lc.IsMap()) {
+                                    std::cerr << "[config] FATAL: " << lp << " must be a map (completion)." << std::endl;
+                                    std::exit(2);
+                                }
+                                node.pe_ring_completion = yamlString(lc["completion"], "poll", lp + ".completion");
+                                for (auto& ch : node.pe_ring_completion) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                                if (node.pe_ring_completion != "poll" && node.pe_ring_completion != "interrupt") {
+                                    std::cerr << "[config] FATAL: " << lp << ".completion is '" << node.pe_ring_completion << "'; the values"
+                                                 " are `poll` (the program polls a completion flag in its memory, the default) and"
+                                                 " `interrupt` (it sleeps until the device's completion interrupt)." << std::endl;
+                                    std::exit(2);
+                                }
+                            }
+                            if (node.pe_launch == "user_ring" && node.pe_faults == "replay") {
+                                std::cerr << "[config] FATAL: " << dpath << ".launch is user_ring and " << dpath << ".faults is replay:"
+                                             " the driver resolves a PE's page fault for a launch it made, and a ring launch is the"
+                                             " process's own, so a stalled PE would never run on. Use faults: pin with user_ring, or"
+                                             " launch: driver or resident with replay." << std::endl;
+                                std::exit(2);
+                            }
+                        }
+                        if (d["pe_sync"]) {   // (1.13.2) the PE runtimes' synchronization in OS mode (checked with the final os)
+                            if (!compute) {
+                                std::cerr << "[config] FATAL: " << dpath << ".pe_sync is the PE device's; this device has no PEs." << std::endl;
+                                std::exit(2);
+                            }
+                            node.pe_sync_given = true;
+                            node.pe_sync = yamlString(d["pe_sync"], "local", dpath + ".pe_sync");
+                            for (auto& ch : node.pe_sync) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (node.pe_sync != "local" && node.pe_sync != "central") {
+                                std::cerr << "[config] FATAL: " << dpath << ".pe_sync is '" << node.pe_sync << "'; the values are `local`"
+                                             " (every wait of the PE runtimes spins on a flag in the waiting PE's own memory: a"
+                                             " dissemination barrier, jobs handed down a binomial tree; the default) and `central`"
+                                             " (every PE spins on one shared word: a sense-reversing barrier, a shared job epoch)."
+                                          << std::endl;
+                                std::exit(2);
                             }
                         }
                         nodeLeafTexts(d, "", node.dev_keys);
@@ -27745,6 +27956,20 @@ int main(int argc, char** argv) {
                           << (cli_os.empty() ? "" : " (--os none)") << ": PE page faults exist in OS mode only (in SE mode the"
                              " PEs run in the simulator's address space and never fault), so the keys would change nothing. Remove"
                              " them, or set os: linux." << std::endl;
+                std::exit(2);
+            }
+            if (n.role == UnifiedConfig::SystemNode::DEVICE && n.pe_sync_given && nlinux == 0) {   // (1.13.2)
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".pe_sync is given, and no host runs os: linux"
+                          << (cli_os.empty() ? "" : " (--os none)") << ": it chooses how the guest's PE runtimes wait, which"
+                             " exist in OS mode only (in SE mode the runtime model prices a dissemination barrier and a"
+                             " binomial broadcast), so the key would change nothing. Remove it, or set os: linux." << std::endl;
+                std::exit(2);
+            }
+            if (n.role == UnifiedConfig::SystemNode::DEVICE && n.pe_launch_given && nlinux == 0) {
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".launch is given, and no host runs os: linux"
+                          << (cli_os.empty() ? "" : " (--os none)") << ": the launch models exist in OS mode only (in SE mode"
+                             " the PEs run the program's threads, resident from the region's start), so the keys would change"
+                             " nothing. Remove them, or set os: linux." << std::endl;
                 std::exit(2);
             }
         }

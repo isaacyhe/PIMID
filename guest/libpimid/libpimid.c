@@ -14,6 +14,22 @@
  * and the PE hands back. The thread waits on a stack of its own (cstk), since
  * the PE runs on the thread's stack; the PE heap (struct pe_heap) serves the
  * allocation functions on the PE.
+ *
+ * The launch model is the device's (pimid_info.launch_mode). driver: every
+ * launch is a LAUNCH system call, and pimid_wait a WAIT. user_ring: the
+ * context's command ring and doorbell page are mapped once, when it opens; a
+ * launch writes a command into the ring and its count to the doorbell (no
+ * system call), and pimid_wait polls the ring's completion record (with the
+ * device's ring interrupt: RING_WAIT sleeps on it). The ring's launches run
+ * on the ranges the region's first launch declared (pimid_launch_prepin, or
+ * a context's first launch). resident: a context's first launch starts a
+ * team of all its PEs through the driver; the team's PEs wait in
+ * pimid_team_entry, spinning on a generation count in block 0, and every
+ * launch (the first included) is handed to them there: the host writes the
+ * launch record and the PEs' records, then the count; the last PE to return
+ * from the function marks the launch done, which pimid_wait polls.
+ * pimid_team_end ends the team (pimid_fs_roi_end, pimid_close).
+ * Continuations launch through the driver in every model.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -50,6 +66,16 @@ struct launch {
     unsigned bar_sense;
     struct pimid_omp_launch omp;   /* OpenMP's constructs on the PEs (pimid_omp.c) */
     struct pe_heap *heap;      /* the context's PE heap (the allocation functions on the PEs) */
+    /* resident: the team's hand-over (pimid_team_entry) */
+    uint32_t team_gen;         /* counts the launches handed to the team (and its end) */
+    uint32_t team_done;        /* the generation of the last launch its PEs completed */
+    uint32_t team_left;        /* PEs of the launch that have returned from its function */
+    uint32_t team_exit;        /* the team ends at the next generation */
+    /* (1.13.2) the PEs' synchronization (struct pe_sync): */
+    uint64_t launch_no;        /* this context's launches and hand-outs, counted: a barrier episode's launch */
+    uint64_t team_no;          /* resident: the launch_no of the team's start (its generations' key) */
+    uint32_t sync_local;       /* 1: PE-local flags (system.devices[].pe_sync: local), 0: the shared words (central) */
+    uint32_t pad_sync;
 };
 /* the launch record stays in the first 4 KiB of block 0 */
 _Static_assert(sizeof(struct launch) <= 4096, "struct launch outgrew its room in block 0");
@@ -65,6 +91,38 @@ struct pe_rec {
     uint64_t pad1;
 };
 _Static_assert(sizeof(struct pe_rec) == PE_REC, "struct pe_rec is not PE_REC bytes");
+
+/* (1.13.2): each PE's synchronization flags, the bottom PE_FLAGS bytes of its block: PE-local memory, never part of its
+ * stack (the stack is declared above them). libpimid's flags are the first 128 bytes; the OpenMP target PE runtime keeps
+ * its flags above them (guest/omptarget/pe/pimid_omp_pe.c). With system.devices[].pe_sync: local (the default;
+ * PIMID_PE_SYNC unset) a PE waits only on these flags: a barrier is a dissemination barrier (round k: PE m signals
+ * PE m + 2^k and waits for PE m - 2^k), and a resident team's generation is handed down a binomial tree (PE m forwards it
+ * to m + d for each power of two d > m), the algorithms SE mode prices. pe_sync: central (PIMID_PE_SYNC=central) spins
+ * on the shared words in block 0, as from 1.13.0 to 1.13.1. A flag carries the launch number, so a flag left by an
+ * earlier launch never releases a wait. */
+#define PE_FLAGS 512
+#define PE_SYNC_ROUNDS 12          /* a barrier of up to 4096 PEs */
+struct pe_sync {
+    uint64_t bar_no;                          /* the launch the barrier episodes belong to (set at the PE's entry) */
+    uint64_t bar_ep;                          /* the barriers this PE entered in that launch */
+    volatile uint64_t bar_f[PE_SYNC_ROUNDS];  /* round k: the episode this round's sender reached */
+    volatile uint64_t gen_f;                  /* resident: the team's generation, handed down the binomial tree */
+    uint32_t local;                           /* this launch: 1 PE-local flags, 0 the shared words */
+    uint32_t pad;
+};
+_Static_assert(sizeof(struct pe_sync) == 128, "struct pe_sync is libpimid's 128 bytes of the PE sync area");
+
+static int sync_is_local(void)
+{
+    static int v = -1;
+
+    if (v < 0) {
+        const char *e = getenv("PIMID_PE_SYNC");
+
+        v = !(e && !strcmp(e, "central"));
+    }
+    return v;
+}
 
 struct range {
     uintptr_t a;
@@ -99,6 +157,7 @@ struct pimid_dev {
     int rank_local;            /* pimid_open_rank: it pins only its own PE-local memory (loc_mine) */
     /* the continuation launch */
     char *cx;                  /* the frame (block 0 + CX_OFF) */
+    char *pgin;                /* the page-in stub's XSAVE image (block 0, after the frame's) */
     char *cstk;                /* the thread's stack while its PE runs */
     size_t cstk_len;
     struct pe_heap *heap;      /* the PE heap */
@@ -106,6 +165,17 @@ struct pimid_dev {
     size_t ncmap, cmapcap;
     unsigned cflags;
     struct pimid_status cst;
+    /* user ring (PIMID_LAUNCH_USER_RING): the ring page and the doorbell page, mapped when the context opens */
+    struct pimid_ring_done *ring;
+    volatile uint32_t *db;
+    uint32_t ring_tail;        /* commands written */
+    int ring_declared;         /* a LAUNCH or PIN_ONLY launch has declared the ranges the ring's launches run on */
+    uint32_t decl_gen;         /* g_decl_gen when the ring's ranges, or the resident team's, were declared */
+    int ring_pending;          /* a command written and not yet waited for */
+    /* resident (PIMID_LAUNCH_RESIDENT) */
+    int team;                  /* the team's launch runs */
+    int team_pending;          /* a launch handed to the team and not yet waited for */
+    uint32_t team_gen;
 };
 
 /* read on the PEs: where the PE stacks of each open context are (a PE finds its record from its stack pointer) */
@@ -164,6 +234,13 @@ struct loc {
     size_t slot;               /* its slot of one PE's memory (bytes; 0: the whole mapping) */
 };
 static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+/* counts changes to the memory a launch declares (allocations, pins, PE-local mappings): a user ring's or a resident
+ * team's declaration older than the last change is made again at the next launch */
+static uint32_t g_decl_gen;
+static void decl_changed(void)
+{
+    __atomic_add_fetch(&g_decl_gen, 1, __ATOMIC_RELAXED);
+}
 static struct loc *g_loc;
 static size_t g_nloc, g_loccap;
 static pimid_t *g_open[MAX_STK];   /* by the context's slot in g_stk */
@@ -218,6 +295,7 @@ static void local_register(uintptr_t a, size_t len, const pimid_t *ctx, size_t s
     }
     if (g_nloc < g_loccap)
         g_loc[g_nloc++] = e;
+    decl_changed();
     for (i = 0; i < MAX_STK; i++)
         if (g_open[i] && loc_mine(g_open[i], &e))
             prepin(g_open[i], a, len, LOCAL_PIN);
@@ -235,6 +313,7 @@ static void local_unregister(uintptr_t a)
             break;
         }
     }
+    decl_changed();
     pthread_mutex_unlock(&g_reg_mu);
 }
 
@@ -316,6 +395,9 @@ static void ctx_unregister(pimid_t *d)
 /* a thread on a continuation: its context, and 1 while it runs on the PE (thread-local storage, which the PE shares) */
 static __thread pimid_t *t_cont;
 static __thread int t_cont_on;
+/* (1.13.2) while a continuation runs on a device that pins: its context's page-in XSAVE image (pimid_page_in_stub);
+ * NULL otherwise */
+static __thread char *t_pgin __attribute__((used, tls_model("initial-exec")));
 
 /* ---- the continuation frame ----
  * pimid_cx_save(f) stores the register file (RAX..R15, RSP and RIP after its return, RFLAGS) and the XSAVE image
@@ -414,12 +496,107 @@ __asm__(".text\n"
         "    ud2\n"
         ".size pimid_pe_exit, .-pimid_pe_exit\n");
 
+/* (1.13.2): the PE's own stack, told to the simulator at the PE's entry: [lo, hi) is where this run's frames live (an
+ * OpenMP PE's block below its launch record; a continuation's thread stack). A compute unit with a scratchpad keeps its
+ * stack there (pim.pe.stack). Outside the simulator the instruction does nothing. */
+#define SYS_PE_STACK_OP 3095
+static inline void pe_declare_stack(uintptr_t lo, uintptr_t hi)
+{
+    volatile uint64_t r[2];
+
+    r[0] = lo;
+    r[1] = hi;
+    __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"((uint64_t)SYS_PE_STACK_OP), "d"(r) : "memory");
+}
+
+/* an OpenMP PE's block (blocks are aligned to PE_BLOCK): its sync flags at the bottom, its stack above them and below the
+ * launch record at the block's top; returns the block */
+static inline char *pe_declare_block_stack(void)
+{
+    const uintptr_t lo = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(PE_BLOCK - 1);
+
+    pe_declare_stack(lo + PE_FLAGS, lo + PE_BLOCK - PE_REC);
+    return (char *)lo;
+}
+
+/* a dissemination barrier of the n PEs of this launch, this PE m, on the flags of the PEs' blocks (blk: this PE's) */
+static void pe_barrier_local(char *blk, unsigned me, unsigned n, struct launch *L)
+{
+    struct pe_sync *s = (struct pe_sync *)blk;
+    const uint64_t e = (s->bar_no << 20) | ++s->bar_ep;
+    unsigned long spins = 0;
+    unsigned k, d;
+
+    for (k = 0, d = 1; d < n; k++, d <<= 1) {
+        struct pe_sync *t = (struct pe_sync *)(blk + ((long)((me + d) % n) - (long)me) * (long)PE_BLOCK);
+
+        __atomic_store_n(&t->bar_f[k], e, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&s->bar_f[k], __ATOMIC_ACQUIRE) < e) {
+            if (!(++spins & 1023) && __atomic_load_n(&L->omp.abort, __ATOMIC_RELAXED))
+                __builtin_trap();   /* another PE refused a construct (pimid_omp.c): this one ends too */
+            __builtin_ia32_pause();
+        }
+    }
+}
+
 /* where a PE starts (RDI = the launch, RSI = its index, RDX = the PE count) */
 __attribute__((used, noinline)) static void pimid_pe_entry(struct launch *L, long pe, long n)
 {
+    struct pe_sync *s;
+
     (void)pe;
     (void)n;
+    s = (struct pe_sync *)pe_declare_block_stack();
+    s->bar_no = L->launch_no;   /* (1.13.2): this launch's barriers */
+    s->bar_ep = 0;
+    s->local = L->sync_local;
     L->fn(L->arg);
+}
+
+/* resident: where a team's PEs start (RDI = the launch record, RSI = the PE's index). A PE waits for the next
+ * generation, spinning in its own code; it runs each launch it is one of the PEs of; the last PE back marks the
+ * launch done (its closing barrier). The team's end is a generation with team_exit set: the PE returns to its exit. */
+__attribute__((used, noinline)) static void pimid_team_entry(struct launch *L, long pe, long n)
+{
+    uint32_t gen = 0;
+    char *blk = pe_declare_block_stack();
+    struct pe_sync *s = (struct pe_sync *)blk;
+    const uint32_t local = L->sync_local;   /* (1.13.2): the team's sync, fixed at its start */
+    const uint64_t team = L->team_no;
+
+    for (;;) {
+        uint32_t g;
+
+        if (local) {   /* the generation from this PE's flag, then on down the binomial tree */
+            uint64_t v;
+            long d;
+
+            while (((v = __atomic_load_n(&s->gen_f, __ATOMIC_ACQUIRE)) >> 32) != team || (uint32_t)v == gen)
+                __builtin_ia32_pause();
+            g = (uint32_t)v;
+            for (d = 1; d < n; d <<= 1)
+                if (pe < d && pe + d < n)
+                    __atomic_store_n(&((struct pe_sync *)(blk + d * (long)PE_BLOCK))->gen_f, v, __ATOMIC_RELEASE);
+        } else {
+            while ((g = __atomic_load_n(&L->team_gen, __ATOMIC_ACQUIRE)) == gen)
+                __builtin_ia32_pause();
+        }
+        gen = g;
+        if (__atomic_load_n(&L->team_exit, __ATOMIC_ACQUIRE))
+            return;
+        if (pe < (long)L->n) {
+            s->bar_no = L->launch_no;
+            s->bar_ep = 0;
+            s->local = local;
+            L->fn(L->arg);
+            if (local) {   /* the closing barrier of the launch's PEs; PE 0 then marks the launch done */
+                pe_barrier_local(blk, (unsigned)pe, L->n, L);
+                if (pe == 0)
+                    __atomic_store_n(&L->team_done, gen, __ATOMIC_RELEASE);
+            } else if (__atomic_add_fetch(&L->team_left, 1, __ATOMIC_ACQ_REL) == L->n)
+                __atomic_store_n(&L->team_done, gen, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 static struct pe_rec *pe_rec(char *stk, unsigned i)
@@ -485,6 +662,14 @@ void pimid_pe_barrier(void)
     if (!r)
         return;
     L = r->L;
+    {   /* (1.13.2) pe_sync: local: the dissemination barrier on the PEs' own flags */
+        char *blk = (char *)r + PE_REC - PE_BLOCK;
+
+        if (((struct pe_sync *)blk)->local) {
+            pe_barrier_local(blk, (unsigned)r->pe, (unsigned)r->n, L);
+            return;
+        }
+    }
     s = r->sense ^ 1u;
     r->sense = s;
     if (__atomic_add_fetch(&L->bar_count, 1, __ATOMIC_ACQ_REL) == L->n) {
@@ -565,6 +750,20 @@ static pimid_t *open_ctx(unsigned first, unsigned n_pes, unsigned flags, int ran
     d->info.alloc_node = q.mem_node[0];
     d->info.fault_mode = q.fault_mode;
     d->info.unit_pages = q.unit_pages;
+    d->info.launch_mode = q.launch_mode;
+    if ((q.launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_USER_RING) {   /* the ring and its doorbell, once */
+        void *rp = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)PIMID_MAP_RING);
+        void *dp = rp == MAP_FAILED ? MAP_FAILED : mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, fd, (off_t)PIMID_MAP_DOORBELL);
+
+        if (rp == MAP_FAILED || dp == MAP_FAILED) {
+            if (rp != MAP_FAILED)
+                munmap(rp, 4096);
+            d->info.launch_mode = PIMID_LAUNCH_DRIVER;   /* no ring for this context: launches by system call */
+        } else {
+            d->ring = (struct pimid_ring_done *)rp;
+            d->db = (volatile uint32_t *)dp;
+        }
+    }
     /* block 0 and the PE stacks, aligned to a block */
     len = (size_t)(c.pe_count + 1) * PE_BLOCK;
     m = mmap(NULL, len + PE_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -626,6 +825,13 @@ int pimid_query(pimid_t *d, struct pimid_info *info)
     return 0;
 }
 
+/* the context's information as it was opened, without a system call (free_pes as of the last pimid_query) */
+int pimid_info_of(pimid_t *d, struct pimid_info *info)
+{
+    *info = d->info;
+    return 0;
+}
+
 void *pimid_alloc(pimid_t *d, size_t bytes)
 {
     size_t len = (bytes + 4095) & ~(size_t)4095;
@@ -670,6 +876,7 @@ void *pimid_alloc(pimid_t *d, size_t bytes)
     d->al[d->nal].p = p;
     d->al[d->nal].len = len;
     d->nal++;
+    decl_changed();
     return p;
 }
 
@@ -773,6 +980,7 @@ int pimid_dealloc(pimid_t *d, void *p)
         local_unregister((uintptr_t)p);
         munmap(p, d->al[i].len);
         d->al[i] = d->al[--d->nal];
+        decl_changed();
         return 0;
     }
     return -1;
@@ -780,6 +988,7 @@ int pimid_dealloc(pimid_t *d, void *p)
 
 int pimid_pin(pimid_t *d, const void *p, size_t bytes, int writable)
 {
+    decl_changed();
     return add_range(&d->pin, &d->npin, &d->pincap, (uintptr_t)p, bytes, writable ? PIMID_RANGE_WRITE : 0);
 }
 
@@ -794,6 +1003,7 @@ int pimid_pin_mapped(pimid_t *d)
      * malloc uses, and its blocks of their own mapping (malloc and calloc above the mmap threshold; a block calloc
      * left untouched has no pages yet). The pin cache keeps them from launch to launch while they stay the same. */
     d->mapped = 1;
+    decl_changed();
     f = fopen("/proc/self/maps", "re");
     if (!f)
         return -errno;
@@ -915,20 +1125,149 @@ int pimid_launch_prepin(pimid_t *d, unsigned n)
 
     if (!d || d->no_pin_cache)
         return 0;
+    if (d->ring)
+        n = d->info.ctx_pes;   /* user ring: the ranges of every later launch, so every PE's stack */
     if (n == 0 || n > d->info.ctx_pes)
         return -EINVAL;
     if (!__atomic_compare_exchange_n(&d->running, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return -EBUSY;
     r = pimid_heap_prepare(d);
+    if (d->ring)
+        d->decl_gen = __atomic_load_n(&g_decl_gen, __ATOMIC_RELAXED);
     if (!r)
         r = omp_request(d, n, &q);
     if (!r) {
         q.flags |= PIMID_LAUNCH_PIN_ONLY;
         if (ioctl(d->fd, PIMID_IOC_LAUNCH, &q))
             r = -errno;
+        else if (d->ring)
+            d->ring_declared = 1;   /* the ring's launches run on these ranges */
     }
     __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
     return r;
+}
+
+/* user ring: command number ring_tail into its slot, then the doorbell (a store to the context's doorbell page) */
+static void ring_submit(pimid_t *d, unsigned n)
+{
+    struct pimid_ring_cmd *c = (struct pimid_ring_cmd *)((char *)d->ring + PIMID_RING_CMD_OFF) +
+                               d->ring_tail % PIMID_RING_ENTRIES;
+    uint64_t fs;
+
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(fs));   /* the thread pointer (the TCB points to itself) */
+    c->entry = (uintptr_t)pimid_pe_entry;
+    c->arg = (uintptr_t)d->mem;
+    c->exit_rip = (uintptr_t)pimid_pe_exit;
+    c->stack_base = (uintptr_t)(d->mem + PE_BLOCK);
+    c->stack_stride = PE_BLOCK;
+    c->stack_pad = PE_PAD;
+    c->fs_base = fs;
+    c->fs_stride = 0;
+    c->gs_base = 0;
+    c->n_pes = n;
+    c->flags = (d->info.launch_mode & PIMID_LAUNCH_RING_IRQ) ? PIMID_RING_CMD_IRQ : 0;
+    c->seq = d->ring_tail;
+    d->ring_tail++;
+    d->ring_pending = 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *d->db = d->ring_tail;
+}
+
+/* resident: the launch record and the records of PEs 0..n-1 for a launch, then the generation that hands it over */
+static void team_hand(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, const struct pimid_omp_ws *first,
+                      uint32_t rt_kind, uint64_t rt_chunk);
+
+/* resident: the team of all the context's PEs, started by one launch through the driver */
+static int team_start(pimid_t *d)
+{
+    struct launch *L = (struct launch *)d->mem;
+    char *stk = d->mem + PE_BLOCK;
+    struct pimid_launch_req q;
+    const unsigned n = d->info.ctx_pes;
+    uint32_t idle = 0;
+    unsigned i;
+    int e;
+
+    if (!__atomic_compare_exchange_n(&d->running, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -EBUSY;
+    e = pimid_heap_prepare(d);
+    d->decl_gen = __atomic_load_n(&g_decl_gen, __ATOMIC_RELAXED);
+    if (!e)
+        e = omp_request(d, n, &q);
+    if (e) {
+        __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+        return e;
+    }
+    L->heap = d->heap;
+    L->n = 0;
+    L->team_gen = L->team_done = L->team_left = L->team_exit = 0;
+    L->launch_no++;             /* (1.13.2): the team's key */
+    L->team_no = L->launch_no;
+    L->sync_local = (uint32_t)sync_is_local();
+    for (i = 0; i < n; i++) {
+        struct pe_rec *r = pe_rec(stk, i);
+        r->magic = PE_MAGIC;
+        r->pe = (int32_t)i;
+        r->n = (int32_t)n;
+        r->L = L;
+        r->sense = 0;
+        memset(&r->omp, 0, sizeof(r->omp));
+        *(uint64_t *)((char *)r - 8) = (uint64_t)(uintptr_t)pimid_pe_exit;
+    }
+    q.entry = (uintptr_t)pimid_team_entry;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (ioctl(d->fd, PIMID_IOC_LAUNCH, &q)) {
+        e = errno;
+        __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+        return -e;
+    }
+    d->team = 1;
+    d->team_gen = 0;
+    return 0;
+}
+
+static void team_hand(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, const struct pimid_omp_ws *first,
+                      uint32_t rt_kind, uint64_t rt_chunk)
+{
+    struct launch *L = (struct launch *)d->mem;
+    char *stk = d->mem + PE_BLOCK;
+    size_t i;
+
+    L->heap = d->heap;
+    L->fn = fn;
+    L->arg = arg;
+    L->n = n;
+    L->bar_count = 0;
+    L->bar_sense = 0;
+    L->team_left = 0;
+    L->launch_no++;             /* (1.13.2): this hand-out's barriers */
+    memset(&L->omp, 0, sizeof(L->omp));
+    L->omp.rt_kind = rt_kind;
+    L->omp.rt_chunk = rt_chunk;
+    if (first) {   /* a combined parallel loop or sections: its PEs start inside it */
+        struct pimid_omp_ws *w = &L->omp.ws[1 % PIMID_OMP_WS_SLOTS];
+        *w = *first;
+        w->gen = 1;
+        w->lock = 0;
+        w->left = n;
+        w->next = 0;
+    }
+    for (i = 0; i < n; i++) {
+        struct pe_rec *r = pe_rec(stk, (unsigned)i);
+        r->magic = PE_MAGIC;
+        r->pe = (int32_t)i;
+        r->n = (int32_t)n;
+        r->L = L;
+        r->sense = 0;
+        memset(&r->omp, 0, sizeof(r->omp));
+        r->omp.ws_gen = first ? 1 : 0;
+    }
+    d->team_gen++;
+    d->team_pending = 1;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&L->team_gen, d->team_gen, __ATOMIC_RELEASE);
+    if (L->sync_local)   /* (1.13.2): to PE 0's flag; the PEs hand it on */
+        __atomic_store_n(&((struct pe_sync *)stk)->gen_f, (L->team_no << 32) | d->team_gen, __ATOMIC_RELEASE);
 }
 
 int pimid_launch_omp(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, const struct pimid_omp_ws *first,
@@ -943,13 +1282,26 @@ int pimid_launch_omp(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, cons
 
     if (n == 0 || n > d->info.ctx_pes)
         return -EINVAL;
+    if ((d->info.launch_mode & PIMID_LAUNCH_MODE_MASK) == PIMID_LAUNCH_RESIDENT && !d->rank_local) {
+        /* resident: the team takes the launch (started first, at the context's first launch) */
+        if (d->team_pending)
+            return -EBUSY;
+        if (d->team && d->decl_gen != __atomic_load_n(&g_decl_gen, __ATOMIC_RELAXED))
+            pimid_team_end(d);   /* memory declared since the team started: a new team declares it */
+        if (!d->team && (e = team_start(d)))
+            return e;
+        team_hand(d, fn, arg, n, first, rt_kind, rt_chunk);
+        return 0;
+    }
     /* a launch of this context is running: refused before its records are touched */
     if (!__atomic_compare_exchange_n(&d->running, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return -EBUSY;
     /* the allocation functions are wrapped: the PEs get a heap (pimid_heap_prepare makes it before) */
     e = pimid_heap_prepare(d);
-    if (!e)
-        e = omp_request(d, n, &q);
+    if (d->ring && d->decl_gen != __atomic_load_n(&g_decl_gen, __ATOMIC_RELAXED))
+        d->ring_declared = 0;   /* memory declared since the ring's declaration: declared again now */
+    if (!e && (!d->ring || !d->ring_declared))   /* user ring: a request only to declare the ranges */
+        e = omp_request(d, d->ring ? d->info.ctx_pes : n, &q);
     if (e) {
         __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
         return e;
@@ -960,6 +1312,8 @@ int pimid_launch_omp(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, cons
     L->n = n;
     L->bar_count = 0;
     L->bar_sense = 0;
+    L->launch_no++;             /* (1.13.2): this launch's barriers */
+    L->sync_local = (uint32_t)sync_is_local();
     memset(&L->omp, 0, sizeof(L->omp));
     L->omp.rt_kind = rt_kind;
     L->omp.rt_chunk = rt_chunk;
@@ -983,6 +1337,20 @@ int pimid_launch_omp(pimid_t *d, void (*fn)(void *), void *arg, unsigned n, cons
         *(uint64_t *)((char *)r - 8) = (uint64_t)(uintptr_t)pimid_pe_exit;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (d->ring) {   /* user ring: the ranges declared once (a region's prepin does it before), then the command */
+        if (!d->ring_declared) {
+            d->decl_gen = __atomic_load_n(&g_decl_gen, __ATOMIC_RELAXED);
+            q.flags |= PIMID_LAUNCH_PIN_ONLY;
+            if (ioctl(d->fd, PIMID_IOC_LAUNCH, &q)) {
+                int e = errno;
+                __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+                return -e;
+            }
+            d->ring_declared = 1;
+        }
+        ring_submit(d, n);
+        return 0;
+    }
     if (ioctl(d->fd, PIMID_IOC_LAUNCH, &q)) {
         int e = errno;
         __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
@@ -1045,10 +1413,129 @@ const char *pimid_pe_syscall(const struct pimid_status *st, char *buf, size_t le
     return buf;
 }
 
+static void status_of_wait(struct pimid_status *st, const struct pimid_wait_req *w)
+{
+    st->status = w->status;
+    st->reason = w->reason;
+    st->fault_pe = w->fault_pe;
+    st->fault_vector = w->fault_vector;
+    st->fault_error = w->fault_error;
+    st->fault_addr = w->fault_addr;
+    st->fault_rip = w->fault_rip;
+    st->pinned_pages = w->pinned_pages;
+    st->faults = w->faults;
+    st->fault_pages_on_node = w->fault_pages_on_node;
+}
+
+/* user ring: until the device has completed every command written; polled in the ring page, or with the device's ring
+ * interrupt (and without poll) asleep in RING_WAIT */
+static int ring_wait(pimid_t *d, struct pimid_status *st, unsigned flags)
+{
+    const struct pimid_ring_done *dn = d->ring;
+    const uint32_t want = d->ring_tail;
+    uint32_t status;
+
+    if (!(flags & PIMID_WAIT_POLL) && (d->info.launch_mode & PIMID_LAUNCH_RING_IRQ)) {
+        struct pimid_ring_wait w;
+
+        memset(&w, 0, sizeof(w));
+        w.seq = want;
+        while (ioctl(d->fd, PIMID_IOC_RING_WAIT, &w) && errno == EINTR)
+            ;
+    }
+    while ((int32_t)(__atomic_load_n(&dn->seq, __ATOMIC_ACQUIRE) - want) < 0)
+        __builtin_ia32_pause();
+    status = __atomic_load_n(&dn->status, __ATOMIC_ACQUIRE);
+    d->ring_pending = 0;
+    __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+    if (st) {
+        memset(st, 0, sizeof(*st));
+        st->status = status & 0xff;
+        st->reason = (status >> 8) & 0xff;
+        st->fault_pe = dn->fault_pe;
+        st->fault_vector = dn->fault_vector;
+        st->fault_error = dn->fault_error;
+        st->fault_addr = dn->fault_addr;
+        st->fault_rip = dn->fault_rip;
+    }
+    return (status & 0xff) == PIMID_ST_DONE ? 0 : -1;
+}
+
+static int wait_common(pimid_t *d, struct pimid_status *st, unsigned flags);
+
+/* resident: until the team's PEs have completed the launch handed to them (polled in block 0). A PE that refused a
+ * construct, or a fault that ended the team (seen by a WAIT that does not block, every 2^20 polls), ends the team: its
+ * launch's status is collected and returned. */
+static int team_wait(pimid_t *d, struct pimid_status *st)
+{
+    struct launch *L = (struct launch *)d->mem;
+    const uint32_t gen = d->team_gen;
+    unsigned long spins = 0;
+
+    d->team_pending = 0;
+    while (__atomic_load_n(&L->team_done, __ATOMIC_ACQUIRE) != gen) {
+        if (__atomic_load_n(&L->omp.abort, __ATOMIC_RELAXED))
+            break;
+        if (!(++spins & ((1ul << 20) - 1))) {
+            struct pimid_wait_req w;
+
+            memset(&w, 0, sizeof(w));
+            w.flags = PIMID_WAIT_PEEK;
+            if (!ioctl(d->fd, PIMID_IOC_WAIT, &w) && w.status != PIMID_ST_RUNNING) {   /* the team has ended */
+                d->team = 0;
+                if (w.status != PIMID_ST_IDLE)
+                    __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);
+                if (st) {
+                    memset(st, 0, sizeof(*st));
+                    status_of_wait(st, &w);
+                }
+                return -1;
+            }
+        }
+        __builtin_ia32_pause();
+    }
+    if (__atomic_load_n(&L->team_done, __ATOMIC_ACQUIRE) == gen) {
+        if (st) {
+            memset(st, 0, sizeof(*st));
+            st->status = PIMID_ST_DONE;
+        }
+        return 0;
+    }
+    d->team = 0;   /* a refusal: the team's launch has failed; collected through the driver */
+    wait_common(d, st, 0);
+    return -1;
+}
+
+/* resident: the team ends (its PEs return to their exit) and its launch is collected; nothing without a team */
+void pimid_team_end(pimid_t *d)
+{
+    struct launch *L;
+
+    if (!d || !d->team)
+        return;
+    if (d->team_pending)
+        (void)team_wait(d, NULL);
+    if (!d->team)
+        return;
+    L = (struct launch *)d->mem;
+    __atomic_store_n(&L->team_exit, 1, __ATOMIC_RELEASE);
+    d->team_gen++;
+    __atomic_store_n(&L->team_gen, d->team_gen, __ATOMIC_RELEASE);
+    if (L->sync_local)   /* (1.13.2): the exit generation down the PEs' flags too */
+        __atomic_store_n(&((struct pe_sync *)(d->mem + PE_BLOCK))->gen_f, (L->team_no << 32) | d->team_gen, __ATOMIC_RELEASE);
+    d->team = 0;
+    (void)wait_common(d, NULL, 0);
+    heap_flush(d->heap);
+}
+
 static int wait_common(pimid_t *d, struct pimid_status *st, unsigned flags)
 {
     struct pimid_wait_req w;
 
+    if (d->ring_pending)
+        return ring_wait(d, st, flags);
+    if (d->team_pending)
+        return team_wait(d, st);
     memset(&w, 0, sizeof(w));
     w.flags = flags;
     while (ioctl(d->fd, PIMID_IOC_WAIT, &w)) {
@@ -1062,18 +1549,8 @@ static int wait_common(pimid_t *d, struct pimid_status *st, unsigned flags)
     }
     if (w.status != PIMID_ST_IDLE)
         __atomic_store_n(&d->running, 0, __ATOMIC_RELEASE);   /* the launch has ended: the context takes another */
-    if (st) {
-        st->status = w.status;
-        st->reason = w.reason;
-        st->fault_pe = w.fault_pe;
-        st->fault_vector = w.fault_vector;
-        st->fault_error = w.fault_error;
-        st->fault_addr = w.fault_addr;
-        st->fault_rip = w.fault_rip;
-        st->pinned_pages = w.pinned_pages;
-        st->faults = w.faults;
-        st->fault_pages_on_node = w.fault_pages_on_node;
-    }
+    if (st)
+        status_of_wait(st, &w);
     return w.status == PIMID_ST_DONE ? 0 : -1;
 }
 
@@ -1294,6 +1771,7 @@ static int heap_create(pimid_t *d)
 
 #define STACK_TOUCH (256 * 1024)   /* the thread's stack below pimid_continue, touched so that it is pinned */
 #define CSTK_LEN    (64 * 1024)
+#define XS_ROUND(b) (((size_t)(b) + 63) & ~(size_t)63)   /* an XSAVE image's bytes, to 64 */
 
 static int cont_setup(pimid_t *d)
 {
@@ -1302,7 +1780,7 @@ static int cont_setup(pimid_t *d)
 
     if (!__get_cpuid(1, &a, &b, &c, &x) || !(c & (1u << 27)))
         return -ENOTSUP;   /* no XSAVE enabled by the kernel */
-    if (!__get_cpuid_count(0xd, 0, &a, &b, &c, &x) || b == 0 || CX_OFF + CX_XSAVE + (size_t)b > PE_BLOCK)
+    if (!__get_cpuid_count(0xd, 0, &a, &b, &c, &x) || b == 0 || CX_OFF + CX_XSAVE + 2 * XS_ROUND(b) > PE_BLOCK)
         return -ENOTSUP;
     d->cstk = mmap(NULL, CSTK_LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (d->cstk == MAP_FAILED) {
@@ -1313,6 +1791,7 @@ static int cont_setup(pimid_t *d)
     if (!d->heap && (r = heap_create(d)))
         return r;
     d->cx = d->mem + CX_OFF;   /* block 0 is zeroed at the open: the XSAVE header's reserved bytes are 0 */
+    d->pgin = d->cx + CX_XSAVE + XS_ROUND(b);   /* the page-in stub's image, 64-byte aligned as the frame's */
     return 0;
 }
 
@@ -1703,6 +2182,7 @@ static void cont_note_pe(void)
 
 static __thread struct pimid_launch_req t_creq;
 static __thread int t_cerr;
+static __thread uintptr_t t_cstk_lo, t_cstk_hi;   /* (1.13.2): the thread's stack, which the continuation's PE runs on */
 
 /* the thread, on its own stack while the PE runs: launch, wait, and continue where the PE handed back */
 static void cont_drive(void *arg)
@@ -1741,11 +2221,15 @@ static __attribute__((noinline)) int cont_once(pimid_t *d, unsigned flags)
     t_cerr = 0;
     t_cont = d;
     t_cont_on = 1;
+    thread_stack(&t_cstk_lo, &t_cstk_hi);
     v = pimid_cx_save(d->cx);
     if (v == 0)
         pimid_cx_call_on(cont_drive, d, d->cstk + d->cstk_len);
     if (v == 1) {                   /* on the PE */
         cont_note_pe();
+        if (t_cstk_hi > t_cstk_lo)
+            pe_declare_stack(t_cstk_lo, t_cstk_hi);
+        t_pgin = (d->info.fault_mode & PIMID_FAULTS_REPLAY) ? NULL : d->pgin;
         return 0;
     }
     t_cont_on = 0;                  /* the launch did not start */
@@ -1760,6 +2244,7 @@ int pimid_continue(pimid_t *d, unsigned flags)
         return -EINVAL;
     if (t_cont_on || pimid_on_pe())
         return -EBUSY;
+    pimid_team_end(d);   /* resident: the context's team ends first; a continuation launches through the driver */
     for (tries = 0;; tries++) {
         r = cont_once(d, flags);   /* 0 on the PE */
         /* EFAULT: a mapping the launch listed went away before the driver pinned it (another thread of the
@@ -1779,12 +2264,18 @@ void pimid_return(void)
     if (v == 0)
         pimid_pe_exit();            /* the PE ends at its UD2 */
     t_cont_on = 0;                  /* the thread, back on the host */
+    t_pgin = NULL;
     heap_flush(t_cont->heap);
 }
 
-/* pimid_spm.h's call of pimid_page_in (rdi: the address, rsi: write) from inline assembly: every general register,
- * the flags and the whole XSAVE state are kept, so the compiled kernel around the call keeps its registers; the
- * caller has stepped over its red zone. The XSAVE area (4 KiB, its header zeroed first) is on the stack. */
+/* pimid_spm.h's call of pimid_page_in (rdi: the address, rsi: write) from inline assembly: every general register
+ * and the flags are kept, so the compiled kernel around the call keeps its registers; the caller has stepped over its
+ * red zone. (1.13.2) Where the PE's own page fault brings the page in (faults: replay) or ends the launch, the stub
+ * touches the page itself, as pimid_page_in does there, and calls nothing, so the vector state is untouched. A
+ * continuation on a device that pins goes back to the host for the page (pimid_page_in), whose code may change the
+ * vector state: the whole XSAVE state is kept around the call, in the context's block 0 (t_pgin), not on the PE's
+ * stack, which on a compute unit with a scratchpad is the scratchpad's stack share (pim.pe.stack). Before 1.13.2 the
+ * image was on the stack, and with the stack in the scratchpad a PE that brought a page in took 4 KiB more of it. */
 __asm__(".text\n"
         ".globl pimid_page_in_stub\n"
         ".type pimid_page_in_stub, @function\n"
@@ -1795,22 +2286,35 @@ __asm__(".text\n"
         "    pushq %r8\n    pushq %r9\n    pushq %r10\n    pushq %r11\n    pushq %r12\n    pushq %r13\n"
         "    pushq %r14\n    pushq %r15\n"
         "    pushfq\n"
-        "    subq $4160, %rsp\n"
-        "    andq $-64, %rsp\n"
+        "    movq t_pgin@gottpoff(%rip), %rax\n"
+        "    movq %fs:(%rax), %r14\n"
+        "    testq %r14, %r14\n"
+        "    jnz 2f\n"
+        "    andq $-4096, %rdi\n"
+        "    testl %esi, %esi\n"
+        "    jz 1f\n"
+        "    lock addb $0, (%rdi)\n"
+        "    jmp 3f\n"
+        "1:\n"
+        "    movb (%rdi), %al\n"
+        "    jmp 3f\n"
+        "2:\n"
         "    movq %rdi, %r12\n"
         "    movq %rsi, %r13\n"
+        "    andq $-16, %rsp\n"
         "    xorl %eax, %eax\n"
-        "    movq %rax, 512(%rsp)\n    movq %rax, 520(%rsp)\n    movq %rax, 528(%rsp)\n    movq %rax, 536(%rsp)\n"
-        "    movq %rax, 544(%rsp)\n    movq %rax, 552(%rsp)\n    movq %rax, 560(%rsp)\n    movq %rax, 568(%rsp)\n"
+        "    movq %rax, 512(%r14)\n    movq %rax, 520(%r14)\n    movq %rax, 528(%r14)\n    movq %rax, 536(%r14)\n"
+        "    movq %rax, 544(%r14)\n    movq %rax, 552(%r14)\n    movq %rax, 560(%r14)\n    movq %rax, 568(%r14)\n"
         "    movl $-1, %eax\n"
         "    movl $-1, %edx\n"
-        "    xsave64 (%rsp)\n"
+        "    xsave64 (%r14)\n"
         "    movq %r12, %rdi\n"
         "    movl %r13d, %esi\n"
         "    call pimid_page_in@PLT\n"
         "    movl $-1, %eax\n"
         "    movl $-1, %edx\n"
-        "    xrstor64 (%rsp)\n"
+        "    xrstor64 (%r14)\n"
+        "3:\n"
         "    leaq -120(%rbp), %rsp\n"
         "    popfq\n"
         "    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %r11\n    popq %r10\n"
@@ -1862,8 +2366,13 @@ void pimid_close(pimid_t *d)
 {
     if (!d)
         return;
+    pimid_team_end(d);
     ctx_unregister(d);
     ioctl(d->fd, PIMID_IOC_DESTROY_CONTEXT);
+    if (d->ring) {
+        munmap((void *)d->db, 4096);
+        munmap(d->ring, 4096);
+    }
     close(d->fd);
     stk_unregister(d->stk_slot);
     while (d->nal)

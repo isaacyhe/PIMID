@@ -6,6 +6,275 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.13.2 -- message passing over the device's own datapaths; a compute unit's stack in its scratchpad; the PEs a coherence flush precedes start after its writebacks; OS mode's launch models
+
+Changes to both modes and to OS mode alone. In both modes, PIMID's MPI library moves a message once, over the
+device's own datapaths, in place of an unpriced emulation (8-11); a compute unit keeps its stack in its scratchpad by
+default (7); and the PEs a coherence flush precedes start once its writebacks are in their banks (6). In OS mode,
+OpenMP regions reach the PEs through one of three launch models (1); a launch's and a continuation's coherence flushes
+are made where SE mode makes them (2, 3); an MPI program is reconciled with the DRAM replay as one process (4, 5); and
+two new keys choose how the PE runtimes wait (12) and set the kernel's event costs (13). SE-mode results on the PEs
+move with (7) and (8), and those of message passing between host ranks with (9). Every OS-mode result moves, with
+these changes and with the new root image (Data impact).
+
+**(1) Launch models for OpenMP regions on the PEs: `system.devices[].launch`.**
+- `driver`, the default, is the launch of 1.13.0 and 1.13.1: each parallel region is a system call into the driver
+  (it declares and pins the PEs' memory, writes the launch descriptor and rings the doorbell), and the last PE's end
+  raises an interrupt that wakes the waiting thread.
+- `user_ring`: as a GPU's user-mode submission. When a context is created the driver gives it a command ring in the
+  process's memory and maps a doorbell page of the device into the process. A region writes its command into the ring
+  and stores to the doorbell with no system call; the device reads the command and starts the PEs; the program polls
+  the completion record the device writes into the ring, or, with `launch_config.completion: interrupt`, sleeps until
+  the device's interrupt.
+- `resident`: the first region launches every PE of the context once, through the driver; the PEs then wait on the
+  device, polling, and each later region starts when the program writes its work descriptor and ends at a barrier
+  among its PEs, the last of which marks it done for the polling program. This is SE mode's assumption of PE threads
+  that stay resident, with a real mechanism.
+- Every step is the guest's own code and is timed as such: the system calls, the stores to the ring or the
+  descriptor, the doorbell, the polling loops on the host and on the PEs. The doorbell's crossing, the device's read
+  of the command and the completion's crossing back are each PE's start latency, as before. Serial and MPI kernels
+  continued on the PEs launch through the driver in every model. `user_ring` with `faults: replay` is refused.
+- The PE device (QEMU patch 0016) takes the model as a property; with `driver` it is the device of 1.13.1, register
+  for register: on the 1.13.1 root image a driver-model machine's snapshots are the same files as with 1.13.1. The
+  driver reports the model to libpimid (`pimid_info.launch_mode`), so a program is the same under all three.
+- [os_mode.md](os_mode.md#46-launch-models) says when to use each; [mode_comparison.md](mode_comparison.md#how-close-they-are)
+  gives their factors against SE mode.
+
+**(2) A launch's coherence flush is made before its PEs start, and its PEs start at its doorbell (OS mode).**
+- **The problem.** Started warm, an OpenMP launch's PEs in OS mode waited behind the launch's coherence flush: with
+  DDR5 on 8 PEs, STREAM triad's and histogram's mean PE memory latency was 110 cycles against 33-37 started cold (SE
+  mode: 41-42), and their busiest PE took up to 1.5 times SE mode's time.
+- **The root cause.** SE mode flushes at the region's start on the host, before its PEs run: the flush's writebacks
+  go to the memory controller first, and the device's clock starts after the flush and the launch. OS mode walked the
+  flush at the launching core's block after the doorbell and started the PEs at once, and a PE's clock did not count
+  the time before its launch, so the PEs' memory accesses were placed before the host's on the memory controller's
+  clock: the flush's writebacks fell among them.
+- **The fix.** The flush is walked at the doorbell, its writebacks leaving from the launching core's clock; each PE
+  starts at its doorbell's time (as a woken CPU resumes at the time of its interrupt; the wait is not counted as the
+  PE's activity), then pays its start latency and the flush; the launching core pays the flush as before. Started
+  warm, the PEs' first accesses still met the end of the flush's writebacks at the memory controller; (6) makes them
+  wait for it.
+
+**(3) A continuation makes SE mode's coherence flush at its region's start (OS mode).**
+- **The problem.** A serial or MPI kernel continued on its PE made no coherence flush in OS mode; SE mode flushes at
+  the region's start.
+- **The fix.** When the region begins on the PE, the host's dirty lines are written back from the host and the PE is
+  charged the flush before the region's work; an MPI kernel's ranks, released by the last to arrive, start after it.
+- **Measured, (1) to (3) alone** (on the 1.13.1 root image, the OS-mode gate's 103 cells, `launch: driver`): the 60
+  cells without PE work (hosts alone on 1, 4 and 16 CPUs, the calibration suite, two memory nodes, MPI on the host)
+  are unchanged, bit for bit (run time, statistics and run log), and their 17 snapshots are the same files. The 43 PE
+  cells move, every one making a timed launch or a continuation: the PE programs by -3.9 to +40.7 % (median of the
+  absolute change 0.84 %), the OpenMP target programs by -70 to +30 % (median 2.9 %). The largest moves are a warm
+  OpenMP STREAM triad on 8 PEs (+41 %: its flush now precedes its PEs) and the target histogram on 64 PEs (-70 %).
+
+**(4) An MPI program with PIMID's MPI is reconciled as one process (OS mode).**
+- **The problem.** In OS mode the ranks of an MPI program with PIMID's MPI (`os_config.mpi_runtime: pimid`, more than
+  one rank) were never reconciled with the replayed DRAM controller. No epoch of the replay was folded during the
+  region, so every access was priced by the analytical service (no replayed epoch yet; 25 cycles for a PE's access
+  to DDR5 in BFS on 8 PEs), no over-charge was refunded and no delay applied. A 2-D stencil or BFS on 8 PEs took
+  1.17-1.30 times its SE-mode time. Ranks on the host's cores were priced the same way.
+- **The root cause.** The rank count reached the simulator in OS mode as in SE mode. With more than one rank, the
+  replay took the program for SE mode's message passing, whose ranks are folded and settled at their rendezvous, and
+  OS mode does neither: the guest runs the program as one process. The replay's single-process fold, which folds and
+  reconciles at every phase barrier, was switched off by the same test.
+- **The fix.** In OS mode an MPI program is priced as one process, whatever its rank count: the replay folds its
+  accesses at every phase barrier and reconciles each core's balance there, as for any other OS-mode program. A rank
+  is not settled at each rendezvous as in SE mode ([mode_comparison.md](mode_comparison.md), "The DRAM charges of
+  ranks on the PEs").
+- **Measured, alone** (the gate's 103 OS-mode cells): it moves only programs with PIMID's MPI and more than one rank.
+  The 16 cells with their ranks on the host's cores move by -13.1 to +15.7 %, and histogram on 8 and 64 PEs by -23 %
+  and -45 %. The 11 MPICH cells, the single-rank cells and every other cell are unchanged.
+
+**(5) A core keeps its over-charge refund when the REP-string throttle has required nothing of it (OS mode).**
+- **The problem.** In OS mode a core's over-charges were refunded only up to the delays it had received in the
+  region, so a core never delayed got none back. With (4) alone, the ranks of BFS on 8 PEs (DDR5) were refunded
+  nothing and each kept 16-18 k PE cycles of over-charge to the region's end.
+- **The root cause.** The REP-string throttle (OS mode only) gives a core, at each phase barrier, the larger of its
+  DRAM balance and the delays the throttle still requires of it: its largest requirement less the delays it has
+  received. A core the throttle had never required anything of was given a requirement of 0, so its negative balance
+  was held at minus the delays it had received.
+- **The fix.** The throttle's bound applies only to a core it has required delays of. Any other core is reconciled on
+  its balance alone, as in SE mode, where the throttle is off.
+- **Measured, alone** (the gate's 103 OS-mode cells): 53 cells move. The host programs, the calibration suite, the two
+  memory nodes and the PE kernels (36 cells) by -1.7 to +2.2 %, median 0.2 %; MPI between host ranks with PIMID's MPI
+  (6 cells) by -20.8 to +5.0 %, and histogram on 64 PEs by +1.8 %; the OpenMP target programs (10 cells) by -26 to
+  +106 %, median 12 %. Their PEs wait for each other in a polling loop of the runtime, and refunded, the waiting PEs
+  poll at the latency the replay measured, not the one they were over-charged: `gemv_target` on 64 PEs took twice as
+  long, its wait loop running 3.7 times as many iterations on one shared word, until (12) gave every PE a flag of its
+  own.
+
+**(6) The PEs a coherence flush precedes start once its writebacks are in their banks (both modes).**
+- **The problem.** After (2), started warm, the PEs' first accesses still met the end of the flush's writebacks at the
+  memory controller: with DDR5 on 8 PEs STREAM triad's mean PE memory latency was 86 cycles in OS mode and 42.3 in SE
+  mode, against 28.0 and 31.4 started cold.
+- **The root cause.** A PE reads its DRAM banks directly, not through the host controller's queues. Both modes let its
+  accesses enter the banks while the flush's writebacks were still being written there, so the PEs paid the drain
+  of a flush they could not have overtaken in a part where the flush is a fence.
+- **The fix.** A flush's writebacks are tagged with its fence; the replay holds the accesses of the PEs it precedes at
+  its closed-loop gate until the tagged writes are done, and the wait goes into each PE's balance, so the
+  reconciliation delays the PE's clock by it: the drain is the DRAM model's own. The PEs: in OS mode a launch's PEs,
+  each at its start, and a continuation's PE; in SE mode every device core, or a thread-MPI rank's own PE. A flush's
+  writebacks reach the controller at their own stamps, outside every core's closed loop. A thread-MPI rank's PE counts
+  its cycles from its own start, so the fence's end is moved onto that rank's clock before the PE is held. The DRAM
+  model's report gives the fences, the core starts held behind one and the cycles they waited.
+- **A cold start holds no setup writebacks (SE mode).** Under `simulation.roi_start: cold`, the coherence flush a
+  thread-MPI kernel makes at its entry barrier, just before the region's baseline, is now written back untimed, as a
+  cold start writes the setup's dirty lines back in OS mode and in SE mode's serial and OpenMP regions, whose flush
+  comes after the baseline and finds them clean. Since 1.12.18 its writebacks were sent to the memory controller
+  inside the region, the only setup writebacks a cold region still held; with the fence, the ranks would have waited
+  for their drain (MPI on 8 PEs, cold: about 11 k writebacks of 64 bytes). `warm` keeps them inside the region, as
+  before.
+- **Measured** (DDR5, OpenMP on 8 PEs, started warm): STREAM triad's mean PE memory latency is 31.7 cycles in SE mode
+  and 33.3 in OS mode; OS mode's PEs wait longer for the drain, its warm flush being larger. A device-only run makes no
+  flush and is unchanged; in SE-mode co-simulation with message passing, the 1.13.2 code with 1.13.1's stack and
+  scratchpad moves STREAM triad (HBM3) by -0.001 % and histogram (DDR5, 4 host cores) by +0.06 %. In the mode
+  comparison's SE-mode MPI cells on 8 PEs, started cold, PEs wait in one cell of ten (BFS on DDR5: 2 PEs, 1,198 cycles
+  in all); started warm, in all ten, 1 to 7 PEs for the drain.
+
+**(7) A compute unit keeps its stack in its scratchpad by default: `pim.pe.stack: auto` (both modes).**
+- **The problem.** A compute unit's stack was in its DRAM (`pim.pe.stack: dram`, the default from 1.12.18). The PE has
+  no cache, so every stack access, a compiler's register spill included, was a DRAM access, and a kernel's run time
+  depended on where each thread's stack started within a DRAM row: a change of 64 bytes in a library's thread-local
+  storage moved BFS on 16 HBM3 bank PEs by up to +6.4 %. UPMEM keeps each tasklet's stack in its WRAM.
+- **The change.** `auto`, the new default, puts the stack in the scratchpad where the PE has one that holds
+  `pim.pe.spm_stack_bytes` and leaves the kernel at least 128 bytes, else in the PE's DRAM; the run log says which.
+  `pim.pe.spm_bytes` is 8192 by default (4096 before) and `spm_stack_bytes` 4096 (8192 before), so the kernel keeps
+  the 4096 bytes it had. `spm` without a scratchpad is refused. The 8 KB scratchpad is priced as such (CACTI: 0.132 ns
+  per access against 0.102 ns; 16 PEs at HBM3 banks take 0.22 mm² more, 0.7 % of the device's logic area). In OS mode
+  each PE declares its stack at its entry (libpimid, op 3095) and the simulator claims it as SE mode does. In-order
+  and out-of-order PEs, which have an L1 data cache and no scratchpad, are unchanged.
+- **The PE a co-simulation's region moves to claims the stack (SE mode).** The thread that opens a co-simulation's
+  region (a serial kernel's thread, an OpenMP master) reaches its region's start on its host core and moves to its PE
+  after it, so no PE claimed a stack whose used frames lie above the thread's stack pointer at that point: with
+  `stack: spm` (since 1.12.18) and `auto` such a thread's stack accesses went to the PE's DRAM. The PE now claims the
+  stack when the thread arrives on it. SE mode's serial BFS ran 1.46 times OS mode's time because of it.
+- **The stack is its frames.** A thread's TLS and control block, which glibc keeps above the thread's initial stack
+  pointer, were counted in its stack span and placed in the scratchpad with it: a message-passing rank's span was
+  3.4-3.6 KB, of which its frames were 0.3-0.9 KB. The span and the scratchpad's stack are now the frames alone.
+- **Three guest fixes the 4 KB share showed** (OS mode). libpimid's page-in stub, which a PE enters when a transfer
+  needs a page that is not present, kept a 4 KB XSAVE image on the PE's stack; it now touches the page itself where
+  the PE's own fault brings the page in, and keeps the vector state in the context's memory where a continuation goes
+  back to the host for the page. The OpenMP target PE runtime kept three arrays for 64 arguments on the stack in a
+  teams region's parallel region (1.7 KB); they now take the region's arguments, and the target programs' spans fell
+  from 2.5-4.1 KB to 1.1-1.7 KB. `pimid-pe-test`'s continuation computed on a 4 KB array of its own stack; it is 1 KB.
+- The largest stack span measured is 2,500 bytes (MPI BFS on 8 PEs in OS mode; 908 in SE mode), within the 4096-byte
+  share; a run whose span exceeds the share stops with an error naming both values, as before.
+
+**(8) Message passing moves its bytes once, over the device's own datapaths (both modes).**
+- **The problem.** PIMID's MPI library (`libpimid_mpi.so` in SE mode, the guest's in OS mode) moved a message through
+  an emulation transport: unpriced mailboxes and staging buffers, the message charged a modelled latency (the path
+  through the memory hierarchy and a network round trip), and each point-to-point call and collective step a fixed
+  110-cycle handshake primitive. No part of the device moves a message that way.
+- **The transport.** Each rank owns an endpoint in the memory of the PE that runs it: a ring of 256 header lines per
+  source and a ring of 256 FIN lines per peer. A message of at most 32 bytes rides in its header line; a larger one is
+  a request to send, whose header holds the buffer's address: the receiver pulls the bytes into its own buffer and
+  writes a FIN line back. Every line is one of the PE's memory accesses (the epoch replay for DRAM; a line in another
+  PE's memory crosses the device network as a request and a response), and so are the collectives' copies of user
+  data. The sender's clock when it writes the header stamps the message; the receiver goes on no earlier than the
+  stamp; a wait is not timed.
+- **Who copies: `pim.pe.mpi_copy`.** `engine`: the PE's message engine writes the lines and makes the copies; the
+  engine is the scratchpad's DMA engine moving memory to memory, so it adds no hardware (its lines count as DMA lines
+  in the power report; `zsim.out` reports `mpiEngOps`, `mpiEngLines` and `mpiEngCycles`). `pe`: the library's fixed
+  8-byte-word copy loop, executed by the PE, each load and store priced. `auto`, the default: `engine` where the PE has
+  the engine (a compute unit with a scratchpad and DMA staging), else `pe`; `engine` on a PE without one is refused.
+- The run log prints `[mpi] one-copy transport:` with the messages (inline and pulled; by engines, copy loops and host
+  ranks), the FIN lines, the engine's commands and bytes and the `MPI_ANY_SOURCE` decisions.
+  [cosim.md](cosim.md#mpi-semantics) describes the transport; [os_mode.md](os_mode.md) section 4.5 its pricing in OS
+  mode.
+
+**(9) MPI between host ranks: two copies through host memory, no device network (both modes).**
+- **The problem.** Ranks on the host's cores (a baseline run without offload) were charged the device's message
+  latencies and network round trips, as ranks on PEs.
+- **The fix.** A host rank copies a message twice, into a copy the receiver then reads, and writes the header with its
+  own stores; its barrier is dissemination rounds of flag stores and loads. All of it is priced through the host's
+  caches, and a host rank never reaches the device network: the barrier op charges it nothing, and a message that
+  would reach the device network from a run without offload stops the run with an error.
+
+**(10) `MPI_ANY_SOURCE` decided by simulated time; real nonblocking requests (both modes).**
+- A receive from `MPI_ANY_SOURCE` takes the message with the earliest stamp once no rank can still send it an earlier
+  one (ties: the lowest rank), so its choice depends on simulated time alone and a run repeats exactly, in both modes.
+  Before, it took the oldest message in the rank's mailbox: the order in which the ranks' host threads posted them,
+  repeatable but an order of the simulator's run, not of simulated time.
+- `MPI_Isend` posts its header and returns; an `MPI_Irecv` is received when the rank next waits (`MPI_Wait`,
+  `MPI_Waitall` or a blocking call), posted receives first and in the order posted. `MPI_Status`, `MPI_STATUS_IGNORE`,
+  `MPI_ANY_SOURCE` and `MPI_PROC_NULL` have MPICH's layout and values, so a program built against MPICH's `mpi.h`
+  runs unchanged (PIMID's `MPI_ANY_SOURCE` was -1, MPICH's `MPI_PROC_NULL`).
+- Per source, messages are received in the order sent; tags are not matched, as before. `MPI_Send` of a message over
+  32 bytes completes at its FIN, as a synchronous send: a program that counts on MPI buffering a large message its
+  peer has not received yet waits forever.
+
+**(11) Removed.** The emulation transport (its mailboxes, staging and copy buffers, the transport ranges, OS mode's
+transport window), the magic op 2060 (a guest library that issues it stops with an error), and the runtime primitives
+`mpi_p2p_protocol` and `mpi_collective_step`: `simulation.pim_runtime.mpi_p2p_protocol_*` and
+`mpi_collective_step_*` are refused with a message naming the transport, and the run log's `[pim-runtime] costs` line
+no longer lists them. `mpi_barrier` and `mpi_reduction_step` stay.
+
+**(12) `system.devices[].pe_sync`: how the PE runtimes of OS mode wait.** `local`, the default: every wait spins on a
+flag in the waiting PE's own memory (a dissemination barrier; a job handed down a binomial tree), the algorithms SE
+mode's runtime model prices. `central`: one shared word, as from 1.13.0 to 1.13.1. Refused in SE mode. Measured on 64
+PEs: the OpenMP target GEMV takes 4.15 M cycles with `local` and 4.35 M with `central`, the target histogram 8.73 M
+and 8.56 M, libpimid's OpenMP STREAM triad 0.683 M and 0.693 M.
+
+**(13) `system.hosts[].os_config.event_cycles`**: per-class overrides of the kernel event-cost profile in the
+configuration (`{wake: 3130}` replaces the profile's wake-up cost and keeps its other classes). An unknown class or a
+value outside 0 to 100,000,000 cycles is refused; a `PIMID_SYS_<CLASS>_CYCLES` variable still wins for one run.
+
+**(14) `benchmarks/pim_kernels/mpi_micro`**: ping-pong, exchange and any-source microbenchmarks of the transport,
+built with MPICH's `mpi.h` into the SE-mode kernels and the root image
+([benchmarks.md](benchmarks.md#the-message-passing-microbenchmarks)).
+
+**(15) The root image and the OpenMP target toolchain** hold the new driver, libpimid, PIMID's MPI library, the target
+PE runtime and the checks: the kernels (`bzImage` sha256 8680c9bf..., `bzImage-trimmed` dc18d1c9..., as in the image
+of (1)), the root image (`initramfs.cpio.gz` d2b237f6..., `libpimid.a` 16e76ea3...) and the toolchain's PE runtime
+(`pimid_omp_pe.o` 1ffead9c...). Two builds, from two checkouts in different directories on two machines (an AMD and
+an Intel node), give the same files.
+
+**Data impact.** Every checksum and check is unchanged, in both modes.
+- **SE mode** (35 cells of the PE-count, placement, core-model and offload sweeps on HBM3, and two DDR5 cells):
+  - (6) moves no device-only run: on 11 cells, the 1.13.2 code before (8) with 1.13.1's stack and scratchpad
+    (`stack: dram`, `spm_bytes: 4096`) gives 1.13.1's results, bit for bit (run time, energy and every reported
+    figure). In co-simulation, where the host's flush precedes the PEs, the same
+    control moves message-passing STREAM triad (HBM3) by -0.001 % and histogram (DDR5, 4 host cores) by +0.06 %;
+    with (7), by -8.10 % and -2.03 %.
+  - (7) moves every run on compute units: MPI BFS by -20 % (16 to 64 PEs) to -39 % (one PE), stencil by -16 to
+    -18 %, STREAM triad by -8.5 to -9.3 %, GEMV by -2.9 to -3.3 %, histogram by -1.9 to -2.2 %, OpenMP BFS by -18 to
+    -27 % on 1 to 32 PEs and OpenMP stencil on 16 PEs by -11 %. OpenMP BFS on 64 PEs slows by +26 %: its traffic
+    crosses one link of the device network, which carries 462 M flit-cycles at every PE count and serves at most 2
+    per cycle; 1.13.1's 198 M cycles would have needed 2.34 per cycle, and 1.13.2's 245 M need 1.88. In-order and
+    out-of-order PEs, and runs on the host alone, are unchanged. In co-simulation, the stack claim on the PE a
+    region's thread moves to changes OpenMP regions by -0.20 to +0.48 % (GEMV, histogram, stencil and STREAM triad
+    on DDR5 with one host core, and the five kernels on HBM3 with 16 host cores).
+  - (8) and (9) move message passing: MPI BFS on 16 to 64 PEs by -4.9 to -5.2 %, stencil on 4 to 64 PEs by -0.1 to
+    -5.6 % (the most on 64 PEs), MPI between 16 host ranks by -8.5 % (BFS) and -1.5 % (stencil); one rank alone does
+    not move. The same step made the stack its frames alone (7): with it OpenMP BFS on 64 PEs moves by -1.5 %, the
+    other OpenMP cells by at most 0.01 %. Every other cell moves by at most 0.2 %.
+  - The sweeps' ratios, 1.13.1 → 1.13.2: under message passing, stencil from 1 to 64 PEs 60.5× → 64.6×; BFS 12.0×,
+    23.7× and 45.3× at 16, 32 and 64 PEs → 9.9×, 19.2× and 36.4× (one PE gains most from the stack); GEMV,
+    histogram and STREAM triad 63.4-64.5× → 63.7-64.0×. Under shared memory, BFS 8.2× and 20.5× at 16 and 64 PEs →
+    7.2× and 12.1×. At 16 PEs message passing takes 0.71× the shared-memory time on BFS (0.79×) and 0.78× on
+    stencil (0.85×). The core model's span on message-passing histogram stays 1.58×, and channel PEs take
+    0.998-1.000× the time of bank PEs on histogram and GEMV (1.002-1.012×).
+- **OS mode** (the gate's 103 cells, against 1.13.1): every cell moves; every checksum and check is unchanged, and
+  runs on two AMD machines and one Intel machine give the same results, bit for bit, as do
+  repeats under scheduling jitter. By group (median of the absolute change in brackets): hosts alone on 1 CPU -0.5 to
+  +97.1 % (0.2 %), on 4 and 16 CPUs -85.1 to +64.1 % (15.7 %); the calibration suite -2.1 to -0.6 %; two memory nodes
+  -6.0 to +0.4 % (0.3 %); the PE programs -52.4 to +46.6 % (4.7 %); the OpenMP target programs -76.3 to +6.4 %
+  (10.2 %).
+  - PIMID's MPI between host ranks gains most, histogram on 16 ranks by -85 %: its ranks no longer wait in the kernel
+    (6.07 M kernel instructions in 1.13.1, 0.90 M now), with (4), (5) and (9). The target histogram on 64 PEs, by
+    -76 %, with (5) and (12).
+  - Programs whose ranks or threads wait by polling (MPICH's ranks, OpenMP's threads) move with when the others
+    arrive, their own work unchanged: MPICH GEMV on 4 host CPUs takes +64 % for 98 % more user instructions, all of
+    them waiting.
+  - One cell moves by +97.1 %: one-rank MPI histogram on the co-simulation's host baseline, an 84 us region that a
+    timer interrupt of the guest's kernel (1,000 Hz) now falls inside, its handler running 9.0 k kernel instructions
+    from the caches the cold start emptied; the region starts 55 ms of guest time later than in 1.13.1. The same
+    program on the host-only configuration takes no interrupt and moves by -0.02 %.
+- **The mode comparison** ([mode_comparison.md](mode_comparison.md#how-close-they-are)): OS/SE run time, median over the
+  five kernels on DDR5 and HBM3, started cold: serial kernels 1.00, MPI on 8 PEs 0.84, OpenMP on 8 PEs 1.33 with
+  `driver`, 1.00 with `user_ring` and 1.20 with `resident`. Started warm, the PEs of an OpenMP launch start after the
+  flush's drain in both modes; MPI between host ranks is 1.5-6.6 times SE mode in OS mode with PIMID's MPI.
+
 ## 1.13.1 -- a device network priced from its statistics, a slow SE-mode syscall kept on its core, a version-free image
 
 Two fixes on 1.13.0, a root image that no longer carries PIMID's version number, the two calibration profiles refitted on

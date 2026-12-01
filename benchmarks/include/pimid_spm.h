@@ -1,7 +1,7 @@
 /* pimid_spm.h -- the processing element's scratchpad (1.12.18).
  *
  * A compute-unit PE (pe_type alu_core) has a small private RAM next to its
- * datapath, sized by pim.pe.spm_bytes (default 4096; 0 = none). Its loads and
+ * datapath, sized by pim.pe.spm_bytes (default 8192, of which the PE's stack takes 4096; 0 = none). Its loads and
  * stores inside that RAM cost the RAM's access time (CACTI, at the logic node)
  * instead of a DRAM access. Nothing reaches it automatically: as on a real PIM
  * element (UPMEM's WRAM, an HBM-PIM register file), the KERNEL moves data in

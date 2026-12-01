@@ -36,6 +36,7 @@ static thread_local uint32_t t_recChg = 0;
 /* (1.12.189): the core of the access being recorded and whether it waits for it; the record this thread made last (its
  * epoch, index, core and the refund its charge took), for chargeLast */
 static thread_local uint32_t t_recCore = ~0u;
+static thread_local uint32_t t_recFence = 0, t_fenceNext = 0;   // (1.13.2): see fenceTag, fenceNextDeviceCore
 static thread_local uint8_t t_recHold = 0;
 static thread_local uint32_t t_recDma = 0;   // (1.12.189): the DMA transfer being recorded on this thread (0: none)
 static thread_local bool t_lastOk = false;
@@ -118,7 +119,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     hostOnly_ = hostOnly;   // 1.12.18
     {   /* 1.12.17: message passing (thread-MPI) replays in cut mode */
         const char* r = getenv("PIMID_MPI_RANKS");
-        cutMode_ = (r && atoi(r) > 1 && !getenv("PIMID_MPI_RANK"));
+        cutMode_ = (r && atoi(r) > 1 && !getenv("PIMID_MPI_RANK") && !getenv("PIMID_SYSTEM_MODE"));   // OS mode: one process
         if (PEMemoryInterface::singleProcCut()) cutMode_ = true;   // 1.12.18: single-process runs too
         mpiHost_ = cutMode_ && PEMemoryInterface::mpiThreadDetPricing();   // (1.12.153): see mpiHost_
     }
@@ -537,6 +538,12 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
     Rec rc{stamp, addr, mi, (uint8_t)(isWrite ? 1 : 0), ch, shadow, grp,
            (mpiHost_ && isHostMi(mi)) ? t_recSrc : ~0u, t_recChg, (uint8_t)(t_recTail ? 1 : 0)};   // (1.12.153): source, charge; (1.12.181): tail
     rc.core = t_recCore; rc.hold = t_recHold; rc.dmab = t_recDma;   // (1.12.189)
+    /* (1.13.2): a flush's writeback. The caches issue it at the walk, and the walking core pays the flush's time: it is
+     * no access a core waits for, so it reaches the controller at its own stamp, outside every core's closed loop (on a
+     * core's timeline it moved with that core's unapplied balance: a continuation's flush, recorded on the first host
+     * core, left that much later and held the fenced PE as long) */
+    if (t_recFence) { rc.fence = t_recFence; fences_[t_recFence].n++; rc.core = ~0u; rc.hold = 0; }
+    if (t_fenceNext && !isHostMi(mi) && rc.core != ~0u) { fencePend_[rc.core] = t_fenceNext; t_fenceNext = 0; }   // (1.13.2)
     if (g_repThrottle && t_recRepLine) rc.rep = 1;   // system mode: a REP string's line access (REP throttle)
     if (t_recPf && isHostMi(mi)) {
         rc.pf = 1;
@@ -613,6 +620,100 @@ void DramEpochReplay::pfApply(uint32_t core, int64_t corr) {
     if (k == cl_.end() || !k->second.on) return;
     k->second.diff += (double)corr;
     k->second.ledBase += (double)corr;   // (1.12.216): a host core's prefetch; counted in every balance (see settleMark)
+}
+
+/* (1.13.2): the controller address of a host line (hostAccess records it there) */
+void DramEpochReplay::hostLineAddr(uint64_t lineAddr, uint64_t& addr, uint32_t& ch) {
+    addr = 0; ch = 0;
+    if (hostOnly_) {
+        /* the host memory's own controller: the line's physical address,
+         * decoded by Ramulator's address mapper from the YAML */
+        addr = lineAddr << lineBits_;
+        if (hostRoBaRaCoCh_ && !counts_.empty()) ch = (uint32_t)((addr >> txBits_) % (uint64_t)std::max(1, counts_[0]));
+    } else {
+        if (!hostTarget_) panic("DramEpochReplay %s: a host interface on the shared array needs the device placement (setHostTarget)", name_.c_str());
+        uint32_t unit = 0, slot = 0; uint64_t row = 0, colLine = lineAddr;
+        hostTarget_(lineAddr, unit, slot, row, colLine);
+        /* System mode: a line of the guest's node 1 sits at its own row of its unit's bank (the device's address map,
+         * PEMemoryInterface::guestNode1Place): the host's access opens that row in every chip of the rank, so its row
+         * is a chip's row already and is not divided by the chips; it is sent once at chip 0's address, as below. */
+        const bool node1Row = zinfo->guestMem.on && guestNodeOf((uint64_t)lineAddr << lineBits_, nullptr) == 1;
+        if (chipSplit_ && node1Row) {
+            addr = composeAddr(unit, slot, row, colLine, &ch, 0);
+        } else if (chipSplit_) {
+            /* 1.12.18: a host access drives every chip of the rank in lock step:
+             * its row is chips_ x the per-chip row (the PE row model's stripe is one chip's page), the same
+             * bank and row in every chip. (1.12.151): sent ONCE, at chip 0's address; the controller
+             * (pimid_lockstep_chips) drives the rank's chips with it -- one queue entry, one rank-wide command
+             * per step on the CA bus, one burst. Before, each chip was a request of its own (copy 0 counted,
+             * the others source_id 4/6 shadows), so the queue held 4 entries per host request.
+             * hostTarget gives the unfolded row: the division by the chips comes first, and composeAddr folds the
+             * host row onto the bank's rows after it, so every row of a bank is reachable and host addresses alias
+             * only at the period of that fold, not at 1 / chips of it. */
+            const uint64_t s = hostRowSlots_ ? hostRowSlots_ : 1;
+            const uint64_t stripe = (row * s + slot) / chips_;
+            slot = (uint32_t)(stripe % s); row = stripe / s;
+            addr = composeAddr(unit, slot, row, colLine, &ch, 0);
+        } else {
+            addr = composeAddr(unit, slot, row, colLine, &ch);   // folds the unfolded host row as rowOf folds a PE's
+        }
+    }
+}
+
+/* (1.13.2): see the header */
+void DramEpochReplay::fenceTag(uint32_t id) { t_recFence = id; }
+void DramEpochReplay::fenceNextDeviceCore(uint32_t id) { t_fenceNext = id; }
+
+void DramEpochReplay::fenceSeal(uint32_t id) {
+    if (!id) return;
+    futex_lock(&lock_);
+    Fence& F = fences_[id];
+    F.sealed = true;
+    fenceN_++;
+    if (F.done >= F.n) fenceRelease(F);
+    futex_unlock(&lock_);
+}
+
+void DramEpochReplay::fenceCore(uint32_t id, uint32_t core) {
+    if (!id || core == ~0u) return;
+    futex_lock(&lock_);
+    fencePend_[core] = id;
+    futex_unlock(&lock_);
+}
+
+void DramEpochReplay::fenceCoreStart(uint32_t core, uint64_t devCycles) {
+    if (core == ~0u) return;
+    futex_lock(&lock_);
+    fenceStart_[core] = devCycles;
+    futex_unlock(&lock_);
+}
+
+void DramEpochReplay::fenceDevice(uint32_t id) {
+    if (!id) return;
+    futex_lock(&lock_);
+    fenceAll_ = id;
+    fenceAllSeen_.clear();
+    futex_unlock(&lock_);
+}
+
+/* one of the fence's writes is done (its data in its bank). Under lock_. */
+void DramEpochReplay::fenceDone(uint32_t id, uint64_t tick) {
+    auto fi = fences_.find(id);
+    if (fi == fences_.end()) return;
+    Fence& F = fi->second;
+    F.done++;
+    if (tick > F.lastDone) F.lastDone = tick;
+    if (F.sealed && F.done >= F.n) fenceRelease(F);
+}
+
+/* the fence is done: the cores it held go on. Under lock_. */
+void DramEpochReplay::fenceRelease(Fence& F) {
+    std::set<uint32_t> held;
+    held.swap(F.held);
+    for (uint32_t core : held) {
+        auto k = cl_.find(core);
+        if (k != cl_.end()) clRelease(k->second);
+    }
 }
 
 uint32_t DramEpochReplay::hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cycle, uint32_t srcId, bool isWrite, bool adjustedClock) {
@@ -721,43 +822,8 @@ uint32_t DramEpochReplay::hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cy
     t_recChg = v; t_recCore = srcId; t_recHold = (isWrite || t_recPf) ? 0 : 1;   // a prefetch: no core waits for it
     if (!zinfo->terminationConditionMet) {
         uint64_t addr = 0; uint32_t ch = 0;
-        if (hostOnly_) {
-            /* the host memory's own controller: the line's physical address,
-             * decoded by Ramulator's address mapper from the YAML */
-            addr = lineAddr << lineBits_;
-            if (hostRoBaRaCoCh_ && !counts_.empty()) ch = (uint32_t)((addr >> txBits_) % (uint64_t)std::max(1, counts_[0]));
-        } else {
-            if (!hostTarget_) panic("DramEpochReplay %s: a host interface on the shared array needs the device placement (setHostTarget)", name_.c_str());
-            uint32_t unit = 0, slot = 0; uint64_t row = 0, colLine = lineAddr;
-            hostTarget_(lineAddr, unit, slot, row, colLine);
-            /* System mode: a line of the guest's node 1 sits at its own row of its unit's bank (the device's address map,
-             * PEMemoryInterface::guestNode1Place): the host's access opens that row in every chip of the rank, so its row
-             * is a chip's row already and is not divided by the chips; it is sent once at chip 0's address, as below. */
-            const bool node1Row = zinfo->guestMem.on && guestNodeOf((uint64_t)lineAddr << lineBits_, nullptr) == 1;
-            if (chipSplit_ && node1Row) {
-                addr = composeAddr(unit, slot, row, colLine, &ch, 0);
-                recordAddr(epoch, stamp, addr, ch, isWrite, mi);
-            } else if (chipSplit_) {
-                /* 1.12.18: a host access drives every chip of the rank in lock step:
-                 * its row is chips_ x the per-chip row (the PE row model's stripe is one chip's page), the same
-                 * bank and row in every chip. (1.12.151): sent ONCE, at chip 0's address; the controller
-                 * (pimid_lockstep_chips) drives the rank's chips with it -- one queue entry, one rank-wide command
-                 * per step on the CA bus, one burst. Before, each chip was a request of its own (copy 0 counted,
-                 * the others source_id 4/6 shadows), so the queue held 4 entries per host request.
-                 * hostTarget gives the unfolded row: the division by the chips comes first, and composeAddr folds the
-                 * host row onto the bank's rows after it, so every row of a bank is reachable and host addresses alias
-                 * only at the period of that fold, not at 1 / chips of it. */
-                const uint64_t s = hostRowSlots_ ? hostRowSlots_ : 1;
-                const uint64_t stripe = (row * s + slot) / chips_;
-                slot = (uint32_t)(stripe % s); row = stripe / s;
-                addr = composeAddr(unit, slot, row, colLine, &ch, 0);
-                recordAddr(epoch, stamp, addr, ch, isWrite, mi);
-            } else {
-                addr = composeAddr(unit, slot, row, colLine, &ch);   // folds the unfolded host row as rowOf folds a PE's
-                recordAddr(epoch, stamp, addr, ch, isWrite, mi);
-            }
-        }
-        if (hostOnly_) recordAddr(epoch, stamp, addr, ch, isWrite, mi);
+        hostLineAddr(lineAddr, addr, ch);   // (1.13.2): the address rule, factored out
+        recordAddr(epoch, stamp, addr, ch, isWrite, mi);
     }
     t_recChg = 0; t_recCore = ~0u; t_recHold = 0;
     if (v > 0) rawHPriced_.fetch_add(1, std::memory_order_relaxed); else rawHBoot_.fetch_add(1, std::memory_order_relaxed);
@@ -1181,6 +1247,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             if (!f.out && f.hold && roiMarked_ && curTick_ + 1 > lastHeldDone_) { lastHeldDone_ = curTick_ + 1; }   // (1.12.189): a core waited for it
             const bool gated = f.gated; const uint32_t fcore = f.core; const bool fdma = f.dmab != 0, fhold = f.hold, fout = f.out;   // (1.12.189)
             const bool fpfg = f.pfg; const uint32_t fpfTag = f.pfTag; const uint64_t fseq = f.seq;   // (1.12.216): fseq
+            const uint32_t ffence = f.fence;   // (1.13.2)
             if (fpfTag && fcore < kPfCores) {   // a prefetch's replayed completion: its consumer's wait settles once the earlier ones have
                 const int64_t delta = (int64_t)latCyc - (int64_t)f.chg;
                 int64_t corr = 0;
@@ -1199,6 +1266,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
                 if (corr) pfApply(fcore, corr);
             }
             inflight_.erase(it);
+            if (ffence) fenceDone(ffence, curTick_ + 1);   // (1.13.2): one of a flush's writebacks is in its bank
             if (fpfg) {   // the prefetch frees its core's superqueue entry
                 auto k = cl_.find(fcore);
                 if (k != cl_.end()) { if (k->second.pfOut) k->second.pfOut--; if (!gated) clRelease(k->second); }
@@ -1224,6 +1292,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
              * at a full queue's door was waiting for this controller; its latency used to start only when it
              * entered the queue, so the wait was charged to no core. */
             inflight_[w.id] = Inflight{burstsPerLine_, std::min<uint64_t>(w.feed, curTick_), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, w.gated, r.ref};
+            inflight_[w.id].fence = r.fence;   // (1.13.2)
             inflight_[w.id].dmab = r.dmab;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
             inflight_[w.id].pfg = w.pfg; inflight_[w.id].pfTag = r.pfTag; inflight_[w.id].pfr = r.pf != 0;
@@ -1391,6 +1460,24 @@ void DramEpochReplay::clQueue(const Waiting& w, uint64_t tick) {
  * lock_. */
 void DramEpochReplay::clRelease(CoreCL& k) {
     while (!k.fifo.empty()) {
+        /* (1.13.2): a flush fence: the core's accesses wait at the gate until the flush's writebacks are in their banks */
+        if (!k.fence) {
+            auto fp = fencePend_.find(k.id);
+            if (fp != fencePend_.end()) { k.fence = fp->second; fencePend_.erase(fp); }
+            else if (fenceAll_ && !isHostMi(k.fifo.front().r.mi) && fenceAllSeen_.insert(k.id).second) k.fence = fenceAll_;
+        }
+        if (k.fence) {
+            auto fi = fences_.find(k.fence);
+            if (fi != fences_.end() && !(fi->second.sealed && fi->second.done >= fi->second.n)) { fi->second.held.insert(k.id); break; }
+            k.fenceT = (fi != fences_.end()) ? (double)fi->second.lastDone : 0.0;
+            /* (1.13.2) a thread-MPI rank's PE (fenceCoreStart): its stamps are on its own clock, which starts at its
+             * launch's completion; the fence's writes are on the region's clock. Compared as they were, a rank whose
+             * flush was done before it started waited for its own start a second time (rank k of 8 on HBM3 about k x
+             * 2.8 k PE cycles; 72 k cycles over the 8 ranks of STREAM triad). */
+            auto fs = fenceStart_.find(k.id);
+            if (k.fenceT > 0.0 && fs != fenceStart_.end()) k.fenceT = std::max(0.0, k.fenceT - (double)fs->second * ticksPerCycle_);
+            k.fence = 0;
+        }
         Waiting& h = k.fifo.front();
         /* (1.12.189): a line of the DMA transfer the core has started goes at its own stamp (the engine's pace); anything
          * else the core waits for goes only when every access it has in flight, a whole transfer included, is done */
@@ -1420,6 +1507,17 @@ void DramEpochReplay::clRelease(CoreCL& k) {
         }
         if (inDma && h.r.hold)   // a later line of the transfer: the engine's pace from the transfer's start
             t = k.dmaT0 + (double)(h.r.stamp > k.dmaS0 ? h.r.stamp - k.dmaS0 : 0) * ticksPerCycle_;
+        if (k.fenceT > 0.0) {   // (1.13.2): the core starts once the flush's writes are done; the wait is its own time
+            if (t < k.fenceT) {
+                const double w = (k.fenceT - t) / ticksPerCycle_;
+                k.diff += w;
+                ledAdd(k, h.r.seq, w);
+                fenceWait_ += w;
+                fenceHeldN_++;
+                t = k.fenceT;
+            }
+            k.fenceT = 0.0;
+        }
         uint64_t tgt = (t > 0.0) ? (uint64_t)t : 0;
         /* system mode, the REP throttle (see setRepThrottle): a REP-string access an out-of-order core waits for leaves
          * the gate now, later than it was ready (its place on the core's timeline, t, or the tick it reached the core's
@@ -1570,8 +1668,11 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
             double owed = k.diff + (double)used_[c].load(std::memory_order_relaxed) / 1024.0 - (double)k.dlyTot;
             const double balOwed = owed;
             if (g_repThrottle) {   // the REP throttle: the larger of the balance and what the gate still requires
+                /* (1.13.2): only for a core the gate has required delays of (a REP need). A core with none has no such
+                 * bound; taking its need as 0 held its negative balance at minus the delays it had received, so a core
+                 * never delayed (every PE, a blocking core) had no over-charge refunded at all. */
                 const double g = k.repNeed - (double)k.dlyTot;
-                if (g > owed) owed = g;
+                if (k.repNeed > 0.0 && g > owed) owed = g;
                 const uint64_t backlog = k.fifo.size() + k.out;
                 repThr_.bars++; repThr_.backlogSum += (double)backlog;
                 if (backlog > repThr_.backlogMax) { repThr_.backlogMax = backlog; repThr_.backlogCore = c; }
@@ -2041,7 +2142,7 @@ double DramEpochReplay::owedEnd(uint32_t core) {
         const int64_t used = runEndMarked_ ? k.usedAtEnd : used_[core].load(std::memory_order_relaxed);
         const int64_t dly = runEndMarked_ ? k.dlyAtEnd : k.dlyTot;
         o = k.diff + (double)used / 1024.0 - (double)dly;
-        if (g_repThrottle && k.repNeed - (double)dly > o) o = k.repNeed - (double)dly;   // the REP throttle (reconcileAtBarrier)
+        if (g_repThrottle && k.repNeed > 0.0 && k.repNeed - (double)dly > o) o = k.repNeed - (double)dly;   // the REP throttle (reconcileAtBarrier)
     }
     futex_unlock(&lock_);
     return o > 0.0 ? o : 0.0;
@@ -2118,6 +2219,9 @@ void DramEpochReplay::recReport() {
     info("[rec] %s: applied=%lu cycles in %lu delays over %lu barriers; refunded=%lu; pending=%.0f on %u core(s) (max %.0f, core %d); negative=%.0f; applied device %lu host %lu",
          name_.c_str(), (unsigned long)recApplied_, (unsigned long)recDelays_, (unsigned long)recBarriers_, (unsigned long)recRefund_, pend, pn, pmax, pcore, neg,
          (unsigned long)recAppliedCls_[0], (unsigned long)recAppliedCls_[1]);
+    if (fenceN_)   // (1.13.2): the coherence-flush fences (fenceSeal) and the core starts they held
+        info("[rec] %s: coherence-flush fences %lu; core starts held behind one %lu, waiting %.0f cycles in all (in the cores' "
+             "balances, applied with them)", name_.c_str(), (unsigned long)fenceN_, (unsigned long)fenceHeldN_, fenceWait_);
     {   // the host cores' prefetched lines their requests found (their shards hold only this replay's records)
         uint64_t pn = 0, pl = 0; int64_t pc = 0;
         for (uint32_t c = 0; c < kPfCores; c++) {
@@ -2942,6 +3046,13 @@ void DramEpochReplay::finalize() {
 DramEpochReplay::DramEpochReplay(const std::string&, uint64_t, uint32_t, uint32_t, uint32_t, const char* name, bool, uint32_t) { panic("DramEpochReplay %s: built without Ramulator", name); }
 uint32_t DramEpochReplay::addHostInterface(uint64_t) { return 0; }
 uint32_t DramEpochReplay::hostAccess(uint32_t, uint64_t, uint64_t, uint32_t, bool, bool) { return 0; }
+void DramEpochReplay::fenceTag(uint32_t) {}
+void DramEpochReplay::fenceNextDeviceCore(uint32_t) {}
+void DramEpochReplay::fenceSeal(uint32_t) {}
+void DramEpochReplay::fenceCore(uint32_t, uint32_t) {}
+void DramEpochReplay::fenceDevice(uint32_t) {}
+void DramEpochReplay::fenceCoreStart(uint32_t, uint64_t) {}
+void DramEpochReplay::hostLineAddr(uint64_t, uint64_t& a, uint32_t& c) { a = 0; c = 0; }
 void DramEpochReplay::setHostPrefetch(bool) {}
 void DramEpochReplay::setPrefetchTag(uint32_t) {}
 void DramEpochReplay::prefetchConsumed(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t) {}

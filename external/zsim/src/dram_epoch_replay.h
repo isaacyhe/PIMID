@@ -56,6 +56,7 @@
 #include <deque>
 #include <unordered_map>
 #include <memory>
+#include <mutex>
 #include "locks.h"
 #include "stats.h"
 
@@ -90,6 +91,22 @@ class DramEpochReplay {
      * curCycle a memory request carries. */
     uint32_t hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cycle, uint32_t srcId, bool isWrite,
                         bool adjustedClock = false);
+    /* (1.13.2) the coherence-flush fence (the user's ruling of 2026-11-30): a PE reads its DRAM banks directly, not
+     * through the host controller's queues, so the PEs a flush precedes start once its writebacks are in their banks.
+     * fenceTag(id): the writebacks recorded next on this thread belong to fence id (0: none). fenceSeal(id): the flush
+     * has recorded all of them. fenceCore(id, core) holds that core's next accesses at the closed-loop gate until the
+     * fence's writes are done; fenceDevice(id) does so for every device core's next access; fenceNextDeviceCore(id)
+     * for the core of this thread's next device access (a thread-MPI rank's PE). The wait goes into the core's balance,
+     * as an access it waited for, so the reconciliation delays its clock by it. The drain is the replay's own. */
+    static void fenceTag(uint32_t id);
+    static void fenceNextDeviceCore(uint32_t id);
+    void fenceSeal(uint32_t id);
+    void fenceCore(uint32_t id, uint32_t core);
+    void fenceDevice(uint32_t id);
+    /* (1.13.2) a thread-MPI rank's PE: its records are stamped on its own clock, which starts at its launch's completion,
+     * devCycles on the region's clock (the cycles its start waited, outside its stamps); a flush fence it waits for is
+     * compared on that clock (fenceDone's ticks less devCycles). */
+    void fenceCoreStart(uint32_t core, uint64_t devCycles);
     /* A host core's L2 prefetcher. setHostPrefetch: the host access recorded next (this thread) is a prefetch -- no
      * core waits for it (not a hold, never reconciled to a core); in the closed loop it holds one of its core's L2
      * superqueue entries (L2StreamPrefetcher::superqueueOf) until it completes. setPrefetchTag: its reconciliation tag
@@ -137,10 +154,11 @@ class DramEpochReplay {
      * that leaves the closed loop's gate (the core's fill buffers, its L2 superqueue) later than it was ready shows
      * where the memory would have had the core: the core could not have issued it before then. In the cumulative
      * delays the core receives that is need = its unapplied balance + the gate wait + the delays it had received when
-     * it issued the access (Rec::repDlyAt; its stamp contains them). At each phase barrier the core gets
+     * it issued the access (Rec::repDlyAt; its stamp contains them). At each phase barrier a core with such a need gets
      * max(its balance owed, max need - the delays received): two lower bounds on the same clock, never their sum
-     * (reconcileAtBarrier, owedEnd). The release timeline is not changed: the replay serves the core's accesses as
-     * before; only the core's clock follows the gate, at barrier granularity. Not covered: blocking cores (their
+     * (reconcileAtBarrier, owedEnd). A core with none (1.13.2) takes its balance alone, its over-charge refunded. The
+     * release timeline is not changed: the replay serves the core's accesses as before; only the core's clock follows
+     * the gate, at barrier granularity. Not covered: blocking cores (their
      * late releases are charged at the access, clRelease), DMA lines, accesses outside the ROI, and the
      * message-passing entry (reconcileCore). */
     static void setRepThrottle(bool on);
@@ -295,8 +313,8 @@ class DramEpochReplay {
 
   private:
     struct Rec { uint64_t stamp; uint64_t addr; uint32_t mi; uint8_t wr; uint32_t ch; uint8_t shadow = 0; uint32_t grp = 0;
-                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; uint32_t dmab = 0; uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; };   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
-    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool pfg = false; uint32_t pfTag = 0;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; };   // (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
+                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; uint32_t dmab = 0; uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; uint32_t fence = 0; };   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
+    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool pfg = false; uint32_t pfTag = 0;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; uint32_t fence = 0; };   // (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
     /* 1.12.18 (drain the lag): a record that finds
      * its controller queue full waits at that queue's door (FIFO per channel
      * and direction) and enters the instant the controller can take it; an
@@ -337,6 +355,7 @@ class DramEpochReplay {
         uint64_t dmaSeq = 0;                  // (1.12.216) the open DMA transfer's latest line (its sequence number)
         bool rt = false;                      // (1.12.216) a settling core: an access released behind the clock makes it wait
         double repNeed = 0.0;                 // the delays it must have received, by the gate (REP throttle, clRelease)
+        uint32_t fence = 0; double fenceT = 0.0;   // (1.13.2): a flush fence it waits for; the tick its writes were done
     };
     std::map<uint32_t, CoreCL> cl_;
     std::multimap<std::pair<uint64_t, uint64_t>, Waiting> rel_;   // (tick, order) -> a released record, fed at that tick
@@ -505,6 +524,19 @@ class DramEpochReplay {
     std::string name_;
     Ramulator::IFrontEnd*     fe_  = nullptr;
     Ramulator::IMemorySystem* sys_ = nullptr;
+    void hostLineAddr(uint64_t lineAddr, uint64_t& addr, uint32_t& ch);   // (1.13.2): hostAccess's address rule
+    /* (1.13.2) the coherence-flush fences (fenceSeal and below): each one's writes recorded and done, and the cores it
+     * holds at the gate; a core's fence to take at its next release (fencePend_, fenceAll_). Under lock_. */
+    struct Fence { uint64_t n = 0, done = 0; bool sealed = false; uint64_t lastDone = 0; std::set<uint32_t> held; };
+    std::map<uint32_t, Fence> fences_;
+    std::map<uint32_t, uint32_t> fencePend_;
+    std::map<uint32_t, uint64_t> fenceStart_;   // (1.13.2): see fenceCoreStart
+    uint32_t fenceAll_ = 0;
+    std::set<uint32_t> fenceAllSeen_;
+    uint64_t fenceN_ = 0, fenceHeldN_ = 0;
+    double fenceWait_ = 0.0;
+    void fenceDone(uint32_t id, uint64_t tick);
+    void fenceRelease(Fence& F);
     double   ticksPerCycle_ = 0.0;
     double   tickAcc_ = 0.0;
     uint64_t curTick_ = 0;

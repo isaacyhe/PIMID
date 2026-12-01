@@ -230,8 +230,16 @@ the host does not set itself. To model the machine a profile was fitted on:
 ```
 
 The run prints the profile it used (`[guest] kernel event costs: profile ...`) and the cycles of every class.
-`PIMID_SYS_<CLASS>_CYCLES` in the environment replaces one class's cost for one run (for example
-`PIMID_SYS_CONTEXT_SWITCH_CYCLES=0`).
+`os_config.event_cycles` replaces chosen classes' costs in the configuration and keeps the profile's others:
+
+```yaml
+      os_config:
+        cpu_model: SapphireRapids
+        event_cycles: {wake: 3130}   # the sapphirerapids profile, with its wake-up cost at 3130 cycles
+```
+
+`PIMID_SYS_<CLASS>_CYCLES` in the environment replaces one class's cost for one run, over the profile and
+`event_cycles` (for example `PIMID_SYS_CONTEXT_SWITCH_CYCLES=0`). The run log names the classes each one set.
 
 **How the profiles are fitted.** One static program, `guest/calib`, runs a suite of microbenchmarks natively and in
 the guest; its markers are no-ops on a real processor. The native runs are on the anchor processor under its
@@ -533,7 +541,8 @@ guest); the command above gives the same file as the image's `stream_triad_omp_p
   launch finds them in the cache ([guest/README.md](../guest/README.md#the-pe-device)).
 - Each process opens its own context; the driver gives each context a fixed share of the PEs, and a process sees only
   its own PEs. Several processes can launch at once (`pimid-pe-test procs 2` in the image shows it).
-- A launch ends with an interrupt to the waiting process; `pimid_wait_poll` polls the device instead.
+- A launch ends with an interrupt to the waiting process; `pimid_wait_poll` polls the device instead. An OpenMP
+  program's parallel regions can also start and end without the driver (4.6).
 - A PE runs on the device's clock. The costs charged on it (the launch latency, its kernel event and TLB costs) take the
   same time in its own cycles as they would in the host's, and its time-stamp counter (`rdtsc`, `clock_gettime`,
   `omp_get_wtime`) reads the one counter the whole machine shares.
@@ -555,11 +564,13 @@ a PE (`pimid_continue`), which runs on from that point on the thread's own stack
 back (`pimid_return`) and the thread runs on, on the host. A serial kernel (`/pimid/bin/<kernel>_pe`) continues on
 one PE. In an MPI kernel of PIMID's MPI library (`/pimid/bin/<kernel>_mpi_pe`, `PIMID_MPI_ROI_BEGIN` /
 `PIMID_MPI_ROI_END`) every rank continues on the PE of its number and the ranks meet on their PEs; a waiting rank
-polls a flag in its own PE's memory. The library is priced as in SE mode. A message costs the sender's read of its
-buffer, its latency over the device's in-memory network, and the receiver's write of its buffer. The library's own
-work is not priced: its transport memory (the mailboxes and the staging arena), its waits (its comm windows) and its
-bookkeeping, which is charged the PIM runtime's primitives instead (`simulation.pim_runtime`). An `MPI_Barrier` costs
-a barrier among the ranks' PEs over the network. A rank's accesses to the program's own data (its loaded segments and
+polls a flag in its own PE's memory. The library is priced as in SE mode: a message is the one-copy transport's
+([cosim.md](cosim.md#mpi-semantics)), its header line, its copy and, for a pulled message, its FIN line, made by the
+PE's message engine (its lines priced at their guest-physical addresses; a page not present yet is brought in by the
+PE and the engine's command issued again) or by the PE's copy loop; the endpoints are PE-local memory, each rank's
+in its PE's units, touched before the region. The library's own work is not priced: its waits (its comm windows) and
+its bookkeeping (the PIM runtime's windows). An `MPI_Barrier` costs a barrier among the ranks' PEs over the network,
+and a receive from `MPI_ANY_SOURCE` is decided by the stamps, as in SE mode. A rank's accesses to the program's own data (its loaded segments and
 the argument area) are placed in its PE's own memory (`workload.mpi_image_data: per_rank`), and so are its accesses to
 its other data on the host's memory node (allocated on the host before the region), as SE mode's first touch places
 a rank's pages with its PE. The `[pe] MPI library`
@@ -567,7 +578,59 @@ line of the run log counts what these rules took out. A kernel's scratchpad foll
 default); a continuation pins the thread's stacks and the whole of every private mapping up to `PIMID_PE_PIN_MB`
 (256 MiB). The kernels' device data is PE-local memory: each PE's slot lies in that PE's own placement units of the
 device's memory node (`pimid_alloc_pe`, `pimid_alloc_spread`). With `PIMID_PE_WAIT=poll` the waiting threads poll
-the device instead of sleeping.
+the device instead of sleeping. When the region begins on the PE, the PE first writes the host's dirty cache lines
+back (the coherence flush), as SE mode does at the region's start, and then runs the region.
+
+### 4.6 Launch models
+
+How an OpenMP program's parallel regions reach the PEs is the device's `launch` key (`system.devices[].launch`,
+[yaml_reference.md](yaml_reference.md#devices)). The program is the same in all three; libpimid reads the model from
+the driver.
+
+```yaml
+  devices:
+    - name: device
+      num_pes: 8
+      launch: user_ring              # driver (the default), user_ring or resident
+      launch_config:
+        completion: poll             # user_ring only: poll (the default) or interrupt
+```
+
+| `launch` | A parallel region starts | It ends | On the host, per region |
+|---|---|---|---|
+| `driver` (the default) | with a system call: the driver declares and pins the PEs' memory (its pin cache keeps the pins), writes the launch descriptor and rings the device's doorbell | the last PE's end raises an interrupt, which wakes the waiting thread | two system calls (the launch and the wait), the interrupt and the wake |
+| `user_ring` | the program writes a command into its context's ring and stores to the doorbell page mapped into it; the device reads the command and starts the PEs | the device writes a completion record into the ring, which the program polls (`completion: poll`), or raises an interrupt the program sleeps on (`interrupt`) | a few stores and the polling loop, no system call (`interrupt`: the wait's system call and the wake) |
+| `resident` | the first region launches every PE of the context once, through the driver; each later region starts when the program writes the region's work descriptor and a generation word, which the waiting PEs poll | the last PE to arrive at the region's closing barrier marks the region done; the program polls that mark | the descriptor's stores and the polling loop |
+
+- **What is timed.** Every step is code the guest runs and is timed as such: the driver's calls, libpimid's stores to
+  the ring or the descriptor, the doorbell store, and the polling loops on the host and on the PEs. The doorbell's
+  crossing to the device, the device's read of the command or descriptor and the completion's crossing back are the
+  launch latency on each PE's start, the same in all three models.
+- **Set up once.** A `user_ring` context gets its ring and its doorbell page when it is created. A ring launch's PEs
+  may reach the memory the region declared when it opened, with the same pins the region's first launch makes in
+  `driver` (before the region). `resident`'s one launch declares and pins as a `driver` launch does. When the program
+  changes libpimid's memory after that (`pimid_alloc`, `pimid_pin`, PE-local memory), the next launch declares it
+  again: through the driver once with `user_ring`, by a new team with `resident`. Memory the program maps by other
+  means after the region opened is outside both.
+- **The coherence flush.** Before a launch's PEs start, the host's dirty cache lines are written back, in every model:
+  at each region with `driver` and `user_ring`, at the first region with `resident` (as SE mode flushes once, at the
+  region's start).
+- **The PEs between regions.** `resident`'s PEs poll between regions, so their busy cycles include that polling. They
+  stop when the program's ROI ends (outside the measured region) or when it closes the device.
+- **Several processes.** Every context has its own ring, doorbell page, descriptor and PEs, so several processes or
+  threads with their own contexts launch independently, as with `driver`.
+- **Serial and MPI kernels** continued on the PEs (4.5) launch through the driver in every model: they make one launch
+  per region.
+- **Page faults.** `user_ring` runs with `faults: pin` only (a `replay` device is refused): the driver resolves a
+  PE's fault for a launch it made. `resident` takes either.
+
+Which to use:
+
+| Model | When |
+|---|---|
+| `driver` | The default. A device every offload of which goes through the operating system's driver, as an accelerator without user-mode submission. |
+| `user_ring` | A device with user-mode submission, as GPUs have: the program launches without a system call, and the host keeps its CPU while it polls. Set against `driver`, it shows the operating system's share of each launch. With `completion: interrupt` the host's CPU halts while the PEs run, at the cost of the wait's system call and the wake. |
+| `resident` | PE threads that stay on the device for the whole region, SE mode's assumption for OpenMP (a broadcast and a barrier per region), with a real mechanism. Use it to compare OS mode with SE mode, and for programs with many short parallel regions. |
 
 ## 5. Repeatable runs and snapshots
 
@@ -639,13 +702,13 @@ alone, a host with the device's memory as node 1, and a launch on the PEs, each 
 - The Zen 4 host preset keeps the out-of-order core record's core (Golden Cove class).
 - PEs: no system calls or interrupts on a PE; a page fault ends the launch, or with `faults: replay` stalls the PE
   until the driver resolves it; at most 2 048 guest CPUs and PEs together, and 1 024 contexts.
-- MPI ranks on several PEs: their DRAM charges are not yet reconciled with the replayed controller at their
-  rendezvous as in SE mode (no over-charge refunded, no delay applied), so a 2-D stencil or BFS on 8 PEs takes
-  1.17-1.30 times its SE-mode time ([mode_comparison.md](mode_comparison.md#how-close-they-are)). A later release
-  reconciles them as SE mode does.
-- MPI on the host: with `mpi_runtime: pimid` the ranks are threads of one process and PIMID's MPI model does not
-  price their messages; with `mpich` they are processes of one guest machine, exchanging messages through shared
-  memory only.
+- Launch models (4.6): `user_ring` and `resident` are for OpenMP programs' parallel regions; a `user_ring` launch's PEs
+  reach the memory declared when the region opened (and again after a libpimid allocation), and `user_ring` needs
+  `faults: pin`. A polled completion is seen when the polling thread next reads it in the simulator's fixed order,
+  as any flag one simulated thread writes and another polls.
+- MPI on the host: with `mpi_runtime: pimid` the ranks are threads of one process and a message is the guest's own
+  two copies through host memory (the one-copy transport's host path), timed as the guest's code; with `mpich` they
+  are processes of one guest machine, exchanging messages through shared memory only.
 - Speed: an OS-mode run costs a fixed host time on top of the region of interest: about 8 s for a small static
   kernel (the snapshot's restore, the program's copy into the guest and its start, all untimed), and the snapshot's
   boot once per guest machine (10-17 s, deterministic). The region itself takes about the same host time in both

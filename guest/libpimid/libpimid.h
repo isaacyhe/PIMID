@@ -70,6 +70,7 @@ struct pimid_info {
     int alloc_node;            /* the node pimid_alloc places memory on; -1: no device node, ordinary memory */
     unsigned fault_mode;       /* PIMID_FAULTS_* (pimid.h): 0 = the device pins, else it replays PE page faults */
     unsigned unit_pages;       /* pages of one placement unit in that node; 0: no PE-local memory */
+    unsigned launch_mode;      /* PIMID_LAUNCH_* (pimid.h): driver, user_ring or resident, and PIMID_LAUNCH_RING_IRQ */
 };
 
 struct pimid_status {
@@ -118,12 +119,18 @@ int pimid_pin(pimid_t *d, const void *p, size_t bytes, int writable);
 /* kept for older programs: every launch declares the process's private mappings as they are at that launch (its
  * code, data, heap and stacks) and pins their pages present then, whether or not this is called */
 int pimid_pin_mapped(pimid_t *d);
-/* fn(arg) on n PEs (n <= the context's PEs); returns 0 or -errno */
+/* fn(arg) on n PEs (n <= the context's PEs); returns 0 or -errno. How it reaches the PEs is the device's launch model
+ * (info.launch_mode): a system call (driver), a command in the context's ring and a store to its doorbell
+ * (user_ring), or the context's resident team of PEs, started by its first launch (resident) */
 int pimid_launch(pimid_t *d, void (*fn)(void *), void *arg, unsigned n);
-/* until the launch ends; 0 when every PE returned, -1 otherwise (st says why) */
+/* until the launch ends; 0 when every PE returned, -1 otherwise (st says why). driver: asleep until the completion
+ * interrupt; user_ring: polls the ring's completion record (with the device's ring interrupt: asleep until it);
+ * resident: polls the team's completion */
 int pimid_wait(pimid_t *d, struct pimid_status *st);
 /* as pimid_wait, polling the device instead of sleeping on its interrupt */
 int pimid_wait_poll(pimid_t *d, struct pimid_status *st);
+/* resident: the context's team ends (its PEs return) and its launch is collected; nothing in the other models */
+void pimid_team_end(pimid_t *d);
 /* ends the launch in progress where its PEs are; pimid_wait then reports PIMID_ST_ABORTED */
 int pimid_abort(pimid_t *d);
 void pimid_close(pimid_t *d);

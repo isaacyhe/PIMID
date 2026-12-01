@@ -1,0 +1,636 @@
+PIMID: full-system mode: pimid-pe, the launch models (driver, user_ring, resident)
+
+The device of patches 0011-0013 starts every launch from a descriptor the
+guest's driver writes, at a doorbell in the driver's registers: each launch
+is a system call. This patch adds the launch model as a device property,
+launch, which the new register LAUNCH_MODE (0x30) reports to the driver:
+
+- launch=driver (the default) is the device of 0011-0013 unchanged: the same
+  PCI configuration and BARs, the same register values (LAUNCH_MODE reads 0,
+  as an unknown register did), the same migration state.
+- launch=user_ring: each context may have a command ring, one page of guest
+  memory the driver sets up while the context is idle (RING_BASE 0x68, the
+  page-table root of its launches RING_CR3 0x70, and the declared ranges
+  RING_RANGES 0x78 / RING_NRANGES 0x80, which the driver may renew at any
+  time). BAR 4 (64-bit) holds one 4 KiB doorbell page per context, which the
+  driver maps into the context's process. The process writes a command
+  (PimidPeRingCmd, 128 bytes: entry, argument, exit address, stacks, FS and
+  GS base, PE count, flags) at offset 256 + (i % 16) * 128 of the ring page,
+  then the ring's tail (a free-running count) at offset 0 of its doorbell
+  page, from user mode. The device reads the command and starts it through
+  the same checks, declared ranges, launch hook and start interrupts as a
+  descriptor. As the launch ends, the device writes the completion record
+  (PimidPeRingDone: the commands completed, the status, the first fault) at
+  offset 0 of the ring page and the context is idle again, without an ACK;
+  the process polls the record. With ring-irq=on, or PIMID_PE_RC_IRQ in a
+  command, the completion also raises the context's interrupt. One launch
+  runs at a time per context; a command written meanwhile starts when it
+  ends; a refused command is completed with the refusal reason. ABORT ends a
+  ring launch as it ends any other. RING_HEAD (0x84) and RING_TAIL (0x88)
+  count the commands taken and rung. FEATURES has PIMID_PE_FEAT_RING (bit 6)
+  in this mode only. The rings' state is migrated in a subsection that only
+  this mode sends.
+- launch=resident only reports the model (2): the driver and its library
+  keep one launch running as a resident team of PEs.
+
+The descriptor launch is split into reading the descriptor and a common
+start (pimid_pe_start), which the ring's commands also use; for launch=driver
+it does what it did, in the same order.
+
+It changes only hw/i386/pimid-pe.c and include/hw/i386/pimid-pe.h, which
+only the full-system binary compiles: qemu-x86_64 is unchanged.
+
+Applies to QEMU v11.1.2 after 0001-0015. Apply inside external/qemu:
+    git apply ../qemu-patches/0016-system-pimid-pe-launch-models.patch
+
+diff --git a/hw/i386/pimid-pe.c b/hw/i386/pimid-pe.c
+index a0fd2ca..55e901f 100644
+--- a/hw/i386/pimid-pe.c
++++ b/hw/i386/pimid-pe.c
+@@ -52,6 +52,25 @@
+  *       replay(writer_vcpu, pe_vcpu, pe) in the writer's thread for each PE a
+  *       REPLAY resumes; both with the BQL held.
+  *
++ * PIMID patch 0016 adds the launch models (property launch; the default,
++ * launch=driver, is the device above unchanged, register for register, with
++ * the same BARs and the same migration state). LAUNCH_MODE (0x30) reports the
++ * model to the driver:
++ * - launch=user_ring: each context may have a command ring, a page of guest
++ *   memory the driver sets up (RING_BASE, with the process's page-table root
++ *   RING_CR3 and its declared ranges RING_RANGES/RING_NRANGES), and a doorbell
++ *   page in BAR 4 that the driver maps into the process. The process writes a
++ *   command (PimidPeRingCmd) and then the ring's tail to its doorbell page,
++ *   from user mode; the device reads the command and starts it as it starts a
++ *   descriptor (the same checks, the same launch hook, the same start
++ *   interrupts). As the launch ends, the device writes the completion record
++ *   (PimidPeRingDone) at the start of the ring page, which the process polls;
++ *   ring-irq (or a command's PIMID_PE_RC_IRQ) also raises the context's
++ *   interrupt. One launch runs at a time per context; commands written
++ *   meanwhile start when it ends.
++ * - launch=resident: only reported; the driver and its library keep one launch
++ *   running as a resident team of PEs.
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "qemu/osdep.h"
+@@ -134,8 +153,28 @@ struct PimidPeState {
+     PimidPeRange *ranges[PIMID_PE_MAX_CONTEXTS];
+     uint32_t nranges[PIMID_PE_MAX_CONTEXTS];
+     uint32_t flush_pending[PIMID_PE_MAX_CONTEXTS];
++    /* PIMID 0016: the launch model (launch=driver, user_ring or resident; ring-irq), and user_ring's command rings
++     * (migrated in a subsection, user_ring only) and doorbell pages (BAR 4) */
++    char *launch_prop;
++    bool ring_irq;
++    uint32_t launch_mode;
++    MemoryRegion dbmmio;
++    uint64_t ring_base[PIMID_PE_MAX_CONTEXTS];
++    uint64_t ring_cr3[PIMID_PE_MAX_CONTEXTS];
++    uint64_t ring_ranges[PIMID_PE_MAX_CONTEXTS];
++    uint32_t ring_nranges[PIMID_PE_MAX_CONTEXTS];
++    uint32_t ring_head[PIMID_PE_MAX_CONTEXTS];
++    uint32_t ring_tail[PIMID_PE_MAX_CONTEXTS];
++    uint32_t ring_done[PIMID_PE_MAX_CONTEXTS];
++    /* the launch in progress came from the ring (never migrated: a running launch refuses a save), its flags */
++    bool ring_active[PIMID_PE_MAX_CONTEXTS];
++    uint32_t ring_flags[PIMID_PE_MAX_CONTEXTS];
+ };
+ 
++QEMU_BUILD_BUG_ON(sizeof(PimidPeRingCmd) != 128);
++QEMU_BUILD_BUG_ON(sizeof(PimidPeRingDone) != 40);
++QEMU_BUILD_BUG_ON(PIMID_PE_RING_CMD_OFF + PIMID_PE_RING_ENTRIES * sizeof(PimidPeRingCmd) > 4096);
++
+ static PimidPeState *pimid_pe_dev_state;
+ static X86CPU *pimid_pe_realizing;          /* the PE CPU being realized */
+ static int pimid_pe_realizing_k;
+@@ -327,6 +366,8 @@ static void pimid_pe_end_0013(PimidPeState *s, PimidPeCpu *p, int c, bool first_
+ 
+ /* ---- PE end (BQL held) ---- */
+ 
++static void pimid_pe_ring_complete(PimidPeState *s, uint32_t c);   /* 0016 */
++
+ static void pimid_pe_end(PimidPeState *s, int k, unsigned st, unsigned vector, uint32_t error,
+                          uint64_t addr, uint64_t rip)
+ {
+@@ -358,6 +399,10 @@ static void pimid_pe_end(PimidPeState *s, int k, unsigned st, unsigned vector, u
+         s->status[c] = s->faulted[c] ? PIMID_PE_ST_FAULT
+                      : s->aborted[c] ? PIMID_PE_ST_ABORTED : PIMID_PE_ST_DONE;
+         s->seq[c]++;
++        if (s->ring_active[c]) {   /* 0016: a ring command's launch: its completion record, then the next command */
++            pimid_pe_ring_complete(s, c);
++            return;
++        }
+         pimid_pe_notify(s, c);
+     }
+ }
+@@ -557,51 +602,31 @@ static void pimid_pe_refuse(PimidPeState *s, uint32_t c, unsigned reason)
+     pimid_pe_notify(s, c);
+ }
+ 
+-static void pimid_pe_launch(PimidPeState *s, uint32_t c)
++/*
++ * The start of a launch of context c on the descriptor d (in host order but for reserved[], as read from guest memory):
++ * the doorbell's descriptor, or (0016) a ring command's. Its checks, its declared ranges, the records, the launch hook
++ * and the PEs' start interrupts. Returns 0 when it started, else the refusal reason (nothing changed but the ranges).
++ */
++static unsigned pimid_pe_start(PimidPeState *s, uint32_t c, const PimidPeDesc *dp)
+ {
+-    PimidPeDesc d;
++    PimidPeDesc d = *dp;
+     X86CPU *src;
+     uint32_t i;
+ 
+-    if ((s->status[c] & 0xff) == PIMID_PE_ST_RUNNING) {
+-        return;   /* a second doorbell while running: no effect */
+-    }
+-    if (pci_dma_read(&s->pdev, s->desc_addr[c], &d, sizeof(d)) != MEMTX_OK) {
+-        pimid_pe_refuse(s, c, PIMID_PE_RF_DMA);
+-        return;
+-    }
+-    d.magic = le32_to_cpu(d.magic);
+-    d.version = le32_to_cpu(d.version);
+-    d.n_pes = le32_to_cpu(d.n_pes);
+-    d.flags = le32_to_cpu(d.flags);
+-    d.cr3 = le64_to_cpu(d.cr3);
+-    d.entry = le64_to_cpu(d.entry);
+-    d.arg = le64_to_cpu(d.arg);
+-    d.exit_rip = le64_to_cpu(d.exit_rip);
+-    d.stack_base = le64_to_cpu(d.stack_base);
+-    d.stack_stride = le64_to_cpu(d.stack_stride);
+-    d.stack_pad = le64_to_cpu(d.stack_pad);
+-    d.fs_base = le64_to_cpu(d.fs_base);
+-    d.fs_stride = le64_to_cpu(d.fs_stride);
+-    d.gs_base = le64_to_cpu(d.gs_base);
+     if (d.magic != PIMID_PE_DESC_MAGIC || d.version != PIMID_PE_VERSION) {
+-        pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
+-        return;
++        return PIMID_PE_RF_DESC;
+     }
+     if (d.n_pes == 0 || d.n_pes > s->pe_count[c] ||
+         (uint64_t)s->pe_first[c] + s->pe_count[c] > s->pes) {
+-        pimid_pe_refuse(s, c, PIMID_PE_RF_PES);
+-        return;
++        return PIMID_PE_RF_PES;
+     }
+     if (!pimid_pe_user_addr(d.entry) || !pimid_pe_user_addr(d.exit_rip) ||
+         !pimid_pe_user_addr(d.stack_base) || d.stack_stride == 0) {
+-        pimid_pe_refuse(s, c, PIMID_PE_RF_ADDR);
+-        return;
++        return PIMID_PE_RF_ADDR;
+     }
+     for (i = 0; i < d.n_pes; i++) {
+         if (s->pe[s->pe_first[c] + i].ctx >= 0) {
+-            pimid_pe_refuse(s, c, PIMID_PE_RF_BUSY);
+-            return;
++            return PIMID_PE_RF_BUSY;
+         }
+     }
+     /* 0013: the declared ranges, sorted, apart and page aligned */
+@@ -612,13 +637,11 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+         uint64_t prev = 0;
+ 
+         if (n == 0 || n > PIMID_PE_MAX_RANGES) {
+-            pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
+-            return;
++            return PIMID_PE_RF_DESC;
+         }
+         s->ranges[c] = g_renew(PimidPeRange, s->ranges[c], n);
+         if (pci_dma_read(&s->pdev, a, s->ranges[c], n * sizeof(PimidPeRange)) != MEMTX_OK) {
+-            pimid_pe_refuse(s, c, PIMID_PE_RF_DMA);
+-            return;
++            return PIMID_PE_RF_DMA;
+         }
+         for (i = 0; i < n; i++) {
+             PimidPeRange *r = &s->ranges[c][i];
+@@ -626,8 +649,7 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+             r->start = le64_to_cpu(r->start);
+             r->end = le64_to_cpu(r->end);
+             if (r->start >= r->end || r->start < prev || ((r->start | r->end) & 4095) || !pimid_pe_user_addr(r->end - 1)) {
+-                pimid_pe_refuse(s, c, PIMID_PE_RF_DESC);
+-                return;
++                return PIMID_PE_RF_DESC;
+             }
+             prev = r->end;
+         }
+@@ -663,8 +685,155 @@ static void pimid_pe_launch(PimidPeState *s, uint32_t c)
+     for (i = 0; i < d.n_pes; i++) {
+         cpu_interrupt(CPU(s->pe[s->pe_first[c] + i].cpu), CPU_INTERRUPT_SIPI);
+     }
++    return 0;
++}
++
++static void pimid_pe_launch(PimidPeState *s, uint32_t c)
++{
++    PimidPeDesc d;
++    unsigned rf;
++
++    if ((s->status[c] & 0xff) == PIMID_PE_ST_RUNNING) {
++        return;   /* a second doorbell while running: no effect */
++    }
++    if (pci_dma_read(&s->pdev, s->desc_addr[c], &d, sizeof(d)) != MEMTX_OK) {
++        pimid_pe_refuse(s, c, PIMID_PE_RF_DMA);
++        return;
++    }
++    d.magic = le32_to_cpu(d.magic);
++    d.version = le32_to_cpu(d.version);
++    d.n_pes = le32_to_cpu(d.n_pes);
++    d.flags = le32_to_cpu(d.flags);
++    d.cr3 = le64_to_cpu(d.cr3);
++    d.entry = le64_to_cpu(d.entry);
++    d.arg = le64_to_cpu(d.arg);
++    d.exit_rip = le64_to_cpu(d.exit_rip);
++    d.stack_base = le64_to_cpu(d.stack_base);
++    d.stack_stride = le64_to_cpu(d.stack_stride);
++    d.stack_pad = le64_to_cpu(d.stack_pad);
++    d.fs_base = le64_to_cpu(d.fs_base);
++    d.fs_stride = le64_to_cpu(d.fs_stride);
++    d.gs_base = le64_to_cpu(d.gs_base);
++    rf = pimid_pe_start(s, c, &d);
++    if (rf) {
++        pimid_pe_refuse(s, c, rf);
++    }
++}
++
++/* ---- PIMID 0016: user_ring, the command rings (BQL held) ---- */
++
++/* the completion record of ring c (its status is the context's; then the context is idle) */
++static void pimid_pe_ring_record(PimidPeState *s, uint32_t c, uint32_t status)
++{
++    PimidPeRingDone r;
++
++    s->ring_done[c]++;
++    memset(&r, 0, sizeof(r));
++    r.seq = cpu_to_le32(s->ring_done[c]);
++    r.status = cpu_to_le32(status);
++    if ((status & 0xff) == PIMID_PE_ST_FAULT) {
++        r.fault_pe = cpu_to_le32(s->fault_pe[c]);
++        r.fault_vector = cpu_to_le32(s->fault_vector[c]);
++        r.fault_error = cpu_to_le32(s->fault_error[c]);
++        r.fault_addr = cpu_to_le64(s->fault_addr[c]);
++        r.fault_rip = cpu_to_le64(s->fault_rip[c]);
++    }
++    /* the record's body first, then its count: a process that polls the count reads a whole record */
++    (void)pci_dma_write(&s->pdev, s->ring_base[c] + sizeof(r.seq), (uint8_t *)&r + sizeof(r.seq), sizeof(r) - sizeof(r.seq));
++    smp_wmb();
++    (void)pci_dma_write(&s->pdev, s->ring_base[c], &r.seq, sizeof(r.seq));
++    s->status[c] = PIMID_PE_ST_IDLE;
++    if (s->ring_irq || (s->ring_flags[c] & PIMID_PE_RC_IRQ)) {
++        pimid_pe_notify(s, c);
++    }
++}
++
++/* the next command of ring c, when the context is idle: started as a descriptor would be; a refused command is
++ * completed with its reason, and the one after it is tried */
++static void pimid_pe_ring_kick(PimidPeState *s, uint32_t c)
++{
++    while (s->ring_base[c] && (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING && s->ring_head[c] != s->ring_tail[c]) {
++        PimidPeRingCmd cmd;
++        PimidPeDesc d;
++        unsigned rf;
++
++        s->ring_flags[c] = 0;
++        if (pci_dma_read(&s->pdev, s->ring_base[c] + PIMID_PE_RING_CMD_OFF +
++                         (uint64_t)(s->ring_head[c] % PIMID_PE_RING_ENTRIES) * sizeof(cmd),
++                         &cmd, sizeof(cmd)) != MEMTX_OK) {
++            s->ring_head[c]++;
++            pimid_pe_ring_record(s, c, PIMID_PE_ST_REFUSED | (PIMID_PE_RF_DMA << 8));
++            continue;
++        }
++        s->ring_head[c]++;
++        s->ring_flags[c] = le32_to_cpu(cmd.flags);
++        memset(&d, 0, sizeof(d));
++        d.magic = PIMID_PE_DESC_MAGIC;
++        d.version = PIMID_PE_VERSION;
++        d.n_pes = le32_to_cpu(cmd.n_pes);
++        d.flags = (s->ring_flags[c] & PIMID_PE_RC_PER_PE_FS) ? PIMID_PE_DESC_PER_PE_FS : 0;
++        if (s->ring_nranges[c]) {
++            d.flags |= PIMID_PE_DESC_RANGES;
++            d.reserved[0] = cpu_to_le64(s->ring_ranges[c]);
++            d.reserved[1] = cpu_to_le64(s->ring_nranges[c]);
++        }
++        d.cr3 = s->ring_cr3[c];
++        d.entry = le64_to_cpu(cmd.entry);
++        d.arg = le64_to_cpu(cmd.arg);
++        d.exit_rip = le64_to_cpu(cmd.exit_rip);
++        d.stack_base = le64_to_cpu(cmd.stack_base);
++        d.stack_stride = le64_to_cpu(cmd.stack_stride);
++        d.stack_pad = le64_to_cpu(cmd.stack_pad);
++        d.fs_base = le64_to_cpu(cmd.fs_base);
++        d.fs_stride = le64_to_cpu(cmd.fs_stride);
++        d.gs_base = le64_to_cpu(cmd.gs_base);
++        s->ring_active[c] = true;
++        rf = pimid_pe_start(s, c, &d);
++        if (!rf) {
++            return;   /* running: pimid_pe_end completes it */
++        }
++        s->ring_active[c] = false;
++        pimid_pe_ring_record(s, c, PIMID_PE_ST_REFUSED | (rf << 8));
++    }
++}
++
++/* the last PE of ring c's launch has ended (pimid_pe_end set the status): the completion record, then the next */
++static void pimid_pe_ring_complete(PimidPeState *s, uint32_t c)
++{
++    s->ring_active[c] = false;
++    pimid_pe_ring_record(s, c, s->status[c]);
++    pimid_pe_ring_kick(s, c);
++}
++
++/* BAR 4: page c is ring c's doorbell; a write at its offset 0 is the ring's tail */
++static uint64_t pimid_pe_db_read(void *opaque, hwaddr addr, unsigned size)
++{
++    PimidPeState *s = opaque;
++    uint32_t c = addr / PIMID_PE_DB_PAGE;
++
++    return c < s->contexts ? s->ring_head[c] : 0;
+ }
+ 
++static void pimid_pe_db_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    PimidPeState *s = opaque;
++    uint32_t c = addr / PIMID_PE_DB_PAGE;
++
++    if (c >= s->contexts || (addr % PIMID_PE_DB_PAGE) != 0) {
++        return;
++    }
++    s->ring_tail[c] = (uint32_t)val;
++    pimid_pe_ring_kick(s, c);
++}
++
++static const MemoryRegionOps pimid_pe_db_ops = {
++    .read = pimid_pe_db_read,
++    .write = pimid_pe_db_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 8 },
++    .impl = { .min_access_size = 4, .max_access_size = 8 },
++};
++
+ /* PIMID 0013: REPLAY (the writer's thread, BQL held): every stalled PE of the launch whose record the driver has read
+  * runs its faulting instruction again */
+ static void pimid_pe_replay(PimidPeState *s, uint32_t c, uint32_t how)
+@@ -758,12 +927,15 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+         case PIMID_PE_REG_PES_PER_UNIT: return s->pes_per_unit;
+         case PIMID_PE_REG_FEATURES:
+             return PIMID_PE_FEAT_MSIX | PIMID_PE_FEAT_ABORT | PIMID_PE_FEAT_PER_PE_FS |
+-                   PIMID_PE_FEAT_RANGES | PIMID_PE_FEAT_FLUSH | (s->replay ? PIMID_PE_FEAT_REPLAY : 0);
++                   PIMID_PE_FEAT_RANGES | PIMID_PE_FEAT_FLUSH | (s->replay ? PIMID_PE_FEAT_REPLAY : 0) |
++                   (s->launch_mode == PIMID_PE_LM_USER_RING ? PIMID_PE_FEAT_RING : 0);   /* 0016 */
+         case PIMID_PE_REG_LAUNCHES:     return s->launches;
+         case PIMID_PE_REG_VECTORS:      return s->vectors;
+         case PIMID_PE_REG_UNIT_PAGES:   return s->unit_pages;
+         case PIMID_PE_REG_FAULT_MODE:   /* 0013 */
+             return (s->replay ? PIMID_PE_FM_REPLAY : 0) | (s->place_device ? PIMID_PE_FM_PLACE_DEVICE : 0);
++        case PIMID_PE_REG_LAUNCH_MODE:  /* 0016: 0 for launch=driver, as before the register existed */
++            return s->launch_mode | (s->ring_irq ? PIMID_PE_LM_RING_IRQ : 0);
+         default:                        return 0;
+         }
+     }
+@@ -780,6 +952,19 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+             v = s->fault_ring[c];
+             return size == 8 ? v : (r & 4) ? v >> 32 : (uint32_t)v;
+         }
++        if (s->launch_mode == PIMID_PE_LM_USER_RING) {   /* 0016: the ring's registers (launch=driver: none, read 0) */
++            if (r8 == PIMID_PE_CTX_RING_BASE || r8 == PIMID_PE_CTX_RING_CR3 || r8 == PIMID_PE_CTX_RING_RANGES) {
++                v = r8 == PIMID_PE_CTX_RING_BASE ? s->ring_base[c]
++                  : r8 == PIMID_PE_CTX_RING_CR3 ? s->ring_cr3[c] : s->ring_ranges[c];
++                return size == 8 ? v : (r & 4) ? v >> 32 : (uint32_t)v;
++            }
++            switch (r) {
++            case PIMID_PE_CTX_RING_NRANGES: return s->ring_nranges[c];
++            case PIMID_PE_CTX_RING_HEAD:    return s->ring_head[c];
++            case PIMID_PE_CTX_RING_TAIL:    return s->ring_tail[c];
++            default:                        break;
++            }
++        }
+         if (r8 == PIMID_PE_CTX_DESC || r8 == PIMID_PE_CTX_FAULT_ADDR || r8 == PIMID_PE_CTX_FAULT_RIP) {
+             v = r8 == PIMID_PE_CTX_DESC ? s->desc_addr[c]
+               : r8 == PIMID_PE_CTX_FAULT_ADDR ? s->fault_addr[c] : s->fault_rip[c];
+@@ -803,6 +988,47 @@ static uint64_t pimid_pe_read(void *opaque, hwaddr addr, unsigned size)
+     }
+ }
+ 
++/* PIMID 0016, user_ring: the ring's registers. The base and the page-table root are set while the context is idle; the
++ * ranges at any time (they take effect at the next launch). A 64-bit register is written whole or by halves. */
++static void pimid_pe_ring_set64(uint64_t *x, hwaddr r, hwaddr base, uint64_t val, unsigned size)
++{
++    if (r == base) {
++        *x = size == 8 ? val : (*x & ~0xffffffffull) | (uint32_t)val;
++    } else {
++        *x = (*x & 0xffffffffull) | (val << 32);
++    }
++}
++
++static void pimid_pe_ring_write(PimidPeState *s, uint32_t c, hwaddr r, uint64_t val, unsigned size)
++{
++    const bool idle = (s->status[c] & 0xff) != PIMID_PE_ST_RUNNING;
++
++    switch (r) {
++    case PIMID_PE_CTX_RING_BASE:
++    case PIMID_PE_CTX_RING_BASE + 4:
++        if (idle) {
++            pimid_pe_ring_set64(&s->ring_base[c], r, PIMID_PE_CTX_RING_BASE, val, size);
++            s->ring_head[c] = s->ring_tail[c] = s->ring_done[c] = 0;
++        }
++        break;
++    case PIMID_PE_CTX_RING_CR3:
++    case PIMID_PE_CTX_RING_CR3 + 4:
++        if (idle) {
++            pimid_pe_ring_set64(&s->ring_cr3[c], r, PIMID_PE_CTX_RING_CR3, val, size);
++        }
++        break;
++    case PIMID_PE_CTX_RING_RANGES:
++    case PIMID_PE_CTX_RING_RANGES + 4:
++        pimid_pe_ring_set64(&s->ring_ranges[c], r, PIMID_PE_CTX_RING_RANGES, val, size);
++        break;
++    case PIMID_PE_CTX_RING_NRANGES:
++        s->ring_nranges[c] = (uint32_t)val;   /* a count beyond PIMID_PE_MAX_RANGES refuses the next launch */
++        break;
++    default:
++        break;
++    }
++}
++
+ static void pimid_pe_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+ {
+     PimidPeState *s = opaque;
+@@ -891,9 +1117,15 @@ static void pimid_pe_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
+                 s->irq_pending[c] = false;
+                 pimid_pe_update_intx(s);
+             }
++            if (s->ring_base[c]) {
++                pimid_pe_ring_kick(s, c);   /* 0016: a command rung while a descriptor launch ran */
++            }
+         }
+         break;
+     default:
++        if (s->launch_mode == PIMID_PE_LM_USER_RING) {
++            pimid_pe_ring_write(s, c, r, val, size);   /* 0016 */
++        }
+         break;
+     }
+ }
+@@ -941,6 +1173,21 @@ static void pimid_pe_realize(PCIDevice *pdev, Error **errp)
+         error_setg(errp, "pimid-pe: migrate=on_fault needs faults=replay");
+         return;
+     }
++    /* 0016: launch=driver (the default), user_ring or resident; ring-irq with user_ring only */
++    if (!s->launch_prop || !strcmp(s->launch_prop, "driver")) {
++        s->launch_mode = PIMID_PE_LM_DRIVER;
++    } else if (!strcmp(s->launch_prop, "user_ring")) {
++        s->launch_mode = PIMID_PE_LM_USER_RING;
++    } else if (!strcmp(s->launch_prop, "resident")) {
++        s->launch_mode = PIMID_PE_LM_RESIDENT;
++    } else {
++        error_setg(errp, "pimid-pe: launch must be driver, user_ring or resident");
++        return;
++    }
++    if (s->ring_irq && s->launch_mode != PIMID_PE_LM_USER_RING) {
++        error_setg(errp, "pimid-pe: ring-irq needs launch=user_ring");
++        return;
++    }
+     pci_config_set_interrupt_pin(pdev->config, 1);
+     memory_region_init_io(&s->mmio, OBJECT(s), &pimid_pe_mmio_ops, s, "pimid-pe-mmio",
+                           PIMID_PE_BAR0_SIZE);
+@@ -953,6 +1200,11 @@ static void pimid_pe_realize(PCIDevice *pdev, Error **errp)
+     for (uint32_t c = 0; c < s->vectors; c++) {
+         msix_vector_use(pdev, c);
+     }
++    if (s->launch_mode == PIMID_PE_LM_USER_RING) {   /* 0016: BAR 4, a doorbell page per context (user_ring only) */
++        memory_region_init_io(&s->dbmmio, OBJECT(s), &pimid_pe_db_ops, s, "pimid-pe-doorbells",
++                              pow2ceil((uint64_t)s->contexts * PIMID_PE_DB_PAGE));
++        pci_register_bar(pdev, 4, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, &s->dbmmio);
++    }
+     s->pe = g_new0(PimidPeCpu, s->pes);
+     for (uint32_t k = 0; k < s->pes; k++) {
+         Object *o = object_new(ms->cpu_type);
+@@ -1000,6 +1252,9 @@ static void pimid_pe_reset(DeviceState *dev)
+         s->fault_ring[c] = 0;   /* 0013 */
+         s->fault_size[c] = s->fault_put[c] = s->fault_get[c] = s->nfaults[c] = 0;
+         s->nranges[c] = s->flush_pending[c] = 0;
++        s->ring_base[c] = s->ring_cr3[c] = s->ring_ranges[c] = 0;   /* 0016 */
++        s->ring_nranges[c] = s->ring_head[c] = s->ring_tail[c] = s->ring_done[c] = s->ring_flags[c] = 0;
++        s->ring_active[c] = false;
+     }
+     for (uint32_t k = 0; s->pe && k < s->pes; k++) {
+         s->pe[k].ctx = -1;
+@@ -1041,6 +1296,29 @@ static const VMStateDescription vmstate_pimid_pe_replay = {
+     },
+ };
+ 
++/* PIMID 0016: the command rings of user_ring (another launch model saves what it saved before) */
++static bool pimid_pe_ring_needed(void *opaque)
++{
++    return ((PimidPeState *)opaque)->launch_mode == PIMID_PE_LM_USER_RING;
++}
++
++static const VMStateDescription vmstate_pimid_pe_ring = {
++    .name = "pimid-pe/ring",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = pimid_pe_ring_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64_ARRAY(ring_base, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT64_ARRAY(ring_cr3, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT64_ARRAY(ring_ranges, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(ring_nranges, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(ring_head, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(ring_tail, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_UINT32_ARRAY(ring_done, PimidPeState, PIMID_PE_MAX_CONTEXTS),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static const VMStateDescription vmstate_pimid_pe = {
+     .name = "pimid-pe",
+     .version_id = 2,
+@@ -1064,6 +1342,7 @@ static const VMStateDescription vmstate_pimid_pe = {
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_pimid_pe_replay,   /* 0013 */
++        &vmstate_pimid_pe_ring,     /* 0016 */
+         NULL
+     },
+ };
+@@ -1077,6 +1356,8 @@ static const Property pimid_pe_properties[] = {
+     DEFINE_PROP_UINT32("unit-pages", PimidPeState, unit_pages, 0),
+     DEFINE_PROP_STRING("faults", PimidPeState, faults_prop),     /* 0013: pin (default) or replay */
+     DEFINE_PROP_STRING("migrate", PimidPeState, migrate_prop),   /* 0013: none (default) or on_fault */
++    DEFINE_PROP_STRING("launch", PimidPeState, launch_prop),     /* 0016: driver (default), user_ring or resident */
++    DEFINE_PROP_BOOL("ring-irq", PimidPeState, ring_irq, false),  /* 0016: user_ring completions also interrupt */
+ };
+ 
+ static void pimid_pe_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/i386/pimid-pe.h b/include/hw/i386/pimid-pe.h
+index 5860e2c..d389087 100644
+--- a/include/hw/i386/pimid-pe.h
++++ b/include/hw/i386/pimid-pe.h
+@@ -40,6 +40,13 @@
+ #define PIMID_PE_REG_FAULT_MODE   0x2c        /* PIMID 0013, RO: PIMID_PE_FM_* */
+ #define PIMID_PE_FM_REPLAY        (1u << 0)   /* a PE page fault stalls the PE until the driver replays it */
+ #define PIMID_PE_FM_PLACE_DEVICE  (1u << 1)   /* the driver places a faulted page on the device's memory node */
++/* PIMID 0016: the launch model (property launch); driver, the default, is the device of 0011-0013 unchanged */
++#define PIMID_PE_REG_LAUNCH_MODE  0x30        /* RO: PIMID_PE_LM_* in bits 7:0, PIMID_PE_LM_RING_IRQ */
++#define PIMID_PE_LM_DRIVER        0           /* every launch through the driver's descriptor and doorbell */
++#define PIMID_PE_LM_USER_RING     1           /* launches from a command ring in the process's memory, rung from user mode */
++#define PIMID_PE_LM_RESIDENT      2           /* one launch starts a team of PEs that stays (the driver path) */
++#define PIMID_PE_LM_RING_IRQ      (1u << 8)   /* user_ring: a completed command also raises the context's interrupt */
++#define PIMID_PE_FEAT_RING        (1u << 6)   /* PIMID 0016, user_ring only: the command rings and BAR 4's doorbell pages */
+ 
+ /* BAR 0: context c at PIMID_PE_CTX_BASE + c * PIMID_PE_CTX_STRIDE */
+ #define PIMID_PE_CTX_BASE         0x1000
+@@ -67,6 +74,56 @@
+ /* PIMID 0013, both modes: the process's page table changed; the launch's running PEs drop their translations */
+ #define PIMID_PE_CTX_FLUSH        0x60  /* WO: any value */
+ #define PIMID_PE_CTX_FLUSH_PEND   0x64  /* RO: running PEs that have not dropped them yet (0: done) */
++/* PIMID 0016, user_ring (PIMID_PE_FEAT_RING): the context's command ring, set by the driver */
++#define PIMID_PE_CTX_RING_BASE    0x68  /* 64-bit, RW while idle: guest-physical address of the ring page (0 = none);
++                                         * a write sets the ring's head, tail and completions to 0 */
++#define PIMID_PE_CTX_RING_CR3     0x70  /* 64-bit, RW while idle: the page-table root of the ring's launches */
++#define PIMID_PE_CTX_RING_RANGES  0x78  /* 64-bit, RW: guest-physical address of the ring launches' declared ranges */
++#define PIMID_PE_CTX_RING_NRANGES 0x80  /* RW: their number (0: not enforced); both take effect at the next launch */
++#define PIMID_PE_CTX_RING_HEAD    0x84  /* RO: commands the device has taken */
++#define PIMID_PE_CTX_RING_TAIL    0x88  /* RO: the tail last written to the context's doorbell page */
++
++/*
++ * PIMID 0016, user_ring: BAR 4 holds one page per context, its doorbell, which
++ * the driver maps into the context's process. A 32-bit write at offset 0 of
++ * page c is ring c's tail: the commands written so far (a free-running count).
++ * The device takes the commands from its head to the tail, one launch at a
++ * time: command i lies at PIMID_PE_RING_CMD_OFF + (i % PIMID_PE_RING_ENTRIES)
++ * * 128 in the ring page. When a command's launch ends (or is refused), the
++ * device writes the completion record at offset 0 of the ring page, the
++ * context is idle again (no ACK), and with ring-irq, or PIMID_PE_RC_IRQ in
++ * the command, the context's interrupt is raised.
++ */
++#define PIMID_PE_DB_PAGE          4096
++#define PIMID_PE_RING_ENTRIES     16
++#define PIMID_PE_RING_CMD_OFF     256
++#define PIMID_PE_RC_PER_PE_FS     (1u << 0)   /* FS base + i * fs_stride on PE i */
++#define PIMID_PE_RC_IRQ           (1u << 1)   /* this command's completion raises the context's interrupt */
++typedef struct PimidPeRingCmd {
++    uint64_t entry;
++    uint64_t arg;
++    uint64_t exit_rip;
++    uint64_t stack_base;
++    uint64_t stack_stride;
++    uint64_t stack_pad;
++    uint64_t fs_base;
++    uint64_t fs_stride;
++    uint64_t gs_base;
++    uint32_t n_pes;
++    uint32_t flags;      /* PIMID_PE_RC_* */
++    uint32_t seq;        /* the command's number (for the process; the device does not read it) */
++    uint32_t reserved[11];
++} PimidPeRingCmd;
++typedef struct PimidPeRingDone {
++    uint32_t seq;        /* commands completed (free-running) */
++    uint32_t status;     /* PIMID_PE_ST_* in bits 7:0, refusal reason in bits 15:8 */
++    uint32_t fault_pe;
++    uint32_t fault_vector;
++    uint32_t fault_error;
++    uint32_t reserved;
++    uint64_t fault_addr;
++    uint64_t fault_rip;
++} PimidPeRingDone;
+ 
+ #define PIMID_PE_DB_LAUNCH        1
+ #define PIMID_PE_DB_ABORT         2

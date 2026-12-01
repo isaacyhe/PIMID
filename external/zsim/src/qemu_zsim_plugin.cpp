@@ -356,10 +356,19 @@ static std::atomic<uint64_t> roi_transition_count{0};
  * receive whose message has not been posted, a barrier whose last rank has not
  * arrived): its core becomes WAITING (state 4) until COMM_END. */
 #define ZSIM_MAGIC_OP_MPI_WAIT_PEER  2068
+/* (1.13.2) the one-copy message transport (pimid_mpi.cpp, thread mode; see mpiTransportOp). %rdx points to the op's
+ * block, except where noted. */
+#define ZSIM_MAGIC_OP_MPI_PLACE      2070   /* {base, slice, nranks, rank}: the endpoints, and the rank this thread runs */
+#define ZSIM_MAGIC_OP_MPI_ENGINE     2071   /* {kind, peer, dst, src, bytes, desc, ret}: one message-engine command */
+#define ZSIM_MAGIC_OP_MPI_OWNER      2072   /* {rank + 1, lo, hi}: [lo, hi) is that rank's copy of the program's data (0: off) */
+#define ZSIM_MAGIC_OP_MPI_QUERY      2074   /* {onPe, copy}: where the rank runs, how it copies a message */
+#define ZSIM_MAGIC_OP_MPI_ANYSRC     2075   /* {rank, ret}: the source a receive from any source takes, -1: not decided yet */
+static void mpiTxReport();
 /* system mode: a guest marker, op | id << 32; the plugin prints the running kernel-event totals (sysMark) */
 #define ZSIM_MAGIC_OP_SYS_MARK       3099
 #define ZSIM_MAGIC_OP_SYS_SNAPSHOT   3098   // the guest's snapshot point (a deterministic snapshot boot stops there)
 #define ZSIM_MAGIC_OP_SYS_ROI_CLOSE  3097   // the guest runner, at the program's exit: closes a region the program left open
+#define ZSIM_MAGIC_OP_SYS_PE_STACK   3095   // (1.13.2) libpimid at a PE's entry: %rdx -> {lo, hi} of the PE's own stack
 
 /* Per-thread MPI comm-window flag. While set (bracketed by COMM_BEGIN/END from
  * libpimid_mpi), the rank's blocking transport sleeps do NOT trigger a
@@ -412,22 +421,60 @@ static uint64_t g_rankBarGen[MAX_THREADS] = {0};
  * opener's roi_end reaches it with the window already closing; that barrier is where its kernel starts, not ends. */
 static std::atomic<uint64_t> g_closeBarGen{0};
 
+/* simulation.roi_start: true = cold (the default), false = warm; see roiRegionStart below */
+static bool g_roiCold = true;
 /* 1.12.18 (bug B3): coherence-flush writebacks issued before the thread-MPI
- * ROI baseline existed (see chargeCoherenceFlush), sent when it is taken. */
+ * ROI baseline existed (see chargeCoherenceFlush), sent when it is taken.
+ * (1.13.2, the user's ruling of 2026-12-01) With a cold start they are written back untimed, as the cold start writes
+ * the setup's dirty lines back everywhere else (OS mode, and SE mode's serial and OpenMP regions, whose flush comes
+ * after the cold baseline and finds them clean): the flush cleaned them before the baseline, so they were the only
+ * setup writebacks a cold region still held, and since the fence its ranks waited for their drain. Their fences are
+ * sealed empty, so the PEs they precede start at once. Warm keeps them inside the ROI, as before. */
 static std::mutex g_heldFlushMutex;
-struct HeldFlushLine { uint64_t line; uint32_t src; uint64_t offset; };   // 1.12.18: offset into the flush
+/* (1.13.2) the coherence-flush fence (the user's ruling of 2026-11-30): a PE reads its DRAM banks directly, not through
+ * the host controller's queues, so the PEs a flush precedes start once its writebacks are in their banks. The writebacks
+ * are tagged with the flush's fence while they are recorded; every replayed controller that received them holds those
+ * PEs' accesses at its closed-loop gate until they are done, and each PE's wait goes into its balance (the
+ * reconciliation delays its clock by it). The drain is the DRAM model's own (DramEpochReplay::fenceSeal and below). */
+static std::atomic<uint32_t> g_flushFenceId{0};
+static void flushReplays(std::vector<DramEpochReplay*>& out) {
+    out.clear();
+    if (!zinfo || !zinfo->flushHostMems) return;
+    for (SimpleMemory* m : *zinfo->flushHostMems)
+        if (m && m->replayOf() && std::find(out.begin(), out.end(), m->replayOf()) == out.end()) out.push_back(m->replayOf());
+}
+static void flushFenceSeal(uint32_t fid) { std::vector<DramEpochReplay*> r; flushReplays(r); for (auto* q : r) q->fenceSeal(fid); }
+static void flushFenceCore(uint32_t fid, uint32_t core) { if (!fid) return; std::vector<DramEpochReplay*> r; flushReplays(r); for (auto* q : r) q->fenceCore(fid, core); }
+static void flushFenceDevice(uint32_t fid) { if (!fid) return; std::vector<DramEpochReplay*> r; flushReplays(r); for (auto* q : r) q->fenceDevice(fid); }
+struct HeldFlushLine { uint64_t line; uint32_t src; uint64_t offset; uint32_t fence; };   // 1.12.18: offset into the flush; (1.13.2) its fence
 static std::vector<HeldFlushLine> g_heldFlush;
 static void flushHeldWritebacks() {
     std::vector<HeldFlushLine> h;
     { std::lock_guard<std::mutex> g(g_heldFlushMutex); h.swap(g_heldFlush); }
-    if (h.empty() || !zinfo->flushHostMems || zinfo->flushHostMems->empty()) return;
+    if (h.empty()) return;
+    if (g_roiCold) {   // (1.13.2): written back untimed; the fences sealed empty
+        std::vector<uint32_t> fences;
+        for (const auto& e : h)
+            if (e.fence && std::find(fences.begin(), fences.end(), e.fence) == fences.end()) fences.push_back(e.fence);
+        for (uint32_t f : fences) flushFenceSeal(f);
+        info("[roi] cold start: %lu coherence-flush writeback(s) of the kernel-entry flush that preceded the ROI baseline written "
+             "back untimed, as the setup's dirty lines (simulation.roi_start: cold; warm sends them inside the ROI) [1.13.2]",
+             (unsigned long)h.size());
+        return;
+    }
+    if (!zinfo->flushHostMems || zinfo->flushHostMems->empty()) return;
     const g_vector<SimpleMemory*>& hm = *zinfo->flushHostMems;
     const uint64_t n = hm.size();
+    std::vector<uint32_t> fences;   // (1.13.2)
     for (const auto& e : h) {
         const uint32_t src = e.src;
         const uint64_t cyc = (src < zinfo->numCores && zinfo->cores[src]) ? zinfo->cores[src]->getCycles() : 0;
+        DramEpochReplay::fenceTag(e.fence);
         hm[e.line % n]->flushWriteback(e.line / n, cyc + e.offset, src);   // 1.12.18: paced over the flush
+        if (e.fence && std::find(fences.begin(), fences.end(), e.fence) == fences.end()) fences.push_back(e.fence);
     }
+    DramEpochReplay::fenceTag(0);
+    for (uint32_t f : fences) flushFenceSeal(f);   // (1.13.2): the held flushes are recorded now
     info("[roi] %lu coherence-flush writeback(s) of the kernel-entry flush that preceded the ROI baseline sent to the host memory controller at the baseline (inside the ROI) [1.12.18 B3]",
          (unsigned long)h.size());
 }
@@ -474,8 +521,8 @@ static inline void snapshotRoiBaseCyc() {
  * DRAM refresh schedule (time, not state the program left), the activity counters (rebased at roi_begin as always).
  * warm: SE mode simulates the program from its first instruction (the state at roi_begin is what that left); OS mode
  * feeds the untimed phase's instruction fetches, data accesses and branches into the caches, TLBs and predictors
- * functionally (sysWarm*), optionally only its last simulation.warm_instructions instructions. */
-static bool g_roiCold = true;
+ * functionally (sysWarm*), optionally only its last simulation.warm_instructions instructions. g_roiCold is defined
+ * above, with the held kernel-entry flush (1.13.2). */
 static uint64_t g_warmInsns = 0;      // OS mode, warm: 0 = the whole untimed phase, else its last N instructions
 static bool g_roiStartDone = false;   // applied at the first ROI baseline
 static void sysColdTlbs();            // system mode: defined with the TLBs
@@ -1499,6 +1546,9 @@ static std::atomic<struct qemu_plugin_register*> rdx_handle{nullptr};
 static std::atomic<struct qemu_plugin_register*> rsp_handle{nullptr};
 static std::atomic<struct qemu_plugin_register*> rdi_handle{nullptr};   /* 1.12.18: omp_set_num_threads(n) */   /* 1.12.17: main stack at roi_begin */
 static void stackAtRoiBegin(uint32_t tid);   /* 1.12.17: defined with the stack registry below */
+/* (1.13.2) the stack pointer a co-simulation's opener had at its roi_begin, which it reached on its host core: the PE
+ * the thread then moves to claims the stack under it when the thread binds to that PE (setCid). 0: none pending. */
+static uint64_t g_stackClaimSp[MAX_THREADS];
 static void stackAtRoiBeginReg();
 static std::atomic<bool> rcx_lookup_done{false};
 static __thread PimidGByteArray* rcx_buf = nullptr;  /* per-host-thread reusable buf */
@@ -1603,6 +1653,11 @@ static void spmApplyPending(uint32_t tid);
 static inline void setCid(uint32_t tid, uint32_t cid) {
     cids[tid] = cid;
     cores[tid] = zinfo->cores[cid];
+    if (tid < MAX_THREADS && g_stackClaimSp[tid] && cores[tid] && cores[tid]->pimidDeviceGrid()) {   // (1.13.2)
+        const uint64_t sp = g_stackClaimSp[tid];
+        g_stackClaimSp[tid] = 0;
+        cores[tid]->spmOwnStack(sp);
+    }
     if (cid < MAX_THREADS && g_coreOwner[cid] != tid) {
         g_coreForeignBinds[cid]++;      // 1.9.26: a DIFFERENT thread took this core
         g_coreOwner[cid] = tid;
@@ -1757,10 +1812,10 @@ static void cutWakeDrop(const CutWakeEntry& e) {   // under g_cutWakeMu
     auto it = g_cutWakeFloor.find(e.t);
     if (it != g_cutWakeFloor.end()) g_cutWakeFloor.erase(it);
 }
-static void cutWakeMessage(uint32_t tid, bool recv, uint32_t src, uint32_t dst) {
+static void cutWakeMessage(uint32_t tid, bool recv, uint32_t src, uint32_t dst, uint32_t key) {   // (1.13.2): key, its queue (src; a FIN's own)
     std::lock_guard<std::mutex> g(g_cutWakeMu);
     cutWakeRebase();
-    auto& q = g_cutWakeMsgs[std::make_pair(src, dst)];
+    auto& q = g_cutWakeMsgs[std::make_pair(key, dst)];
     if (!recv) {
         const uint64_t t = (tid < MAX_THREADS && cids[tid] < MAX_THREADS) ? relAxisClock(cids[tid]) : 0;   // (1.12.178): rendezvous axis
         cutWakeNoteRank(src, tid);   // (1.12.178): the sender runs rank src
@@ -1805,7 +1860,13 @@ static uint64_t g_cutWakePhase = ~0ull;      // the phase whose barrier computed
  * released at: the release axis, setProcess) and ex (per core) marks a core that bounds nothing (a rank waiting for its
  * settlement, as an exited one); the waiting cores' bounds then go to out (record axis; ~0: none) and the cut's own
  * (g_cutWakeRec) are left as they are */
-static uint64_t cutWakeBound(const int64_t* lift = nullptr, const uint8_t* ex = nullptr, uint64_t* out = nullptr) {
+/* (1.13.2) anyMe >= 0: the receive from any source that rank anyMe makes takes, deterministically, the message posted to
+ * it with the earliest stamp (ties: the lowest source rank), once no rank can still post it an earlier one: each other
+ * source whose next message to anyMe is not posted yet must be bounded (L, above) later than that stamp, or at it with a
+ * higher rank. *anyOut gets the source, or -1 (not decided yet; the receiver asks again). anyTimed false (outside the
+ * timed region): the earliest posted one, at once. The cut's own bounds are left as they are (out is required). */
+static uint64_t cutWakeBound(const int64_t* lift = nullptr, const uint8_t* ex = nullptr, uint64_t* out = nullptr,
+                             int32_t anyMe = -1, int32_t* anyOut = nullptr, bool anyTimed = false) {
     const uint32_t nC = std::min<uint32_t>(zinfo->numCores, MAX_THREADS);
     std::lock_guard<std::mutex> g(g_cutWakeMu);
     cutWakeRebase();
@@ -1825,7 +1886,7 @@ static uint64_t cutWakeBound(const int64_t* lift = nullptr, const uint8_t* ex = 
         if (lift && L[c] != ~0ull) { const int64_t v = (int64_t)rr[c] + lift[c]; L[c] = (ex && ex[c]) ? ~0ull : (v > 0 ? (uint64_t)v : 0); }   // (1.12.216)
         if (st[c] == 4) anyWait = true;
     }
-    if (!anyWait) return ~0ull;
+    if (!anyWait && !anyOut) return ~0ull;
     const uint32_t N = std::min<uint32_t>(g_mpi_rank_count, MAX_THREADS);
     auto coreOfRank = [&](uint32_t r) -> int {   // the core the rank's thread runs on, or waits on
         const uint32_t t = (r < MAX_THREADS) ? g_cutWakeRankTid[r] : ~0u;
@@ -1875,6 +1936,28 @@ static uint64_t cutWakeBound(const int64_t* lift = nullptr, const uint8_t* ex = 
             if (nl < L[c]) { L[c] = nl; changed = true; }
         }
         if (!changed) break;
+    }
+    if (anyOut) {   // (1.13.2): see above
+        const uint32_t me = (uint32_t)anyMe;
+        uint64_t T = ~0ull;
+        int32_t pick = -1;
+        for (uint32_t r = 0; r < N; r++) {
+            if (r == me) continue;
+            auto it = g_cutWakeMsgs.find(std::make_pair(r, me));
+            if (it == g_cutWakeMsgs.end() || it->second.empty()) continue;
+            const CutWakeEntry& e = it->second.front();
+            const uint64_t t = (e.gen == g_cutWakeGen) ? e.t : 0;   // posted before the last re-baseline: before every later one
+            if (t < T) { T = t; pick = (int32_t)r; }
+        }
+        for (uint32_t r = 0; anyTimed && pick >= 0 && r < N; r++) {
+            if (r == me) continue;
+            auto it = g_cutWakeMsgs.find(std::make_pair(r, me));
+            if (it != g_cutWakeMsgs.end() && !it->second.empty()) continue;   // its next message to me is posted (above)
+            const uint64_t lb = Lrank(r);   // the earliest it can post one (0: not known)
+            if (lb < T || (lb == T && (int32_t)r < pick)) pick = -1;
+        }
+        *anyOut = pick;
+        return ~0ull;
     }
     uint64_t b = ~0ull;   // on the record axis: each waiting core's bound moved back by its own dl
     for (uint32_t c = 0; c < nC; c++) {
@@ -3258,6 +3341,9 @@ static void cosimLaunchApply(uint32_t tid) {
     if (devRel > cur) skip = cores[tid]->syncToWaker(cores[tid]->pimidRawCycle() + (devRel - cur));
     g_cosimLaunchDevRel[tid] = devRel;
     if (skip) { recSyncNote(tid); setSyncNote(tid); }   // (1.12.216): setSyncNote, the launch's completion placed its clock
+    /* (1.13.2): the flush fence this rank's PE waits for is compared on its clock, which starts here (fenceCoreStart) */
+    if (zinfo->dramReplay) zinfo->dramReplay->fenceCoreStart(cids[tid], devRel);
+    if (zinfo->hostDramReplay && zinfo->hostDramReplay != zinfo->dramReplay) zinfo->hostDramReplay->fenceCoreStart(cids[tid], devRel);
     info("Thread %d: device kernel starts at its launch's completion: host ROI-relative %lu cycles at %u MHz = %lu PE "
          "cycles at %u MHz; the PE waited %lu cycles", tid, (unsigned long)host, hMHz, (unsigned long)devRel, pMHz,
          (unsigned long)skip);
@@ -3405,6 +3491,7 @@ void SimEnd() {
              zinfo->mpiStats.messages, zinfo->mpiStats.totalLatency,
              zinfo->mpiStats.barrierCount);
     }
+    mpiTxReport();   // (1.13.2)
 
     if (zinfo->coherence.enabled) {
         info("Coherence Stats: %s mode, %lu roi_begin flushes, %lu total flush cycles charged",
@@ -4418,6 +4505,7 @@ static void rtInit() {
     std::string s;
     for (int i = 0; i < RTK_N; i++) {
         char b[128];
+        if (i == RTK_MPI_P2P || i == RTK_MPI_COLL_STEP) continue;   // (1.13.2): removed with the one-copy transport
         if (g_rt.table[i] == RTT_BARRIER) snprintf(b, sizeof b, " %s=barrier_table(P)", kRtKey[i]);
         else if (g_rt.table[i] == RTT_REDUCTION) snprintf(b, sizeof b, " %s=reduction_table(P)", kRtKey[i]);
         else snprintf(b, sizeof b, " %s=%g%s", kRtKey[i], g_rt.cyc[i],
@@ -4590,6 +4678,11 @@ static bool sysPhysOf(qemu_plugin_meminfo_t info, uint64_t vaddr, uint64_t* pa) 
 struct SysSpmBind { uint64_t lo, hi, bytes, cmd; uint8_t onCore; };   // a PE's scratchpad (guest-virtual RAM + command
 static SysSpmBind g_sysSpmBind[MAX_VCPU_SLOTS];                         // block), and whether its core holds it yet
 static const uint64_t kSysSpmWin = 1ull << 50;   // where the core sees a bound scratchpad (no guest-physical memory there)
+/* (1.13.2): where the core sees its own stack when it lives in the scratchpad (pim.pe.stack): the PE's declared
+ * stack [lo, hi) (libpimid, op 3095) at this window's start; the core prices those accesses as scratchpad accesses */
+static const uint64_t kSysStkWin = (1ull << 50) + (1ull << 40);
+struct SysPeStkWin { uint64_t lo, hi; };
+static SysPeStkWin g_sysPeStkWin[MAX_VCPU_SLOTS];   // the PE's stack in its scratchpad (0, 0: none, or in DRAM)
 /* ---- OS mode: PIMID's MPI library on the PEs, priced as in SE mode ----
  * The library (src/parallel_abstraction/pimid_mpi.cpp, its full-system build) runs every rank as a thread of one guest
  * process, each rank on its PE (guest/libpimid). SE mode prices a message as one read of the sender's buffer, its latency
@@ -4609,9 +4702,8 @@ static const uint64_t kSysSpmWin = 1ull << 50;   // where the core sees a bound 
  *    op 3096 when a program runs more than one rank) is placed in the rank's PE's own memory, at its offset in the range:
  *    workload.mpi_image_data per_rank, as in SE mode; and its other accesses to the host's memory node (its data
  *    allocated on the host before the region) go to the same unit, as SE mode's first touch places a rank's pages. */
-static const uint64_t kSysMpiWin = 1ull << 51;
-static const uint32_t kSysMpiProcs = 8, kSysMpiTr = 8, kSysMpiImg = 16;
-struct SysMpiProc { uint64_t root; uint32_t ranks, nTr, nImg; uint64_t trLo[kSysMpiTr], trHi[kSysMpiTr], imgLo[kSysMpiImg], imgHi[kSysMpiImg]; };
+static const uint32_t kSysMpiProcs = 8, kSysMpiImg = 16;
+struct SysMpiProc { uint64_t root; uint32_t ranks, nImg; uint64_t imgLo[kSysMpiImg], imgHi[kSysMpiImg]; };
 static SysMpiProc g_sysMpiProc[kSysMpiProcs];   // written under g_sysMpiMu, before the region
 static std::atomic<uint32_t> g_sysMpiProcN{0};
 static std::mutex g_sysMpiMu;
@@ -4621,10 +4713,10 @@ struct SysMpiCpu {   // a PE's rank
     uint64_t root;
     uint8_t win, rt, unpriced, have;
     uint64_t saved, charged;      // the core's cycles where the unpriced stretch began; the timing ops' charges inside it
-    uint64_t trAcc, imgAcc, hostAcc, wins, rtWins, rewound, rtEv, rtCyc, bars, barCyc, opCyc;
+    uint64_t imgAcc, hostAcc, wins, rtWins, rewound, rtEv, rtCyc, bars, barCyc, opCyc;
+    uint64_t waitV;               // (1.13.2): what the rank waits for in its comm window (MPI_WAIT_PEER's value; 0: nothing)
 };
 static SysMpiCpu g_sysMpiCpu[MAX_VCPU_SLOTS];
-static std::atomic<bool> g_sysMpiWinSet{false};
 static inline uint64_t sysRootOf(uint64_t cr3) { return cr3 & 0x000ffffffffff000ull & ~0x1000ull; }
 /* the process a PE runs, if it registered with the MPI library */
 static int sysMpiProcOfPe(unsigned vcpu) {
@@ -4638,26 +4730,15 @@ static int sysMpiProcOfPe(unsigned vcpu) {
     }
     return M.proc;
 }
-/* a PE's access in its process's transport memory: true, the address is the transport window's */
-static inline bool sysMpiTransport(unsigned vcpu, uint64_t* addr) {
-    if (!g_sysPeOfVcpu[vcpu] || !g_sysMpiProcN.load(std::memory_order_relaxed)) return false;
-    const int pi = sysMpiProcOfPe(vcpu);
-    if (pi < 0) return false;
-    const SysMpiProc& P = g_sysMpiProc[pi];
-    for (uint32_t i = 0; i < P.nTr; i++)
-        if (*addr - P.trLo[i] < P.trHi[i] - P.trLo[i]) {
-            *addr = kSysMpiWin + ((uint64_t)i << 40) + (*addr - P.trLo[i]);
-            g_sysMpiCpu[vcpu].trAcc++;
-            return true;
-        }
-    return false;
-}
 /* a rank's access to its own data (guest-virtual va, now at guest-physical *pa) goes to its PE's own unit: the program's
  * own data (its loaded segments and the argument area: SE mode's workload.mpi_image_data per_rank), and any other access
  * to the host's memory node (the rank's data allocated on the host before the region; the library's transport memory
  * never comes here), as SE mode's first touch places a rank's pages with its PE. As in SE mode the rule picks the unit
  * and the access's own address its place in the unit. */
-static inline void sysMpiImage(unsigned vcpu, uint64_t va, uint64_t* pa) {
+/* (1.13.2): the PE copy loop of a rank reads another rank's buffer [lo, hi): placed as that rank's (pe + 1; 0: none) */
+struct SysMpiOwner { uint32_t pe1; uint64_t lo, hi; };
+static SysMpiOwner g_sysMpiOwner[MAX_VCPU_SLOTS];
+static inline void sysMpiImage(unsigned vcpu, uint64_t va, uint64_t* pa, int32_t asPe = -1) {
     if (!g_sysPeOfVcpu[vcpu] || !g_sysMpiProcN.load(std::memory_order_relaxed) || !zinfo || !zinfo->guestMem.on ||
         !zinfo->hierarchy.mpiImageDataPerRank)
         return;
@@ -4666,7 +4747,10 @@ static inline void sysMpiImage(unsigned vcpu, uint64_t va, uint64_t* pa) {
     const SysMpiProc& P = g_sysMpiProc[pi];
     const uint32_t p1 = zinfo->guestMem.node1PagesPerUnit;
     if (P.ranks < 2 || !p1) return;
-    const uint32_t pe = (uint32_t)(g_sysPeOfVcpu[vcpu] - 1);
+    uint32_t pe = (uint32_t)(g_sysPeOfVcpu[vcpu] - 1);
+    if (asPe >= 0) pe = (uint32_t)asPe;   // (1.13.2): a message engine pulling that rank's buffer
+    else if (g_sysMpiOwner[vcpu].pe1 && va - g_sysMpiOwner[vcpu].lo < g_sysMpiOwner[vcpu].hi - g_sysMpiOwner[vcpu].lo)
+        pe = g_sysMpiOwner[vcpu].pe1 - 1;
     const uint64_t unitBase = zinfo->guestMem.node1Base +
         (uint64_t)peToHomeUnit(pe, zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapOffsets : nullptr,
                                zinfo->hierarchy.peMemMapSize > 0 ? zinfo->hierarchy.peMemMapData : nullptr,
@@ -4681,7 +4765,8 @@ static bool sysMemAccess(unsigned vcpu, qemu_plugin_meminfo_t info, uint64_t* ad
     {   const SysSpmBind& B = g_sysSpmBind[vcpu];   // the PE's scratchpad: its own RAM, not memory
         if (B.onCore && *addr - B.lo < B.hi - B.lo) { *addr = kSysSpmWin + (*addr - B.lo); return true; } }
     if (g_sysPeOfVcpu[vcpu] && g_sysMpiCpu[vcpu].unpriced) return false;   // inside an MPI comm or runtime window: not fed
-    if (sysMpiTransport(vcpu, addr)) return true;   // the MPI library's transport memory: not priced (as in SE mode)
+    {   const SysPeStkWin& W = g_sysPeStkWin[vcpu];   // (1.13.2): the PE's own stack, in its scratchpad
+        if (W.hi && *addr - W.lo < W.hi - W.lo) { *addr = kSysStkWin + (*addr - W.lo); return true; } }
     const uint64_t va = *addr;
     if (g_sysTlb) {
         if (C.walkLat) { sysCharge(vcpuToTid[vcpu], C.walkLat); C.walkLat = 0; C.walkSerial++; }
@@ -5012,7 +5097,11 @@ static std::atomic<uint64_t> g_sysSpmBinds{0}, g_sysSpmDmas{0}, g_sysSpmDmaBytes
 static std::atomic<uint64_t> g_sysSpmPageIns{0};   // transfers answered "a page is not present" (the PE brings it in)
 static std::atomic<uint64_t> g_sysPeMpiMsgs{0}, g_sysPeMpiRecvs{0}, g_sysPeMpiLat{0}, g_sysPeMpiWait{0}, g_sysPeMpiOps{0};   // sysPeMpiOp
 static uint8_t g_sysPeStart[MAX_VCPU_SLOTS];                    // set at the doorbell, cleared by the PE's first block
-static uint8_t g_sysPeFlushPend[MAX_THREADS];              // set at the doorbell on the launching thread itself
+static uint8_t g_sysPeFlushPend[MAX_THREADS];              // set at a continuation's ROI begin on its PE's thread
+static uint64_t g_sysPeFlushCyc[MAX_THREADS];              // the launch's flush, walked at the doorbell, charged at the launching thread's next block
+static uint64_t g_sysPeLaunchAt[MAX_VCPU_SLOTS];          // a timed launch's doorbell on the host's axis: the PE's start (0: none)
+static std::atomic<uint64_t> g_sysPeStartSyncs{0}, g_sysPeStartSyncCyc{0};
+static std::atomic<uint64_t> g_sysPeContFlushes{0};
 static uint64_t g_sysPeStartCyc[MAX_VCPU_SLOTS];
 static uint32_t g_sysPeLaunchOf[MAX_VCPU_SLOTS];
 static uint8_t g_sysPeLive[MAX_VCPU_SLOTS];                     // launched and not ended yet (under the BQL)
@@ -5022,10 +5111,28 @@ static uint64_t sysPeLaunchCycles() {
     if (!zinfo || !zinfo->launch.enabled) return 0;
     return (uint64_t)zinfo->launch.doorbellCycles + getBridgeLatency(zinfo->launch.cmdBytes) + getBridgeLatency(zinfo->launch.ackBytes);
 }
+static uint64_t sysFlushWalk(uint32_t tid, bool atRoiStart = false, uint32_t* fence = nullptr);
+static uint32_t g_sysPeFence[MAX_VCPU_SLOTS];   // (1.13.2): its launch's flush fence, taken by the PE at its start
+static std::atomic<uint64_t> g_sysPeFenced{0};
 static void sysPeLaunch(int vcpu, unsigned ctx, unsigned first, unsigned n, uint64_t cr3) {
     PIMID_JITTER(PE_LAUNCH);
     const bool timed = sysTimedNow();
     const uint64_t lat = timed ? sysPeLaunchCycles() : 0;
+    /* the coherence flush: walked here, at the doorbell, with its writebacks paced from the launching core's clock, as
+     * SE mode flushes at the region's start before its PEs run; the PEs start after it (their start latency carries its
+     * cycles), and the launching core pays it at its next block */
+    uint64_t flushCyc = 0, launchAt = 0;
+    uint32_t fence = 0;   // (1.13.2)
+    if (timed && vcpu >= 0 && vcpu < MAX_VCPUS) {
+        const uint32_t tid = vcpuToTid[vcpu];
+        if (tid < MAX_THREADS && cores[tid]) {
+            const uint64_t c = cores[tid]->getCycles() + g_sysPendCycles[tid];
+            launchAt = std::max<uint64_t>(cores[tid]->pimidDeviceGrid() ? pimidDevToHost(c) : c, 1);
+            flushCyc = sysFlushWalk(tid, false, &fence);
+            g_sysPeFlushCyc[tid] += flushCyc;
+            g_sysPeFlushes.fetch_add(1);
+        }
+    }
     const uint8_t la57 = (vcpu >= 0 && vcpu < MAX_VCPUS) ? g_sysCpu[vcpu].la57 : 0xff;
     const uint32_t k = g_sysPeLaunchN++;
     if (k < kSysPeLaunchRecs) g_sysPeLaunch[k] = SysPeLaunchRec{vcpu, ctx, first, n, 0, 0, UINT64_MAX, 0};
@@ -5048,6 +5155,10 @@ static void sysPeLaunch(int vcpu, unsigned ctx, unsigned first, unsigned n, uint
         g_sysPeStartCyc[v] = 0;
         g_sysPeStart[v] = 1;
         if (lat) { sysCharge(v, lat); g_sysPeLatCyc.fetch_add(lat); }
+        if (flushCyc) sysCharge(v, flushCyc);
+        g_sysPeFence[v] = fence;   // (1.13.2): the PE starts once the flush's writebacks are in their banks (sysPeBlock)
+        g_sysPeStkWin[v] = SysPeStkWin{0, 0};   // (1.13.2): the launch's PE declares its own stack at its entry
+        g_sysPeLaunchAt[v] = launchAt;
         /* the start reaches the PE as an interrupt: QEMU's wake hook (patch 0010) credits its join, as any woken CPU's */
         g_sysPeRuns.fetch_add(1);
     }
@@ -5058,10 +5169,40 @@ static void sysPeLaunch(int vcpu, unsigned ctx, unsigned first, unsigned n, uint
         __sync_fetch_and_add(&zinfo->launch.launchCount, 1);
         __sync_fetch_and_add(&zinfo->launch.launchCyclesCharged, lat);
     }
-    if (timed && vcpu >= 0 && vcpu < MAX_VCPUS) {
-        const uint32_t tid = vcpuToTid[vcpu];
-        if (tid < MAX_THREADS) g_sysPeFlushPend[tid] = 1;
+}
+/* a ROI begin on a PE (a continuation: the serial or MPI kernel's region begins on its PE): the coherence flush SE mode
+ * makes at the region's start, walked and charged on that PE at its next block, before the region's work */
+/* (1.13.2): the PE's own stack (ZSIM_MAGIC_OP_SYS_PE_STACK), held until the PE's thread has its core */
+static bool sysGuestRead16(uint64_t va, uint64_t r[2]);   // (1.13.2): defined with the MPI ops below
+struct SysPeStack { uint64_t lo, hi; };
+static SysPeStack g_sysPeStk[MAX_VCPU_SLOTS];
+static std::atomic<uint64_t> g_sysPeStacks{0};
+static void sysPeStackApply(unsigned vcpu, uint32_t tid) {
+    SysPeStack& S = g_sysPeStk[vcpu];
+    if (!S.hi || tid >= MAX_THREADS || !cores[tid]) return;
+    /* a stack in the scratchpad: the core sees it at kSysStkWin (sysMemAccess); a stack in DRAM keeps its addresses */
+    if (cores[tid]->spmStackInSpm()) {
+        g_sysPeStkWin[vcpu] = SysPeStkWin{S.lo, S.hi};
+        cores[tid]->spmClaimStack(kSysStkWin, kSysStkWin + (S.hi - S.lo));
+    } else {
+        g_sysPeStkWin[vcpu] = SysPeStkWin{0, 0};
     }
+    S = SysPeStack{0, 0};
+    g_sysPeStacks.fetch_add(1, std::memory_order_relaxed);
+}
+/* libpimid at a PE's entry: [lo, hi) is where this run's frames live (an OpenMP PE's block below its launch record, a
+ * continuation's thread stack). A compute unit with a scratchpad keeps its stack there (pim.pe.stack auto or spm), as
+ * user mode's PE claims the stack mapping under its stack pointer at roi_begin; otherwise its span is measured. */
+static void sysPeStackOp(unsigned vcpu, uint32_t tid) {
+    uint64_t a = 0, r[2] = {0, 0};
+    if (vcpu >= MAX_VCPUS || !g_sysPeOfVcpu[vcpu] || tid >= MAX_THREADS) return;
+    if (!readRdx(&a) || !a || !sysGuestRead16(a, r) || r[1] <= r[0]) return;
+    g_sysPeStk[vcpu] = SysPeStack{r[0], r[1]};
+    sysPeStackApply(vcpu, tid);
+}
+static void sysContFlushNote(unsigned int vcpu, uint32_t tid) {
+    if (!g_sysMode || vcpu >= MAX_VCPUS || !g_sysPeOfVcpu[vcpu] || tid >= MAX_THREADS) return;
+    g_sysPeFlushPend[tid] = 1;
 }
 /* ---- a fault ends the launch (QEMU patch 0013): its running PEs stop at a point the simulation fixes ----
  * The device stops the launch's halted PEs at once. A running PE is stopped by the plugin instead, in its own thread:
@@ -5219,13 +5360,55 @@ static void sysPeBlock(unsigned int vcpu_index, uint32_t tid) {
         }
     }
     if (unlikely(g_sysSpmBind[vcpu_index].hi && !g_sysSpmBind[vcpu_index].onCore)) sysSpmApply(vcpu_index, tid);
+    if (unlikely(g_sysPeStk[vcpu_index].hi)) sysPeStackApply(vcpu_index, tid);   // (1.13.2)
     if (g_sysPeStart[vcpu_index]) {
         g_sysPeStart[vcpu_index] = 0;
+        /* a timed launch's PE starts at its doorbell's time on the launching core's clock, as a woken CPU resumes at the
+         * time its interrupt was raised (the gap is waiting, not activity): its accesses then sit on the host's axis after
+         * the launch, as SE mode's device axis starts at the doorbell; its start latency and the flush follow (pending) */
+        const uint64_t at = g_sysPeLaunchAt[vcpu_index];
+        g_sysPeLaunchAt[vcpu_index] = 0;
+        if (at && tid < MAX_THREADS && sysTimedNow()) {
+            if (!cores[tid] && fPtrs[tid].bblPtr == JoinBbl) Join(tid);
+            if (cores[tid]) {
+                const bool dev = cores[tid]->pimidDeviceGrid();
+                const uint64_t atCore = dev ? pimidHostToDev(at) : at, cyc = cores[tid]->getCycles();
+                if (atCore > cyc) {
+                    const uint64_t sk = cores[tid]->syncToWaker(cores[tid]->pimidRawCycle() + (atCore - cyc));
+                    g_sysPeStartSyncs.fetch_add(1, std::memory_order_relaxed);
+                    g_sysPeStartSyncCyc.fetch_add(dev ? pimidDevToHost(sk) : sk, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (g_sysPeFence[vcpu_index] && tid < MAX_THREADS && cores[tid]) {   // (1.13.2): its launch's flush fence
+            flushFenceCore(g_sysPeFence[vcpu_index], getCid(tid));
+            g_sysPeFenced.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_sysPeFence[vcpu_index] = 0;
         g_sysPeStartCyc[vcpu_index] = (tid < MAX_THREADS && cores[tid]) ? std::max<uint64_t>(cores[tid]->getCycles(), 1) : 0;
     }
-    if (tid < MAX_THREADS && g_sysPeFlushPend[tid]) {
-        g_sysPeFlushPend[tid] = 0;
-        if (cores[tid]) { chargeCoherenceFlush(tid); g_sysPeFlushes.fetch_add(1); }
+    if (tid < MAX_THREADS && g_sysPeFlushCyc[tid]) {   // the launching core pays the flush walked at its doorbell
+        const uint64_t fc = g_sysPeFlushCyc[tid];
+        g_sysPeFlushCyc[tid] = 0;
+        if (cores[tid]) {
+            BblInfo* bbl = createSimpleBblInfo((uint32_t)std::min<uint64_t>(fc, 0xFFFFFFFFull), 0, true);   // an injected charge
+            fPtrs[tid].bblPtr(tid, 0, bbl);
+        }
+    }
+    if (tid < MAX_THREADS && g_sysPeFlushPend[tid] && sysTimedNow()) {   // a continuation's region begins on this PE: its flush, on the PE
+        if (!cores[tid] && fPtrs[tid].bblPtr == JoinBbl) Join(tid);   // (a PE that began untimed takes its core at its first timed block)
+        if (cores[tid]) {
+            g_sysPeFlushPend[tid] = 0;
+            uint32_t fence = 0;
+            const uint64_t fc = sysFlushWalk(tid, true, &fence);
+            sysCharge(tid, fc);   // host cycles: the PE's core takes the same time in its own (sysApplyPending)
+            if (fence) {   // (1.13.2): the region's work waits for the flush's writebacks in their banks
+                flushFenceCore(fence, getCid(tid));
+                g_sysPeFenced.fetch_add(1, std::memory_order_relaxed);
+            }
+            g_sysPeFlushes.fetch_add(1);
+            g_sysPeContFlushes.fetch_add(1);
+        }
     }
 }
 static void sysPeReport(std::vector<std::string>& L) {
@@ -5255,6 +5438,18 @@ static void sysPeReport(std::vector<std::string>& L) {
         L.push_back(b);
     }
     if (g_sysPeLaunchN > 16) L.push_back("[pe] (later launches not listed)");
+    if (g_sysPeStartSyncs.load())
+        L.push_back("[pe] PE starts at their launch's doorbell time: " + std::to_string(g_sysPeStartSyncs.load()) + " (" +
+                    std::to_string(g_sysPeStartSyncCyc.load()) + " host cycles of waiting before them)");
+    if (g_sysPeStacks.load())
+        L.push_back("[pe] PE stacks declared by libpimid at the PEs' entries: " + std::to_string(g_sysPeStacks.load()) +
+                    " (each in its PE's scratchpad where pim.pe.stack puts it there)");
+    if (g_sysPeFenced.load())
+        L.push_back("[pe] PE starts behind a coherence-flush fence (their accesses wait until the flush's writebacks are in"
+                    " their DRAM banks; the waits are in the replay's report): " + std::to_string(g_sysPeFenced.load()));
+    if (g_sysPeContFlushes.load())
+        L.push_back("[pe] of the coherence flushes, " + std::to_string(g_sysPeContFlushes.load()) + " at a region's start on its"
+                    " PE (a continuation), charged on that PE before the region's work");
     if (g_sysPeStops.load()) {
         snprintf(b, sizeof(b), "[pe] %lu running PEs stopped after a fault ended their launch (at their first block of the"
                  " next phase)", (unsigned long)g_sysPeStops.load());
@@ -5286,25 +5481,25 @@ static void sysPeReport(std::vector<std::string>& L) {
                      " found a page of memory not present, which the PE brought in" : std::string()));
     {   const std::string pl = PEMemoryInterface::sysPathLine();   // where the PEs' accesses went (own unit / network)
         if (!pl.empty()) L.push_back(pl); }
-    {   uint64_t tr = 0, im = 0, ho = 0, w = 0, rw = 0, rtw = 0, ev = 0, evc = 0, br = 0, brc = 0;
+    {   uint64_t im = 0, ho = 0, w = 0, rw = 0, rtw = 0, ev = 0, evc = 0, br = 0, brc = 0;
         for (unsigned v = 0; v < MAX_VCPUS; v++) {
             const SysMpiCpu& M = g_sysMpiCpu[v];
-            tr += M.trAcc; im += M.imgAcc; ho += M.hostAcc; w += M.wins; rw += M.rewound; rtw += M.rtWins; ev += M.rtEv; evc += M.rtCyc; br += M.bars; brc += M.barCyc;
+            im += M.imgAcc; ho += M.hostAcc; w += M.wins; rw += M.rewound; rtw += M.rtWins; ev += M.rtEv; evc += M.rtCyc; br += M.bars; brc += M.barCyc;
         }
-        if (tr || im || ho || w || rtw || ev || br) {
-            snprintf(b, sizeof(b), "[pe] MPI library on the PEs, priced as in SE mode: %lu transport accesses not priced; %lu comm windows"
+        if (im || ho || w || rtw || ev || br) {
+            snprintf(b, sizeof(b), "[pe] MPI library on the PEs, priced as in SE mode: %lu comm windows"
                      " and %lu runtime windows, %lu cycles of them rewound; %lu runtime events (%lu cycles); %lu barriers among the"
                      " PEs (%lu cycles); placed in the rank's PE: %lu accesses to the program's own data, %lu to its other data on"
-                     " the host's memory node", (unsigned long)tr,
+                     " the host's memory node",
                      (unsigned long)w, (unsigned long)rtw, (unsigned long)rw, (unsigned long)ev, (unsigned long)evc,
                      (unsigned long)br, (unsigned long)brc, (unsigned long)im, (unsigned long)ho);
             L.push_back(b);
         }
     }
     if (g_sysPeMpiOps.load()) {
-        snprintf(b, sizeof(b), "[pe] MPI on the PEs: %lu library ops, %lu messages sent (latency %lu cycles charged on the"
-                 " senders), %lu received; %lu cycles of arrival and barrier waits charged", (unsigned long)g_sysPeMpiOps.load(),
-                 (unsigned long)g_sysPeMpiMsgs.load(), (unsigned long)g_sysPeMpiLat.load(), (unsigned long)g_sysPeMpiRecvs.load(),
+        snprintf(b, sizeof(b), "[pe] MPI on the PEs: %lu library ops, %lu messages sent, %lu received; %lu cycles of arrival and"
+                 " barrier waits charged", (unsigned long)g_sysPeMpiOps.load(),
+                 (unsigned long)g_sysPeMpiMsgs.load(), (unsigned long)g_sysPeMpiRecvs.load(),
                  (unsigned long)g_sysPeMpiWait.load());
         L.push_back(b);
     }
@@ -5988,6 +6183,9 @@ static int setRecvWait(uint32_t tid, SetMsg* m, uint64_t arrival, uint64_t cur, 
  * (handleMpiMagicOp) and OS mode's ranks on the PEs (sysPeMpiOp). */
 struct MpiMsg { uint32_t src_pe, dst_pe; uint64_t msg_size; };
 static void mpiMessageLatency(uint32_t tid, const MpiMsg& params, bool isRecv, uint32_t& hierLat, uint32_t& nocLat) {
+    if (g_mpi_thread_mode && !g_sysMode)   // (1.13.2): the guard (a host rank of a no-offload run in particular)
+        panic("[mpi] thread %u: a thread-mode message priced by the device network's message latency; since 1.13.2 a "
+              "message's cost is its lines (the one-copy transport), and a host rank's reaches no device network", tid);
     /* 1. Hierarchy latency (PE-to-PE LCA routing with M:N mapping) */
     hierLat = 0;
     if (zinfo->hierarchy.enabled) {
@@ -6121,6 +6319,156 @@ static void mpiMessageLatency(uint32_t tid, const MpiMsg& params, bool isRecv, u
  * Handle an MPI magic op for the given thread.
  * Computes NoC + hierarchy latency and injects it as a synthetic BBL.
  */
+/* ==== (1.13.2) the one-copy message transport (pimid_mpi.cpp, thread mode: SE mode; OS mode in sysMpiOp) ====
+ * A message moves once, from the sender's memory to the receiver's, over the device's own datapaths. Each rank owns an
+ * endpoint in its PE's memory (MPI_PLACE): a ring of header lines per source and a FIN line per peer. A message of at
+ * most 32 bytes rides in its header line; a larger one is pulled by the receiver, which then writes a FIN line back to
+ * the sender. On a PE whose type has a message engine (pim.pe.mpi_copy: engine, the scratchpad's DMA engine) the engine
+ * writes the header and FIN lines and makes the copies (MPI_ENGINE, ALUCore::mpiEngine); on any other PE the library's
+ * fixed 8-byte-word copy loop does, executed and priced as the PE's own accesses; a host rank copies a message twice
+ * through host memory (its caches) and writes the header with its own stores. SEND and RECV are the rendezvous markers
+ * (handleMpiMagicOp): no latency of their own. A receive from any source is decided by the stamps (MPI_ANYSRC). */
+static const uint32_t kMpiFinKey = 1u << 20;   // a FIN's channel in the cut's and the settlement's queues: source + this
+enum : uint32_t { kMpiFlagFin = 1, kMpiFlagInline = 2, kMpiFlagPull = 4, kMpiFlagHost = 8, kMpiFlagPeLoop = 16 };
+static uint32_t g_mpiRankTid[GlobSimInfo::kMaxMpiPlaceRanks];            // rank -> its thread + 1 (0: not placed)
+static PEMemoryInterface* g_mpiRankMi[GlobSimInfo::kMaxMpiPlaceRanks];   // rank -> its PE's memory interface (null: a host rank)
+static std::mutex g_mpiPlaceMu;
+enum { MTX_DATA, MTX_INLINE, MTX_PULL, MTX_ENGINE, MTX_PELOOP, MTX_HOST, MTX_FIN, MTX_ENG_LINE, MTX_ENG_PULL, MTX_ENG_LOCAL,
+       MTX_ENG_BYTES, MTX_ENG_UNPRICED, MTX_ANY_PICK, MTX_ANY_WAIT, MTX_N };
+static std::atomic<uint64_t> g_mpiTx[MTX_N];
+static void mpiTxCount(uint32_t f) {
+    if (f & kMpiFlagFin) { g_mpiTx[MTX_FIN]++; return; }
+    g_mpiTx[MTX_DATA]++;
+    g_mpiTx[(f & kMpiFlagInline) ? MTX_INLINE : MTX_PULL]++;
+    g_mpiTx[(f & kMpiFlagHost) ? MTX_HOST : (f & kMpiFlagPeLoop) ? MTX_PELOOP : MTX_ENGINE]++;
+}
+static void mpiTxReport() {
+    if (!g_mpiTx[MTX_DATA].load() && !g_mpiTx[MTX_ENG_LINE].load()) return;
+    info("[mpi] one-copy transport: %lu messages (%lu inline, %lu pulled; sent by message engines %lu, PE copy loops %lu, "
+         "host ranks %lu), %lu FIN lines; message-engine commands: %lu line writes, %lu pulls, %lu local copies, %lu bytes, "
+         "%lu not priced (off a PE or after the ROI); MPI_ANY_SOURCE: %lu receives decided, %lu asks deferred",
+         (unsigned long)g_mpiTx[MTX_DATA].load(), (unsigned long)g_mpiTx[MTX_INLINE].load(), (unsigned long)g_mpiTx[MTX_PULL].load(),
+         (unsigned long)g_mpiTx[MTX_ENGINE].load(), (unsigned long)g_mpiTx[MTX_PELOOP].load(), (unsigned long)g_mpiTx[MTX_HOST].load(),
+         (unsigned long)g_mpiTx[MTX_FIN].load(), (unsigned long)g_mpiTx[MTX_ENG_LINE].load(), (unsigned long)g_mpiTx[MTX_ENG_PULL].load(),
+         (unsigned long)g_mpiTx[MTX_ENG_LOCAL].load(), (unsigned long)g_mpiTx[MTX_ENG_BYTES].load(),
+         (unsigned long)g_mpiTx[MTX_ENG_UNPRICED].load(), (unsigned long)g_mpiTx[MTX_ANY_PICK].load(),
+         (unsigned long)g_mpiTx[MTX_ANY_WAIT].load());
+}
+/* the memory interface of PE cid: an ALU element's own; a cache-based element's home (HomeRoutedMemory) */
+static PEMemoryInterface* mpiHomeMi(uint32_t cid) {
+    if (!zinfo || cid >= zinfo->numCores || !zinfo->cores[cid]) return nullptr;
+    if (PEMemoryInterface* m = zinfo->cores[cid]->firstTouchMI()) return m;
+    if (!zinfo->peMiN || (g_cosim_mode && !zinfo->cores[cid]->pimidCacheDevice)) return nullptr;
+    uint32_t first = 0;
+    (void)pimidDeviceNodeCore(cid, &first);
+    const uint32_t el = cid >= first ? cid - first : cid;
+    const uint32_t ppm = std::max(zinfo->hierarchy.pesPerMC, 1u);
+    return (PEMemoryInterface*)zinfo->peMiList[(el / ppm) % zinfo->peMiN];
+}
+/* the PE a rank's thread runs on, or will run on in an offloading co-simulation: its pinned home (vcpu mod the device's
+ * PEs, deviceMaskFor); ~0u: none (a host rank of a no-offload run, or homes not pinned) */
+static uint32_t mpiRankPe(uint32_t tid) {
+    if (tid >= MAX_THREADS || (g_cosim_mode && g_cosim_no_offload)) return ~0u;
+    if (g_pin_device_homes && !device_core_list.empty() && tidToVcpu[tid] != UNINITIALIZED_CID)
+        return device_core_list[tidToVcpu[tid] % (uint32_t)device_core_list.size()];
+    if (!g_cosim_mode && cids[tid] < zinfo->numCores) return cids[tid];
+    return ~0u;
+}
+struct MpiPlaceMsg  { uint64_t base, slice, nranks, rank; };
+struct MpiEngineMsg { uint64_t kind, peer, dst, src, bytes, desc, ret, missing; };
+struct MpiOwnerMsg  { uint64_t rank1, lo, hi; };
+struct MpiQueryMsg  { uint64_t onPe, copy, sim; };
+struct MpiAnyMsg    { uint64_t rank; int64_t ret; };
+/* MPI_PLACE, each rank's thread before its program starts (pimid_mpi.cpp's harness): the endpoints' region (the same
+ * from every rank) and the rank's own slice, placed in the memory of the PE that runs the rank */
+static void mpiPlaceOp(uint32_t tid, const MpiPlaceMsg& m) {
+    if (m.rank >= GlobSimInfo::kMaxMpiPlaceRanks || m.nranks > GlobSimInfo::kMaxMpiPlaceRanks || m.rank >= m.nranks ||
+        !m.slice || (m.slice & 4095) || (m.base & 4095))
+        panic("[mpi] MPI_PLACE {0x%lx, %lu, %lu ranks, rank %lu}: not an endpoint region (at most %u ranks, page-aligned)",
+              (unsigned long)m.base, (unsigned long)m.slice, (unsigned long)m.nranks, (unsigned long)m.rank,
+              GlobSimInfo::kMaxMpiPlaceRanks);
+    {
+        std::lock_guard<std::mutex> g(g_mpiPlaceMu);
+        if (!zinfo->mpiPlaceSlice) {
+            zinfo->mpiPlaceLo = m.base;
+            zinfo->mpiPlaceHi = m.base + m.slice * m.nranks;
+            __sync_synchronize();
+            zinfo->mpiPlaceSlice = m.slice;
+            info("[mpi] one-copy transport: endpoints [0x%lx, 0x%lx), %lu ranks of %lu bytes", (unsigned long)m.base,
+                 (unsigned long)zinfo->mpiPlaceHi, (unsigned long)m.nranks, (unsigned long)m.slice);
+        } else if (zinfo->mpiPlaceLo != m.base || zinfo->mpiPlaceSlice != m.slice) {
+            panic("[mpi] MPI_PLACE: rank %lu registers endpoints [0x%lx, +%lu per rank), the region is [0x%lx, +%lu per rank)",
+                  (unsigned long)m.rank, (unsigned long)m.base, (unsigned long)m.slice, (unsigned long)zinfo->mpiPlaceLo,
+                  (unsigned long)zinfo->mpiPlaceSlice);
+        }
+    }
+    cutWakeNoteRank((uint32_t)m.rank, tid);
+    g_mpiRankTid[m.rank] = tid + 1;
+    const uint32_t pe = mpiRankPe(tid);
+    PEMemoryInterface* mi = (pe != ~0u) ? mpiHomeMi(pe) : nullptr;
+    g_mpiRankMi[m.rank] = mi;
+    uint32_t lo = 0, n = 0;
+    if (mi && mi->contiguousCoverage(&lo, &n)) {
+        zinfo->mpiPlaceCovLo[m.rank] = lo;
+        __sync_synchronize();
+        zinfo->mpiPlaceCovN[m.rank] = n;
+        info("[mpi] rank %lu (thread %u): its endpoint in PE %u's memory (units %u-%u)", (unsigned long)m.rank, tid, pe, lo, lo + n - 1);
+    } else {
+        info("[mpi] rank %lu (thread %u): its endpoint in host memory%s", (unsigned long)m.rank, tid,
+             (pe == ~0u || !mi) ? "" : " (its PE's coverage is not contiguous)");
+    }
+}
+static void mpiEngineOp(uint32_t tid, MpiEngineMsg* m) {
+    Core* c = cores[tid];
+    bool priced = false;
+    if (m->kind < 1 || m->kind > 3) panic("[mpi] MPI_ENGINE kind %lu (1 line write, 2 pull, 3 local copy)", (unsigned long)m->kind);
+    if (c && !pimidPostRoiFree() && rtOnPe(tid)) {
+        const PEMemoryInterface* own = (m->kind == 2 && m->peer < GlobSimInfo::kMaxMpiPlaceRanks) ? g_mpiRankMi[m->peer] : nullptr;
+        priced = c->mpiEngine((uint32_t)m->kind, m->dst, m->src, m->bytes, m->desc, own);
+    }
+    if (m->bytes && m->dst != m->src) memmove((void*)(uintptr_t)m->dst, (const void*)(uintptr_t)m->src, m->bytes);
+    m->ret = priced ? 1 : 0;
+    g_mpiTx[m->kind == 1 ? MTX_ENG_LINE : m->kind == 2 ? MTX_ENG_PULL : MTX_ENG_LOCAL]++;
+    g_mpiTx[MTX_ENG_BYTES] += m->bytes;
+    if (!priced) g_mpiTx[MTX_ENG_UNPRICED]++;
+}
+static void mpiTransportOp(uint64_t op, uint32_t tid) {
+    uint64_t a = 0;
+    if (!zinfo || tid >= MAX_THREADS || !readRdx(&a) || !a) return;
+    switch (op) {
+        case ZSIM_MAGIC_OP_MPI_PLACE: mpiPlaceOp(tid, *(const MpiPlaceMsg*)a); break;
+        case ZSIM_MAGIC_OP_MPI_ENGINE: mpiEngineOp(tid, (MpiEngineMsg*)a); break;
+        case ZSIM_MAGIC_OP_MPI_OWNER: {   // the PE copy loop reads another rank's buffer (workload.mpi_image_data per_rank)
+            const MpiOwnerMsg* o = (const MpiOwnerMsg*)a;
+            PEMemoryInterface::imgOwner() = (o->rank1 && o->rank1 - 1 < GlobSimInfo::kMaxMpiPlaceRanks)
+                ? PEMemoryInterface::ImgOwner{g_mpiRankMi[o->rank1 - 1], o->lo, o->hi} : PEMemoryInterface::ImgOwner{};
+            break;
+        }
+        case ZSIM_MAGIC_OP_MPI_QUERY: {
+            MpiQueryMsg* q = (MpiQueryMsg*)a;
+            const bool pe = rtOnPe(tid) && !(g_cosim_mode && g_cosim_no_offload);
+            Core* c = cores[tid];
+            if (!c && pe) { const uint32_t p = mpiRankPe(tid); c = (p != ~0u) ? zinfo->cores[p] : nullptr; }
+            q->onPe = pe ? 1 : 0;
+            q->copy = pe ? (c ? c->mpiCopyMode() : 2) : 0;
+            q->sim = 1;   // SE mode: every rank's waits are the simulator's
+            break;
+        }
+        case ZSIM_MAGIC_OP_MPI_ANYSRC: {
+            MpiAnyMsg* q = (MpiAnyMsg*)a;
+            static thread_local std::vector<uint64_t> scratch;
+            scratch.assign(MAX_THREADS, 0);
+            int32_t pick = -1;
+            const bool timed = in_roi.load() && !pimidPostRoiFree();
+            (void)cutWakeBound(nullptr, nullptr, scratch.data(), (int32_t)q->rank, &pick, timed);
+            q->ret = pick;
+            g_mpiTx[pick >= 0 ? MTX_ANY_PICK : MTX_ANY_WAIT]++;
+            break;
+        }
+        default: break;
+    }
+}
+
 static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
     if (tid >= MAX_THREADS) return;
     rankRoiFallback(tid);   // (1.12.199): see g_rankRoiStart
@@ -6129,31 +6477,11 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
      * post-ROI checksum reduce of gemv/spmv/stencil/triad/vadd otherwise drove
      * the NoC, contention and clock handlers on finalized state and on cores
      * the rank no longer holds (QEMU SIGSEGV / heap corruption). */
-    if (pimidPostRoiFree() && op != ZSIM_MAGIC_OP_MPI_REGISTER && op != ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE) return;
-
-    if (op == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE) {
-        /* 1.12.17 (M1): libpimid_mpi registers the memory of its own transport
-         * (mailboxes, staging). PE accesses inside it are not priced: the
-         * message transfer is priced once, as the injected Garnet message, and
-         * the sender's read and the receiver's write of the user buffers are
-         * the only memory traffic a message makes. */
-        uint64_t addr = 0;
-        if (zinfo && readRdx(&addr) && addr != 0) {
-            const uint64_t* r = (const uint64_t*)addr;
-            const uint64_t lo = r[0], bytes = r[1];
-            const uint32_t i = zinfo->mpiTransportRanges;
-            if (bytes == 0) return;
-            if (i >= GlobSimInfo::kMaxMpiTransportRanges)
-                panic("MPI transport: more than %u transport ranges registered", GlobSimInfo::kMaxMpiTransportRanges);
-            zinfo->mpiTransportLo[i] = lo;
-            zinfo->mpiTransportHi[i] = lo + bytes;
-            __sync_synchronize();
-            zinfo->mpiTransportRanges = i + 1;
-            info("[mpi] transport range %u registered: [0x%lx, 0x%lx) %lu bytes -- PE accesses inside are transport, not priced (1.12.17 M1)",
-                 i, (unsigned long)lo, (unsigned long)(lo + bytes), (unsigned long)bytes);
-        }
-        return;
-    }
+    if (op == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE)
+        panic("[mpi] magic op 2060 (the emulation transport's memory) is retired since 1.13.2, with that transport: the "
+              "guest's MPI library is of an earlier release (scripts/build_guest_shim.sh rebuilds guest-shim/libpimid_mpi.so)");
+    if (op >= ZSIM_MAGIC_OP_MPI_PLACE && op <= ZSIM_MAGIC_OP_MPI_ANYSRC) { mpiTransportOp(op, tid); return; }   // (1.13.2): after the ROI too (it moves the bytes)
+    if (pimidPostRoiFree() && op != ZSIM_MAGIC_OP_MPI_REGISTER) return;
 
     if (op == ZSIM_MAGIC_OP_MPI_REGISTER) {
         /* Registration: the caller put the address of its thread-local
@@ -6448,7 +6776,11 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
             GarnetNetwork* gn = zinfo->garnetNetwork;
             uint64_t netLat = 0; uint32_t netT = 1;
 
-            if (rtOnPe(tid) && rtNetCost(false, g_mpi_rank_count, &netLat, &netT)) {
+            if (g_mpi_thread_mode && !rtOnPe(tid)) {
+                /* (1.13.2): a host rank's barrier is its own flag stores and loads, executed and priced through the host
+                 * caches (pimid_mpi.cpp); it reaches no device network */
+                barrierLat = 0;
+            } else if (rtOnPe(tid) && rtNetCost(false, g_mpi_rank_count, &netLat, &netT)) {
                 /* Ranks on PEs: a dissemination barrier among the ranks' PEs over the NoC
                  * (rtNetCost); the ranks sharing one PE add barrier_table through the shim's
                  * RT_EVENT (rtCostAt). */
@@ -6526,6 +6858,8 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
          * consumer convert. 0 = unknown -> assume same domain (prior
          * behaviour). */
         uint32_t sim_now_freq_mhz;
+        /* (1.13.2), thread mode: guest -> plugin, what the SEND / RECV marker is: kMpiFlag* */
+        uint32_t flags, pad_;
     };
     MpiParamsBlock* gp = (MpiParamsBlock*)zinfo->mpiParamsAddr[tid];
     MpiParamsBlock params;
@@ -6710,6 +7044,64 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
         return;
     }
 
+    /* (1.13.2) thread mode, the one-copy transport (mpiTransportOp): a message's cost is its lines, priced where they are
+     * made (the message engine's, the PE's own copy loop, a host rank's two copies and stores). SEND and RECV are its
+     * rendezvous markers and charge no latency of their own: SEND stamps the message (the sender's clock once its header
+     * line is written), RECV places the receiver no earlier than the stamp. The DRAM cut's wake floor and the
+     * rendezvous settlement key on them, as before. A FIN (the receiver of a pulled message telling the sender its
+     * buffer is free) is a message of its own channel back to the sender. mpiMessageLatency is not used. */
+    if (g_mpi_thread_mode && (op == ZSIM_MAGIC_OP_MPI_SEND || op == ZSIM_MAGIC_OP_MPI_RECV)) {
+        const bool recv = (op == ZSIM_MAGIC_OP_MPI_RECV);
+        const bool fin = (params.flags & kMpiFlagFin) != 0;
+        const uint32_t key = params.src_pe + (fin ? kMpiFinKey : 0u);
+        if (!recv) {
+            gp->sim_now = roiRelCycles(tid);
+            gp->sim_now_freq_mhz = coreFreqMHzFor(tid);
+            gp->noc_detailed = 0;
+            gp->noc_lat = 0;
+        }
+        cutWakeMessage(tid, recv, params.src_pe, params.dst_pe, key);
+        if (params.src_pe == params.dst_pe) return;
+        if (!recv) {
+            setSend(tid, key, params.dst_pe, gp->sim_now);
+            mpiTxCount(params.flags);
+            if (getenv("PIMID_DEBUG_RDV"))
+                info("Thread %d: MPI_SEND %s src=%u dst=%u size=%lu stamp=%lu", tid, fin ? "FIN" : "msg", params.src_pe,
+                     params.dst_pe, (unsigned long)params.msg_size, (unsigned long)gp->sim_now);
+            return;
+        }
+        SetMsg* setM = setRecvOpen(tid, key, params.dst_pe, params.sim_send_time);
+        const uint64_t cur = roiRelCycles(tid);
+        const uint64_t arrival = cyclesFromDomain(params.sim_send_time, params.sim_now_freq_mhz, coreFreqMHzFor(tid));
+        uint64_t delta = (arrival > cur) ? arrival - cur : 0;
+        const uint64_t roiSpan = zinfo->globPhaseCycles;   // the 1.8.7 cross-axis guard: no message advances past the ROI
+        if (delta > roiSpan && roiSpan > 0) {
+            warn("[1.8.7 cross-axis guard] rank %u MPI_RECV advance delta=%lu exceeds ROI span %lu (stamp=%lu cur=%lu) -- "
+                 "clock-axis mismatch; capping to ROI span", tid, (unsigned long)delta, (unsigned long)roiSpan,
+                 (unsigned long)params.sim_send_time, (unsigned long)cur);
+            delta = roiSpan;
+        }
+        Core* c = cores[tid];
+        int setSt = 0;
+        if (setM) {   // (1.12.216): settle at the rendezvous
+            int64_t mv = 0;
+            setSt = setRecvWait(tid, setM, arrival, cur, params.sim_now_freq_mhz, mv);
+            if (setSt > 0) {
+                delta = mv > 0 ? (uint64_t)mv : 0;
+                if (c && mv > 0) c->addDelay((uint32_t)std::min<int64_t>(mv, 0xFFFFFFFFll));
+                else if (c && mv < 0) c->pimidRewindCycles((uint64_t)(-mv));
+            }
+        }
+        if (setSt == 0 && c && delta > 0) c->addDelay((uint32_t)std::min<uint64_t>(delta, 0xFFFFFFFFull));
+        if (setSt >= 0) { recSyncNote(tid); setSyncNote(tid); }
+        if (!fin) __sync_fetch_and_add(&zinfo->mpiStats.messages, 1);
+        __sync_fetch_and_add(&zinfo->mpiStats.totalLatency, delta);
+        if (getenv("PIMID_DEBUG_RDV"))
+            info("Thread %d: MPI_RECV %s src=%u dst=%u stamp=%lu cur=%lu wait=%lu", tid, fin ? "FIN" : "msg", params.src_pe,
+                 params.dst_pe, (unsigned long)params.sim_send_time, (unsigned long)cur, (unsigned long)delta);
+        return;
+    }
+
     const bool isRecv = (op == ZSIM_MAGIC_OP_MPI_RECV);
 
     /* Per-rank ROI baseline (THE MPI cycle-accounting fix). The benchmarks call
@@ -6752,7 +7144,7 @@ static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
                 ? 1u : 0u;
         gp->noc_lat = 0;
     }
-    if (g_mpi_thread_mode) cutWakeMessage(tid, isRecv, params.src_pe, params.dst_pe);   // (1.12.176): the DRAM cut's wake floor
+    if (g_mpi_thread_mode) cutWakeMessage(tid, isRecv, params.src_pe, params.dst_pe, params.src_pe);   // (1.12.176): the DRAM cut's wake floor
 
     if (params.src_pe == params.dst_pe) return;
     if (g_mpi_thread_mode && !isRecv) setSend(tid, params.src_pe, params.dst_pe, gp->sim_now);   // (1.12.216): settle at the rendezvous
@@ -6983,7 +7375,8 @@ static void spmApplyPending(uint32_t tid) {
 
 static inline bool isMpiMagicOp(uint64_t op) {
     return (op >= ZSIM_MAGIC_OP_MPI_REGISTER && op <= ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE) /* 1.11.97: MPI_TIME 2058 and MPI_ADVANCE 2059 dispatch; the barrier's exit-time equalisation was dead */
-           || op == ZSIM_MAGIC_OP_MPI_WAIT_PEER;
+           || op == ZSIM_MAGIC_OP_MPI_WAIT_PEER
+           || (op >= ZSIM_MAGIC_OP_MPI_PLACE && op <= ZSIM_MAGIC_OP_MPI_ANYSRC && op != 2073);   // (1.13.2)
 }
 
 /**
@@ -7399,6 +7792,8 @@ static void chargeCoherenceFlush(uint32_t tid) {
         flushCyc += (uint64_t)std::ceil(
             (double)deltaBytes / zinfo->coherence.writebackBytesPerCycle);
     }
+    /* (1.13.2): this flush's fence (its writebacks are tagged with it while they are recorded) */
+    const uint32_t fid = (zinfo->flushHostMems && !zinfo->flushHostMems->empty() && !wbLines.empty()) ? ++g_flushFenceId : 0;
     if (zinfo->flushHostMems && !zinfo->flushHostMems->empty() && !wbLines.empty()) {
         /* 1.12.18: the writebacks leave in the WALK's order
          * (measureAndCleanFlushDelta), not sorted, and PACED over the flush
@@ -7426,12 +7821,21 @@ static void chargeCoherenceFlush(uint32_t tid) {
         if (g_mpi_thread_mode && !mpi_roi_baselined) {
             std::lock_guard<std::mutex> g(g_heldFlushMutex);
             for (size_t i = 0; i < wbLines.size(); i++)
-                g_heldFlush.push_back(HeldFlushLine{wbLines[i], src, (uint64_t)i * flushCyc / wbLines.size()});
+                g_heldFlush.push_back(HeldFlushLine{wbLines[i], src, (uint64_t)i * flushCyc / wbLines.size(), fid});
         } else {
+            DramEpochReplay::fenceTag(fid);
             for (size_t i = 0; i < wbLines.size(); i++)
                 hm[wbLines[i] % n]->flushWriteback(wbLines[i] / n, cyc + (uint64_t)i * flushCyc / wbLines.size(), src);
+            DramEpochReplay::fenceTag(0);
+            flushFenceSeal(fid);
         }
         __sync_fetch_and_add(&zinfo->xing.flushMcLines, (uint64_t)wbLines.size());
+    }
+    /* (1.13.2): the PEs this flush precedes start once its writebacks are in their banks: a thread-MPI rank's own PE (the
+     * core of its thread's next device access), otherwise every device core (the region's PEs start at the doorbell) */
+    if (fid) {
+        if (g_mpi_thread_mode) DramEpochReplay::fenceNextDeviceCore(fid);
+        else flushFenceDevice(fid);
     }
 
 
@@ -7465,6 +7869,63 @@ static void chargeCoherenceFlush(uint32_t tid) {
          (unsigned long long)zinfo->coherence.flushFixedCycles,
          (unsigned long long)cumulativeBytes, (unsigned long long)walkIdx,
          (unsigned long long)cleanedLines, zsimAllCaches().size());
+}
+
+/* OS mode: the same flush as chargeCoherenceFlush (the walk, its writebacks to the host memory controllers paced over
+ * the flush from the walking core's clock on the host's axis, the counters), without the charge: it returns the flush's
+ * cycles (host cycles), which the caller charges where the flush belongs (at a launch: the launching core and the PEs'
+ * start; at a continuation's region start: its PE). 0 when the run makes no flush. */
+static uint64_t sysFlushWalk(uint32_t tid, bool atRoiStart, uint32_t* fence) {
+    if (fence) *fence = 0;
+    uint64_t deltaBytes = 0, cumulativeBytes = 0, cleanedLines = 0, walkIdx = 0;
+    std::vector<Address> wbLines;
+    if (!takeFlushWalkDelta(tid, &deltaBytes, &cumulativeBytes, &cleanedLines,
+                            &walkIdx, zinfo->flushHostMems ? &wbLines : nullptr))
+        return 0;
+    uint64_t flushCyc = zinfo->coherence.flushFixedCycles;
+    if (zinfo->coherence.writebackBytesPerCycle > 0.0 && deltaBytes > 0)
+        flushCyc += (uint64_t)std::ceil((double)deltaBytes / zinfo->coherence.writebackBytesPerCycle);
+    if (zinfo->flushHostMems && !zinfo->flushHostMems->empty() && !wbLines.empty()) {
+        const g_vector<SimpleMemory*>& hm = *zinfo->flushHostMems;
+        const uint64_t n = hm.size();
+        uint64_t cyc = (tid < MAX_THREADS && cores[tid]) ? cores[tid]->getCycles() : 0;   // the walking core's own clock
+        uint32_t src = getCid(tid);
+        if (atRoiStart) {
+            /* a continuation's flush at its region's start (the walk runs on its PE): the host's lines leave from the
+             * host, at the region's start, as SE mode's roi_begin flush does: stamped on the first host core's clock
+             * from its ROI origin, so they sit before the PE's accesses, which follow the flush's charge */
+            for (uint32_t c = 0; c < zinfo->numCores; c++) {
+                if (zinfo->cores[c] && !zinfo->cores[c]->pimidDeviceGrid()) {
+                    const int64_t o = PEMemoryInterface::roiOriginOf(c);
+                    src = c;
+                    cyc = o > 0 ? (uint64_t)o : 0;
+                    break;
+                }
+            }
+        }
+        const uint32_t fid = ++g_flushFenceId;   // (1.13.2): the flush's fence; the caller fences the PEs it precedes
+        DramEpochReplay::fenceTag(fid);
+        for (size_t i = 0; i < wbLines.size(); i++)
+            hm[wbLines[i] % n]->flushWriteback(wbLines[i] / n, cyc + (uint64_t)i * flushCyc / wbLines.size(), src);
+        DramEpochReplay::fenceTag(0);
+        flushFenceSeal(fid);
+        if (fence) *fence = fid;
+        __sync_fetch_and_add(&zinfo->xing.flushMcLines, (uint64_t)wbLines.size());
+    }
+    __sync_fetch_and_add(&zinfo->xing.flushBytes, deltaBytes);
+    __sync_fetch_and_add(&zinfo->xing.count, 1);
+    __sync_fetch_and_add(&zinfo->coherence.flushCount, 1);
+    __sync_fetch_and_add(&zinfo->coherence.flushCyclesCharged, flushCyc);
+    info("Thread %d: Case-1 coherence flush, walk #%llu (rank %u delta %llu B "
+         "-> %llu cycles, of which %llu fixed; cumulative %llu B over %llu "
+         "walk(s), each line charged once because every walk cleans; %llu "
+         "cache line(s) taken M -> E across %zu caches at all levels)",
+         tid, (unsigned long long)walkIdx, (unsigned)tid,
+         (unsigned long long)deltaBytes, (unsigned long long)flushCyc,
+         (unsigned long long)zinfo->coherence.flushFixedCycles,
+         (unsigned long long)cumulativeBytes, (unsigned long long)walkIdx,
+         (unsigned long long)cleanedLines, zsimAllCaches().size());
+    return flushCyc;
 }
 
 /**
@@ -7685,17 +8146,9 @@ static bool sysMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
         }
         SysMpiProc& P = g_sysMpiProc[i];
         if (o == ZSIM_MAGIC_OP_MPI_REGISTER) P.ranks++;
-        else if (o == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE && r[1] && P.nTr < kSysMpiTr) {
-            P.trLo[P.nTr] = r[0]; P.trHi[P.nTr] = r[0] + r[1]; P.nTr++;
-            if (!g_sysMpiWinSet.exchange(true) && zinfo) {   // the transport window: transport memory (mpiTransportAccess)
-                const uint32_t k = zinfo->mpiTransportRanges;
-                if (k < GlobSimInfo::kMaxMpiTransportRanges) {
-                    zinfo->mpiTransportLo[k] = kSysMpiWin;
-                    zinfo->mpiTransportHi[k] = kSysMpiWin + (1ull << 48);
-                    __sync_synchronize();
-                    zinfo->mpiTransportRanges = k + 1;
-                }
-            }
+        else if (o == ZSIM_MAGIC_OP_MPI_TRANSPORT_RANGE) {
+            panic("[mpi] magic op 2060 (the emulation transport's memory) is retired since 1.13.2, with that transport: "
+                  "the guest image's MPI library is of an earlier release");
         } else if (o == ZSIM_MAGIC_OP_SYS_IMAGE_RANGE && r[1] > r[0] && P.nImg < kSysMpiImg) {
             P.imgLo[P.nImg] = r[0]; P.imgHi[P.nImg] = r[1]; P.nImg++;
         }
@@ -7707,6 +8160,7 @@ static bool sysMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
     const bool timed = sysTimedNow();
     if (o == ZSIM_MAGIC_OP_MPI_COMM_BEGIN || o == ZSIM_MAGIC_OP_MPI_COMM_END) {
         M.win = (o == ZSIM_MAGIC_OP_MPI_COMM_BEGIN) ? 1 : 0;
+        M.waitV = 0;   // (1.13.2)
         if (M.win && timed) M.wins++;
         sysMpiWindow(vcpu, tid);
         return true;
@@ -7754,10 +8208,163 @@ struct SysMpiParams {   // = PimidMpiParams (zsim_hooks.h, pimid_mpi.cpp)
     uint32_t src_pe, dst_pe;
     uint64_t msg_size, msg_id, sim_now, sim_send_time, sim_contend_wait, noc_lat;
     uint32_t noc_detailed, sim_now_freq_mhz;
+    uint32_t flags, pad_;   // (1.13.2): kMpiFlag*
 };
-static_assert(sizeof(SysMpiParams) == 64, "the guest's MPI parameter block");
+static_assert(sizeof(SysMpiParams) == 72, "the guest's MPI parameter block");
+/* (1.13.2) OS mode: the one-copy transport's ops of a rank on its PE (SE mode: mpiTransportOp). Rank r runs on PE r. */
+static bool sysGuestRead(uint64_t va, void* dst, uint32_t n);
+static bool sysGuestWrite(uint64_t va, const void* src, uint32_t n);
+static std::mutex g_sysAnyMu;   // the messages posted and not received, per process: (source, destination) -> stamps
+static std::map<std::tuple<int32_t, uint32_t, uint32_t>, std::deque<uint64_t>> g_sysAnyPend;
+static void sysAnyNote(int32_t proc, uint32_t src, uint32_t dst, uint64_t stamp, bool post) {
+    std::lock_guard<std::mutex> g(g_sysAnyMu);
+    auto& q = g_sysAnyPend[std::make_tuple(proc, src, dst)];
+    if (post) { q.push_back(stamp); return; }
+    for (auto it = q.begin(); it != q.end(); ++it) if (*it == stamp) { q.erase(it); return; }
+    if (!q.empty()) q.pop_front();
+}
+/* MPI_ANY_SOURCE (as cutWakeBound's decision in SE mode): the source of the earliest-stamped message posted to rank me,
+ * once no rank can still post it an earlier one. A rank's bound: its clock (the clock its comm window started at, while
+ * it is in one); a rank waiting for a message from q (MPI_WAIT_PEER) no earlier than the message q posted it, or q's
+ * bound; for any source, the earliest of those posted to it and the other ranks' bounds; at a barrier, the other ranks'
+ * bounds. -1: not decided yet. */
+static int32_t sysAnySource(unsigned vcpu, uint32_t me) {
+    const int32_t pi = sysMpiProcOfPe(vcpu);
+    if (pi < 0) return -1;
+    const uint32_t N = std::min<uint32_t>(g_sysMpiProc[pi].ranks, 1024);
+    std::lock_guard<std::mutex> g(g_sysAnyMu);
+    auto head = [&](uint32_t s, uint32_t d, uint64_t* t) -> bool {
+        auto it = g_sysAnyPend.find(std::make_tuple(pi, s, d));
+        if (it == g_sysAnyPend.end() || it->second.empty()) return false;
+        *t = it->second.front();
+        return true;
+    };
+    uint64_t T = ~0ull;
+    int32_t pick = -1;
+    for (uint32_t s = 0; s < N; s++) { uint64_t t; if (s != me && head(s, me, &t) && t < T) { T = t; pick = (int32_t)s; } }
+    if (pick < 0 || !sysTimedNow()) return pick;
+    std::vector<int32_t> vOf(N, -1);   // rank r's PE's vCPU
+    for (unsigned v = 0; v < MAX_VCPUS; v++)
+        if (g_sysPeOfVcpu[v] && g_sysPeOfVcpu[v] - 1 < N && sysMpiProcOfPe(v) == pi) vOf[g_sysPeOfVcpu[v] - 1] = (int32_t)v;
+    std::vector<uint64_t> clk(N, 0), L(N, 0);
+    std::vector<uint8_t> wait(N, 0);
+    for (uint32_t r = 0; r < N; r++) {
+        if (vOf[r] < 0) continue;   // not on its PE: no bound (0)
+        const SysMpiCpu& M = g_sysMpiCpu[vOf[r]];
+        const uint32_t t = vcpuToTid[vOf[r]];
+        const uint64_t now = (t < MAX_THREADS) ? sysMpiNow(t) : 0;
+        clk[r] = (M.unpriced && M.have) ? std::min(now, M.saved) : now;
+        wait[r] = (r != me && M.win && M.waitV) ? 1 : 0;
+        L[r] = wait[r] ? ~0ull : clk[r];
+    }
+    L[me] = std::max(clk[me], T);
+    for (uint32_t pass = 0; pass <= N + 1; pass++) {
+        bool changed = false;
+        for (uint32_t r = 0; r < N; r++) {
+            if (!wait[r]) continue;
+            const uint64_t v = g_sysMpiCpu[vOf[r]].waitV;
+            const uint32_t kind = (uint32_t)(v >> 48);
+            const int32_t want = (int32_t)((v >> 32) & 0xffff) - 1;
+            uint64_t cand = 0, t;
+            if (kind == 1 && want >= 0 && (uint32_t)want < N) cand = head((uint32_t)want, r, &t) ? t : L[want];
+            else if (kind == 1 || kind == 2) {
+                cand = ~0ull;
+                for (uint32_t x = 0; x < N; x++) {
+                    if (x == r) continue;
+                    cand = std::min(cand, L[x]);
+                    if (kind == 1 && head(x, r, &t)) cand = std::min(cand, t);
+                }
+            }
+            const uint64_t nl = (cand == ~0ull) ? ~0ull : std::max(clk[r], cand);
+            if (nl < L[r]) { L[r] = nl; changed = true; }
+        }
+        if (!changed) break;
+    }
+    for (uint32_t s = 0; s < N; s++) {
+        uint64_t t;
+        if (s == me || head(s, me, &t)) continue;   // its next message to me is posted (above)
+        if (L[s] < T || (L[s] == T && (int32_t)s < pick)) return -1;
+    }
+    return pick;
+}
+/* the message engine's lines of a PE in OS mode: guest-physical, a pulled buffer placed as its owner's (sysMpiImage) */
+static thread_local unsigned t_sysEngVcpu = 0;
+static thread_local int32_t t_sysEngOwner = -1;
+static thread_local uint64_t t_sysEngLo = 0, t_sysEngHi = 0;
+static uint64_t sysEngXlate(uint64_t va) {
+    uint64_t pa = 0;
+    if (!qemu_plugin_translate_vaddr(va, &pa)) return va;   // every page was found present before the command
+    sysMpiImage(t_sysEngVcpu, va, &pa, (t_sysEngOwner >= 0 && va - t_sysEngLo < t_sysEngHi - t_sysEngLo) ? t_sysEngOwner : -1);
+    return pa;
+}
+static uint64_t sysEngMissing(uint64_t va, uint64_t n, bool write) {   // the first page of [va, va + n) not present (| write), 0
+    for (uint64_t off = 0; off < n;) {
+        const uint64_t a = va + off, k = std::min<uint64_t>(n - off, 4096 - (a & 4095));
+        uint64_t pa = 0;
+        if (!qemu_plugin_translate_vaddr(a, &pa)) return (a & ~4095ull) | (write ? 1 : 0);
+        off += k;
+    }
+    return 0;
+}
+static void sysPeTransportOp(unsigned vcpu, uint32_t tid, uint64_t op) {
+    uint64_t addr = 0;
+    if (!zinfo || tid >= MAX_THREADS || vcpu >= MAX_VCPUS || !readRdx(&addr) || !addr) return;
+    SysMpiCpu& M = g_sysMpiCpu[vcpu];
+    Core* c = cores[tid];
+    if (op == ZSIM_MAGIC_OP_MPI_QUERY) {
+        const uint64_t q[3] = {1, c ? c->mpiCopyMode() : 2, 1};
+        sysGuestWrite(addr, q, sizeof(q));
+    } else if (op == ZSIM_MAGIC_OP_MPI_OWNER) {
+        uint64_t o[3];
+        if (sysGuestRead(addr, o, sizeof(o))) g_sysMpiOwner[vcpu] = SysMpiOwner{(uint32_t)o[0], o[1], o[2]};
+    } else if (op == ZSIM_MAGIC_OP_MPI_ANYSRC) {
+        int64_t q[2];
+        if (!sysGuestRead(addr, q, sizeof(q))) return;
+        q[1] = sysAnySource(vcpu, (uint32_t)q[0]);
+        g_mpiTx[q[1] >= 0 ? MTX_ANY_PICK : MTX_ANY_WAIT]++;
+        sysGuestWrite(addr + 8, &q[1], sizeof(q[1]));
+    } else if (op == ZSIM_MAGIC_OP_MPI_ENGINE) {
+        uint64_t m[8];
+        if (!sysGuestRead(addr, m, sizeof(m))) return;
+        const uint64_t kind = m[0], peer = m[1], dst = m[2], src = m[3], bytes = m[4], desc = m[5];
+        if (kind < 1 || kind > 3) panic("[mpi] MPI_ENGINE kind %lu (1 line write, 2 pull, 3 local copy)", (unsigned long)kind);
+        uint64_t miss = desc ? sysEngMissing(desc, 1, false) : 0;
+        if (!miss) miss = sysEngMissing(dst, bytes ? bytes : 1, true);
+        if (!miss && kind != 1) miss = sysEngMissing(src, bytes, false);
+        if (miss) { const uint64_t a[2] = {3, miss}; sysGuestWrite(addr + 48, a, sizeof(a)); g_sysSpmPageIns.fetch_add(1); return; }
+        bool priced = false;
+        if (c && sysTimedNow()) {
+            const uint64_t before = c->getCycles();
+            t_sysEngVcpu = vcpu; t_sysEngOwner = (kind == 2) ? (int32_t)peer : -1; t_sysEngLo = src; t_sysEngHi = src + bytes;
+            priced = c->mpiEngine((uint32_t)kind, dst, src, bytes, desc, nullptr, sysEngXlate);
+            t_sysEngOwner = -1;
+            const uint64_t d = c->getCycles() - before;   // kept when the runtime window it is in closes (sysMpiWindow)
+            M.charged += d; M.opCyc += d;
+        }
+        bool ok = true;
+        std::vector<uint8_t> tmp;
+        for (uint64_t off = 0; off < bytes && ok;) {   // the bytes, by guest-virtual address
+            const uint32_t k = (uint32_t)std::min<uint64_t>(bytes - off, 1u << 20);
+            tmp.resize(k);
+            ok = sysGuestRead(src + off, tmp.data(), k) && sysGuestWrite(dst + off, tmp.data(), k);
+            off += k;
+        }
+        if (!ok) panic("[mpi] MPI_ENGINE: the guest memory of a %lu-byte copy could not be read or written", (unsigned long)bytes);
+        const uint64_t ret = priced ? 1 : 0;
+        sysGuestWrite(addr + 48, &ret, sizeof(ret));
+        g_mpiTx[kind == 1 ? MTX_ENG_LINE : kind == 2 ? MTX_ENG_PULL : MTX_ENG_LOCAL]++;
+        g_mpiTx[MTX_ENG_BYTES] += bytes;
+        if (!priced) g_mpiTx[MTX_ENG_UNPRICED]++;
+    }   // MPI_PLACE: nothing (the endpoints are PE-local memory, placed by the driver)
+}
 static void sysPeMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
     g_sysPeMpiOps.fetch_add(1, std::memory_order_relaxed);
+    if (op >= ZSIM_MAGIC_OP_MPI_PLACE && op <= ZSIM_MAGIC_OP_MPI_ANYSRC) { sysPeTransportOp(vcpu, tid, op); return; }   // (1.13.2)
+    if (op == ZSIM_MAGIC_OP_MPI_WAIT_PEER) {   // (1.13.2): what the rank waits for, until its comm window ends
+        uint64_t v = 0;
+        if (vcpu < MAX_VCPUS && readRdx(&v)) g_sysMpiCpu[vcpu].waitV = v;
+        return;
+    }
     if (op != ZSIM_MAGIC_OP_MPI_SEND && op != ZSIM_MAGIC_OP_MPI_RECV && op != ZSIM_MAGIC_OP_MPI_TIME &&
         op != ZSIM_MAGIC_OP_MPI_ADVANCE && op != ZSIM_MAGIC_OP_MPI_CONTEND)
         return;
@@ -7772,32 +8379,33 @@ static void sysPeMpiOp(unsigned vcpu, uint32_t tid, uint64_t op) {
     const uint64_t now = sysMpiNow(tid);   // the PE's own cycles (the pending costs converted)
     const uint32_t mhz = coreFreqMHzFor(tid);
     bool write = false;
+    /* (1.13.2) the one-copy transport: SEND and RECV are the rendezvous markers, as in SE mode (handleMpiMagicOp); a
+     * message's cost is its lines, priced where they are made. SEND stamps the message with the PE's clock; RECV moves
+     * the receiver to the stamp when its clock is earlier. */
+    const bool fin = (p.flags & kMpiFlagFin) != 0;
     if (op == ZSIM_MAGIC_OP_MPI_SEND) {
         p.sim_now = now;
         p.sim_now_freq_mhz = mhz;
-        p.noc_detailed = (zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate()) ? 1u : 0u;
+        p.noc_detailed = 0;
         p.noc_lat = 0;
         write = true;
+        if (p.src_pe != p.dst_pe && !fin) sysAnyNote(sysMpiProcOfPe(vcpu), p.src_pe, p.dst_pe, now, true);
         if (p.src_pe != p.dst_pe && timed) {
-            uint32_t hierLat = 0, nocLat = 0;
-            mpiMessageLatency(tid, MpiMsg{p.src_pe, p.dst_pe, p.msg_size}, false, hierLat, nocLat);
-            p.noc_lat = nocLat;
-            sysMpiCharge(vcpu, tid, (uint64_t)hierLat + nocLat);
-            g_sysPeMpiMsgs.fetch_add(1, std::memory_order_relaxed);
-            g_sysPeMpiLat.fetch_add((uint64_t)hierLat + nocLat, std::memory_order_relaxed);
-            __sync_fetch_and_add(&zinfo->mpiStats.messages, 1);
-            __sync_fetch_and_add(&zinfo->mpiStats.totalLatency, (uint64_t)hierLat + nocLat);
+            mpiTxCount(p.flags);
+            if (!fin) {
+                g_sysPeMpiMsgs.fetch_add(1, std::memory_order_relaxed);
+                __sync_fetch_and_add(&zinfo->mpiStats.messages, 1);
+            }
         }
     } else if (op == ZSIM_MAGIC_OP_MPI_RECV) {
+        if (p.src_pe != p.dst_pe && !fin) sysAnyNote(sysMpiProcOfPe(vcpu), p.src_pe, p.dst_pe, p.sim_send_time, false);
         if (p.src_pe != p.dst_pe && timed) {
-            uint32_t hierLat = 0, nocLat = 0;
-            mpiMessageLatency(tid, MpiMsg{p.src_pe, p.dst_pe, p.msg_size}, true, hierLat, nocLat);
-            const uint64_t sent = cyclesFromDomain(p.sim_send_time, p.sim_now_freq_mhz, mhz);
-            const uint64_t arrival = p.sim_send_time ? sent + p.sim_contend_wait + hierLat + nocLat : now + hierLat + nocLat;
+            const uint64_t arrival = cyclesFromDomain(p.sim_send_time, p.sim_now_freq_mhz, mhz);
             const uint64_t d = arrival > now ? arrival - now : 0;
             sysMpiCharge(vcpu, tid, d);
             g_sysPeMpiRecvs.fetch_add(1, std::memory_order_relaxed);
             g_sysPeMpiWait.fetch_add(d, std::memory_order_relaxed);
+            __sync_fetch_and_add(&zinfo->mpiStats.totalLatency, d);
         }
     } else if (op == ZSIM_MAGIC_OP_MPI_TIME) {
         p.sim_now = now;
@@ -7993,6 +8601,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (g_sysMode && sysRoiSpanAbsorbs(vcpu_index, (uint32_t)(op & 0xFFFFFFFF))) return;   // MPI processes: one region across the ranks
     if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_SNAPSHOT) { g_sysSnapshotOps.fetch_add(1); sysTurnAtReady(); return; }   // the snapshot point
     if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_ROI_CLOSE) { if (!sysRoiCloseAtExit()) return; op = ZSIM_MAGIC_OP_ROI_END; }
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_PE_STACK) { ensureThreadInit(tid); sysPeStackOp(vcpu_index, tid); return; }   // (1.13.2)
     if (g_sysMode && sysMpiOp(vcpu_index, tid, op)) return;   // PIMID's MPI library: registrations, windows, runtime, barrier
     if (g_sysMode && isMpiMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) {   // a rank on its PE
         ensureThreadInit(tid);
@@ -8036,6 +8645,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) g_roi_begin_seen = true;   // (1.12.115): see SimEnd
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) repRoiMark(0);   // (1.12.289): the REP counts at the first roi_begin
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysRoiBegin();   // system mode: the untimed phase ends
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysContFlushNote(vcpu_index, tid);   // a region begun on a PE: its flush
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
@@ -8419,6 +9029,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (g_sysMode && sysRoiSpanAbsorbs(vcpu_index, (uint32_t)(op & 0xFFFFFFFF))) return;   // MPI processes: one region across the ranks
     if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_SNAPSHOT) { g_sysSnapshotOps.fetch_add(1); sysTurnAtReady(); return; }   // the snapshot point
     if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_ROI_CLOSE) { if (!sysRoiCloseAtExit()) return; op = ZSIM_MAGIC_OP_ROI_END; }
+    if (g_sysMode && op == ZSIM_MAGIC_OP_SYS_PE_STACK) { ensureThreadInit(tid); sysPeStackOp(vcpu_index, tid); return; }   // (1.13.2)
     if (g_sysMode && sysMpiOp(vcpu_index, tid, op)) return;   // PIMID's MPI library: registrations, windows, runtime, barrier
     if (g_sysMode && isMpiMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) {   // a rank on its PE
         ensureThreadInit(tid);
@@ -8455,6 +9066,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) g_roi_begin_seen = true;   // (1.12.115): see SimEnd
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) repRoiMark(0);   // (1.12.289): the REP counts at the first roi_begin
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysRoiBegin();   // system mode: the untimed phase ends
+    if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysContFlushNote(vcpu_index, tid);   // a region begun on a PE: its flush
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
@@ -9017,9 +9629,11 @@ static uint32_t g_stackMapNext = 0;
 /* Caller holds g_stackMu. A stack glibc reuses for a new thread is re-armed. */
 static void stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* what) {
     uint32_t n = zinfo->stackRanges, slot = n;
+    const uint64_t top = strcmp(what, "thread") == 0 ? sp : 0;   // (1.13.2): zsim.h stackTop
     for (uint32_t i = 0; i < n; i++) {
         if (zinfo->stackLo[i] == lo && zinfo->stackHi[i] == hi) {
             zinfo->stackSp[i] = sp;
+            zinfo->stackTop[i] = top;
             __sync_synchronize();
             zinfo->stackOwner[i] = 0;
             return;
@@ -9029,6 +9643,7 @@ static void stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* wha
     if (slot == n && n >= GlobSimInfo::kMaxStackRanges)
         panic("[stack] more than %u guest thread stacks registered", GlobSimInfo::kMaxStackRanges);
     zinfo->stackSp[slot] = sp;
+    zinfo->stackTop[slot] = top;
     zinfo->stackOwner[slot] = 0;
     zinfo->stackHi[slot] = hi;
     zinfo->stackLo[slot] = lo;
@@ -9151,8 +9766,15 @@ static void stackAtRoiBegin(uint32_t tid) {
     stackAtRoiBeginReg();
     uint64_t sp = 0;
     if (zinfo && tid < MAX_THREADS && cores[tid] &&
-        readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp)
-        cores[tid]->spmOwnStack(sp);
+        readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp) {
+        /* (1.13.2) a co-simulation's opener (a serial kernel's thread, an OpenMP master) reaches roi_begin on its host
+         * core and moves to its PE after it (cosimRoiBeginOffload), so the host core's spmOwnStack claimed nothing and
+         * the PE never claimed a stack whose frames lie above this pointer: with pim.pe.stack auto or spm its accesses
+         * went to DRAM, as with stack: dram. The PE claims it when the thread binds to it (setCid). A thread-MPI rank is
+         * on its PE already (it moved at the kernel-entry barrier). */
+        if (g_cosim_mode && !g_cosim_no_offload && thread_domain[tid].load() != DOMAIN_DEVICE) g_stackClaimSp[tid] = sp;
+        else cores[tid]->spmOwnStack(sp);
+    }
 }
 
 /* The main thread's stack: the mapping that holds its stack pointer. */
@@ -10577,6 +11199,10 @@ int qemu_plugin_install(qemu_plugin_id_t id,
      * (no PIMID_MPI_RANK, no thread-MPI) is priced with the cut mechanism
      * (PEMemoryInterface::singleProcCut, read by SimInit's replay instances). */
     setenv("PIMID_EXEC_CUT", "1", 1);
+    /* OS mode: the simulator prices the guest as one process, an MPI program's ranks included (g_mpi_thread_mode is off
+     * under a guest kernel; PEMemoryInterface::mpiThreadDetPricing and the DRAM replay read this); never in SE mode */
+    if (g_sysMode) setenv("PIMID_SYSTEM_MODE", "1", 1);
+    else unsetenv("PIMID_SYSTEM_MODE");
     if (argProcIdx == 0) {
         /* Primary process: create shared memory and run SimInit */
         if (useSharedMem) {

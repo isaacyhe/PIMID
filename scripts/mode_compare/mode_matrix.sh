@@ -4,7 +4,7 @@
 #   scripts/mode_compare/mode_matrix.sh --out DIR [--tree TREE] [--host-tree TREE] [--jobs N]
 #                                       [--set equiv|full|speed] [--kernels "stream_triad gemv ..."]
 #                                       [--modes "se os"] [--starts "cold warm"] [--pes "1 8"] [--mems "ddr5 hbm3"]
-#                                       [--forms "omp ser mpi"] [--mpi-ranks R]
+#                                       [--forms "omp ser mpi"] [--mpi-ranks R] [--launch MODEL]
 #
 #   --tree       the PIMID tree whose build runs the cells (default: this tree)
 #   --host-tree  the tree for the host cells (default: --tree)
@@ -14,6 +14,8 @@
 #                PEs, with the no-scratchpad and host-alone cells)
 #   --modes      the modes to run (default "se os"; "os" reruns only the OS-mode side, e.g. after a profile refit)
 #   --starts     the region's start states (simulation.roi_start, by --roi-start; default "cold warm")
+#   --launch     the OS-mode cells' launch model (system.devices[].launch): driver (default), user_ring, resident,
+#                or user_ring:interrupt (launch_config.completion: interrupt)
 #
 # The equiv set, every cell in SE mode and in OS mode, cold and warm:
 #   <mem>_pe<N>_<se|os>_<form>_<kernel>_<start>   the device's PEs run the kernel's region; mem ddr5|hbm3, N 1|8;
@@ -29,7 +31,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(cd "$HERE/../.." && pwd)"; I=""; OUT=""; MAXJ=8; SET=equiv
 KS="stream_triad gemv histogram stencil_2d bfs"; MODES="se os"; STARTS="cold warm"; PES="1 8"; MEMS="ddr5 hbm3"
-FORMS="omp ser mpi"; MPIR=4
+FORMS="omp ser mpi"; MPIR=4; LAUNCH=driver
 while [ $# -gt 0 ]; do
   case $1 in
     --tree) T="$(cd "$2" && pwd)"; shift 2;;
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
     --mems) MEMS=$2; shift 2;;
     --forms) FORMS=$2; shift 2;;
     --mpi-ranks) MPIR=$2; shift 2;;
+    --launch) LAUNCH=$2; shift 2;;
     *) echo "mode_matrix.sh: unknown option $1" >&2; exit 2;;
   esac
 done
@@ -52,7 +55,7 @@ done
 mkdir -p "$OUT/cfg" "$OUT/bin" "$OUT/snapshots/co" "$OUT/snapshots/host"; OUT="$(cd "$OUT" && pwd)"
 R=$OUT/cells; mkdir -p $R
 python3 "$HERE/mode_configs.py" "$OUT/cfg" $([ -f "$I/examples/host_only_linux.yaml" ] && echo --host-tree "$I") \
-    --mpi-ranks "$MPIR" >/dev/null
+    --mpi-ranks "$MPIR" --launch "$LAUNCH" >/dev/null
 
 # the null program: SE-mode build (as benchmarks/pim_kernels), the OS-mode build (as the image's <kernel>_omp_pe),
 # and a static build without the PE layer (host-alone OS cells)

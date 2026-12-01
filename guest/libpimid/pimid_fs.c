@@ -308,6 +308,7 @@ int pimid_fs_roi_close(void)
 void pimid_fs_roi_end(void)
 {
     g_active = 0;
+    pimid_team_end(g_dev);   /* resident: the team ends after the region */
 }
 
 /* pimid_omp.c: the device while a PIM region is open and the caller is not a PE */
@@ -357,6 +358,7 @@ void pimid_begin_pim_region(const char *name)
 void pimid_end_pim_region(void)
 {
     g_active = 0;
+    pimid_team_end(g_dev);
 }
 
 /* device memory: each PE's share (one slot per PE of the context) in that PE's own units, else on the device's

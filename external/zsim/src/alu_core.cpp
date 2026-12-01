@@ -113,7 +113,15 @@ void ALUCore::initStats(AggregateStat* parentStat) {
         auto kW = [this]() -> uint64_t { return stkWrites_ - roiStkWrites_; };
         auto kWS = makeLambdaStat(kW); kWS->init("spmStackWrites", "Stack word writes in the scratchpad (ROI, in spmWrites)"); coreStat->append(kWS);
         }
-        auto kB = [this]() -> uint64_t { return stkMaxT_ >= stkMinT_ ? stkMaxT_ + 8 - stkMinT_ : 0; };
+        auto kB = [this]() -> uint64_t { return std::max<uint64_t>(stkSpanPrev_, stkMaxT_ >= stkMinT_ ? stkMaxT_ + 8 - stkMinT_ : 0); };   // (1.13.2): over the PE's stacks
+        if (mpiCopy_ == 1) {   // (1.13.2): the message engine
+        auto eO = [this]() -> uint64_t { return engOps_ - roiEngOps_; };
+        auto eOS = makeLambdaStat(eO); eOS->init("mpiEngOps", "Message-engine commands (ROI)"); coreStat->append(eOS);
+        auto eL = [this]() -> uint64_t { return engLines_ - roiEngLines_; };
+        auto eLS = makeLambdaStat(eL); eLS->init("mpiEngLines", "Lines through the message engine's line buffer (ROI)"); coreStat->append(eLS);
+        auto eC = [this]() -> uint64_t { return engCycles_ - roiEngCycles_; };
+        auto eCS = makeLambdaStat(eC); eCS->init("mpiEngCycles", "Cycles the PE waited on its message engine (ROI)"); coreStat->append(eCS);
+        }
         auto kBS = makeLambdaStat(kB); kBS->init("stackSpanBytes", "Own stack span the PE touched (ROI, bytes): what pim.pe.spm_stack_bytes must hold"); coreStat->append(kBS);
     }
 
@@ -421,7 +429,8 @@ bool ALUCore::inStack(ADDRINT a) {
     if (x > stkMaxT_) stkMaxT_ = x;
     if (stkMaxT_ + 8 - stkMinT_ > stkReserve_ && roiBegun_ && !zinfo->terminationConditionMet)   // (1.12.199): see roiBegun_
         panic("%s: the stack spans %lu bytes in the ROI, more than its scratchpad reserve "
-              "pim.pe.spm_stack_bytes = %lu (pim.pe.stack: spm): raise spm_stack_bytes, and spm_bytes with it",
+              "pim.pe.spm_stack_bytes = %lu (the stack in the scratchpad: pim.pe.stack auto or spm): raise "
+              "spm_stack_bytes, and spm_bytes with it, or keep the stack in DRAM (pim.pe.stack: dram)",
               name.c_str(), (unsigned long)(stkMaxT_ + 8 - stkMinT_), (unsigned long)stkReserve_);
     return true;
 }
@@ -450,6 +459,22 @@ void ALUCore::spmOwnStack(uint64_t sp) {
     if (mi_->ownsStack(sp - 8, &stkLo_, &stkHi_))
         info("%s: stack [0x%lx, 0x%lx) is this PE's: priced in its scratchpad", name.c_str(),
              (unsigned long)stkLo_, (unsigned long)stkHi_);
+}
+
+/* (1.13.2) OS mode: libpimid declares the PE's own stack at the PE's entry (an OpenMP PE's block, a continuation's
+ * thread stack); a guest's processes have no stack registry here, where user mode claims the stack mapping under the
+ * stack pointer (spmOwnStack). A PE runs many stacks over a run: each one's span is checked against the reserve on its
+ * own, and the report gives the largest. With the stack in DRAM the span is only measured. */
+void ALUCore::spmClaimStack(uint64_t lo, uint64_t hi) {
+    if (!spmCap_ || hi <= lo) return;
+    if (stkMaxT_ >= stkMinT_ && stkMaxT_ + 8 - stkMinT_ > stkSpanPrev_) stkSpanPrev_ = stkMaxT_ + 8 - stkMinT_;
+    stkMinT_ = ~0ull; stkMaxT_ = 0;
+    if (stkLo_ != lo || stkHi_ != hi) {
+        stkLo_ = lo; stkHi_ = hi;
+        if (stkInSpm_)
+            info("%s: stack [0x%lx, 0x%lx) is this PE's: priced in its scratchpad", name.c_str(),
+                 (unsigned long)stkLo_, (unsigned long)stkHi_);
+    }
 }
 
 bool ALUCore::spmBind(uint64_t lo, uint64_t bytes, uint64_t cmd) {
@@ -505,6 +530,69 @@ bool ALUCore::spmDma(uint64_t dst, uint64_t src, uint64_t bytes, bool toDram) {
     dmaOps_++;
     dmaLines_ += i;
     dmaCycles_ += done - curCycle;
+    curCycle = done;
+    return true;
+}
+
+/* (1.13.2): one command of the message engine (pim.pe.mpi_copy: engine), for pimid_mpi.cpp's one-copy transport. The
+ * engine is the scratchpad's DMA engine moving memory to memory: its lines issue through this PE's memory interface at
+ * the interface's service rate, each priced as a PE access (a line in another PE's memory is a request and a response
+ * over the network, every line its bank's work in the DRAM replay), and the PE waits for the last one. kind 1: one line
+ * write at dst (a message header or a FIN line, in a peer's endpoint); 2: a pull of bytes from src (another PE's buffer,
+ * placed by srcOwner's mapping where that matters: workload.mpi_image_data per_rank) to dst (this PE's), after a read of
+ * its descriptor line desc (the message header in the PE's own endpoint); 3: a copy of bytes within the PE's memory.
+ * A line's write issues when its read returns; the reads issue at the service rate. One command is one access
+ * instruction, as a DMA command. The caller (the plugin) moves the bytes. xl (OS mode): a line's guest-physical address
+ * from its guest-virtual one, every page present. false: no engine here. */
+bool ALUCore::mpiEngine(uint32_t kind, uint64_t dst, uint64_t src, uint64_t bytes, uint64_t desc,
+                        const PEMemoryInterface* srcOwner, uint64_t (*xl)(uint64_t)) {
+    auto lineOf = [xl](uint64_t a) -> Address { return (xl ? xl(a) : a) >> lineBits; };
+    if (mpiCopy_ != 1 || !mi_ || kind < 1 || kind > 3) return false;
+    const double gap = mi_->lineIssueGapCycles();
+    if (gap <= 0.0)
+        panic("%s: the message engine needs the memory interface's bandwidth, and none is configured", name.c_str());
+    uint64_t start = curCycle + chargeAccess();   // the command is one access instruction
+    uint64_t done = start, n = 0;
+    DramEpochReplay::dmaBurst(true);   // (1.12.189): the lines below are one transfer
+    if (desc) {   // a line read before the command: a pull's descriptor (the header), an inline header's payload
+        MESIState st = I;
+        MemReq rq = {lineOf(desc), GETS, 0, &st, start, nullptr, st, srcId_, 0};
+        start = done = std::max(start, mi_->access(rq));
+        n++;
+    }
+    if (kind == 1) {
+        MESIState st = I;
+        MemReq wq = {lineOf(dst), GETX, 0, &st, start, nullptr, st, srcId_, 0};
+        done = std::max(done, mi_->access(wq));
+        n++;
+    } else if (bytes) {   // n: lines through the engine's line buffer (a read and its write are one)
+        const Address s0 = src >> lineBits, s1 = (src + bytes - 1) >> lineBits;
+        const Address d0 = dst >> lineBits, d1 = (dst + bytes - 1) >> lineBits;
+        const uint64_t nS = s1 - s0 + 1, nD = d1 - d0 + 1, nL = std::max(nS, nD);
+        uint64_t got = start;
+        PEMemoryInterface::ImgOwner& io = PEMemoryInterface::imgOwner();
+        const PEMemoryInterface::ImgOwner saved = io;
+        if (kind == 2) io = PEMemoryInterface::ImgOwner{srcOwner, src, src + bytes};   // a pulled buffer is its owner's copy
+        for (uint64_t i = 0; i < nL; i++) {
+            const uint64_t issue = start + (uint64_t)std::floor((double)i * gap);
+            if (i < nS) {
+                MESIState st = I;
+                MemReq rq = {lineOf((s0 + i) << lineBits), GETS, 0, &st, issue, nullptr, st, srcId_, 0};
+                got = std::max(issue, mi_->access(rq));
+            }
+            if (i < nD) {
+                MESIState st = I;
+                MemReq wq = {lineOf((d0 + i) << lineBits), GETX, 0, &st, std::max(issue, got), nullptr, st, srcId_, 0};
+                done = std::max(done, mi_->access(wq));
+            }
+            n++;
+        }
+        io = saved;
+    }
+    DramEpochReplay::dmaBurst(false);
+    engOps_++;
+    engLines_ += n;
+    engCycles_ += done - curCycle;
     curCycle = done;
     return true;
 }
