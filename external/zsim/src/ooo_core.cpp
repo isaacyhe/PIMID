@@ -348,6 +348,14 @@ void OOOCore::branch(Address pc, bool taken, Address takenNpc, Address notTakenN
 }
 
 inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
+    if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase (core.h): g_ffCpi cycles per instruction, nothing simulated
+        const uint32_t n = bblInfo->instrs;
+        instrs += n; bbls++;
+        if (n) advance(curCycle + (uint64_t)n * g_ffCpi);   // the window and the decode cursor move with the clock, as addDelay
+        prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
+        loads = stores = 0;
+        return;
+    }
     if (!prevBbl) {
         // This is the 1st BBL since scheduled, nothing to simulate
         prevBbl = bblInfo;

@@ -3511,7 +3511,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -23280,6 +23280,11 @@ void printUsage(const char* program_name) {
     std::cout << "                       warm: SE mode keeps what the program left there, OS mode warms them" << std::endl;
     std::cout << "                       functionally while it runs untimed to the region" << std::endl;
     std::cout << "                       (overrides simulation.roi_start; docs/yaml_reference.md)" << std::endl;
+    std::cout << "  --pre-roi MODE       SE mode, before the ROI baseline: fast (default: --pre-roi-cpi cycles per" << std::endl;
+    std::cout << "                       instruction, no access timed; warm warms the caches and predictors functionally)" << std::endl;
+    std::cout << "                       or detailed (overrides simulation.pre_roi; docs/yaml_reference.md)" << std::endl;
+    std::cout << "  --pre-roi-cpi N      the fast phase's cycles per instruction, 1 to 64 (default 2; overrides" << std::endl;
+    std::cout << "                       simulation.pre_roi_cpi)" << std::endl;
     std::cout << "\nSystem Scope Options:" << std::endl;
     std::cout << "  --scope SCOPE        Retired (1.12.9): ignored with a warning; the nodes decide" << std::endl;
     std::cout << "                       (system.hosts[] present = co-simulation, none = device run)" << std::endl;
@@ -25334,6 +25339,8 @@ int main(int argc, char** argv) {
     std::string cli_cache_dir;
     std::string cli_os;   // --os none|linux: every host's os (overrides system.hosts[].os)
     std::string cli_roi_start;   // --roi-start cold|warm: the region's start (overrides simulation.roi_start)
+    std::string cli_pre_roi;     // (1.13.3) --pre-roi detailed|fast (overrides simulation.pre_roi)
+    std::string cli_pre_roi_cpi; // (1.13.3) --pre-roi-cpi N (overrides simulation.pre_roi_cpi)
     // YAML-provided warehouse mode/dir (top-level `cache:` block; empty = unset).
     std::string yaml_cache_mode;
     std::string yaml_cache_dir;
@@ -25456,6 +25463,21 @@ int main(int argc, char** argv) {
                 std::cerr << "Invalid --roi-start value: " << argv[i] << " (expected: cold, warm)" << std::endl;
                 return 1;
             }
+        } else if (arg == "--pre-roi" && i + 1 < argc) {   // (1.13.3)
+            cli_pre_roi = argv[++i];
+            for (auto& ch : cli_pre_roi) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (cli_pre_roi != "detailed" && cli_pre_roi != "fast") {
+                std::cerr << "Invalid --pre-roi value: " << argv[i] << " (expected: detailed, fast)" << std::endl;
+                return 1;
+            }
+        } else if (arg == "--pre-roi-cpi" && i + 1 < argc) {   // (1.13.3)
+            cli_pre_roi_cpi = argv[++i];
+            char* e = nullptr; const long v = std::strtol(cli_pre_roi_cpi.c_str(), &e, 10);
+            if (cli_pre_roi_cpi.empty() || *e || v < 1 || v > 64) {
+                std::cerr << "Invalid --pre-roi-cpi value: " << argv[i] << " (expected: a whole number from 1 to 64)" << std::endl;
+                return 1;
+            }
+            cli_pre_roi_cpi = std::to_string(v);
         } else if (arg == "--os" && i + 1 < argc) {
             cli_os = argv[++i];
             for (auto& ch : cli_os) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -25477,6 +25499,8 @@ int main(int argc, char** argv) {
      * a value in the environment of the pimid process itself is not taken */
     setenv("PIMID_ROI_START", cli_roi_start.empty() ? "cold" : cli_roi_start.c_str(), 1);
     unsetenv("PIMID_WARM_INSTRUCTIONS");
+    setenv("PIMID_PRE_ROI", cli_pre_roi.empty() ? "fast" : cli_pre_roi.c_str(), 1);   // (1.13.3) simulation.pre_roi (below); the environment's own is not taken
+    setenv("PIMID_PRE_ROI_CPI", cli_pre_roi_cpi.empty() ? "2" : cli_pre_roi_cpi.c_str(), 1);   // (1.13.3) simulation.pre_roi_cpi (below)
 
     // Save CLI-specified values before YAML loading (CLI overrides YAML)
     // We track which fields were explicitly set on the command line
@@ -25989,8 +26013,8 @@ int main(int argc, char** argv) {
                     setenv("PIMID_LOCK_SYNC", ls ? "1" : "0", 1);
                 }
                 /* simulation.roi_start: cold (default) | warm -- the timing models' state at roi_begin (docs/
-                 * yaml_reference.md); --roi-start overrides it. simulation.warm_instructions: OS mode, warm, only the
-                 * untimed phase's last N instructions warm the models (0 = all). Handed to the timing plugin as
+                 * yaml_reference.md); --roi-start overrides it. simulation.warm_instructions: warm, OS mode or SE mode with
+                 * pre_roi: fast, only the last N instructions before the ROI warm the models (0 = all). Handed to the timing plugin as
                  * PIMID_ROI_START / PIMID_WARM_INSTRUCTIONS. */
                 if (yaml_cfg["simulation"]["roi_start"]) {
                     std::string rs = yamlString(yaml_cfg["simulation"]["roi_start"], "cold", "simulation.roi_start");
@@ -26000,6 +26024,28 @@ int main(int argc, char** argv) {
                         std::exit(2);
                     }
                     if (cli_roi_start.empty()) setenv("PIMID_ROI_START", rs.c_str(), 1);
+                }
+                /* (1.13.3) simulation.pre_roi: fast (default) | detailed -- SE mode: the program before its ROI baseline
+                 * runs in the fast phase (simulation.pre_roi_cpi cycles per instruction, default 2, no access timed; with
+                 * roi_start: warm the caches and predictors are warmed functionally) or in full detail. OS mode is untimed
+                 * before its ROI either way. Handed to the timing plugin as PIMID_PRE_ROI and PIMID_PRE_ROI_CPI. */
+                if (yaml_cfg["simulation"]["pre_roi"]) {
+                    std::string pr = yamlString(yaml_cfg["simulation"]["pre_roi"], "fast", "simulation.pre_roi");
+                    for (auto& ch : pr) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (pr != "detailed" && pr != "fast") {
+                        std::cerr << "[config] FATAL: simulation.pre_roi must be detailed or fast (got " << pr << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    if (cli_pre_roi.empty()) setenv("PIMID_PRE_ROI", pr.c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["pre_roi_cpi"]) {
+                    long long c = -1;
+                    try { c = yaml_cfg["simulation"]["pre_roi_cpi"].as<long long>(); } catch (...) { c = -1; }
+                    if (c < 1 || c > 64) {
+                        std::cerr << "[config] FATAL: simulation.pre_roi_cpi must be a whole number from 1 to 64" << std::endl;
+                        std::exit(2);
+                    }
+                    if (cli_pre_roi_cpi.empty()) setenv("PIMID_PRE_ROI_CPI", std::to_string(c).c_str(), 1);
                 }
                 if (yaml_cfg["simulation"]["warm_instructions"]) {
                     long long wi = -1;

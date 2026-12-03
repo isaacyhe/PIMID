@@ -423,6 +423,10 @@ static std::atomic<uint64_t> g_closeBarGen{0};
 
 /* simulation.roi_start: true = cold (the default), false = warm; see roiRegionStart below */
 static bool g_roiCold = true;
+/* (1.13.3) simulation.pre_roi: fast (PIMID_PRE_ROI), SE mode: the pre-ROI fast phase (g_ffPreRoi, core.h) runs from the
+ * program's start to the ROI baseline (roiRegionStart, ffEnd). Its blocks, instructions and fed accesses: */
+static std::atomic<uint64_t> g_ffBlocks{0}, g_ffInsns{0}, g_ffData{0}, g_ffBr{0};
+static void ffEnd();   // defined with the warming (system mode's, below)
 /* 1.12.18 (bug B3): coherence-flush writebacks issued before the thread-MPI
  * ROI baseline existed (see chargeCoherenceFlush), sent when it is taken.
  * (1.13.2, the user's ruling of 2026-12-01) With a cold start they are written back untimed, as the cold start writes
@@ -523,13 +527,14 @@ static inline void snapshotRoiBaseCyc() {
  * feeds the untimed phase's instruction fetches, data accesses and branches into the caches, TLBs and predictors
  * functionally (sysWarm*), optionally only its last simulation.warm_instructions instructions. g_roiCold is defined
  * above, with the held kernel-entry flush (1.13.2). */
-static uint64_t g_warmInsns = 0;      // OS mode, warm: 0 = the whole untimed phase, else its last N instructions
+static uint64_t g_warmInsns = 0;      // warm (OS mode; SE mode's pre-ROI fast phase): 0 = the whole phase, else its last N instructions
 static bool g_roiStartDone = false;   // applied at the first ROI baseline
 static void sysColdTlbs();            // system mode: defined with the TLBs
 static void sysWarmFinish();          // system mode, warm: defined with the warming
 static void roiRegionStart() {
     if (g_roiStartDone || !zinfo) return;
     g_roiStartDone = true;
+    if (g_ffPreRoi) ffEnd();   // (1.13.3): the fast phase ends here; everything from now on is detailed
     if (!g_roiCold) { if (g_sysMode) sysWarmFinish(); return; }   // SE mode, warm: nothing changes (as before)
     uint64_t objs = 0, dirty = 0;
     for (MemObject* m : zsimAllMemObjects()) { dirty += m->coldReset(); objs++; }
@@ -3507,6 +3512,10 @@ void SimEnd() {
         fprintf(stderr, "[guest] FATAL: the guest QEMU exited before the workload ran (a launch error is printed above); "
                         "nothing was simulated (exit %d)\n", kExitGuestNotStarted);
         g_guest_exit_status = kExitGuestNotStarted;
+    } else if (g_guest_exit_status == 0 && g_ffPreRoi) {   // (1.13.3)
+        fprintf(stderr, "[guest] FATAL: the run ended in the pre-ROI fast phase (simulation.pre_roi: fast): its ROI baseline was never "
+                        "taken, so nothing was measured; run it with simulation.pre_roi: detailed (exit %d)\n", kExitRoiNeverOpened);
+        g_guest_exit_status = kExitRoiNeverOpened;
     } else if (g_guest_exit_status == 0 && getenv("PIMID_ROI_EXPECTED") && !g_roi_begin_seen.load()) {
         fprintf(stderr, "[guest] FATAL: the workload carries ROI markers but its ROI never opened; "
                         "nothing was measured (exit %d)\n", kExitRoiNeverOpened);
@@ -4887,7 +4896,7 @@ static void sysRoiBegin() {
  * simulation.warm_instructions = N only the untimed phase's last N instructions are fed, at the ROI begin, in the order
  * they ran. */
 static bool g_sysWarmOn = false;   // system mode and roi_start: warm (set at install)
-struct SysWarmEv { uint64_t a, b, c; uint32_t vcpu; uint8_t kind, sub; };   // kind 0 block, 1 load, 2 store, 3 branch
+struct SysWarmEv { uint64_t a, b, c; uint32_t vcpu; uint8_t kind, sub; int32_t cid = -1; };   // kind 0 block, 1 load, 2 store, 3 branch; (1.13.3) cid >= 0: SE mode's core
 static std::deque<SysWarmEv> g_sysWarmQ;   // simulation.warm_instructions: the last N instructions' events
 static uint64_t g_sysWarmQInsns = 0;
 static std::mutex g_sysWarmMu;
@@ -4914,7 +4923,7 @@ static inline void sysWarmLine(Core* c, bool insn, uint64_t addr, bool store) {
     t_pimidWarm = false;
 }
 static void sysWarmApply(const SysWarmEv& e) {
-    Core* c = sysWarmCore(e.vcpu);
+    Core* c = e.cid >= 0 ? zinfo->cores[e.cid] : sysWarmCore(e.vcpu);   // (1.13.3): SE mode's fast phase names its core
     if (!c) return;
     switch (e.kind) {
         case 0: {   // a block: a = its address, b = guest-physical, c = bytes
@@ -5016,6 +5025,80 @@ static void sysWarmFinish() {
 static void sysColdTlbs() {
     if (!g_sysTlb) return;
     for (uint32_t v = 0; v < MAX_VCPU_SLOTS; v++) { g_sysTlb[v].coldReset(); g_sysCpu[v].walkLat = 0; }
+}
+
+/* ---- (1.13.3) the pre-ROI fast phase (simulation.pre_roi: fast, SE mode) ----
+ * From the program's start to the ROI baseline a block costs simulation.pre_roi_cpi cycles per instruction (g_ffCpi,
+ * default 2) on the core the thread runs on
+ * (the cores' block functions, core.h g_ffPreRoi) and no access is timed (mem_cb); the fixed thread order, the phases,
+ * joins and leaves, page placement by first touch and the lock-word model run as in a detailed run. With roi_start:
+ * warm the phase's fetches, data accesses and branches feed that core's caches and predictors functionally, as OS
+ * mode's untimed phase does (sysWarmApply; simulation.warm_instructions keeps the last N instructions). Cold needs
+ * nothing: the baseline resets the state. ffEnd, at the baseline (roiRegionStart), ends it. */
+static inline int32_t ffWarmCid(uint32_t tid) {   // the core the thread runs on, if it is running on one
+    if (tid >= MAX_THREADS || fPtrs[tid].type != FPTR_ANALYSIS) return -1;
+    const uint32_t cid = cids[tid];
+    return (cid < zinfo->numCores && zinfo->cores[cid]) ? (int32_t)cid : -1;
+}
+static PEMemoryInterface* mpiHomeMi(uint32_t cid);
+/* page placement by first touch: a detailed run claims a data page in the memory interface its first access reaches
+ * (pe_memory_interface.h addrToUnit: the page, a registered stack's ownership), so the fast phase makes the same claim
+ * for each access a detailed run would send there, untimed: an element with its own interface (ALU) through its own
+ * rules (Core::ffAccess), a cache-based element at its home interface (HomeRoutedMemory: core id / elements per
+ * interface). A host core claims nothing, as in a detailed run (an offloading co-simulation's claims are
+ * pagePlaceClaim's, at the top of mem_cb). */
+static inline void ffPlace(uint32_t tid, uint64_t vaddr) {
+    const int32_t cid = ffWarmCid(tid);
+    if (cid < 0 || zinfo->cores[cid]->ffAccess(vaddr)) return;
+    if (PEMemoryInterface* m = mpiHomeMi((uint32_t)cid)) (void)m->unitOfLine((Address)(vaddr >> lineBits));
+}
+static void ffWarmBlock(uint32_t tid, const TbUserdata* tud) {
+    const int32_t cid = ffWarmCid(tid);
+    if (cid < 0 || !tud->bblInfo) return;
+    const uint64_t L = 1ull << lineBits, a0 = tud->tbAddr & ~(L - 1), end = tud->tbAddr + tud->bblInfo->bytes;
+    const uint32_t n = std::min<uint32_t>(tud->numInsns, 255);
+    SysWarmEv e{tud->tbAddr, a0, end > a0 ? end - a0 : 0, 0, 0, (uint8_t)n};   // every line the block's bytes touch
+    e.cid = cid;
+    sysWarmFeed(e, n);
+}
+static void ffWarmMem(uint32_t tid, uint64_t vaddr, bool store) {
+    const int32_t cid = ffWarmCid(tid);
+    if (cid < 0) return;
+    g_ffData.fetch_add(1, std::memory_order_relaxed);
+    SysWarmEv e{vaddr, vaddr, 0, 0, (uint8_t)(store ? 2 : 1), 0};
+    e.cid = cid;
+    sysWarmFeed(e, 0);
+}
+static void ffWarmBranch(uint32_t tid, uint32_t kind, uint64_t pc, uint64_t target, uint64_t ret) {
+    const int32_t cid = ffWarmCid(tid);
+    if (cid < 0) return;
+    g_ffBr.fetch_add(1, std::memory_order_relaxed);
+    SysWarmEv e{pc, target, ret, 0, 3, (uint8_t)kind};
+    e.cid = cid;
+    sysWarmFeed(e, 0);
+}
+static void ffEnd() {
+    g_ffPreRoi = false;   // the cores' next blocks are detailed; their pipelines start empty (core.h)
+    uint64_t fed = 0;
+    if (!g_roiCold) {
+        {
+            std::lock_guard<std::mutex> g(g_sysWarmMu);
+            for (const SysWarmEv& e : g_sysWarmQ) { sysWarmApply(e); if (e.kind == 0) fed += e.sub; }
+            g_sysWarmQ.clear(); g_sysWarmQ.shrink_to_fit();
+        }
+        for (uint32_t c = 0; c < zinfo->numCores; c++) {
+            if (!zinfo->cores[c]) continue;
+            for (bool insn : {true, false}) if (FilterCache* l1 = zinfo->cores[c]->warmL1(insn)) l1->warmSettle();
+        }
+    }
+    char m[640];
+    snprintf(m, sizeof(m), "[roi] pre-ROI fast phase (simulation.pre_roi: fast) ended at the ROI baseline: %lu instructions in %lu "
+             "blocks at %u cycle%s each, no access timed%s\n",
+             (unsigned long)g_ffInsns.load(), (unsigned long)g_ffBlocks.load(), g_ffCpi, g_ffCpi == 1 ? "" : "s",
+             g_roiCold ? "" : ("; warm: " + std::string(g_warmInsns ? "the last " + std::to_string(fed) + " instructions'" : "all its")
+                               + " fetches, " + std::to_string(g_ffData.load()) + " data accesses and " + std::to_string(g_ffBr.load())
+                               + " branches fed functionally into the caches and predictors").c_str());
+    qemu_plugin_outs(m);
 }
 
 /* A halted guest CPU (QEMU's idle callback, on its thread) leaves its core: no core is held for a CPU in HLT, and it
@@ -5755,6 +5838,18 @@ static void mem_cb(unsigned int vcpu_index,
     if (mpi_comm_window[tid].load(std::memory_order_acquire)) return;
     /* 1.12.18: runtime code is not executed on the PE (PIM runtime primitives) */
     if (g_rt.enabled && rtDropNow(tid)) { const uint32_t c = cids[tid]; if (c < MAX_THREADS) g_rtDropM[c]++; return; }
+    if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase: no access is timed; warm feeds it functionally
+        const bool st = qemu_plugin_mem_is_store(info);
+        if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = true;
+        ffPlace(tid, vaddr);   // the first-touch claim the access would make in its memory interface
+        if (!g_roiCold) ffWarmMem(tid, vaddr, st);
+        if (g_lockSync) {   // the lock word's hand-off keeps the threads' clocks causal, as in a detailed run
+            if (userdata == &lock_rmw_tag) lockRmw(tid, vaddr, info);
+            else if (g_lockAny.load(std::memory_order_relaxed) && st) lockStore(tid, vaddr, info);
+        }
+        if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = false;
+        return;
+    }
     if (userdata == &rep_string_tag && vcpu_index < MAX_VCPUS) {   // (1.12.279): a REP string access, priced once per line
         const int k = qemu_plugin_mem_is_store(info) ? 1 : 0;
         const uint64_t ln = (vaddr >> lineBits) + 1;
@@ -6014,6 +6109,9 @@ static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
     if (feedBranch) {
         if (g_brPending[tid]) {
             bool taken = (tbPc == g_brTaken[tid]);
+            if (unlikely(g_ffPreRoi)) {   // (1.13.3): the fast phase times no branch; warm feeds the predictors
+                if (!g_roiCold) ffWarmBranch(tid, taken ? CF_COND_T : CF_COND_NT, g_brPc[tid], g_brTaken[tid], g_brFall[tid]);
+            } else
             fPtrs[tid].branchPtr(tid, g_brPc[tid], taken ? 1 : 0,
                                  g_brTaken[tid], g_brFall[tid]);
             g_brDynCount.fetch_add(1, std::memory_order_relaxed);
@@ -6025,6 +6123,9 @@ static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
          * fPtrs so unscheduled (nop/join) phases drop it exactly like the
          * conditional feed. */
         if (g_ctrlPending[tid]) {
+            if (unlikely(g_ffPreRoi)) {   // (1.13.3), as above
+                if (!g_roiCold) ffWarmBranch(tid, g_ctrlPending[tid], g_ctrlPc[tid], tbPc, g_ctrlRet[tid]);
+            } else
             fPtrs[tid].branchPtr(tid, g_ctrlPc[tid], g_ctrlPending[tid],
                                  tbPc, g_ctrlRet[tid]);
             g_ctrlPending[tid] = 0;
@@ -6058,6 +6159,11 @@ static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
         if (tud->sysCost) { sysCharge(tid, tud->sysCost); C.n[SYS_CNT_CHARGED] += tud->sysCost; }
         if (unlikely(g_sysPeN.load(std::memory_order_relaxed))) sysPeBlock(vcpu_index, tid);
         sysApplyPending(tid);
+    }
+    if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase: the core counts the block at g_ffCpi cycles per instruction
+        g_ffBlocks.fetch_add(1, std::memory_order_relaxed);
+        g_ffInsns.fetch_add(tud->numInsns, std::memory_order_relaxed);
+        if (!g_roiCold) ffWarmBlock(tid, tud);
     }
     fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address
     if (unlikely(roiStartAfter)) rankRoiStart(tid);
@@ -11536,7 +11642,8 @@ int qemu_plugin_install(qemu_plugin_id_t id,
         info("[ZSim] lock-word sync (simulation.lock_sync): %s", g_lockSync ? "on" : (on ? "off (thread-MPI)" : "off"));
     }
     {   /* simulation.roi_start (PIMID_ROI_START): cold (the default) | warm; simulation.warm_instructions
-         * (PIMID_WARM_INSTRUCTIONS): OS mode, warm, only the untimed phase's last N instructions (0: all). A warm SE-mode
+         * (PIMID_WARM_INSTRUCTIONS): warm, OS mode's untimed phase or SE mode's pre-ROI fast phase (1.13.3): only its last N
+         * instructions (0: all). A warm SE-mode
          * run prints nothing here: it is the run as it always was. */
         const char* rs = getenv("PIMID_ROI_START");
         if (rs && strcmp(rs, "cold") && strcmp(rs, "warm")) panic("PIMID_ROI_START must be cold or warm (got %s)", rs);
@@ -11544,6 +11651,28 @@ int qemu_plugin_install(qemu_plugin_id_t id,
         const char* wi = getenv("PIMID_WARM_INSTRUCTIONS");
         g_warmInsns = wi ? strtoull(wi, nullptr, 10) : 0;
         g_sysWarmOn = g_sysMode && !g_roiCold;
+        /* (1.13.3) simulation.pre_roi (PIMID_PRE_ROI): fast (pimid's default) | detailed (also when unset). SE mode only (OS mode is untimed before
+         * its ROI), and only for a program that carries the ROI markers (PIMID_ROI_EXPECTED, the front-end's scan): the
+         * fast phase ends at the ROI baseline, which a program without them never reaches. */
+        const char* pr = getenv("PIMID_PRE_ROI");
+        if (pr && strcmp(pr, "fast") && strcmp(pr, "detailed")) panic("PIMID_PRE_ROI must be fast or detailed (got %s)", pr);
+        if (pr && !strcmp(pr, "fast")) {
+            if (g_sysMode) {   // info() is a braced macro: every branch braced
+                info("[ZSim] pre-ROI (simulation.pre_roi): fast is SE mode's; OS mode is untimed before its ROI as always");
+            } else if (!getenv("PIMID_ROI_EXPECTED")) {
+                info("[ZSim] pre-ROI (simulation.pre_roi): fast, but the program carries no ROI markers: the whole run is detailed");
+            } else {
+                g_ffPreRoi = true;
+                if (const char* c = getenv("PIMID_PRE_ROI_CPI")) {   // simulation.pre_roi_cpi (core.h g_ffCpi; default 2)
+                    char* e = nullptr; const long v = strtol(c, &e, 10);
+                    if (!*c || *e || v < 1 || v > 64) panic("PIMID_PRE_ROI_CPI must be a whole number from 1 to 64 (got %s)", c);
+                    g_ffCpi = (uint32_t)v;
+                }
+                info("[ZSim] pre-ROI (simulation.pre_roi): fast -- until the ROI baseline each instruction costs %u cycle%s "
+                     "(simulation.pre_roi_cpi) and no access is timed%s", g_ffCpi, g_ffCpi == 1 ? "" : "s",
+                     g_roiCold ? "" : "; the caches and branch predictors are warmed functionally (roi_start: warm)");
+            }
+        }
         if (g_roiCold) {
             info("[ZSim] region start (simulation.roi_start): cold -- at the ROI baseline the caches, prefetchers, branch predictors%s, "
                  "DRAM row buffers, controller queues and measured latencies are as if nothing had run before the region",

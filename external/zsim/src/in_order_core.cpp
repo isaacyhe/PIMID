@@ -487,6 +487,15 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
 /* ---- BBL entry point ---- */
 
 void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
+    if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase (core.h): g_ffCpi cycles per instruction, nothing simulated
+        instrs += bblInfo->instrs; bbls++;
+        curCycle += (uint64_t)bblInfo->instrs * g_ffCpi;   // the issue cursor, as addDelay
+        prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
+        loads = stores = 0;
+        branchPc = 0;
+        indirMispredPend = false;
+        return;
+    }
 
     // Deferred decoded path: simulate the PREVIOUS BBL now that its memory
     // addresses have all been buffered (mem_cb fires between BBL callbacks).

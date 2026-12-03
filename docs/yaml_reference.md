@@ -797,7 +797,9 @@ simulation:
 | `simulation.pim_runtime.*` | map | see below | PIM runtime primitives (1.12.18): the parallel runtime's own code is not executed on a PE; each runtime event is charged its primitive. [Section below](#pim-runtime-primitives-simulationpim_runtime). |
 | `simulation.lock_sync` | bool | `true` | 1.12.18: model the lock word. A lock handed from one thread to another carries the releaser's clock: when a thread takes a word (an atomic read-modify-write -- `LOCK`-prefixed RMW or `XCHG` with memory -- that changes it from its free value) that another thread released (the holder wrote the free value back, by an atomic RMW or a plain store), the acquirer's clock becomes max(own, release time), on the same clock domain only (host cores with host cores, device PEs with device PEs). This makes spinning locks (taken without a futex sleep on a lightly loaded simulation host) serialize like sleeping ones; atomic counters and a thread re-taking its own lock never sync. Per-core stats `lockSyncs` / `lockSyncCycles` (device PEs: the jumps are waiting, kept out of `cycles`); the run log prints a `[lock-sync]` ROI line. Thread-MPI runs never use it (the transport places rank clocks). `false` turns it off. A timing switch, so it lives here, not under `power.models`. Handed to the timing plugin as `PIMID_LOCK_SYNC`, which the key overrides. |
 | `simulation.roi_start` | string | `cold` | The state of the timing models when the region of interest begins: `cold` (as if nothing had run before the region) or `warm` (what the run before the region left). Same meaning in SE mode and OS mode. `--roi-start` overrides it. [Section below](#region-start-simulationroi_start). |
-| `simulation.warm_instructions` | long | `0` | OS mode with `roi_start: warm`: only the last N instructions before the region warm the models (0: all of them). Ignored otherwise. |
+| `simulation.pre_roi` | string | `fast` | SE mode: how the program runs before the region begins: `fast` (`simulation.pre_roi_cpi` cycles per instruction and no access timed; the thread order, page placement and the lock model run as in a detailed run) or `detailed` (every instruction simulated, from the program's first: the results of 1.13.2 and earlier). Only for a program with ROI markers. OS mode ignores it: its run before the region is untimed. `--pre-roi` overrides it. [Section below](#before-the-region-simulationpre_roi). |
+| `simulation.pre_roi_cpi` | int | `2` | With `pre_roi: fast`: the cycles each instruction costs before the region, 1 to 64. It sets the pace at which threads interleave before the region, which a message-passing program's region depends on. `--pre-roi-cpi` overrides it. [Section below](#before-the-region-simulationpre_roi). |
+| `simulation.warm_instructions` | long | `0` | With `roi_start: warm`, in OS mode and in SE mode with `pre_roi: fast`: only the last N instructions before the region warm the models (0: all of them). Ignored otherwise. |
 | `simulation.mpi_contention_points` | int | `64` | Number of contention points on which the MPI transport reserves message time (keyed by destination PE modulo the count; fewer points, more collisions). Applies under `detailed`. Must be >= 1; the transport caps it at 256 without a message. Handed to the MPI shim as `PIMID_MPI_CONTEND_POINTS`, which the key overrides. |
 
 ### Region start (`simulation.roi_start`)
@@ -805,7 +807,7 @@ simulation:
 ```yaml
 simulation:
   roi_start: cold          # cold (default) | warm
-  warm_instructions: 0     # OS mode, warm: only the last N instructions warm the models (0 = all)
+  warm_instructions: 0     # warm, OS mode or pre_roi fast: only the last N instructions warm the models (0 = all)
 ```
 
 The run time and the energy of a region depend on what the caches, TLBs, branch predictors and memory controllers hold
@@ -836,7 +838,9 @@ cold runs of one region after different setups can differ by a fraction of a per
 **`warm`.** The region starts with what the run before it left there.
 - SE mode simulates the program from its first instruction, so the caches, predictors and controllers hold the
   program's setup (its dirty lines among them) when the region begins. This is how SE mode always ran; a warm SE-mode
-  run gives the results it gave before this key existed.
+  run with `simulation.pre_roi: detailed` gives the results it gave before this key existed. With `pre_roi: fast`
+  (the default) the setup is not timed: its fetches, data accesses and branches are fed into each core's caches and
+  branch predictors functionally instead ([below](#before-the-region-simulationpre_roi)).
 - OS mode runs the guest untimed up to the region. With `warm`, the instruction fetches, the data accesses (by their
   guest-physical addresses, as in the region) and the branches of that untimed run are fed into the caches, the TLBs
   and the branch predictors, without timing: no memory controller, network or prefetcher sees them and nothing is
@@ -848,6 +852,47 @@ cold runs of one region after different setups can differ by a fraction of a per
 The setting changes results in both directions: a cold region pays the misses its setup would have avoided, but it
 does not write the setup's dirty lines back inside the region (nor flush them to the device at the first launch), as a
 warm one does when it evicts them. Compare runs in the same setting.
+
+### Before the region (`simulation.pre_roi`)
+
+```yaml
+simulation:
+  pre_roi: fast            # fast (default) | detailed; SE mode only
+  pre_roi_cpi: 2           # fast: cycles per instruction before the region, 1 to 64
+```
+
+SE mode simulates a program from its first instruction. The region's results discard what ran before it, but the
+simulation still spends host time on it: the threads' start, the setup's loops, the barriers before the region.
+`simulation.pre_roi: fast` (the default since 1.13.3) runs that part fast; `detailed` (`--pre-roi detailed`) simulates
+it in full, as every earlier release did:
+
+- Each instruction before the region costs `simulation.pre_roi_cpi` cycles (default 2, `--pre-roi-cpi`) on the core
+  its thread runs on, and no access is timed: no cache, network or memory model sees it.
+- What decides the region's own work runs as in a detailed run: the order of the threads (one at a time, by their
+  clocks), their joins and leaves, page placement by first touch (a page lives in the memory of the first PE whose
+  access reaches a memory interface), stack ownership and the lock model (`simulation.lock_sync`).
+- With `roi_start: cold` nothing else is needed: the models are reset when the region begins.
+- With `roi_start: warm` the fetches, data accesses and branches before the region are fed into each core's caches
+  and branch predictors functionally, as OS mode's warm start feeds them; `simulation.warm_instructions` bounds it to
+  the last N instructions. The prefetchers are not trained and no DRAM row is opened.
+- The fast part ends at the region's baseline (`roi_begin`; for an MPI program whose other ranks never call it, the
+  first MPI barrier; for an offloading co-simulation, its first window). From there the run is detailed. The run log
+  prints a `[roi] pre-ROI fast phase` line with the instructions and blocks it ran.
+
+It applies only to a program with ROI markers. A program without them is measured whole and runs detailed, with a
+note in the log. A program that ends before its region begins exits with the ROI-never-opened status and a message
+that names this key.
+
+What moves against `detailed`: the clocks when the region begins (and with them the DRAM refresh phase), the order in
+which the threads reach their setup's barriers and first touches (their interleaving follows their clocks), and with
+`warm` the state the setup leaves (functional warming in place of a timed run). A message-passing program's region
+depends on that order: its ranks meet at every barrier, so a rank that starts later holds all of them. The pace
+before the region, `pre_roi_cpi`, sets it. A detailed run's setup takes 1.5 to 2.4 cycles per instruction on the
+mode comparison's message-passing cells, and at the default of 2 the fast phase's regions are within 3.2 % of the
+detailed runs' on those cells and within 0.5 % on 9 design-space cells (changelog, 1.13.3); at 1, an 8-rank STREAM
+triad's 130 k-cycle region ran 5.2 % longer than the detailed run's. A serial or OpenMP program's region does not depend on it.
+A program whose setup runs at another pace can set it; `detailed` gives the timed setup itself. The checksums do not
+change, and every setting repeats bit for bit. Compare runs in the same setting.
 
 ### PIM runtime primitives (`simulation.pim_runtime`)
 
@@ -2299,7 +2344,7 @@ the fields the configuration did not set, exactly as naming it does.
 
 ## Override Rules
 
-1. **CLI overrides YAML**: `--workload` overrides `workload.binary`, `--mpi-ranks` overrides `workload.mpi_ranks`, `--os` overrides every `system.hosts[].os`, `--roi-start` overrides `simulation.roi_start`, etc.
+1. **CLI overrides YAML**: `--workload` overrides `workload.binary`, `--mpi-ranks` overrides `workload.mpi_ranks`, `--os` overrides every `system.hosts[].os`, `--roi-start` overrides `simulation.roi_start`, `--pre-roi` overrides `simulation.pre_roi`, `--pre-roi-cpi` overrides `simulation.pre_roi_cpi`, etc.
 2. **5-param memory override**: All 5 memory params must be provided to override external models. Partial = warning + external model used.
 3. **3-param cache override**: All 3 cache params (`latency_ns`, `energy_nj`, `static_power_mw`) must be provided per level.
 4. **Auto-derivation**: `-1` or unset values are auto-derived from the memory technology via external models.

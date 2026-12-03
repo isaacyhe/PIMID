@@ -24,7 +24,7 @@ the two runs and where each difference shows in the output.
 
 | | SE mode | OS mode | Where it shows |
 |---|---|---|---|
-| **Before the ROI** | Simulated from the program's start. At the ROI begin the models start cold by default (`simulation.roi_start`: caches, predictors, DRAM rows and queues as built, the setup's dirty lines written back untimed); `warm` keeps what the setup left, and the offload's coherence flush then writes its dirty lines back. Instructions in flight at the ROI begin stay in the core's pipeline. | Run untimed. Cold by default, the same set with the TLBs; `warm` feeds the untimed run's fetches, accesses and branches into the caches, TLBs and predictors. Each OpenMP launch's coherence flush then writes the dirty lines back before its PEs start, as SE mode's does (with `resident`, the first region's launch only), and a continuation's PE flushes at the region's start before the region's work. The cores' pipelines start empty. | the `[roi] cold start` line; memory-controller accesses in the ROI; `xingFlushBytes` |
+| **Before the ROI** | Simulated from the program's start (by default `simulation.pre_roi: fast`: at `pre_roi_cpi` cycles per instruction, default 2, no access timed, `warm` fed functionally; `detailed` times it). At the ROI begin the models start cold by default (`simulation.roi_start`: caches, predictors, DRAM rows and queues as built, the setup's dirty lines written back untimed); `warm` keeps what the setup left, and the offload's coherence flush then writes its dirty lines back. Instructions in flight at the ROI begin stay in the core's pipeline. | Run untimed. Cold by default, the same set with the TLBs; `warm` feeds the untimed run's fetches, accesses and branches into the caches, TLBs and predictors. Each OpenMP launch's coherence flush then writes the dirty lines back before its PEs start, as SE mode's does (with `resident`, the first region's launch only), and a continuation's PE flushes at the region's start before the region's work. The cores' pipelines start empty. | the `[roi] cold start` line; memory-controller accesses in the ROI; `xingFlushBytes` |
 | **The offload** | The threads move to the PEs; the doorbell, command and acknowledgement delay each PE's start. | A system call into the driver: it declares the memory the PEs may reach, pins what its pin cache does not hold yet, writes the launch descriptor and rings the doorbell. Each PE then starts after the same delay. The last PE's end raises an interrupt and the wait call returns; the pins stay cached for the next launch. Both kinds of offload make their pins before the ROI begins: a continuation (serial and MPI kernels) pins the memory it will use, and an OpenMP program's first launch has its pins made at the region's start, so the region holds the launches and the waits. That is the default launch model, `driver`; `user_ring` replaces the two system calls by stores to the process's ring and doorbell page and a polling loop, and `resident` makes one launch and then a descriptor write and a closing barrier per region. | the host core's instructions and cycles in the ROI; the `[pe]` and `[system] kernel events` lines |
 | **The host during the offload** | Idle. | Runs the driver before and after the PEs, halts while they run, and takes the completion interrupt and any timer tick (`driver`, and `user_ring` with `completion: interrupt`); polls the completion in its own memory and keeps its CPU (`user_ring`, `resident`). | `[system] halted CPUs`, `[system] kernel events` |
 | **Where the data lives** | PIMID places pages by address; a kernel's placement step puts each PE's share in that PE's own unit, and a page the PE touches first in the ROI goes to the PE's memory, from the unit the PE sits at. | Linux picks the physical pages, and the driver places the memory a PE will use in that PE's units before the region, own unit first, as SE mode's first touch does: the kernels' device layout and `pimid_malloc` (PE-local memory, `pimid_alloc_pe`, `pimid_alloc_spread`), and a serial kernel's or a rank's other data. `pimid_alloc` memory is on the device's node, other memory on the host's; its unit follows the device's interleaving of guest-physical addresses. | the `[pe] PE memory accesses` line (OS mode); `ftPages` (SE mode); the PE memory latency |
@@ -46,7 +46,9 @@ with `pim.pe.spm_bytes: 0`: the kernel then takes its path without a scratchpad.
 The same kernels, sizes and system in both modes (the co-simulation reference system with DDR5 or HBM3 device memory,
 1 or 8 PEs; `scripts/mode_compare/mode_matrix.sh`), each run's time on its own run-time clock, OS mode against SE
 mode. The PE time is the busiest PE's cycles in the ROI on the device's clock. The host time is the busiest host
-core's busy time in the ROI in OS mode; SE mode's host is idle while its threads are on the PEs.
+core's busy time in the ROI in OS mode; SE mode's host is idle while its threads are on the PEs. The SE-mode runs
+simulate the program's setup in full (`simulation.pre_roi: detailed`, as every release before 1.13.3); at the default,
+`fast`, their regions' run times on DDR5 move by -1.2 % to +3.2 % ([yaml_reference.md](yaml_reference.md#before-the-region-simulationpre_roi)).
 
 | Kernels | Run time, 1 PE | Run time, 8 PEs | PE time, 1 PE | PE time, 8 PEs | Host time in the region (OS mode) |
 |---|---|---|---|---|---|
@@ -126,7 +128,9 @@ wake-up interrupts under the guest kernel, and MPICH's ranks poll.
 
 ## Speed
 
-An OS-mode run costs more wall time than an SE-mode run of the same kernel. Most of it comes before the ROI:
+An OS-mode run costs more wall time than an SE-mode run of the same kernel. Most of it comes before the ROI (SE mode
+runs a program up to its ROI fast by default, `simulation.pre_roi: fast`, in a tenth of the host time a detailed run
+takes on 9 cells of the 1.12.300 design-space runs):
 
 - the snapshot's boot, once per machine (each PE count is its own machine);
 - for every run, the snapshot's restore, the program's copy into the guest (one pass through the firmware

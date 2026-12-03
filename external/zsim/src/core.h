@@ -151,6 +151,20 @@ struct CoreActivityMark {
     uint64_t own[16];   // the core type's own counters ((1.12.287): 16, an in-order core marks 13)
 };
 
+/* (1.13.3) the pre-ROI fast phase (simulation.pre_roi: fast, SE mode; qemu_zsim_plugin.cpp sets it at start and clears
+ * it at the ROI baseline, roiRegionStart). While it is set a core's block function counts the block's instructions and
+ * advances the core's clock by g_ffCpi cycles each (on the core's own clock, as addDelay does) and runs nothing else of
+ * the core model; the block function's phase-barrier loop, joins and leaves are unchanged, so the fixed thread order and
+ * the phases work as in a detailed run. The plugin times no access in the phase (mem_cb). Nothing counted in it reaches
+ * the statistics: the ROI baseline discards everything before it. */
+inline bool g_ffPreRoi = false;
+/* (1.13.3) the fast phase's cycles per instruction, simulation.pre_roi_cpi (default 2, PIMID_PRE_ROI_CPI). It sets the
+ * pace at which the threads interleave before the region, which a message-passing program's region depends on (the
+ * order its ranks reach their setup's barriers and first touches): a detailed run's pace before the region is 1.5 to
+ * 2.4 cycles per instruction on the mode comparison's cells, and at 1 an MPI STREAM triad's region ran 5.2 % longer
+ * than the detailed run's, at 2 1.3 % (docs/changelog.md, 1.13.3) */
+inline uint32_t g_ffCpi = 2;
+
 //Generic core class
 
 class PEMemoryInterface;
@@ -488,6 +502,11 @@ class Core : public GlobAlloc {
         virtual void spmQuery(uint64_t* cap, uint64_t* mode) const { *cap = 0; *mode = 0; }
         /* (1.12.165): the memory interface whose first-touch table places this element's data (none: not a compute unit) */
         virtual PEMemoryInterface* firstTouchMI() const { return nullptr; }
+        /* (1.13.3) the pre-ROI fast phase: an access's untimed side effects in an element with its own memory interface
+         * (the page's first-touch claim, the stack's ownership and span), made as its load and store functions make
+         * them, with no cycle charged; false: not such an element (a cache-based element claims at its home interface,
+         * qemu_zsim_plugin.cpp ffPlace) */
+        virtual bool ffAccess(uint64_t /*addr*/) { return false; }
         virtual bool spmBind(uint64_t /*lo*/, uint64_t /*bytes*/, uint64_t /*cmd*/) { return false; }
         virtual bool spmDma(uint64_t /*dst*/, uint64_t /*src*/, uint64_t /*bytes*/, bool /*toDram*/) { return false; }
         virtual void spmOwnStack(uint64_t /*sp*/) {}

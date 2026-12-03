@@ -230,6 +230,11 @@ uint64_t ALUCore::syncToWaker(uint64_t t) {   // 1.12.18, see core.h
 
 // Basic block execution - only ALU operations, NO memory
 inline void ALUCore::bbl(BblInfo* bblInfo) {
+    if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase (core.h): g_ffCpi cycles per instruction, nothing simulated
+        instrs += bblInfo->instrs;
+        curCycle += (uint64_t)bblInfo->instrs * g_ffCpi;   // the PE's own clock, as addDelay
+        return;
+    }
     instrs += bblInfo->instrs;
         { /* 1.11.8 PG residency. 1.11.18: an INJECTED timing charge is a
            * WAIT (barrier/flush/launch), not retirement -- marking it
@@ -406,6 +411,19 @@ void ALUCore::PredStoreFunc(THREADID tid, ADDRINT addr, BOOL pred) {
             core->curCycle = core->mi_->access(req);
         }
     }
+}
+
+/* (1.13.3) the pre-ROI fast phase (core.h ffAccess): the side effects LoadFunc and StoreFunc have besides the time --
+ * the stack's span (stack: dram), the stack's ownership (stack: spm, inStack), and the page's first-touch claim in the
+ * memory interface (addrToUnit, which isLocalAddress and access both reach) -- in the same order, with no cycle charged
+ * and nothing counted. An access the detailed path keeps off the memory interface (the scratchpad, the command block,
+ * the stack in the scratchpad, a DMA window) claims nothing here either. */
+bool ALUCore::ffAccess(uint64_t addr) {
+    if (spmCap_ && !stkInSpm_) peekStack(addr);
+    if (inSpm(addr) || inCmd(addr)) return true;
+    if (stkInSpm_ && inStack(addr)) return true;
+    if (mi_ && !dmaWindow_) (void)mi_->unitOfLine((Address)(addr >> lineBits));
+    return true;
 }
 
 /* 1.12.18: the kernel binds (or with bytes 0 releases) the RAM it allocated

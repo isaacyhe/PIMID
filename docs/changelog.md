@@ -6,6 +6,50 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.13.3 -- SE mode runs a program fast up to its region by default: `simulation.pre_roi` and `simulation.pre_roi_cpi`
+
+One change to SE mode. A program with ROI markers now runs fast before its region begins, and its region's results
+move slightly; `simulation.pre_roi: detailed` (`--pre-roi detailed`) gives 1.13.2's results bit for bit.
+
+**(1) `simulation.pre_roi: fast | detailed` (default `fast`), `--pre-roi`; `simulation.pre_roi_cpi` (default 2),
+`--pre-roi-cpi` (SE mode).** SE mode simulates a program from its first instruction, and the region's results discard
+what ran before it. With `fast`, that part runs at `pre_roi_cpi` cycles per instruction on the core each thread runs
+on, and no access is timed: no cache, network or memory model sees it.
+- What decides the region's own work runs as in a detailed run: the threads' order (one at a time, by their clocks),
+  their joins and leaves, page placement by first touch (each access a detailed run would send to a memory interface
+  claims its page there), stack ownership and the lock model.
+- With `roi_start: cold` nothing more is needed. With `warm`, the fetches, data accesses and branches before the
+  region are fed into each core's caches and branch predictors functionally, as OS mode's warm start feeds them, and
+  `simulation.warm_instructions` bounds this too. The prefetchers are not trained and no DRAM row is opened.
+- `pre_roi_cpi` sets the pace at which the threads interleave before the region. A message-passing program's region
+  depends on it: its ranks meet at every barrier, and the order in which they reach their setup's barriers and first
+  touches follows their clocks. A detailed run's setup takes 1.5 to 2.4 cycles per instruction on the mode
+  comparison's message-passing cells; at 1, an 8-rank STREAM triad's 130 k-cycle region ran 5.2 % longer than the
+  detailed run's, at 2 1.3 %, at 3 0.7 %, at 4 0.5 %. Serial and OpenMP regions do not depend on it.
+- The fast part ends at the region's baseline, wherever SE mode sets it (`roi_begin`; an MPI program's first barrier;
+  a co-simulation's first window). The run log prints the setting and a `[roi] pre-ROI fast phase` line with its
+  counts.
+- Only a program with ROI markers uses it; a program without them runs detailed, with a note. A program that ends
+  before its region begins exits with the ROI-never-opened status and a message that names the key. OS mode ignores
+  both keys: its run before the region is untimed.
+- [yaml_reference.md](yaml_reference.md#before-the-region-simulationpre_roi).
+
+**Data impact.** Every checksum and check is unchanged. OS mode is unchanged: the 103 OS-mode cells of the gate give
+1.13.2's run time, statistics and log.
+- `detailed`: 1.13.2's results, bit for bit: the mode comparison's 15 SE cells on DDR5, the SE-mode reproduction
+  cells (11 of 11) and 9 cells sampled from the 1.12.300 design-space runs (run time, energy and run log).
+- The default (`fast`, 2 cycles per instruction) against `detailed`, run time of the region:
+  - the mode comparison's 15 SE cells on DDR5 (serial on 1 PE, OpenMP and MPI on 8 PEs, five kernels): started
+    cold, median magnitude 0.00 %, from -0.59 % to +3.12 % (MPI STREAM triad); started warm, median magnitude
+    0.45 %, from -1.15 % to +2.01 % (OpenMP 2-D stencil). Serial cells move by at most 0.05 %; the serial and OpenMP
+    cells do not depend on `pre_roi_cpi`.
+  - the 9 design-space cells (started warm): from -0.27 % to +0.48 % (MPI BFS co-simulation on 16 host cores); the
+    OpenMP BFS on 16 PEs and the MPI 2-D stencils move by less than 0.01 %.
+  - host time: the part before the region 10.4 times faster on the 9 design-space cells (261 s against 2,715 s);
+    their total 12.8 % less (19,097 s against 21,893 s; OpenMP BFS on 16 PEs: 9,894 s against 11,917 s).
+- Every setting repeats bit for bit on two machines.
+- The mode comparison's SE-mode tables ([mode_comparison.md](mode_comparison.md)) are from `detailed` runs, as before.
+
 ## 1.13.2 -- message passing over the device's own datapaths; a compute unit's stack in its scratchpad; the PEs a coherence flush precedes start after its writebacks; OS mode's launch models
 
 Changes to both modes and to OS mode alone. In both modes, PIMID's MPI library moves a message once, over the
