@@ -163,6 +163,12 @@ Both rules come from configuration ((1.12.276)): each technology's part record (
 and the run's YAML overrides either (`pim.mc.bank_parallel.channel_is_device`, `pim.mc.activation_window`: `auto` takes
 the record). The log names each value and where it came from. With the window off the replay removes every window
 constraint and the warning and the activation-window line say so; a decoupled host memory keeps its standard's window.
+The record also names what the bank-parallel controller lifts, in the replayed standard's own words ((1.14.1)):
+`bank_parallel.bank_level` and `bank_group_level` (the levels a BANK and a BANK_GROUP placement's element owns; `none`
+for DDR3, which has no bank groups), `column_commands` and `activate_commands`. A name the standard does not have stops
+the run at its start. LPDDR5's record lists no commands (its column commands are RD16, WR16, RD16A and WR16A, and it
+activates in two steps), so its elements at BANK and BANK_GROUP placement keep the channel's and the rank's bus
+constraints.
 
 **A memory of type Ramulator is a replayed controller too (1.12.147).** With
 `pim.placement.level: HOST_MC` the elements share the host memory controller,

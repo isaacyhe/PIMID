@@ -139,6 +139,21 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
                 (error.empty() ? std::string() : " (" + error + ")");
         return false;
     }
+    {   /* (1.14.0): the bank-parallel controller's level and command names (required; part_records.h) */
+        const YAML::Node bp = n["bank_parallel"];
+        if (!need(bp, "bank_level", r.bank_parallel_bank_level, error) ||
+            !need(bp, "bank_group_level", r.bank_parallel_bank_group_level, error) ||
+            !need(bp, "column_commands", r.bank_parallel_column_commands, error) ||
+            !need(bp, "activate_commands", r.bank_parallel_activate_commands, error)) {
+            error = "part record " + path + ": bank_parallel: " + error; return false;
+        }
+        for (const auto* v : {&r.bank_parallel_column_commands, &r.bank_parallel_activate_commands})
+            for (const std::string& c : *v)
+                if (c.empty() || c.find_first_of(", \t\"") != std::string::npos) {
+                    error = "part record " + path + ": bank_parallel: command name '" + c + "' is empty or holds a comma, a space or a quote";
+                    return false;
+                }
+    }
     if (!need(n, "activation_window", r.activation_window, error)) { error = "part record " + path + ": " + error; return false; }
     if (r.activation_window != "enforce" && r.activation_window != "off") {
         error = "part record " + path + ": activation_window '" + r.activation_window + "' is not enforce or off"; return false;

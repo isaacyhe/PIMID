@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.1 -- The bank-parallel controller's level and command names come from the DRAM part records
+
+Each `params/dram` record gains a `bank_parallel` block that names, in the replayed standard's own words:
+- `bank_level`: the level a `BANK` placement's element owns;
+- `bank_group_level`: the level a `BANK_GROUP` placement's element owns (`none` where the standard has no bank groups,
+  DDR3);
+- `column_commands`: the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel
+  controller lifts above the element's tier;
+- `activate_commands`: the activates whose command-bus occupancy it lifts.
+
+The four fields are required. A level or command the standard does not have stops the run, naming the field; a
+missing field, or a name with a comma, is refused when the record is read. Every record lists the names the replay
+used before (RD, WR, RDA, WRA; ACT). LPDDR5's commands carry other names (RD16, WR16, RD16A, WR16A; ACT-1, ACT-2) and
+its record lists none, so, as before, the controller lifts no LPDDR5 constraint.
+- **Data impact.** None: DDR3, DDR4, DDR5, GDDR6, HBM2, HBM3 and LPDDR5 at `BANK` and `BANK_GROUP` placement give
+  identical logs.
+
 ## 1.14.0 -- A two-clock co-simulation's device phases follow an inexact clock ratio exactly
 
 An offload co-simulation with a host and a device clock gave every device phase the rounded length

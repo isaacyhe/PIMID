@@ -13,6 +13,7 @@
 #include "core.h"
 #include "pe_memory_interface.h"   // 1.12.18: the interfaces' stamp, epoch and cut helpers, reused for the host
 #include <algorithm>
+#include <sstream>   // (1.14.0): the part record's command lists
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -202,13 +203,25 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
              * channel level also the command-bus occupancy after ACT and column
              * commands. Kept: ACT-to-ACT (tRRD, tFAW), bank timing, precharge-all
              * and refresh. */
-            const int bankLv = d->m_levels("bank");
+            /* (1.14.0): the level and command names come from the technology's part record (bank_parallel.bank_level,
+             * bank_group_level, column_commands, activate_commands; zsim.h), no longer from the standard's names here. A
+             * configuration that sets none (no DRAM part record) keeps the names every DDR, GDDR6 and HBM record gives. */
+            const auto& H = zinfo->hierarchy;
+            const bool bpSet = H.dramBpBankLevel[0] != 0;
+            const std::string bankName = bpSet ? H.dramBpBankLevel : "bank", bgName = bpSet ? H.dramBpBankGroupLevel : "bankgroup";
+            const std::string colList = bpSet ? H.dramBpColumnCmds : "RD,WR,RDA,WRA", actList = bpSet ? H.dramBpActivateCmds : "ACT";
+            auto levelId = [&](const std::string& n, const char* field) -> int {
+                for (int l = 0; l < (int)counts_.size(); l++) if (std::string(d->m_levels(l)) == n) return l;
+                panic("DramEpochReplay %s: the part record's bank_parallel.%s names the level '%s', which the %s standard does not "
+                      "have", name, field, n.c_str(), dimpl.c_str());
+                return -1;
+            };
+            const int bankLv = levelId(bankName, "bank_level");
+            /* the record's bank-group level is checked at every placement (a wrong name stops a BANK run too); without a
+             * record, only where a BANK_GROUP placement uses it */
+            const int bgLv = (bgName != "none" && (bpSet || plv == 2)) ? levelId(bgName, "bank_group_level") : -1;
             int keepLv = bankLv;
-            if (plv == 2) {
-                int bg = -1;
-                for (int l = 0; l < bankLv; l++) if (std::string(d->m_levels(l)) == "bankgroup") bg = l;
-                if (bg >= 0) keepLv = bg;
-            }
+            if (plv == 2 && bgLv >= 0 && bgLv < bankLv) keepLv = bgLv;
             /* (1.12.274): the channel-level rule below lifts the channel's shared command bus. Where the channel is the
              * device (GDDR6: channel, bank group, bank) the device's own timing (ACT-to-ACT, precharge-all, refresh) sits
              * at the channel level, so there only the column-to-column (data bus) constraints are lifted, as at every
@@ -220,19 +233,31 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                 for (int c = 0; c < (int)d->m_commands.size(); c++) if (std::string(d->m_commands(c)) == n) return c;
                 return -1;
             };
-            std::vector<int> col;
-            for (const char* n : {"RD", "WR", "RDA", "WRA"}) { const int c = cmdId(n); if (c >= 0) col.push_back(c); }
-            const int act = cmdId("ACT");
+            auto cmdIds = [&](const std::string& list, const char* field) {   // (1.14.0): the record's comma-joined names
+                std::vector<int> ids;
+                std::stringstream ss(list); std::string n;
+                while (std::getline(ss, n, ',')) {
+                    if (n.empty()) continue;
+                    const int c = cmdId(n.c_str());
+                    if (c < 0) panic("DramEpochReplay %s: the part record's bank_parallel.%s names the command '%s', which the %s standard "
+                                     "does not have", name, field, n.c_str(), dimpl.c_str());
+                    ids.push_back(c);
+                }
+                return ids;
+            };
+            const std::vector<int> col = cmdIds(colList, "column_commands"), acts = cmdIds(actList, "activate_commands");
             auto isCol = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
+            auto isAct = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
             uint64_t removed = 0, kept = 0;
-            stripCons_ = [keepLv, act, col, chanBus](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
+            stripCons_ = [keepLv, acts, col, chanBus](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
                 auto isC = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
+                auto isA = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
                 for (int l = 0; l < keepLv; l++)
                     for (int pc = 0; pc < (int)dd->m_timing_cons[l].size(); pc++) {
                         auto& v = dd->m_timing_cons[l][pc];
                         v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) {
                             if (isC(pc) && isC(t.cmd)) return true;
-                            if (chanBus && l == 0 && (pc == act || isC(pc))) return true;   // (1.12.274): not where the channel is the device
+                            if (chanBus && l == 0 && (isA(pc) || isC(pc))) return true;   // (1.12.274): not where the channel is the device
                             return false;
                         }), v.end());
                     }
@@ -243,7 +268,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                     const size_t before = v.size();
                     v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) {
                         if (isCol(pc) && isCol(t.cmd)) return true;                 // data bus / CCD / turnaround
-                        if (chanBus && l == 0 && (pc == act || isCol(pc))) return true;       // channel command bus ((1.12.274): not where the channel is the device)
+                        if (chanBus && l == 0 && (isAct(pc) || isCol(pc))) return true;       // channel command bus ((1.12.274): not where the channel is the device)
                         return false;
                     }), v.end());
                     removed += before - v.size();

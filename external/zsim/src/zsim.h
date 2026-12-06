@@ -328,6 +328,9 @@ struct GlobSimInfo {
          * four-activate window (tFAW) is held. *FromYaml: the run's YAML set it (else the part record). */
         bool dramChannelIsDevice = false, dramChannelIsDeviceFromYaml = false;
         bool dramActivationWindow = true, dramActivationWindowFromYaml = false;
+        /* (1.14.0): the bank-parallel controller's names in the replayed standard, from the part record (bank_parallel.*:
+         * bank_level, bank_group_level, column_commands and activate_commands, the lists comma-joined; init.cpp) */
+        char dramBpBankLevel[32], dramBpBankGroupLevel[32], dramBpColumnCmds[256], dramBpActivateCmds[128];
         /* (1.12.281): workload.mpi_image_data per_rank (message-passing runs): a thread-MPI rank's accesses to the program's
          * own data go to its own element's memory (GlobSimInfo::imgLo, PEMemoryInterface::addrToUnit) */
         bool mpiImageDataPerRank = false;

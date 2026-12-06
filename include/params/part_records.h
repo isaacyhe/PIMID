@@ -172,6 +172,14 @@ struct DramPartRecord {
      * activation_window: "enforce" holds the four-activate window (nFAW), "off" lifts it. */
     bool bank_parallel_channel_is_device = false;
     std::string activation_window = "enforce";
+    /* (1.14.0): the bank-parallel controller's names in the replayed standard, Ramulator2's level and command names
+     * (required, under bank_parallel): bank_level, the level a BANK placement's element owns; bank_group_level, a
+     * BANK_GROUP placement's ("none": the standard has no bank groups, and a BANK_GROUP placement keeps the bank's
+     * constraints as a BANK placement does); column_commands, the column commands whose data-bus, column-to-column and
+     * turnaround constraints it lifts above the element's tier; activate_commands, the activates whose channel
+     * command-bus occupancy it lifts. An empty list lifts nothing of that kind. */
+    std::string bank_parallel_bank_level = "bank", bank_parallel_bank_group_level = "bankgroup";
+    std::vector<std::string> bank_parallel_column_commands, bank_parallel_activate_commands;
     /* (1.12.282): how a host page no element has placed is laid over the shared array when the device is the host's
      * memory (required; memory.controller.host_interleave_bytes overrides): 4096 = page by page on one unit; a power of
      * two from 64 to 2048 = chunks of that size over the bank groups first, then the banks, ranks and channels. */

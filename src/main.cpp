@@ -7859,6 +7859,9 @@ struct MemTechRules {
     bool channelIsDevice = false, windowOn = true;
     bool channelFromYaml = false, windowFromYaml = false;
     std::string record;   // the part record file, as params/dram/<tech>.yaml
+    /* (1.14.0): the bank-parallel controller's names, from the part record (bank_parallel.*; part_records.h): the
+     * levels, and the column and activate commands comma-joined */
+    std::string bankLevel = "bank", bankGroupLevel = "bankgroup", columnCmds, activateCmds;
 };
 static MemTechRules memTechRules(const UnifiedConfig& config) {
     MemTechRules m;
@@ -7870,6 +7873,10 @@ static MemTechRules memTechRules(const UnifiedConfig& config) {
     m.channelIsDevice = m.channelFromYaml ? (config.mc_channel_is_device == "true") : rec.bank_parallel_channel_is_device;
     m.windowFromYaml = (config.mc_activation_window != "auto");
     m.windowOn = m.windowFromYaml ? (config.mc_activation_window == "enforce") : (rec.activation_window == "enforce");
+    m.bankLevel = rec.bank_parallel_bank_level;
+    m.bankGroupLevel = rec.bank_parallel_bank_group_level;
+    for (const std::string& c : rec.bank_parallel_column_commands) m.columnCmds += (m.columnCmds.empty() ? "" : ",") + c;
+    for (const std::string& c : rec.bank_parallel_activate_commands) m.activateCmds += (m.activateCmds.empty() ? "" : ",") + c;
     return m;
 }
 /* (1.12.282): how a host page no element has placed is laid over the shared array (pe_memory_interface.h hostTarget): the
@@ -10094,6 +10101,10 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             out << "        dramChannelIsDeviceFromYaml = " << (mr.channelFromYaml ? "true" : "false") << ";\n";
             out << "        dramActivationWindow = " << (mr.windowOn ? "true" : "false") << ";\n";
             out << "        dramActivationWindowFromYaml = " << (mr.windowFromYaml ? "true" : "false") << ";\n";
+            out << "        dramBankParBankLevel = \"" << mr.bankLevel << "\";\n";   // (1.14.0): the part record's names
+            out << "        dramBankParBankGroupLevel = \"" << mr.bankGroupLevel << "\";\n";
+            out << "        dramBankParColumnCmds = \"" << mr.columnCmds << "\";\n";
+            out << "        dramBankParActivateCmds = \"" << mr.activateCmds << "\";\n";
             std::cout << "  [config] pim.mc.bank_parallel.channel_is_device: " << (mr.channelIsDevice ? "true" : "false")
                       << (mr.channelFromYaml ? " (the run's YAML)" : " (the " + config.memory_tech + " part record, " + mr.record + ")")
                       << "; pim.mc.activation_window: " << (mr.windowOn ? "enforce" : "off")
