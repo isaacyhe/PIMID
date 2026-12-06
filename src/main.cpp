@@ -3455,7 +3455,7 @@ static const char* kSchemaPaths[] = {
     "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles",
     "description", "method", "name", "scope",
     "host.branch_predictor", "host.cache.l1d_kb", "host.cache.l1i_kb", "host.cache.l2_kb", "host.cache.l3_kb", "host.core_type", "host.frequency_mhz", "host.issue_width", "host.memory.technology", "host.num_cores", "host.tech_node_nm",
-    "memory.array_pg", "memory.bank_kb", "memory.sram_cell_type", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
+    "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
     "memory.power_down_threshold_ns", "memory.channels_per_die", "memory.ranks_per_channel", "memory.subarray_height", "memory.subarrays_per_bank", "memory.subbanks_per_bank", "memory.technology", "memory.topology",
     "memory.controller.bandwidth", "memory.controller.bound_latency", "memory.controller.ramulator_config", "memory.controller.type",
     "memory.controller.write_high_watermark", "memory.controller.write_low_watermark",   // 1.12.18 (write drain)
@@ -24481,6 +24481,37 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
          * keys, and a power: key is not a device key. */
         if (root["memory"]["array_pg"])
             config.mem_array_pg = yamlBool(root["memory"]["array_pg"], config.mem_array_pg, sc.pfx + "memory.array_pg");
+        /* (1.14.0) WS2c WP4 (ruling OR-8): the SE-mode DRAM address map. memory.page_rows: touch_order (default; a page's
+         * frame in its unit follows its owner's touch order, a stack sits at the top of its PE's own unit (the one it is
+         * attached to), top-down; when a unit's data (from the bottom) and stacks (from the top) meet, both continue in
+         * the PE's next unit, and a run stops only when the PE's whole memory is full; a stack page first touched by the
+         * creating thread before its stack is registered moves into the owner's memory when the stack registers) |
+         * address_free (the VA's row where free, else the next free frame) | address (1.13: the VA's row, pages may share
+         * rows).
+         * memory.capacity_overflow: refuse (default) | wrap (1.13). To the timing plugin as PIMID_PAGE_ROWS and
+         * PIMID_CAPACITY_OVERFLOW (the environment's value wins, for one run); one value per run. */
+        for (const auto& kv : std::vector<std::pair<const char*, const char*>>{{"page_rows", "PIMID_PAGE_ROWS"},
+                                                                            {"capacity_overflow", "PIMID_CAPACITY_OVERFLOW"}}) {
+            if (!root["memory"][kv.first]) continue;
+            const std::string key = sc.pfx + "memory." + kv.first;
+            std::string v = yamlString(root["memory"][kv.first], "", key);
+            const bool ok = !strcmp(kv.first, "page_rows") ? (v == "touch_order" || v == "address_free" || v == "address")
+                                                           : (v == "refuse" || v == "wrap");
+            if (!ok) {
+                std::cerr << "[config] FATAL: " << key << " is '" << v << "'; it is "
+                          << (!strcmp(kv.first, "page_rows") ? "touch_order, address_free or address" : "refuse or wrap") << "." << std::endl;
+                std::exit(2);
+            }
+            static std::map<std::string, std::string> given;
+            auto it = given.find(kv.first);
+            if (it != given.end() && it->second != v) {
+                std::cerr << "[config] FATAL: " << key << " is '" << v << "' and another memory block gives '" << it->second
+                          << "'; the address map takes one value per run." << std::endl;
+                std::exit(2);
+            }
+            given[kv.first] = v;
+            if (!getenv(kv.second)) setenv(kv.second, v.c_str(), 1);
+        }
         if (root["memory"] && root["memory"]["nvm_write_verify"]) {   // (1.12.162): write-verify of the RERAM and STT_MRAM cells
             const YAML::Node wv = root["memory"]["nvm_write_verify"];
             if (wv["reram_rounds"]) {

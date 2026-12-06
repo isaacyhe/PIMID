@@ -6,6 +6,31 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.11 -- SE mode's DRAM address map is one-to-one (`memory.page_rows: touch_order`, default); a PE whose pages outgrow its memory is refused (`memory.capacity_overflow: refuse`, default)
+
+In SE mode a placed page's unit came from the order its PE first touches it, but its DRAM row came from its virtual
+address, so two pages could share a unit and row slot and be timed as one row (1.14.7's count: 8,038-42,262 such
+pages in the 9 cells sampled from the 1.12.300 design-space runs, at full size). Now a placed page takes a frame of its
+own in its unit, in the order its owner first touches its pages, as an operating system hands out free frames, so no
+two placed pages of a unit share a row.
+- A registered thread stack sits at the top of its owner PE's own unit (the unit the PE is attached to) and fills it
+  from the top down, while data fills from the bottom; where they meet, both continue in the PE's next unit. A stack
+  page the creating thread touched before the stack was registered moves into the owner's memory at registration.
+- `memory.capacity_overflow: refuse` (default): a PE whose data and stacks together outgrow its memory stops the run,
+  naming the page count and the capacity. `wrap`: the pages wrap onto its units again and share rows.
+- `memory.page_rows: address_free` keeps the virtual address's row where that frame is free, else takes the unit's
+  next free frame; `address` keeps 1.14.10's map. One value per run; `PIMID_PAGE_ROWS` and `PIMID_CAPACITY_OVERFLOW`
+  set them for one run. Message-passing buffers and per-rank image copies keep the virtual address's row. SRAM and NVM
+  devices keep their row layout.
+- With `PIMID_MAP_COUNT=1` the run also reports how many stack pages moved at registration.
+- **Data impact.** SE mode only; OS mode keeps the guest's own layout. `memory.page_rows: address` reproduces 1.14.10
+  exactly (15 small and 230 smoke cells). No cell is refused. Under 1.14.10 every smoke cell had pages sharing a row
+  slot (median 93 pages, at most 963); none does now, so the hits on a row that two pages shared are gone. Smoke
+  cells: 174 of 230 unchanged, median +0.00 % (P10 -0.07 %, P90 +0.06 %), 9 beyond 1 %, none beyond 5 % (-3.37 % to
+  +1.80 %). Small DDR5 cells: OpenMP BFS on 8 PEs +9.77 % (each PE had 346-470 hits on a shared row), the MPI cells
+  within 0.04 %, the rest unchanged. Of the 9 cells sampled from the 1.12.300 design-space runs, OpenMP BFS on 16 PEs
+  runs 3.34 % faster at 1.51 % more power; the others move by at most 0.03 %.
+
 ## 1.14.10 -- FinFET device tables at the drawn fin pitch (`simulation.fin_pitch: drawn`, default)
 
 1.14.9's 7, 10 and 14 nm multi-gate tables divided each PTM card's per-fin capacitance and currents by the card's own

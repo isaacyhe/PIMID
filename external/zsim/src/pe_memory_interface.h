@@ -2612,8 +2612,9 @@ protected:
   public:
     /* 1.12.18: the bank a HOST access to the shared array
      * lands on, for the DRAM epoch replay -- the device's own placement of the
-     * line, read WITHOUT claiming anything: a stack placed by its owner maps
-     * into the owner's coverage, a page a PE has first-touched lives in that
+     * line, read WITHOUT claiming anything: a stack page is read at its recorded
+     * place, or at its owner's first unit (its PE's own unit, where its frames
+     * start) while it has none; a page a PE has first-touched lives in that
      * PE's unit, any other page at the address map (addrToUnit's rules, minus
      * the claims, which belong to the PEs). Bank slot and row from the same
      * stripe arithmetic as localAccessLatency. Any interface answers the same
@@ -2645,9 +2646,11 @@ protected:
                 const uint64_t lo = zinfo->stackLo[i];
                 if (byteAddr < lo || byteAddr >= zinfo->stackHi[i]) continue;
                 if (zinfo->stackOwner[i] > 0 && zinfo->stackCovN[i] > 0) {
-                    unit = zinfo->stackCovLo[i] + (zinfo->hierarchy.slotRowBytes > 0   // (1.12.256): the SRAM/NVM row layout
-                           ? rowUnitOf(byteAddr - lo, zinfo->stackCovN[i])
-                           : blockUnitOf((byteAddr - lo) >> 12, ppu, zinfo->stackCovN[i]));
+                    unit = stackUnitOf(i, byteAddr, ppu);   // its owner's first unit, where its frames start
+                    if (zinfo->hierarchy.slotRowBytes == 0 && pageRowsMode() == 1) {
+                        uint32_t rec;
+                        if (ftRecordedUnit(byteAddr >> 12, &rec)) unit = rec;   // its recorded place
+                    }
                     placed = true;
                 }
                 break;
@@ -2681,7 +2684,7 @@ protected:
         slot = 0;
         if (rowStrideBytes_ > 0) {
             uint64_t whole;
-            rowOf(placed ? byteAddr : rowAddr, slot, row, whole);   // (1.12.268): the one row rule; (1.12.282): an interleaved page's place in its unit
+            rowOf(placed ? seRowAddr(byteAddr) : rowAddr, slot, row, whole);   // (1.12.268): the one row rule; (1.12.282): an interleaved page's place in its unit; (1.14.0) WP4: a placed page's frame
             /* The host's row leaves here unfolded. Where the replay splits a host row over a rank's lock-step chips
              * (DramEpochReplay::hostAccess, chipSplit_), one host row spans chips_ per-chip stripes: the replay divides
              * the number by the chips first, and composeAddr then folds the host row onto the bank's rows, the one
@@ -2691,7 +2694,7 @@ protected:
              * fold gives the row rowOf gives (one rows-per-bank count). */
             row = whole;
         } else {
-            row = (placed ? byteAddr : rowAddr) / 1024;   // no row model armed: 1 KB rows, as localAccessLatency states
+            row = (placed ? seRowAddr(byteAddr) : rowAddr) / 1024;   // no row model armed: 1 KB rows, as localAccessLatency states
         }
     }
     /* The host's own page of byte address byteAddr on the device's units (hostTarget, a page no element placed; system
@@ -2777,7 +2780,7 @@ protected:
      * mode its address in its unit by the guest's NUMA layout (the same place a host access to it reaches). */
     uint64_t rowByteAddr(Address lineAddr) const {
         const uint64_t a = (uint64_t)lineAddr << 6;
-        if (!zinfo->guestMem.on) return a;
+        if (!zinfo->guestMem.on) return seRowAddr(a);
         uint64_t off = a, rowAddr, colLine;
         uint32_t unit = 0;
         if (guestNodeOf(a, &off) == 1) return guestNode1Place(off, &unit);
@@ -2786,6 +2789,38 @@ protected:
         return rowAddr;
     }
 
+    /* (1.14.0) WS2c WP4 phase 2: the address the SE row rule reads for byte address a: under memory.page_rows
+     * touch_order / address_free a placed page's place in its unit (its frame x 4 KiB + the offset), so two pages of a
+     * unit never share rows; a message-passing buffer, a per-rank image copy, an unplaced page and address mode keep
+     * the VA. A registered stack fills the top of its PE's own unit, the one it is attached to, top-down (touch_order);
+     * when a unit's data (from the bottom) and stacks (from the top) meet, both continue in the PE's next unit, and a
+     * run stops only when the PE's whole memory is full. */
+    uint64_t seRowAddr(uint64_t a) const {
+        if (pageRowsMode() == 0 || zinfo->hierarchy.slotRowBytes > 0) return a;
+        if (zinfo->mpiPlaceSlice && a >= zinfo->mpiPlaceLo && a < zinfo->mpiPlaceHi) return a;
+        if (zinfo->imgRanges) { uint64_t off; if (imageOffset(a, &off)) return a; }
+        if (zinfo->stackRanges && a >= zinfo->stackMin && a < zinfo->stackMax) {
+            for (uint32_t i = 0; i < zinfo->stackRanges; i++) {
+                const uint64_t lo = zinfo->stackLo[i];
+                if (a < lo || a >= zinfo->stackHi[i]) continue;
+                if (zinfo->stackOwner[i] <= 0 || pageRowsMode() != 1) return a;   // address_free: the stack keeps the VA
+                break;   // touch_order: the frame its first access recorded (stackFrame), read from the table below
+            }
+        }
+        FirstTouchTable& t = ftTable();
+        if (!t.frame) return a;
+        const uint64_t pg = a >> 12, mask = FirstTouchTable::kSlots - 1;
+        uint64_t h = (pg * 0x9E3779B97F4A7C15ull) >> (64 - FirstTouchTable::kBits);
+        for (uint64_t n = 0; n < FirstTouchTable::kSlots; n++, h = (h + 1) & mask) {
+            const uint64_t k = t.key[h].load(std::memory_order_acquire);
+            if (k == 0) return a;                       // not placed by first touch
+            if (k != pg + 1) continue;
+            if (t.unit[h].load(std::memory_order_acquire) == 0) (void)ftWait(t.unit[h]);
+            const uint32_t f = t.frame[h].load(std::memory_order_relaxed);
+            return f ? (uint64_t)(f - 1) * 4096ull + (a & 4095ull) : a;
+        }
+        return a;
+    }
     /* System mode: the unit of an element's access to line lineAddr by the guest's NUMA layout (addrToUnit; no first
      * touch: the guest kernel placed the page) */
     uint32_t guestUnitOf(Address lineAddr) const {
@@ -2800,9 +2835,10 @@ protected:
   protected:
 
     /* (1.12.247): THE rule that puts pages on the device's units, in one place. The k-th page of a region (an element's
-     * pages in the order it first touches them, a registered stack's pages, or the address map's pages) goes to the
-     * region's unit (k / ppu) mod n: ppu pages (one unit's capacity) to a unit, then the next unit -- contiguous
-     * blocks of pages per unit, not lines interleaved over the units. */
+     * pages in the order it first touches them, or the address map's pages) goes to the region's unit (k / ppu) mod n:
+     * ppu pages (one unit's capacity) to a unit, then the next unit -- contiguous blocks of pages per unit, not lines
+     * interleaved over the units. (1.14.0) WS2c WP4: a registered stack fills the top of its PE's own unit under
+     * touch_order (stackPlaceFrame). */
     static uint32_t blockUnitOf(uint64_t k, uint32_t ppu, uint32_t n) { return (uint32_t)((k / ppu) % n); }
     /* (1.12.256): the SRAM/NVM rule. An element there owns several banks (fig2: 16 of 64 KB), and its region is
      * laid over them one mat row at a time: byte offset o of the region (an element's first-touched pages in
@@ -2811,6 +2847,20 @@ protected:
      * (NVSim / CACTI); 0 (DRAM, or a row the array model cannot source) keeps blockUnitOf. */
     static uint32_t rowUnitOf(uint64_t o, uint32_t n) {
         return (uint32_t)((o / zinfo->hierarchy.slotRowBytes) % (n ? n : 1));
+    }
+    /* (1.14.0) WS2c WP4: the unit of registered stack i's page at byteAddr. Under touch_order (DRAM) a stack lives at
+     * the top of its PE's own unit, the one it is attached to: that is the first unit of the owner's coverage, where
+     * its frames start and where a page with no recorded place is read (stackFrame records the place; when a unit's
+     * data, from the bottom, and stacks, from the top, meet, both continue in the PE's next unit, and a run stops only
+     * when the PE's whole memory is full). The row layout (SRAM/NVM) and address / address_free keep the stack in the
+     * coverage from its first unit, upward, as before. */
+    static uint32_t stackUnitOf(uint32_t i, uint64_t byteAddr, uint32_t ppu) {
+        const uint32_t n = zinfo->stackCovN[i];
+        if (zinfo->hierarchy.slotRowBytes > 0)
+            return zinfo->stackCovLo[i] + rowUnitOf(byteAddr - zinfo->stackLo[i], n);
+        if (pageRowsMode() != 1)
+            return zinfo->stackCovLo[i] + blockUnitOf((byteAddr - zinfo->stackLo[i]) >> 12, ppu, n);
+        return zinfo->stackCovLo[i];   // touch_order: the PE's own unit, where its frames start
     }
     /* (1.13.2): the unit of byte address a in a placed message-passing endpoint (zsim.h mpiPlaceLo): slice r in the
      * coverage of rank r's PE, laid out as a registered stack is; false: not in one, or the slice is not placed */
@@ -2880,15 +2930,18 @@ protected:
                     __sync_synchronize();
                     zinfo->stackOwner[i] = (int32_t)mcId_ + 1;
                     own = zinfo->stackOwner[i];
-                    if (mapCountOn() && zinfo->hierarchy.slotRowBytes == 0)   // (1.14.0) WP4 phase 1: the stack's pages (DRAM)
-                        for (uint64_t a = lo & ~4095ull; a < zinfo->stackHi[i]; a += 4096)
-                            mapClaim(zinfo->stackCovLo[i] + blockUnitOf((a - lo) >> 12, ppu, zinfo->stackCovN[i]), a >> 12, ppu,
+                    if (((mapCountOn() && pageRowsMode() == 0) || pageRowsMode() == 2) && zinfo->hierarchy.slotRowBytes == 0)
+                        for (uint64_t a = lo & ~4095ull; a < zinfo->stackHi[i]; a += 4096)   // (1.14.0) WP4: the stack's VA frames (DRAM)
+                            mapClaim(stackUnitOf(i, a, ppu), a >> 12, ppu,
                                      totalUnits_, true);
+                    moveStackPages(i, ppu);   // (1.14.0) WP4: its pages first touched before ownership
                 }
-                if (own > 0)
-                    return zinfo->stackCovLo[i] + (zinfo->hierarchy.slotRowBytes > 0   // (1.12.256): the SRAM/NVM row layout
-                           ? rowUnitOf(byteAddr - lo, zinfo->stackCovN[i])
-                           : blockUnitOf((byteAddr - lo) >> 12, ppu, zinfo->stackCovN[i]));
+                if (own > 0) {
+                    const uint32_t su = stackUnitOf(i, byteAddr, ppu);
+                    if (zinfo->hierarchy.slotRowBytes == 0 && pageRowsMode() == 1)
+                        return stackFrame(byteAddr >> 12, su, ppu, i);   // its place in the owner's memory
+                    return su;
+                }
                 break;
             }
         }
@@ -2964,16 +3017,42 @@ protected:
          * index + 1 and the owner's coverage (start << 12 | count). Allocated only for that layout. */
         std::atomic<uint32_t>* seq;
         std::atomic<uint32_t>* cov;
+        /* (1.14.0) WS2c WP4: the DRAM layout's frame (the page's place in its unit) + 1; 0 = not placed by first
+         * touch. Allocated unless memory.page_rows is address (1.13: the row from the VA). */
+        std::atomic<uint32_t>* frame;
+        /* (1.14.0) WS2c WP4: 1 = the record was placed by the stack rule (stackFrame, or the move when the stack is
+         * owned); 0 = placed as data, so before its stack was owned. Allocated for the touch_order move. */
+        std::atomic<uint8_t>* stk;
+        /* (1.14.0) WS2c WP4: touch_order's per-unit frame usage: high 32 bits = bottom-up data frames used (max(f + 1)),
+         * low 32 bits = top-down stack pages placed, shared by every stack and PE on the unit. */
+        std::atomic<uint64_t>* unitUse;
+        uint32_t nUnits;
+        std::once_flag unitOnce;
         FirstTouchTable()
             : key((std::atomic<uint64_t>*)calloc(kSlots, sizeof(std::atomic<uint64_t>))),
               unit((std::atomic<uint32_t>*)calloc(kSlots, sizeof(std::atomic<uint32_t>))),
-              seq(nullptr), cov(nullptr) {
+              seq(nullptr), cov(nullptr), frame(nullptr), stk(nullptr), unitUse(nullptr), nUnits(0) {
             if (!key || !unit) panic("[first touch] page table allocation failed");
+            if (zinfo && zinfo->hierarchy.slotRowBytes == 0 && pageRowsMode() != 0) {
+                frame = (std::atomic<uint32_t>*)calloc(kSlots, sizeof(std::atomic<uint32_t>));
+                if (!frame) panic("[first touch] frame table allocation failed");
+                if (pageRowsMode() == 1) {
+                    stk = (std::atomic<uint8_t>*)calloc(kSlots, sizeof(std::atomic<uint8_t>));
+                    if (!stk) panic("[first touch] stack place table allocation failed");
+                }
+            }
             if (zinfo && zinfo->hierarchy.slotRowBytes > 0) {
                 seq = (std::atomic<uint32_t>*)calloc(kSlots, sizeof(std::atomic<uint32_t>));
                 cov = (std::atomic<uint32_t>*)calloc(kSlots, sizeof(std::atomic<uint32_t>));
                 if (!seq || !cov) panic("[first touch] layout table allocation failed");
             }
+        }
+        void ensureUnits(uint32_t totalUnits) {
+            std::call_once(unitOnce, [&]() {
+                nUnits = std::max<uint32_t>(1, std::max(totalUnits, zinfo ? zinfo->hierarchy.totalUnits : 0u));
+                unitUse = (std::atomic<uint64_t>*)calloc(nUnits, sizeof(std::atomic<uint64_t>));
+                if (!unitUse) panic("[first touch] unit frame table allocation failed");
+            });
         }
     };
     static FirstTouchTable& ftTable() { static FirstTouchTable t; return t; }
@@ -2987,19 +3066,47 @@ protected:
         uint64_t nbits = 0;
         std::atomic<uint64_t> claims{0}, collFt{0}, collStack{0}, outOfRange{0};
     };
+    /* (1.14.0) WS2c WP4 phase 2 (ruling OR-8, 12-03): the SE-mode DRAM address map is one-to-one. memory.page_rows
+     * (PIMID_PAGE_ROWS, from the configuration): 1 touch_order (default): a page's frame in its unit follows the order
+     * its owner touches its pages (first touch: the owner's next bottom-up frame, in the owner's units from the one it
+     * is attached to; a registered stack's pages fill the top of the PE's own unit, the one it is attached to, top-down;
+     * when a unit's data (from the bottom) and stacks (from the top) meet, both continue in the PE's next unit, and a
+     * run stops only when the PE's whole memory is full); 2 address_free: the row from the VA where no other page holds
+     * that frame, else the next free frame of the unit; 0 address: the row from the VA (1.13; two pages may share rows).
+     * Message-passing buffers and per-rank image copies keep the VA's row.
+     * memory.capacity_overflow (PIMID_CAPACITY_OVERFLOW): refuse (default): a PE whose pages outgrow its units stops
+     * the run, naming need and capacity; wrap: the pages wrap onto its units (1.13). */
+    static int pageRowsMode() {
+        static const int m = []() {
+            const char* e = getenv("PIMID_PAGE_ROWS");
+            if (!e || !e[0] || !strcmp(e, "touch_order")) return 1;
+            if (!strcmp(e, "address_free")) return 2;
+            if (!strcmp(e, "address")) return 0;
+            panic("PIMID_PAGE_ROWS '%s': touch_order, address_free or address", e);
+        }();
+        return m;
+    }
+    static bool capacityWrap() {
+        static const bool w = []() { const char* e = getenv("PIMID_CAPACITY_OVERFLOW"); return e && !strcmp(e, "wrap"); }();
+        return w;
+    }
     static bool mapCountOn() {
         static const bool on = []() { const char* e = getenv("PIMID_MAP_COUNT"); return e && !strcmp(e, "1"); }();
         return on;
     }
     static MapOcc& mapOcc() { static MapOcc m; return m; }
+    /* (1.14.0) WS2c WP4, PIMID_MAP_COUNT=1: pages moved when their stack was owned (the report's count) */
+    static std::atomic<uint64_t>& stackMovedPages() { static std::atomic<uint64_t> n{0}; return n; }
     static void mapReport() {
         MapOcc& m = mapOcc();
         info("[mem] address map (PIMID_MAP_COUNT): %lu page(s) placed by first touch or a stack; %lu share a unit and row slot"
-             " with another page (first touch %lu, stack %lu); %lu out of the map's range",
+             " with another page (first touch %lu, stack %lu); %lu out of the map's range; %lu stack page(s) placed"
+             " before their stack was registered (moved into the owner's memory at registration)",
              (unsigned long)m.claims.load(), (unsigned long)(m.collFt.load() + m.collStack.load()),
-             (unsigned long)m.collFt.load(), (unsigned long)m.collStack.load(), (unsigned long)m.outOfRange.load());
+             (unsigned long)m.collFt.load(), (unsigned long)m.collStack.load(), (unsigned long)m.outOfRange.load(),
+             (unsigned long)stackMovedPages().load());
     }
-    static void mapClaim(uint32_t unit, uint64_t page, uint32_t ppu, uint32_t totalUnits, bool stack) {
+    static void mapBits(uint32_t ppu, uint32_t totalUnits) {   // the one allocation of the occupancy bitmap
         MapOcc& m = mapOcc();
         static std::once_flag once;
         std::call_once(once, [&]() {
@@ -3007,6 +3114,10 @@ protected:
             m.bits = (std::atomic<uint64_t>*)calloc((m.nbits + 63) / 64, sizeof(std::atomic<uint64_t>));
             if (!m.bits) panic("[address map] occupancy bitmap allocation failed");
         });
+    }
+    static void mapClaim(uint32_t unit, uint64_t page, uint32_t ppu, uint32_t totalUnits, bool stack) {
+        MapOcc& m = mapOcc();
+        mapBits(ppu, totalUnits);
         const uint64_t b = (uint64_t)unit * ppu + page % ppu;
         if (b >= m.nbits) { m.outOfRange.fetch_add(1, std::memory_order_relaxed); return; }
         const uint64_t mask = 1ull << (b & 63);
@@ -3014,10 +3125,175 @@ protected:
         m.claims.fetch_add(1, std::memory_order_relaxed);
         if (old & mask) (stack ? m.collStack : m.collFt).fetch_add(1, std::memory_order_relaxed);
     }
+    /* (1.14.0) WS2c WP4: release frame f of unit, the data place a page held before its stack was owned (the move at
+     * registration); the page is counted once, at its final place. */
+    static void mapRelease(uint32_t unit, uint32_t f, uint32_t ppu) {
+        MapOcc& m = mapOcc();
+        if (!m.bits) return;
+        const uint64_t b = (uint64_t)unit * ppu + f;
+        if (b >= m.nbits) return;
+        const uint64_t mask = 1ull << (b & 63);
+        if (m.bits[b >> 6].fetch_and(~mask, std::memory_order_relaxed) & mask)
+            m.claims.fetch_sub(1, std::memory_order_relaxed);
+    }
+    /* (1.14.0) address_free: claim frame `want` of `unit`, else the next free frame of the unit (wrapping inside it);
+     * a full unit returns want (shared rows, counted). */
+    static uint32_t mapClaimFree(uint32_t unit, uint32_t want, uint32_t ppu, uint32_t totalUnits) {
+        MapOcc& m = mapOcc();
+        mapBits(ppu, totalUnits);
+        for (uint32_t k = 0; k < ppu; k++) {
+            const uint32_t f = (want + k) % ppu;
+            const uint64_t b = (uint64_t)unit * ppu + f;
+            if (b >= m.nbits) break;
+            const uint64_t mask = 1ull << (b & 63);
+            if (!(m.bits[b >> 6].fetch_or(mask, std::memory_order_relaxed) & mask)) return f;
+        }
+        m.collFt.fetch_add(1, std::memory_order_relaxed);
+        return want;
+    }
+    /* (1.14.0) WS2c WP4, touch_order: no unit of the coverage has room any more: under refuse (the default), stop the
+     * run naming what the coverage needs and holds. A PE's coverage may be a set of units; a stack's is contiguous. */
+    void panicFull(uint32_t covLo, uint32_t covN, uint32_t ppu, bool nonContig, bool dataPage) const {
+        FirstTouchTable& t = ftTable();
+        uint64_t dataPages = 0, stackPages = 0;
+        for (uint32_t k = 0; k < covN; k++) {
+            const uint32_t uk = nonContig ? coverageSet_[k] : covLo + k;
+            if (uk >= t.nUnits) break;
+            const uint64_t v = t.unitUse[uk].load(std::memory_order_relaxed);
+            dataPages += (uint32_t)(v >> 32);
+            stackPages += (uint32_t)v;
+        }
+        if (dataPage) dataPages++; else stackPages++;   // the page with no room
+        panic("[%s] needs %lu data page(s) + %lu stack page(s) = %lu page(s), its coverage holds %u x %u = %lu"
+              " pages. Use fewer data per PE, more units per PE, or memory.capacity_overflow: wrap (1.13: the"
+              " pages wrap onto the units, sharing rows).", name_.c_str(), (unsigned long)dataPages,
+              (unsigned long)stackPages, (unsigned long)(dataPages + stackPages), covN, ppu,
+              (unsigned long)((uint64_t)covN * ppu));
+    }
+    /* (1.14.0) WS2c WP4, touch_order: the place of registered stack si's next page: the first unit of its owner's
+     * coverage with room, its next frame from the top down. The walk starts in the PE's own unit (the owner coverage's
+     * first unit); when a unit's data (from the bottom) and stacks (from the top) meet, both continue in the PE's next
+     * unit. The stack frames of a unit are shared by every stack and PE on it. Sets u to the unit it chose and returns
+     * the frame. One CAS (d, s) -> (d, s + 1) claims the place; a failed CAS means another claim changed the counts,
+     * so the walk re-reads the same unit and retries it, moving on only when it reads no room. A full coverage stops
+     * the run under refuse; under wrap the page takes the first unit's next row (1.13, shared rows). */
+    uint32_t stackPlaceFrame(uint32_t& u, uint32_t ppu, uint32_t si) const {
+        FirstTouchTable& t = ftTable();
+        t.ensureUnits(totalUnits_);
+        const uint32_t covLo = zinfo->stackCovLo[si], covN = zinfo->stackCovN[si];
+        if (covLo >= t.nUnits) panic("[first touch] unit %u out of range (%u units)", covLo, t.nUnits);
+        for (uint32_t k = 0; k < covN; k++) {
+            const uint32_t uk = covLo + k;
+            if (uk >= t.nUnits) break;
+            uint64_t cur = t.unitUse[uk].load(std::memory_order_relaxed);
+            for (;;) {
+                const uint32_t d = (uint32_t)(cur >> 32), s = (uint32_t)cur;
+                if ((uint64_t)d + s >= ppu) break;   // full: the next unit
+                if (t.unitUse[uk].compare_exchange_weak(cur, ((uint64_t)d << 32) | (s + 1),
+                                                        std::memory_order_relaxed)) {
+                    u = uk;
+                    return ppu - 1 - s;
+                }
+            }
+        }
+        if (!capacityWrap()) panicFull(covLo, covN, ppu, false, false);
+        const uint64_t prev = t.unitUse[covLo].fetch_add(1, std::memory_order_relaxed);
+        u = covLo;
+        return ppu - 1 - (uint32_t)prev % ppu;
+    }
+    /* (1.14.0) WS2c WP4, touch_order: a registered stack's page gets its frame on its first access: the next top-down
+     * stack frame of the first unit of the owner's coverage with room (stackPlaceFrame; the walk starts in the PE's own
+     * unit, and when a unit's data (from the bottom) and stacks (from the top) meet, both continue in the PE's next
+     * unit), recorded in the first-touch table under the page. Returns the page's unit: a page the table already holds
+     * is at its recorded place (a page first touched before ownership is moved there when the stack is owned); a page
+     * with no record takes that walked unit, u on entry is only the fallback (where its frames start). */
+    uint32_t stackFrame(uint64_t page, uint32_t u, uint32_t ppu, uint32_t si) const {
+        FirstTouchTable& t = ftTable();
+        if (!t.frame) return u;
+        const uint64_t mask = FirstTouchTable::kSlots - 1;
+        uint64_t h = (page * 0x9E3779B97F4A7C15ull) >> (64 - FirstTouchTable::kBits);
+        for (uint64_t n = 0; n < FirstTouchTable::kSlots; n++, h = (h + 1) & mask) {
+            uint64_t k = t.key[h].load(std::memory_order_acquire);
+            if (k == page + 1) {
+                uint32_t ru = t.unit[h].load(std::memory_order_acquire);
+                if (ru == 0) return ftWait(t.unit[h]);
+                return ru - 1;   // its place in the owner's memory
+            }
+            if (k != 0) continue;
+            if (!t.key[h].compare_exchange_strong(k, page + 1, std::memory_order_acq_rel)) {
+                if (k == page + 1) {
+                    uint32_t ru = t.unit[h].load(std::memory_order_acquire);
+                    if (ru == 0) return ftWait(t.unit[h]);
+                    return ru - 1;   // its place in the owner's memory
+                }
+                continue;
+            }
+            uint32_t pu = u;
+            const uint32_t f = stackPlaceFrame(pu, ppu, si);
+            t.frame[h].store(f + 1, std::memory_order_relaxed);
+            if (t.stk) t.stk[h].store(1, std::memory_order_release);   // placed by the stack rule
+            t.unit[h].store(pu + 1, std::memory_order_release);
+            if (mapCountOn()) mapClaim(pu, f, ppu, totalUnits_, true);
+            return pu;
+        }
+        panic("[first touch] page table full (%lu pages)", (unsigned long)FirstTouchTable::kSlots);
+    }
     static uint32_t ftWait(std::atomic<uint32_t>& u) {
         uint32_t v;
         while ((v = u.load(std::memory_order_acquire)) == 0) {}
         return v - 1;
+    }
+    /* (1.14.0) WS2c WP4: when stack si is owned, move each of its pages the first-touch table already holds (first
+     * touched before the stack was owned, as the creating thread's store into a child's stack) to the place a stack
+     * page gets after registration: the first unit of the owner's coverage with room, its next top-down stack frame
+     * (the walk starts in the PE's own unit; when a unit's data (from the bottom) and stacks (from the top) meet, both
+     * continue in the PE's next unit). The data frame the page held stays unused (its index is not reused); the page
+     * is counted once, at its final place. */
+    void moveStackPages(uint32_t si, uint32_t ppu) const {
+        if (pageRowsMode() != 1 || zinfo->hierarchy.slotRowBytes != 0) return;
+        FirstTouchTable& t = ftTable();
+        if (!t.frame) return;
+        const uint64_t mask = FirstTouchTable::kSlots - 1;
+        const uint64_t hi = zinfo->stackHi[si];
+        for (uint64_t a = zinfo->stackLo[si] & ~4095ull; a < hi; a += 4096) {
+            const uint64_t page = a >> 12;
+            uint64_t h = (page * 0x9E3779B97F4A7C15ull) >> (64 - FirstTouchTable::kBits);
+            for (uint64_t n = 0; n < FirstTouchTable::kSlots; n++, h = (h + 1) & mask) {
+                const uint64_t k = t.key[h].load(std::memory_order_acquire);
+                if (k == 0) break;                    // no record: a stack access places it
+                if (k != page + 1) continue;
+                uint32_t u = t.unit[h].load(std::memory_order_acquire);
+                if (u == 0) u = ftWait(t.unit[h]) + 1;
+                if (t.stk && t.stk[h].load(std::memory_order_acquire) != 0) break;   // already a stack page
+                const uint32_t uOld = u - 1, fOld = t.frame[h].load(std::memory_order_relaxed);
+                uint32_t uNew = stackUnitOf(si, a, ppu);   // where the walk starts
+                const uint32_t fNew = stackPlaceFrame(uNew, ppu, si);
+                if (fOld) mapRelease(uOld, fOld - 1, ppu);
+                t.frame[h].store(fNew + 1, std::memory_order_relaxed);
+                if (t.stk) t.stk[h].store(1, std::memory_order_release);
+                t.unit[h].store(uNew + 1, std::memory_order_release);
+                if (mapCountOn()) mapClaim(uNew, fNew, ppu, totalUnits_, true);
+                stackMovedPages().fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    /* (1.14.0) WS2c WP4, touch_order: the unit the first-touch table records for page, if it holds the page; false: no
+     * record. Reads the table only (a host access claims no frame), waiting as seRowAddr does for a place another
+     * thread is publishing. */
+    static bool ftRecordedUnit(uint64_t page, uint32_t* out) {
+        FirstTouchTable& t = ftTable();
+        const uint64_t mask = FirstTouchTable::kSlots - 1;
+        uint64_t h = (page * 0x9E3779B97F4A7C15ull) >> (64 - FirstTouchTable::kBits);
+        for (uint64_t n = 0; n < FirstTouchTable::kSlots; n++, h = (h + 1) & mask) {
+            const uint64_t k = t.key[h].load(std::memory_order_acquire);
+            if (k == 0) return false;
+            if (k != page + 1) continue;
+            uint32_t u = t.unit[h].load(std::memory_order_acquire);
+            *out = (u == 0) ? ftWait(t.unit[h]) : u - 1;
+            return true;
+        }
+        return false;
     }
     /* the unit of `page`: its first toucher's, claiming it for this PE if no
      * PE has touched it yet. false = this interface has no coverage. */
@@ -3045,7 +3321,12 @@ protected:
                 continue;
             }
             const uint64_t idx = ftSeq_.fetch_add(1, std::memory_order_relaxed);
-            const uint64_t i = blockUnitOf(idx, ppu, covN);
+            if (t.frame && idx >= (uint64_t)ppu * covN && !capacityWrap())   // (1.14.0) WS2c WP4: capacity
+                panic("[%s] this PE's data outgrows its memory: page %lu placed by first touch, %u unit(s) x %u pages = %lu"
+                      " pages. Use fewer data per PE, more units per PE, or memory.capacity_overflow: wrap (1.13: the pages"
+                      " wrap onto the units, sharing rows).", name_.c_str(), (unsigned long)idx + 1, covN, ppu,
+                      (unsigned long)ppu * covN);
+            uint64_t i = blockUnitOf(idx, ppu, covN);
             uint32_t u = nonContiguous_ ? coverageSet_[i] : coverageStart_ + (uint32_t)i;
             if (t.seq && !nonContiguous_ && coverageStart_ < (1u << 20) && covN < 4096 && idx < 0xFFFFFFFFull) {
                 /* (1.12.256): the SRAM/NVM row layout: the page is its owner's idx-th, and its first row names
@@ -3055,8 +3336,47 @@ protected:
                 u = coverageStart_ + rowUnitOf(idx * 4096ull, covN);
                 if (outSeq) { *outSeq = (uint32_t)idx + 1; *outCov = (coverageStart_ << 12) | covN; }
             }
+            if (t.frame) {   // (1.14.0) WS2c WP4: the page's frame, stored before the unit publishes it
+                uint32_t f;
+                if (pageRowsMode() == 2) {
+                    f = mapClaimFree(u, (uint32_t)(page % ppu), ppu, totalUnits_);
+                } else {
+                    /* (1.14.0) WS2c WP4, touch_order: a data page takes the next free frame from the bottom of the
+                     * first unit of the PE's coverage that has room, the walk starting at the unit the PE is attached
+                     * to (coverageStart_, coverageSet_[0]); the units are the PE's coverage in its order. One CAS
+                     * (d, s) -> (d + 1, s) claims the place; a failed CAS means another claim changed that unit's
+                     * counts, so the walk re-reads the unit and retries it, and moves on only when it reads no room.
+                     * A coverage with no room stops the run under refuse; under wrap the page takes its 1.13 place
+                     * (blockUnitOf, frame idx % ppu) and shares rows. */
+                    t.ensureUnits(totalUnits_);
+                    const uint32_t nCov = nonContiguous_ ? (uint32_t)coverageSet_.size() : covN;
+                    bool placed = false;
+                    for (uint32_t k = 0; k < nCov && !placed; k++) {
+                        const uint32_t uk = nonContiguous_ ? coverageSet_[k] : coverageStart_ + k;
+                        if (uk >= t.nUnits) break;
+                        uint64_t cur = t.unitUse[uk].load(std::memory_order_relaxed);
+                        for (;;) {
+                            const uint32_t d = (uint32_t)(cur >> 32), s = (uint32_t)cur;
+                            if ((uint64_t)d + s >= ppu) break;   // full: the next unit
+                            if (t.unitUse[uk].compare_exchange_weak(cur, ((uint64_t)(d + 1) << 32) | s,
+                                                                    std::memory_order_relaxed)) {
+                                u = uk; f = d; placed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!placed) {
+                        if (!capacityWrap()) panicFull(coverageStart_, nCov, ppu, nonContiguous_, true);
+                        i = blockUnitOf(idx, ppu, covN);
+                        u = nonContiguous_ ? coverageSet_[i] : coverageStart_ + (uint32_t)i;
+                        f = (uint32_t)(idx % ppu);
+                    }
+                }
+                t.frame[h].store(f + 1, std::memory_order_relaxed);
+                if (mapCountOn() && pageRowsMode() == 1) mapClaim(u, f, ppu, totalUnits_, false);
+            }
             t.unit[h].store(u + 1, std::memory_order_release);
-            if (mapCountOn() && !t.seq) mapClaim(u, page, ppu, totalUnits_, false);   // (1.14.0) WP4 phase 1 (DRAM)
+            if (mapCountOn() && !t.seq && !t.frame) mapClaim(u, page, ppu, totalUnits_, false);   // (1.14.0) WP4 phase 1 (DRAM)
             roiInc(profFtPages_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             *out = u;
             return true;
