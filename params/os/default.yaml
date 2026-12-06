@@ -60,6 +60,22 @@
 #     one, and neither is a PE's start. The cost is added to the time the CPU resumes at (the time of the interrupt) and
 #     counts as waiting, like the halt itself: the busy-cycle statistic and the power model's activity do not include
 #     it. Counted as wake in the run's event counters. false: not counted, not charged.
+#   cost (PIMID_SYS_WAKE_COST; os_config.wake_cost for one host): cycles. (1.14.2) What event_cycles.wake is.
+#     cycles: host-core cycles, the same number at any host clock. time: the cost at the clock the profile was fitted at
+#     (the clock of its host_preset, which the guest runner passes as PIMID_SYS_WAKE_FIT_MHZ), so that a host at another
+#     clock pays the same time: event_cycles.wake x the host's clock / that clock, rounded (an os_config.event_cycles wake
+#     is taken at that clock too). split: the profile's measured clock-independent part (its wake: exit_ns, passed as
+#     PIMID_SYS_WAKE_EXIT_NS) is a time, the rest of the cost at the fitted clock cycles. At the profile's own clock all
+#     three give the same cost. Measured on the EPYC 9684X, a wake is almost all clock-scaled kernel work (exit_ns 103):
+#     cycles is the default; time undercharges a slower host. A profile without a host preset needs cycles; split needs
+#     a profile with exit_ns.
+#   by_halt (PIMID_SYS_WAKE_BY_HALT): false. (1.14.2) A wake-up also pays the profile's halt-length table (its
+#     wake: by_halt_ns, HALT_NS:EXTRA_NS pairs, which the guest runner passes as PIMID_SYS_WAKE_HALT_TABLE): the deeper
+#     idle states a longer halt reaches take longer to leave. The halt is the time from the CPU's halt to its wake; the
+#     extra time is linear between the table's points and the end values outside them, a time at the host's clock,
+#     waiting like the rest of the wake. event_cycles.wake prices the short halts the profile's fit saw (its table
+#     starts at 0). The settings and the [system] wake-ups by halt length lines report it. A profile without a table
+#     needs false.
 #
 # tlb: a TLB per guest CPU, kept by the guest's own CR3 writes (every non-global entry dropped; the model has no PCID)
 #   and INVLPG (one page). A user address is a 4 KB page; a kernel-half address is treated as a 2 MB global page.
@@ -125,6 +141,8 @@ context_switch:
   enabled: true
 wake:
   enabled: false
+  cost: cycles
+  by_halt: false
 cpus:
   halted_cpu_leaves_cut: true
   user_code_runtime_pc: true

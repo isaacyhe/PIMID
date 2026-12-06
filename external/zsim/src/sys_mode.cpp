@@ -2,6 +2,7 @@
 #include "sys_mode.h"
 
 #include <yaml-cpp/yaml.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,7 +30,7 @@ struct Field {
     const char* section;
     const char* key;
     const char* env;
-    enum { BOOL, U32, U64 } type;
+    enum { BOOL, U32, U64, COST } type;   // COST (1.14.0): the word cycles (0), time (1) or split (2)
     void* dst;
 };
 
@@ -54,6 +55,11 @@ bool setField(const Field& f, const std::string& v) {
         case Field::BOOL: return parseBool(v, (bool*)f.dst);
         case Field::U32: if (!parseU64(v, &u) || u > 0xffffffffull) return false; *(uint32_t*)f.dst = (uint32_t)u; return true;
         case Field::U64: if (!parseU64(v, &u)) return false; *(uint64_t*)f.dst = u; return true;
+        case Field::COST:
+            if (v == "cycles") { *(uint32_t*)f.dst = 0; return true; }
+            if (v == "time") { *(uint32_t*)f.dst = 1; return true; }
+            if (v == "split") { *(uint32_t*)f.dst = 2; return true; }
+            return false;
     }
     return false;
 }
@@ -75,6 +81,8 @@ bool sysLoadParams(SysParams& p, std::string& error) {
         {"cpus", "user_code_runtime_pc", "PIMID_SYS_USER_CODE_RUNTIME_PC", Field::BOOL, &p.runtimePc},
         {"context_switch", "enabled", "PIMID_SYS_CONTEXT_SWITCH_ENABLED", Field::BOOL, &p.cswitchOn},
         {"wake", "enabled", "PIMID_SYS_WAKE_ENABLED", Field::BOOL, &p.wakeOn},
+        {"wake", "cost", "PIMID_SYS_WAKE_COST", Field::COST, &p.wakeCost},   // (1.14.0)
+        {"wake", "by_halt", "PIMID_SYS_WAKE_BY_HALT", Field::BOOL, &p.wakeByHalt},   // (1.14.0)
         {"tlb", "enabled", "PIMID_SYS_TLB_ENABLED", Field::BOOL, &p.tlbOn},
         {"tlb", "l1_sets", "PIMID_SYS_TLB_L1_SETS", Field::U32, &p.tlbL1Sets},
         {"tlb", "l1_ways", "PIMID_SYS_TLB_L1_WAYS", Field::U32, &p.tlbL1Ways},
@@ -131,8 +139,87 @@ bool sysLoadParams(SysParams& p, std::string& error) {
         return false;
     }
     if (const char* e = std::getenv("PIMID_SYS_PTI")) p.pti = std::atoi(e) != 0;   // a property of the guest, set by the guest runner
+    if (const char* e = std::getenv("PIMID_SYS_WAKE_FIT_MHZ")) {   // (1.14.0) the profile's clock, set by the guest runner
+        uint64_t u = 0;
+        if (!parseU64(e, &u) || !u || u > 100000) { error = std::string("PIMID_SYS_WAKE_FIT_MHZ='") + e + "' is not a clock in MHz"; return false; }
+        p.wakeFitMHz = (uint32_t)u;
+    }
+    if (const char* e = std::getenv("PIMID_SYS_WAKE_EXIT_NS")) {   // (1.14.0) the profile's wake: exit_ns, from the guest runner
+        uint64_t u = 0;
+        if (!parseU64(e, &u) || u > 1000000ull) { error = std::string("PIMID_SYS_WAKE_EXIT_NS='") + e + "' is not a time in ns (0 to 1 ms)"; return false; }
+        p.wakeExitNs = (int64_t)u;
+    }
+    if (const char* e = std::getenv("PIMID_SYS_WAKE_HALT_TABLE")) {   // (1.14.0) the profile's by_halt_ns, from the guest runner
+        std::string s(e), item;
+        std::stringstream ss(s);
+        while (std::getline(ss, item, ',')) {
+            const size_t k = item.find(':');
+            uint64_t x = 0, y = 0;
+            if (k == std::string::npos || !parseU64(item.substr(0, k), &x) || !parseU64(item.substr(k + 1), &y) || y > 1000000000ull ||
+                (!p.wakeHaltNs.empty() && x <= p.wakeHaltNs.back())) {
+                error = "PIMID_SYS_WAKE_HALT_TABLE='" + s + "': give HALT_NS:EXTRA_NS pairs, the halts increasing, each extra at most 1 s";
+                return false;
+            }
+            p.wakeHaltNs.push_back(x); p.wakeExtraNs.push_back(y);
+        }
+    }
     if (p.repFillsInFlight > 64) { error = "os record: rep_strings.fills_in_flight is at most 64"; return false; }
     return true;
+}
+
+bool sysWakeSetup(SysParams& p, uint32_t hostMHz, std::string& error) {
+    p.wakeGiven = p.evCycles[SYS_EV_WAKE];
+    if (p.wakeOn && p.wakeByHalt && p.wakeHaltNs.empty()) {
+        error = "the os record's wake.by_halt is true, and the profile gives no halt-length table (wake: by_halt_ns, which the"
+                " guest runner passes as PIMID_SYS_WAKE_HALT_TABLE)";
+        return false;
+    }
+    if (p.wakeOn && p.wakeByHalt && !hostMHz) { error = "wake.by_halt: the host's clock is unknown"; return false; }
+    if (!p.wakeOn || p.wakeCost == 0) return true;
+    const char* how = (p.wakeCost == 1) ? "time" : "split";
+    if (!p.wakeFitMHz) {
+        error = std::string("the os record's wake.cost is ") + how + ", and the profile names no clock it was fitted at (its"
+                " host_preset, which the guest runner passes as PIMID_SYS_WAKE_FIT_MHZ); give wake.cost cycles or a profile"
+                " fitted on a host preset";
+        return false;
+    }
+    if (!hostMHz) { error = std::string("wake.cost ") + how + ": the host's clock is unknown"; return false; }
+    uint64_t c;
+    if (p.wakeCost == 1) {
+        c = ((uint64_t)p.wakeGiven * hostMHz + p.wakeFitMHz / 2) / p.wakeFitMHz;
+    } else {   // split: exit_ns a time at the host's clock, the rest of the fitted cost cycles
+        if (p.wakeExitNs < 0) {
+            error = "the os record's wake.cost is split, and the profile gives no measured clock-independent part of a wake (wake:"
+                    " exit_ns, which the guest runner passes as PIMID_SYS_WAKE_EXIT_NS); give wake.cost cycles or time";
+            return false;
+        }
+        const double exitFit = (double)p.wakeExitNs * p.wakeFitMHz / 1000.0;
+        if (exitFit > (double)p.wakeGiven) {
+            error = "wake.cost split: the profile's exit_ns is more than its whole wake cost at its clock"; return false;
+        }
+        c = (uint64_t)std::llround((double)p.wakeGiven - exitFit + (double)p.wakeExitNs * hostMHz / 1000.0);
+    }
+    if (c > 0xffffffffull) { error = std::string("wake.cost ") + how + ": the wake cost at the host's clock exceeds 2^32 cycles"; return false; }
+    p.evCycles[SYS_EV_WAKE] = (uint32_t)c;
+    p.wakeHostMHz = hostMHz;
+    return true;
+}
+
+uint64_t sysWakeByHaltCycles(const SysParams& p, uint64_t haltCycles, uint32_t hostMHz) {
+    if (!p.wakeByHalt || p.wakeHaltNs.empty() || !hostMHz) return 0;
+    const uint64_t h = (uint64_t)((unsigned __int128)haltCycles * 1000u / hostMHz);   // the halt, ns
+    const std::vector<uint64_t>& X = p.wakeHaltNs;
+    const std::vector<uint64_t>& Y = p.wakeExtraNs;
+    uint64_t e;
+    if (h <= X.front()) e = Y.front();
+    else if (h >= X.back()) e = Y.back();
+    else {
+        size_t i = 1;
+        while (X[i] < h) i++;   // X[i-1] < h <= X[i]
+        const __int128 d = (__int128)Y[i] - (__int128)Y[i - 1];
+        e = (uint64_t)((__int128)Y[i - 1] + d * (__int128)(h - X[i - 1]) / (__int128)(X[i] - X[i - 1]));
+    }
+    return (uint64_t)(((unsigned __int128)e * hostMHz + 500u) / 1000u);   // the extra time at the host's clock
 }
 
 std::vector<std::string> sysParamsText(const SysParams& p) {
@@ -166,11 +253,28 @@ std::vector<std::string> sysParamsText(const SysParams& p) {
                          " is not a switch" : "");
     else snprintf(b, sizeof(b), "[system] context switches: off (not detected; context_switch.enabled false)");
     out.push_back(b);
-    if (p.wakeOn)
+    if (p.wakeOn && p.wakeCost == 1)   // (1.14.0) wake.cost time
+        snprintf(b, sizeof(b), "[system] wake-ups (a halted guest CPU woken by an interrupt): counted, %u cycles each of waiting before the"
+                 " CPU runs again (the idle state's exit): a time, the profile's %u cycles at its %u MHz at this host's %u MHz"
+                 " (wake.cost time)", p.evCycles[SYS_EV_WAKE], p.wakeGiven, p.wakeFitMHz, p.wakeHostMHz);
+    else if (p.wakeOn && p.wakeCost == 2)   // (1.14.0) wake.cost split
+        snprintf(b, sizeof(b), "[system] wake-ups (a halted guest CPU woken by an interrupt): counted, %u cycles each of waiting before the"
+                 " CPU runs again (the idle state's exit): the profile's %u cycles at its %u MHz, of which %ld ns a time and the"
+                 " rest cycles, at this host's %u MHz (wake.cost split)", p.evCycles[SYS_EV_WAKE], p.wakeGiven, p.wakeFitMHz,
+                 (long)p.wakeExitNs, p.wakeHostMHz);
+    else if (p.wakeOn)
         snprintf(b, sizeof(b), "[system] wake-ups (a halted guest CPU woken by an interrupt): counted, %u cycles each of waiting before the"
                  " CPU runs again (the idle state's exit)", p.evCycles[SYS_EV_WAKE]);
     else snprintf(b, sizeof(b), "[system] wake-ups: off (not counted, not charged; wake.enabled false)");
     out.push_back(b);
+    if (p.wakeOn && p.wakeByHalt) {   // (1.14.0)
+        std::ostringstream w;
+        w << "[system] wake-ups by halt length (wake.by_halt): plus the deeper idle states' exit, linear between";
+        for (size_t i = 0; i < p.wakeHaltNs.size(); i++)
+            w << (i ? "," : "") << " +" << p.wakeExtraNs[i] << " ns after a " << p.wakeHaltNs[i] << " ns halt";
+        w << " (the end values outside), at this host's clock";
+        out.push_back(w.str());
+    }
     snprintf(b, sizeof(b), "[system] REP strings: %s; line fills in flight %u; a missing line paced at %u cycles; core clock held to the DRAM replay's gate: %s",
              p.repPerLine ? "one instruction per cache line" : "one instruction per iteration", p.repFillsInFlight, p.repPaceCycles,
              p.repThrottle ? "yes" : "no");

@@ -26,6 +26,11 @@ fallback: false
 # wake-ups of a halted guest CPU are counted and priced (event_cycles.wake)
 wake:
   enabled: true
+  # (1.14.2) for the os record's wake.by_halt (false by default): the deeper idle states' extra exit time by halt
+  # length, HALT_NS:EXTRA_NS over a 10 us halt. Measured on the Intel Xeon w9-3575X (turbo off) with the clocks
+  # held: a futex wake-up of a CPU idle for 10 us, 200 us, 1 ms and 3 ms takes 6.77, 11.21, 12.19 and 12.39 us (the
+  # medians of three rounds' medians).
+  by_halt_ns: 10000:0, 200000:4440, 1000000:5420, 3000000:5620
 host_preset: sapphirerapids-w9-3575x
 event_cycles:
   lock: 0

@@ -3562,7 +3562,7 @@ static const char* kSchemaPaths[] = {
     "system.hosts[].memory.channels", "system.hosts[].memory.dram_replay", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
     "system.hosts[].memory.host_path.phy_ns", "system.hosts[].memory.latency_adder_ns", "system.hosts[].memory.technology", "system.hosts[].memory.topology", "system.hosts[].name", "system.hosts[].noc.hop_cycles",
     "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].preset",
-    "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus", "system.hosts[].os_config.event_cycles",
+    "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus", "system.hosts[].os_config.event_cycles", "system.hosts[].os_config.wake_cost",
     "system.hosts[].os_config.initrd", "system.hosts[].os_config.kernel", "system.hosts[].os_config.kernel_profile", "system.hosts[].os_config.memory", "system.hosts[].os_config.mpi_bind", "system.hosts[].os_config.mpi_runtime", "system.hosts[].os_config.perturb_seed", "system.hosts[].os_config.phase_ns", "system.hosts[].os_config.profile", "system.hosts[].os_config.snapshot", "system.hosts[].os_config.snapshot_deterministic", "system.hosts[].os_config.untimed_turn_insns", "system.hosts[].tech_node_nm", "system.hosts[].workload.args",
     "system.hosts[].workload.binary", "system.hosts[].workload.env",
     "system.launch.ack_bytes", "system.launch.cmd_bytes", "system.launch.dispatch_ns", "system.launch.doorbell_ns",
@@ -4848,6 +4848,7 @@ struct UnifiedConfig {
         std::string os_kernel, os_kernel_profile, os_initrd, os_cmdline, os_memory, os_cpu_model, os_snapshot;
         std::string os_profile;   // os_config.profile: the kernel event-cost profile (params/os/profiles/<name>.yaml); "" = the CPU model's
         std::string os_event_cycles;   // os_config.event_cycles: "class=N,..." overrides of the profile's costs ("" = none)
+        std::string os_wake_cost;      // (1.14.0) os_config.wake_cost: cycles | time | split ("" = the os record's wake.cost)
         int os_cpus = 0;   // 0 = num_cores
         bool os_snapshot_det = true;    // os_config.snapshot_deterministic: the snapshot's boot repeats on every host
         double os_phase_ns = 0.0;       // os_config.phase_ns: the simulator's phase, in ns of guest time (0 = simulation.phase_length)
@@ -23132,6 +23133,9 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
         {"--event-cycles", &host->os_event_cycles}};
     for (const auto& o : opts)
         if (!o.second->empty()) { v.push_back(o.first); v.push_back(*o.second); }
+    /* (1.14.0) os_config.wake_cost: to the plugin through the runner's environment (every PIMID_* reaches QEMU); a
+     * PIMID_SYS_WAKE_COST already set for one run is kept */
+    if (!host->os_wake_cost.empty() && !getenv("PIMID_SYS_WAKE_COST")) setenv("PIMID_SYS_WAKE_COST", host->os_wake_cost.c_str(), 1);
     /* os_config.perturb_seed (PIMID_PERTURB_SEED overrides it, for scripts/perturb_seeds.py): k > 0 gives the guest image
      * a padding member of its own, a small repeatable change of the guest's initial state (its own snapshot key) */
     {
@@ -27027,6 +27031,16 @@ int main(int argc, char** argv) {
                                     }
                                     for (const auto& kv : set)
                                         node.os_event_cycles += (node.os_event_cycles.empty() ? "" : ",") + kv.first + "=" + std::to_string(kv.second);
+                                }
+                                /* (1.14.0) wake_cost: what the profile's wake cost is at this host's clock (the os record's wake.cost
+                                 * for this host; PIMID_SYS_WAKE_COST in the environment still wins, as for one run) */
+                                node.os_wake_cost = yamlString(oc["wake_cost"], "", op + ".wake_cost");
+                                if (!node.os_wake_cost.empty() && node.os_wake_cost != "cycles" && node.os_wake_cost != "time" &&
+                                    node.os_wake_cost != "split") {
+                                    std::cerr << "[config] FATAL: " << op << ".wake_cost is '" << node.os_wake_cost
+                                              << "'; it is cycles, time or split (leave it out for the os record's wake.cost)."
+                                              << std::endl;
+                                    std::exit(2);
                                 }
                                 node.os_memory = yamlString(oc["memory"], "", op + ".memory");
                                 if (!node.os_memory.empty()) {   // QEMU -m: a number of MiB, or a number with K, M, G or T

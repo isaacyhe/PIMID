@@ -75,6 +75,19 @@ struct SysParams {
     /* TLB */
     bool cswitchOn = true;               // context switches (SYS_EV_CSWITCH) are detected, counted and priced
     bool wakeOn = false;                 // wake-ups of a halted guest CPU (SYS_EV_WAKE) are counted and priced
+    uint32_t wakeCost = 0;               // (1.14.0) wake.cost: 0 cycles (event_cycles.wake is host-core cycles at any clock),
+                                         // 1 time (the cost at wakeFitMHz; a host at another clock pays the same time),
+                                         // 2 split (wakeExitNs of it a time, the rest cycles; sysWakeSetup)
+    int64_t wakeExitNs = -1;             // (1.14.0) the profile's measured clock-independent part of a wake (ns), from the guest
+                                         // runner (PIMID_SYS_WAKE_EXIT_NS); -1 = not given
+    uint32_t wakeFitMHz = 0;             // (1.14.0) the clock the profile was fitted at (its host preset's), from the guest
+                                         // runner (PIMID_SYS_WAKE_FIT_MHZ); 0 = not given
+    uint32_t wakeGiven = 0;              // (1.14.0) with wake.cost time or split: event_cycles.wake as given, at wakeFitMHz
+    uint32_t wakeHostMHz = 0;            // (1.14.0) with wake.cost time or split: the host clock it was converted to
+    bool wakeByHalt = false;             // (1.14.0) wake.by_halt: a wake-up also pays the profile's halt-length table, the
+                                         // deeper idle states a longer halt reaches (a time, at the host's clock)
+    std::vector<uint64_t> wakeHaltNs, wakeExtraNs;   // (1.14.0) the table: halt length -> extra exit time (ns), linear
+                                                      // between points, the end values outside (PIMID_SYS_WAKE_HALT_TABLE)
     bool pti = false;                    // the guest kernel isolates its page tables (PTI; PIMID_SYS_PTI, from the guest's
                                          // CPU flags): each address space has a PGD pair, the user half 4 KiB above the kernel's
     bool tlbOn = true;
@@ -96,6 +109,15 @@ struct SysParams {
 
 /* Load the os record (and the PIMID_SYS_* replacements). false: error says why (the run stops). */
 bool sysLoadParams(SysParams& p, std::string& error);
+/* (1.14.0) The wake class at the host's clock (HOST_MHZ), once at the start. wake.cost time: event_cycles.wake becomes
+ * the same time at that clock: the given cycles x HOST_MHZ / wakeFitMHz, rounded to the nearest cycle. wake.cost split:
+ * the profile's exit_ns is a time, the rest of the given cycles at wakeFitMHz stays cycles. wake.by_halt:
+ * the table must be given. Nothing changes with wake.cost cycles, wake.by_halt false or the class off.
+ * false: error says why (the run stops). */
+bool sysWakeSetup(SysParams& p, uint32_t hostMHz, std::string& error);
+/* (1.14.0) wake.by_halt: the extra exit time of a wake-up after a halt of HALT_CYCLES host cycles, in host cycles
+ * (0 when off) */
+uint64_t sysWakeByHaltCycles(const SysParams& p, uint64_t haltCycles, uint32_t hostMHz);
 /* The record's settings as report lines (each without a trailing newline). */
 std::vector<std::string> sysParamsText(const SysParams& p);
 

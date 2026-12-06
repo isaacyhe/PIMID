@@ -247,7 +247,9 @@ static std::atomic<uint64_t> g_sysWakeCatchN{0}, g_sysWakeCatchCyc{0};
 /* the wake class (os record wake): g_sysHaltWake[tid] = the CPU halted in the timed phase (sysIdle) and its next join
  * ends that halt; sysWakeExit counts the wake and returns its cost, added to the wake time as waiting */
 static std::atomic<uint8_t> g_sysHaltWake[MAX_THREADS];
-static uint64_t sysWakeExit(uint32_t tid);
+static uint64_t g_sysHaltStart[MAX_THREADS];   // (1.14.0) wake.by_halt: the CPU's clock when it halted (sysIdle, its thread)
+static uint64_t sysWakeExit(uint32_t tid, uint64_t haltCycles);
+static std::atomic<uint64_t> g_sysWakeByHaltN{0}, g_sysWakeByHaltCyc{0};   // (1.14.0) wake.by_halt: wakes charged, extra cycles
 static void sysClockPush();
 static void sysClockRelease();
 /* 1.9.26: detect whether ANOTHER thread used this core during a comm window.
@@ -3694,7 +3696,12 @@ static void Join(uint32_t tid) {
         const uint64_t at = g_sysWakeAt[tid].exchange(0, std::memory_order_relaxed);
         const bool halted = g_sysHaltWake[tid].exchange(0, std::memory_order_relaxed);
         if (at) {   // the wake class: a CPU that halted runs again after its idle state's exit
-            const uint64_t sk = cores[tid]->syncToWaker(at + (halted && g_sys.wakeOn ? sysWakeExit(tid) : 0));
+            uint64_t w = 0;
+            if (halted && g_sys.wakeOn) {   // the halt's length: from the CPU's clock when it halted to its wake
+                const uint64_t hs = g_sysHaltStart[tid];
+                w = sysWakeExit(tid, at > hs ? at - hs : 0);
+            }
+            const uint64_t sk = cores[tid]->syncToWaker(at + w);
             if (sk) { g_sysWakeCatchN.fetch_add(1, std::memory_order_relaxed); g_sysWakeCatchCyc.fetch_add(sk, std::memory_order_relaxed); }
         }
     }
@@ -5125,6 +5132,7 @@ static void sysIdle(unsigned int vcpu_index, void*) {
     const uint32_t cid = cids[tid];
     if (cid == INVALID_CID || cid == UNINITIALIZED_CID) return;
     if (g_sysDet) g_sysOut[tid].store(1);   // before it leaves: a wake from the next turn holder finds it off its core
+    g_sysHaltStart[tid] = cores[tid] ? cores[tid]->pimidRawCycle() : 0;   // (1.14.0), before the release below
     g_sysHaltWake[tid].store(1, std::memory_order_relaxed);
     g_sysCpu[vcpu_index].idleLeaves++;
     if (g_sys.haltedCpuLeavesCut && g_spCut && cid < MAX_THREADS) {
@@ -5627,15 +5635,21 @@ static void sysContextSwitch(unsigned vcpu_index) {
     const uint64_t c = g_sys.evCycles[SYS_EV_CSWITCH];
     if (c) { sysCharge(tid, c); C.n[SYS_CNT_CHARGED] += c; }
 }
-/* a wake-up (os record wake): counted on the woken CPU, its cost (event_cycles.wake) returned to the join that ends the
- * halt, which adds it to the wake time as waiting (Core::syncToWaker); runs on that CPU's thread */
-static uint64_t sysWakeExit(uint32_t tid) {
+/* a wake-up (os record wake): counted on the woken CPU, its cost (event_cycles.wake; (1.14.0) with wake.by_halt plus
+ * the halt-length table's extra for a halt of HALT_CYCLES) returned to the join that ends the halt, which adds it to the
+ * wake time as waiting (Core::syncToWaker); runs on that CPU's thread */
+static uint64_t sysWakeExit(uint32_t tid, uint64_t haltCycles) {
     if (!in_roi || sysUntimed() || pimidPostRoiFree() || tid >= MAX_THREADS) return 0;
     const uint32_t v = tidToVcpu[tid];
     if (v >= MAX_VCPUS) return 0;
     SysCpu& C = g_sysCpu[v];
     C.n[SYS_EV_WAKE]++;
-    const uint64_t c = g_sys.evCycles[SYS_EV_WAKE];
+    uint64_t c = g_sys.evCycles[SYS_EV_WAKE];
+    if (g_sys.wakeByHalt) {   // (1.14.0)
+        const uint64_t x = sysWakeByHaltCycles(g_sys, haltCycles, zinfo->freqMHz);
+        c += x;
+        g_sysWakeByHaltN.fetch_add(1, std::memory_order_relaxed); g_sysWakeByHaltCyc.fetch_add(x, std::memory_order_relaxed);
+    }
     C.n[SYS_CNT_CHARGED] += c;
     return c;
 }
@@ -11103,6 +11117,11 @@ static void sysReport() {
              (unsigned long)g_sysRebaseN.load(), (unsigned long)g_sysRebaseCyc.load(), (unsigned long)g_sysWakeCatchN.load(),
              (unsigned long)g_sysWakeCatchCyc.load());
     L.push_back(b);
+    if (g_sys.wakeOn && g_sys.wakeByHalt) {   // (1.14.0)
+        snprintf(b, sizeof(b), "[system] wake-ups by halt length: %lu wakes, %lu cycles of deeper idle states' exit (wake.by_halt)",
+                 (unsigned long)g_sysWakeByHaltN.load(), (unsigned long)g_sysWakeByHaltCyc.load());
+        L.push_back(b);
+    }
     snprintf(b, sizeof(b), "[system] REP strings: %lu iterations retired, %lu inside a priced line", (unsigned long)rret, (unsigned long)rskip);
     L.push_back(b);
     if (g_sysTlb) {
@@ -11823,6 +11842,13 @@ int qemu_plugin_install(qemu_plugin_id_t id,
                      " time until the first ROI, and the guest CPUs' interleaving follows the host)\n");
         }
         qemu_plugin_outs(sm);
+        {   /* (1.14.0) wake.cost time: the wake cost is a time, the profile's cycles at its clock; at the host's clock here */
+            std::string werr;
+            if (!sysWakeSetup(g_sys, zinfo->freqMHz, werr)) {
+                qemu_plugin_outs(("ERROR: OS mode: " + werr + "\n").c_str());
+                return -1;
+            }
+        }
         for (const std::string& l : sysParamsText(g_sys)) qemu_plugin_outs((l + "\n").c_str());
     }
     if (!g_sysMode) {   // user mode: the guest's processor queries (system mode: the guest kernel's own CPUs)

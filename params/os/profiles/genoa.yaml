@@ -25,6 +25,17 @@ fallback: true
 # wake-ups of a halted guest CPU are counted and priced (event_cycles.wake)
 wake:
   enabled: true
+  # (1.14.2) for the os record's wake.by_halt (false by default): the deeper idle states' extra exit time by halt
+  # length, HALT_NS:EXTRA_NS over a 10 us halt. Measured on the AMD EPYC 9684X with the clocks held: a futex wake-up
+  # of a CPU idle for 10 us, 200 us, 1 ms and 3 ms takes 4.00, 5.05, 5.77 and 18.93 us (the medians of three rounds'
+  # medians). The woken CPU idles mostly in C1 at 10 us and in C2 (CC6) from 200 us on; from 3 ms on every core
+  # idles in C2, and the socket's own idle state adds the rest.
+  by_halt_ns: 10000:0, 200000:1050, 1000000:1770, 3000000:14930
+  # (1.14.2) for the os record's wake.cost split: the part of a wake-up that does not scale with the core clock, in ns.
+  # Measured on the AMD EPYC 9684X: the native pipe round trip between two CPUs (one wake of an idle CPU per message) at
+  # three held clocks (3.68, 1.98 and 1.48 GHz) fits 31,886 cycles + 206 ns per round trip (+- 298 ns), two wake-ups:
+  # 103 ns each, about zero; the system call and the same-CPU pipe scale with the clock alone (1,616 and ~31,600 cycles).
+  exit_ns: 103
 host_preset: zen4-epyc-9684x
 event_cycles:
   lock: 0

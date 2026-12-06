@@ -6,6 +6,35 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.2 -- OS mode: the wake-up cost as cycles, a time or split (`wake.cost`), and by halt length (`wake.by_halt`)
+
+Both are options with defaults that keep 1.13's results.
+
+**(1) `wake.cost: cycles | time | split`** in the os record (default `cycles`; `system.hosts[].os_config.wake_cost`
+for one host; `PIMID_SYS_WAKE_COST` for one run). The profile's `event_cycles.wake` was fitted at its host preset's
+clock.
+- `cycles`: the same number of host-core cycles at any clock (as before).
+- `time`: the same time at any clock: the fitted cycles x the host's clock / the fitted clock, rounded. The genoa
+  profile's 5,109 cycles at 3,700 MHz are 2,762 cycles on a 2,000 MHz host.
+- `split`: the profile's `wake.exit_ns` as a time and the rest as cycles. The genoa profile carries `exit_ns: 103`,
+  measured on the EPYC 9684X: a pipe round trip between two CPUs (one idle-CPU wake-up per message) at three held
+  clocks (3.68, 1.98 and 1.48 GHz) fits 31,886 cycles + 206 ns (+-298 ns), two wake-ups each, while the system call
+  and the same-CPU round trip scale with the clock alone. A wake-up is almost all clock-scaled kernel work, which is
+  why `cycles` stays the default. The Sapphire Rapids w9's clock could not be held without privilege, so the
+  sapphirerapids profile has no `exit_ns` and refuses `split`.
+At the profile's own clock all three give the same cost.
+
+**(2) `wake.by_halt`** (default `false`; `PIMID_SYS_WAKE_BY_HALT=1`). A wake-up also pays the profile's halt-length
+table (`wake.by_halt_ns`, linear between its points, the end values outside, a time at the host's clock), the halt
+running from the CPU's halt to its wake. The genoa and sapphirerapids profiles carry tables from clock-held idle-gap
+measurements (a futex wake-up after 10 us, 200 us, 1 ms and 3 ms idle; the extra over 10 us). A profile without a
+host preset or a table refuses the option.
+
+- **Data impact.** None at the defaults (the 103 OS-mode gate cells identical). Measured with the options on: `time`
+  on 16-CPU MPI and OpenMP cells at 2,000 MHz, run time -7.9 % and -2.6 %; `split` on the MPI cell, 4,934 cycles a
+  wake-up and run time -4.1 %; `by_halt` on a periodic timer program (200 iterations, 4 guest CPUs), 219 wake-ups
+  pay 128,854 cycles of deeper-idle exit.
+
 ## 1.14.1 -- The bank-parallel controller's level and command names come from the DRAM part records
 
 Each `params/dram` record gains a `bank_parallel` block that names, in the replayed standard's own words:

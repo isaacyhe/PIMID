@@ -591,7 +591,45 @@ def apply_profile(env, m, name, overrides=None):
         if v not in ("true", "false"):
             die("profile %s: %s.enabled is %s (true or false)" % (path, sec, v))
         env[var] = "1" if v == "true" else "0"
+    # (1.14.0) the clock the profile was fitted at, its host preset's: the os record's wake.cost time converts the wake
+    # cost from it to the host's clock (the plugin does; the os record's wake.cost cycles does not read it)
+    hp = prof.get("host_preset")
+    if hp and hp != "none":
+        if "PIMID_SYS_WAKE_FIT_MHZ" in env:
+            kept.append("PIMID_SYS_WAKE_FIT_MHZ")
+        else:
+            env["PIMID_SYS_WAKE_FIT_MHZ"] = preset_mhz(hp, path)
+    # (1.14.0) the profile's measured clock-independent part of a wake, for the os record's wake.cost split (wake: exit_ns)
+    ex = (prof.get("wake") or {}).get("exit_ns") if isinstance(prof.get("wake"), dict) else None
+    if ex:
+        if "PIMID_SYS_WAKE_EXIT_NS" in env:
+            kept.append("PIMID_SYS_WAKE_EXIT_NS")
+        elif ex.isdigit():
+            env["PIMID_SYS_WAKE_EXIT_NS"] = ex
+        else:
+            die("profile %s: wake.exit_ns is %s (a whole number of ns is needed)" % (path, ex))
+    # (1.14.0) the profile's halt-length table for the os record's wake.by_halt (wake: by_halt_ns)
+    tab = (prof.get("wake") or {}).get("by_halt_ns") if isinstance(prof.get("wake"), dict) else None
+    if tab:
+        if "PIMID_SYS_WAKE_HALT_TABLE" in env:
+            kept.append("PIMID_SYS_WAKE_HALT_TABLE")
+        else:
+            env["PIMID_SYS_WAKE_HALT_TABLE"] = "".join(tab.split())
     return {"name": pname, "file": path, "note": note, "kept_from_environment": kept, "set_by_config": by_config}
+
+
+def preset_mhz(name, profile_path):
+    """(1.14.0) The clock of host preset NAME (params/host/NAME.yaml, frequency_mhz), a whole number of MHz."""
+    p = os.path.join(params_dir(), "host", name + ".yaml")
+    try:
+        with open(p) as f:
+            for line in f:
+                m = re.match(r"frequency_mhz:\s*([0-9]+)(\.0*)?\s*(#.*)?$", line.strip())
+                if m:
+                    return m.group(1)
+    except OSError:
+        die("profile %s: its host_preset %s has no record %s" % (profile_path, name, p))
+    die("profile %s: host preset %s (%s) gives no whole-number frequency_mhz" % (profile_path, name, p))
 
 
 def qemu_environment(m):
