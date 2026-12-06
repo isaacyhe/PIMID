@@ -69,7 +69,7 @@ void NullCore::contextSwitch(int32_t gid) {}
 
 void NullCore::join() {
     curCycle = MAX(curCycle, pimidDevGlob());   // (1.12.283): the device's grid (zsim.h)
-    phaseEndCycle = pimidDevGlob() + pimidPlDev();
+    phaseEndCycle = pimidHostToDev(zinfo->globPhaseCycles + zinfo->phaseLength);   // (1.14.0): the device's next boundary, exact
 }
 
 //Static class functions: Function pointers and trampolines
@@ -88,8 +88,8 @@ void NullCore::BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {
     core->bbl(bblInfo);
 
     while (unlikely(core->curCycle > core->phaseEndCycle)) {
-        assert(core->phaseEndCycle == pimidDevGlob() + pimidPlDev());   // (1.12.283): the device's grid
-        core->phaseEndCycle += pimidPlDev();
+        assert(core->phaseEndCycle == pimidHostToDev(zinfo->globPhaseCycles + zinfo->phaseLength));   // (1.12.283): the device's grid; (1.14.0): exact
+        core->phaseEndCycle = pimidDevNext(core->phaseEndCycle);
 
         uint32_t cid = getCid(tid);
         //NOTE: TakeBarrier may take ownership of the core, and so it will be used by some other thread. If TakeBarrier context-switches us,

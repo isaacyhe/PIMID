@@ -6,6 +6,20 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.0 -- A two-clock co-simulation's device phases follow an inexact clock ratio exactly
+
+An offload co-simulation with a host and a device clock gave every device phase the rounded length
+phase length x f_dev / f_host. With a ratio that does not divide the phase length (a 2,400 MHz host and a 700 MHz
+device: 2,916.67 device cycles per phase, rounded to 2,917) the device's clock drifted from the host's by a third of a
+cycle per phase. The device's k-th phase boundary is now floor(k x phase length x f_dev / f_host), and host stamps
+join the device's axis at the ratio itself.
+- The ALU, in-order, out-of-order and null device elements, the phase stamps, the timed waits, the fixed thread
+  order, the DRAM replay's close and its epoch (the longest device phase) all use the exact boundaries.
+- An inexact pair is reported in an info line; a device too slow for one cycle per phase is refused at configuration.
+- **Data impact.** None for an exact clock pair: every boundary is the earlier one bit for bit. That covers the shipped
+  configurations and the two-clock cells among the 9 cells sampled from the 1.12.300 design-space runs. An inexact
+  pair moves each boundary by less than one device cycle.
+
 ## 1.13.3 -- SE mode runs a program fast up to its region by default: `simulation.pre_roi` and `simulation.pre_roi_cpi`
 
 One change to SE mode. A program with ROI markers now runs fast before its region begins, and its region's results

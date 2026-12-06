@@ -378,11 +378,14 @@ uint32_t DramEpochReplay::addHostInterface(uint64_t hostFreqHz) {
              "clocks' ratio, so host and device requests reach the shared array at their own times [(1.12.277)]",
              name_.c_str(), (double)hostFreqHz / 1e6, (double)coreFreqHz_ / 1e6, pimidPlDev(), zinfo->phaseLength);
     }
-    if (!hostOnly_ && hostFreqHz != coreFreqHz_ && !pimidClkScaled())   // (1.12.272): see init.cpp (a no-offload run is replayed on the host clock)
-        info("[mem] %s: the host clock (%.1f MHz) differs from this replay's clock (%.1f MHz, the device elements'): a host record is stamped on the host clock and placed "
-             "on the replay's, so the host's requests reach the shared array %.3f times as far apart in DRAM time as on the host's own clock (their latencies are still "
-             "returned in host cycles); the device's requests are timed on their own clock [(1.12.272)]",
-             name_.c_str(), (double)hostFreqHz / 1e6, (double)coreFreqHz_ / 1e6, (double)hostFreqHz / (double)coreFreqHz_);
+    /* (1.12.272): see init.cpp (a no-offload run is replayed on the host clock). (1.14.0): a panic, earlier a note: an offload
+     * co-simulation with two clocks has per-clock-domain phases (init.cpp) and a no-offload run replays on the host's, so no
+     * configuration reaches this; a host record placed unscaled on another clock's replay would misplace the host's requests */
+    if (!hostOnly_ && hostFreqHz != coreFreqHz_ && !pimidClkScaled())
+        panic("[mem] %s: the host clock (%.1f MHz) differs from this replay's clock (%.1f MHz, the device elements') without per-clock-domain "
+              "phases: no configuration should reach this (an offload co-simulation with two clocks sets them; a run without an offload "
+              "replays on the host clock); please report it with the run's YAML [(1.14.0)]",
+              name_.c_str(), (double)hostFreqHz / 1e6, (double)coreFreqHz_ / 1e6);
     return mi;
 }
 
@@ -1090,7 +1093,9 @@ void DramEpochReplay::armClose(bool fromFinalize) {
                      name_.c_str(), (unsigned long)zinfo->roiWall.cycles(), (unsigned long)w);
         } else if (zinfo->pgres.kernelClosed) {
             const uint64_t pl = (hostOnly_ ? zinfo->phaseLength : pimidPlDev()) > 0 ? (hostOnly_ ? zinfo->phaseLength : pimidPlDev()) : 10000;   // (1.12.283)
-            closeTick_ = (uint64_t)((double)(zinfo->pgres.closePhase * pl) * ticksPerCycle_);
+            const uint64_t cl = (!hostOnly_ && pimidClkScaled()) ? pimidDevEnd(zinfo->pgres.closePhase)   // (1.14.0): the exact boundary
+                                                                 : zinfo->pgres.closePhase * pl;
+            closeTick_ = (uint64_t)((double)cl * ticksPerCycle_);
         } else {
             return;
         }

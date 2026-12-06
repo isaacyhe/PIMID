@@ -783,6 +783,7 @@ public:
     /* (1.12.283): a device record's phase-mode stamp on the device's grid: phases x the device's phase plus the core's offset
      * in it (the DRAM replay places it on the device clock); phaseStamp itself stays the network's phase grid */
     static uint64_t phaseStampDev(uint64_t coreCycle) {
+        if (pimidClkScaled()) return pimidDevEnd(zinfo->numPhases) + pimidDevPhaseCycles(coreCycle);   // (1.14.0): the exact boundaries
         const uint64_t pl = pimidPlDev() > 0 ? pimidPlDev() : 10000;
         return (uint64_t)zinfo->numPhases * pl + (coreCycle % pl);
     }
@@ -2245,7 +2246,7 @@ protected:
                     curPhaseAccesses_ = 0;
 
                     double load = smoothedPhaseAccesses_ /
-                                  (pimidPlDev() * maxRequestsPerCycle_)   /* (1.12.277): the device's phase */;
+                                  (pimidPlDevMean() * maxRequestsPerCycle_)   /* (1.12.277): the device's phase; (1.14.0): its mean */;
 
                     // TEMP (pre-arXiv) M/D/c stop-gap: numChannels_ independent DRAM
                     // channels serve requests in parallel, so the offered load is
@@ -3060,7 +3061,7 @@ protected:
                 double svcTime = (double)flitsPerPkt;
                 double N = (double)zinfo->hierarchy.nocNumNodes;
                 if (N < 2.0) N = 2.0;
-                double arrivalRate = nocSmoothedRate / (double)pimidPlDev()   /* (1.12.277) */;
+                double arrivalRate = nocSmoothedRate / pimidPlDevMean()   /* (1.12.277); (1.14.0): the mean phase */;
 
                 // VC HOL-blocking reduction: 1/sqrt(VCs) factor (Dally & Towles)
                 uint32_t vcs = zinfo->hierarchy.nocVcsPerVnet;
@@ -3206,7 +3207,7 @@ protected:
                 cbwAccesses = 0;
 
                 // Aggregate offered rate (lines/cycle across the whole device).
-                double aggArrivalRate = cbwSmoothedRate / (double)pimidPlDev()   /* (1.12.277) */;
+                double aggArrivalRate = cbwSmoothedRate / pimidPlDevMean()   /* (1.12.277); (1.14.0): the mean phase */;
 
                 // Channel service rate (lines/cycle per channel).
                 //   aggBW [B/s] -> bytes/cycle = aggBW / freqHz ; lines = /lineSize
@@ -3261,7 +3262,7 @@ protected:
 
                 double N = (double)zinfo->hierarchy.nocNumNodes;
                 if (N < 1.0) N = 1.0;
-                double aggRate = curveSmoothedRate / (double)pimidPlDev()   /* (1.12.277) */;
+                double aggRate = curveSmoothedRate / pimidPlDevMean()   /* (1.12.277); (1.14.0): the mean phase */;
                 double perNodeRate = aggRate / N;
 
                 curvePublishedLat = (uint32_t)(interpCurve(perNodeRate) + 0.5);

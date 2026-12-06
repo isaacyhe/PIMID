@@ -96,6 +96,7 @@ struct GlobSimInfo {
     //World-readable
     uint32_t phaseLength;
     uint32_t phaseLengthDev;   // (1.12.277): the device elements' phase length; 0 = phaseLength (pimidPlDev below)
+    uint32_t clkNum, clkDen;   // (1.14.0): f_dev / f_host in lowest terms with two clocks (init.cpp), else equal (pimidDevEnd below)
     uint32_t statsPhaseInterval;
     uint32_t freqMHz;
 
@@ -866,18 +867,57 @@ extern GlobSimInfo* zinfo;
  * elements' own clock: their records' stamps, the consistent cut and the shared DRAM replay (on the device clock in an
  * offload run); the replay's and the device network's epochs keep their length in device cycles (the phase length x
  * their phases), as in a device run. A host stamp, and a host core's clock in the cut, join that axis scaled by
- * phaseLengthDev / phaseLength (pimidHostToDev), exact at every phase boundary; a device element's per-phase rates
- * divide by phaseLengthDev. Every run with one clock keeps phaseLengthDev 0: every helper below is then the identity and
+ * f_dev / f_host (pimidHostToDev; (1.14.0): the ratio itself, no longer phaseLengthDev / phaseLength), exact at every
+ * phase boundary; a device element's per-phase rates divide by phaseLengthDev. Every run with one clock keeps phaseLengthDev 0: every helper below is then the identity and
  * every result is unchanged. */
 static inline uint32_t pimidPlDev() { return zinfo->phaseLengthDev ? zinfo->phaseLengthDev : zinfo->phaseLength; }
-static inline bool pimidClkScaled() { return zinfo->phaseLengthDev != 0 && zinfo->phaseLengthDev != zinfo->phaseLength; }
+/* (1.14.0): the device's phase boundaries carry the clocks' ratio exactly. Device phase k ends at
+ * E(k) = floor(k x phaseLength x f_dev / f_host) device cycles (pimidDevEnd), so each phase is phaseLengthDev or one
+ * cycle off it (phaseLengthDev rounds the ratio and stays the device's nominal phase: its per-phase rates divide by
+ * it) and the device's phases never drift in time from the host's. A host stamp c joins the device's axis as
+ * floor(c x f_dev / f_host), E(k) at every boundary, and a device stamp the host's as floor(c x f_host / f_dev). With
+ * an exact pair (phaseLength x f_dev / f_host whole: E(k) = k x phaseLengthDev) every helper is the earlier one, bit
+ * for bit; earlier, an inexact pair's device phases were the rounded length throughout and drifted from the host's. */
+static inline bool pimidClkScaled() { return zinfo->clkNum != zinfo->clkDen; }
 static inline uint64_t pimidHostToDev(uint64_t c) {
     if (!pimidClkScaled()) return c;
-    return (uint64_t)((unsigned __int128)c * zinfo->phaseLengthDev / zinfo->phaseLength);
+    return (uint64_t)((unsigned __int128)c * zinfo->clkNum / zinfo->clkDen);
 }
 static inline uint64_t pimidDevToHost(uint64_t c) {
     if (!pimidClkScaled()) return c;
-    return (uint64_t)((unsigned __int128)c * zinfo->phaseLength / zinfo->phaseLengthDev);
+    return (uint64_t)((unsigned __int128)c * zinfo->clkDen / zinfo->clkNum);
+}
+/* (1.14.0): the device phase's mean length, phaseLength x f_dev / f_host (phaseLengthDev when whole): a per-phase rate's
+ * divisor */
+static inline double pimidPlDevMean() {
+    return pimidClkScaled() ? (double)((uint64_t)zinfo->phaseLength * zinfo->clkNum) / (double)zinfo->clkDen : (double)pimidPlDev();
+}
+/* (1.14.0): E(k), the end of device phase k-1 and the start of phase k on the device's grid (k x phaseLength with one
+ * clock) */
+static inline uint64_t pimidDevEnd(uint64_t k) { return pimidHostToDev(k * (uint64_t)zinfo->phaseLength); }
+/* (1.14.0): the device phase that holds device cycle c, the k with E(k) <= c < E(k+1) */
+static inline uint64_t pimidDevPhaseOf(uint64_t c) {
+    if (!pimidClkScaled()) { const uint64_t pl = pimidPlDev() ? pimidPlDev() : 1; return c / pl; }
+    const unsigned __int128 q = (unsigned __int128)zinfo->phaseLength * zinfo->clkNum;
+    return (uint64_t)((((unsigned __int128)c + 1) * zinfo->clkDen + q - 1) / q - 1);
+}
+/* (1.14.0): the first device phase boundary at or after device cycle c, the smallest k with E(k) >= c (c may exceed 64
+ * bits: a timeout's deadline) */
+static inline unsigned __int128 pimidDevPhaseCeil(unsigned __int128 c) {
+    if (!pimidClkScaled()) { const uint64_t pl = pimidPlDev() ? pimidPlDev() : 1; return (c + pl - 1) / pl; }
+    const unsigned __int128 q = (unsigned __int128)zinfo->phaseLength * zinfo->clkNum;
+    return (c * zinfo->clkDen + q - 1) / q;
+}
+/* (1.14.0): device cycle c's offset in its phase, and c moved one device phase on (by the length of the phase that holds
+ * it: a boundary goes to the next boundary) */
+static inline uint64_t pimidDevPhaseCycles(uint64_t c) {
+    if (!pimidClkScaled()) { const uint64_t pl = pimidPlDev() ? pimidPlDev() : 1; return c % pl; }
+    return c - pimidDevEnd(pimidDevPhaseOf(c));
+}
+static inline uint64_t pimidDevNext(uint64_t c) {
+    if (!pimidClkScaled()) return c + pimidPlDev();
+    const uint64_t k = pimidDevPhaseOf(c);
+    return c + (pimidDevEnd(k + 1) - pimidDevEnd(k));
 }
 /* System mode: the guest NUMA node of guest-physical byte address a (GlobSimInfo::guestMem): 0 or 1, with the byte's
  * offset in the node's memory in *off (node 0's part above 4 GiB follows its part below); -1 outside both nodes (the
@@ -891,13 +931,18 @@ static inline int guestNodeOf(uint64_t a, uint64_t* off) {
     return -1;
 }
 
-/* (1.12.283): the phase clock on the device's grid (globPhaseCycles is phases x phaseLength: exactly phases x phaseLengthDev) */
+/* (1.12.283): the phase clock on the device's grid (globPhaseCycles is phases x phaseLength: (1.14.0) E(phases)) */
 static inline uint64_t pimidDevGlob() { return pimidHostToDev(zinfo->globPhaseCycles); }
 /* (1.12.283): the device's epoch unit (the DRAM replay's and the device network's epochs, and the network's phase-grid
  * stamps): phaseLength device cycles, as in a device run, but never less than the device's phase -- the folds run at
  * the phase barriers, so an epoch shorter than a phase (a faster device's) was folded with the next ones and a read two
  * epochs back found it unfolded */
-static inline uint32_t pimidEpochPl() { const uint32_t d = pimidPlDev(); return d > zinfo->phaseLength ? d : zinfo->phaseLength; }
+static inline uint32_t pimidEpochPl() {
+    /* (1.14.0): a faster device's longest phase, the ratio rounded up (phaseLengthDev may round it down) */
+    const uint32_t d = pimidClkScaled()
+        ? (uint32_t)(((uint64_t)zinfo->phaseLength * zinfo->clkNum + zinfo->clkDen - 1) / zinfo->clkDen) : pimidPlDev();
+    return d > zinfo->phaseLength ? d : zinfo->phaseLength;
+}
 
 //Process-wide functions, defined in zsim.cpp
 uint32_t getCid(uint32_t tid);

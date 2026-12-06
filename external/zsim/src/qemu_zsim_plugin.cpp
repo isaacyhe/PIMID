@@ -916,7 +916,7 @@ static inline uint64_t roiWallStamp(uint32_t tid) {
         if (cid < zinfo->numCores && zinfo->cores[cid]) {
             Core* co = zinfo->cores[cid];
             /* (1.12.277): a device element's offset in its phase, on the phase clock (zsim.h) */
-            if (pimidClkScaled() && co->pimidDeviceGrid()) off = pimidDevToHost(co->getCycles() % pimidPlDev());   // (1.12.283): every device-grid core
+            if (pimidClkScaled() && co->pimidDeviceGrid()) off = pimidDevToHost(pimidDevPhaseCycles(co->getCycles()));   // (1.12.283): every device-grid core; (1.14.0): exact
             else off = co->getCycles() % pl;
         }
     }
@@ -2720,7 +2720,7 @@ static uint64_t g_detTurnEnd[MAX_THREADS];
 /* (1.12.277): a device element's turn is the same stretch of time as a host core's (per-clock-domain phases, zsim.h) */
 static inline uint64_t detQFor(const Core* c) {
     if (!pimidClkScaled() || !c->pimidDeviceGrid() || c->pimidDevClock) return g_detQ;   // (1.12.283): every device-grid core
-    return std::max<uint64_t>(1, (uint64_t)((unsigned __int128)g_detQ * pimidPlDev() / zinfo->phaseLength));
+    return std::max<uint64_t>(1, pimidHostToDev(g_detQ));   // (1.14.0): the clocks' ratio itself
 }
 static inline void detTurnBegin(uint32_t tid, uint32_t cid) {
     if (g_detQ && tid < MAX_THREADS && cid < zinfo->numCores && zinfo->cores[cid])
@@ -10382,6 +10382,7 @@ struct TimedWait {
     uint64_t a[6] = {0, 0, 0, 0, 0, 0};
     uint64_t wakePhase = 0, dNs = 0;
     uint32_t pl = 0, mhz = 0;
+    uint8_t devAx = 0;   // (1.14.0): wakePhase on the device's exact boundaries (zsim.h, pimidDevPhaseCeil)
     uint64_t dlCyc = 0;  // the deadline on the thread's core clock (its clock at the call + the timeout)
     std::atomic<uint8_t> expired{0};
     std::atomic<uint32_t> word{1};
@@ -10514,15 +10515,17 @@ static bool twArm(unsigned int vcpu, uint32_t tid, uint32_t cid, int64_t num, ui
     if (d <= 0) return false;   // nothing to wait for (or to wait forever): as before
     Core* co = zinfo->cores[cid];
     const uint32_t mhz = coreFreqMHzFor(tid);
-    const uint32_t pl = (pimidClkScaled() && (co->wakeStampable() || co->pimidDevClock)) ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+    const bool devAx = pimidClkScaled() && (co->wakeStampable() || co->pimidDevClock);   // (1.12.288): core.h
+    const uint32_t pl = devAx ? pimidPlDev() : zinfo->phaseLength;
     if (!mhz || !pl) return false;
     const unsigned __int128 dc = ((unsigned __int128)d * mhz + 999) / 1000;
-    const unsigned __int128 p = ((unsigned __int128)co->pimidRawCycle() + dc + pl - 1) / pl;
+    const unsigned __int128 p = devAx ? pimidDevPhaseCeil((unsigned __int128)co->pimidRawCycle() + dc)   // (1.14.0): the exact boundaries
+                                      : ((unsigned __int128)co->pimidRawCycle() + dc + pl - 1) / pl;
     TimedWait& w = g_tw[tid];
     w.kind = kind; w.priv = priv; w.num = num;
     w.a[0] = a1; w.a[1] = a2; w.a[2] = a3; w.a[3] = a4; w.a[4] = a5; w.a[5] = a6;
     w.wakePhase = std::max<uint64_t>(zinfo->numPhases + 1, p > (unsigned __int128)UINT64_MAX ? UINT64_MAX : (uint64_t)p);
-    w.dNs = (uint64_t)d; w.pl = pl; w.mhz = mhz;
+    w.dNs = (uint64_t)d; w.pl = pl; w.mhz = mhz; w.devAx = devAx;
     const unsigned __int128 dl = (unsigned __int128)co->pimidRawCycle() + dc;
     w.dlCyc = dl > (unsigned __int128)UINT64_MAX ? UINT64_MAX : (uint64_t)dl;
     w.expired.store(0); w.word.store(1);
@@ -10542,7 +10545,8 @@ static bool twArm(unsigned int vcpu, uint32_t tid, uint32_t cid, int64_t num, ui
 /* what is left of the timeout when a wait ends early, in simulated ns */
 static uint64_t twRemainNs(const TimedWait& w, bool expired) {
     if (expired || w.wakePhase <= zinfo->numPhases) return 0;
-    const unsigned __int128 r = (unsigned __int128)(w.wakePhase - zinfo->numPhases) * w.pl * 1000 / w.mhz;
+    const unsigned __int128 r = (w.devAx ? (unsigned __int128)(pimidDevEnd(w.wakePhase) - pimidDevEnd(zinfo->numPhases))   // (1.14.0)
+                                         : (unsigned __int128)(w.wakePhase - zinfo->numPhases) * w.pl) * 1000 / w.mhz;
     return r > w.dNs ? w.dNs : (uint64_t)r;
 }
 /* Join, after the wake sync: a thread whose wait expired resumes at its deadline (Core::syncToWaker, booked as waiting

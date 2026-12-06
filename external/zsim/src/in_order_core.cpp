@@ -111,7 +111,7 @@ uint64_t InOrderCore::pimidClkIn(uint64_t t) const { return pimidDevClock ? pimi
 uint64_t InOrderCore::pimidClkOut(uint64_t c) const { return pimidDevClock ? pimidDevToHost(c) : c; }
 
 uint64_t InOrderCore::getPhaseCycles() const {
-    return curCycle % (pimidDevClock ? pimidPlDev() : zinfo->phaseLength);   // (1.12.288): core.h
+    return pimidDevClock ? pimidDevPhaseCycles(curCycle) : curCycle % zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
 }
 
 void InOrderCore::initStats(AggregateStat* parentStat) {
@@ -277,7 +277,7 @@ void InOrderCore::join() {
     DEBUG_MSG("[%s] Joining, curCycle %ld phaseEnd %ld", name.c_str(), curCycle, phaseEndCycle);
     drainPipeline();  // scheduler boundary: outstanding completions charge here
     curCycle = cRec.notifyJoin(curCycle);
-    phaseEndCycle = pimidDevClock ? pimidHostToDev(zinfo->globPhaseCycles) + pimidPlDev()   // (1.12.288): core.h
+    phaseEndCycle = pimidDevClock ? pimidHostToDev(zinfo->globPhaseCycles + zinfo->phaseLength)   // (1.12.288): core.h; (1.14.0): exact
                                   : zinfo->globPhaseCycles + zinfo->phaseLength;
     DEBUG_MSG("[%s] Joined, curCycle %ld phaseEnd %ld", name.c_str(), curCycle, phaseEndCycle);
 }
@@ -615,7 +615,7 @@ void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
 
 void InOrderCore::heldPhase() {   /* (1.12.216), see core.h */
     cutHoldWait(phaseEndCycle + 1);
-    phaseEndCycle += pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+    phaseEndCycle = pimidDevClock ? pimidDevNext(phaseEndCycle) : phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
 }
 
 InstrFuncPtrs InOrderCore::GetFuncPtrs() {
@@ -635,14 +635,14 @@ void InOrderCore::BblAndRecordFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblIn
     core->bblAndRecord(bblAddr, bblInfo);
 
     while (core->curCycle > core->phaseEndCycle) {
-        core->phaseEndCycle += core->pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+        core->phaseEndCycle = core->pimidDevClock ? pimidDevNext(core->phaseEndCycle) : core->phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
         uint32_t cid = getCid(tid);
         uint32_t newCid = TakeBarrier(tid, cid);
         if (newCid != cid) break; /*context-switch*/
         /* (1.12.188): held by the cut hold (core.h): the next barrier without running, the clock frozen */
         while (cid < MAX_THREADS && g_peCutHold[cid].load(std::memory_order_acquire)) {
             core->cutHoldWait(core->phaseEndCycle + 1);   // the held phase (past its end, as the loop above), booked as waiting (core.h)
-            core->phaseEndCycle += core->pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+            core->phaseEndCycle = core->pimidDevClock ? pimidDevNext(core->phaseEndCycle) : core->phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
             newCid = TakeBarrier(tid, cid);
             if (newCid != cid) break;
         }

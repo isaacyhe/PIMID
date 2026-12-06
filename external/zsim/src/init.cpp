@@ -1333,14 +1333,24 @@ static void InitSystem(Config& config) {
             const uint64_t num = (uint64_t)zinfo->phaseLength * fDev;
             uint64_t pd = (num + fHost / 2) / fHost;
             if (pd < 1) pd = 1;
+            if (num < fHost)
+                panic("[ZSim] offload co-simulation with two clocks: the device (%u MHz) is too slow for one of its cycles per phase "
+                      "(phaseLength %u at the host's %u MHz) [(1.14.0)]", fDev, zinfo->phaseLength, fHost);
             zinfo->phaseLengthDev = (uint32_t)pd;
+            {   /* (1.14.0): the clocks' ratio in lowest terms: the device's phase boundaries carry it exactly (zsim.h, pimidDevEnd) */
+                uint32_t a = fDev, b = fHost;
+                while (b) { const uint32_t t = a % b; a = b; b = t; }
+                zinfo->clkNum = fDev / a; zinfo->clkDen = fHost / a;
+            }
             info("[ZSim] offload co-simulation with two clocks: the device elements (%u MHz) advance %u of their cycles per "
                  "phase, the host cores (%u MHz) %u, so a phase is one stretch of time on both; host stamps join the device's "
-                 "axis scaled by %u/%u [(1.12.277)]", fDev, (unsigned)pd, fHost, zinfo->phaseLength, (unsigned)pd, zinfo->phaseLength);
-            if (pd * fHost != num)
-                warn("[ZSim] the device phase (%u cycles) rounds phaseLength x %u / %u = %.3f: the two clocks' phases differ by "
-                     "%.4f %% in time [(1.12.277)]", (unsigned)pd, fDev, fHost, (double)num / fHost,
-                     100.0 * (double)((pd * fHost > num) ? pd * fHost - num : num - pd * fHost) / (double)num);
+                 "axis scaled by %u/%u [(1.12.277)]", fDev, (unsigned)pd, fHost, zinfo->phaseLength,
+                 pd * fHost == num ? (unsigned)pd : zinfo->clkNum, pd * fHost == num ? zinfo->phaseLength : zinfo->clkDen);   // (1.14.0): an inexact pair's ratio itself
+            if (pd * fHost != num)   /* (1.14.0): earlier a warning: every phase was the rounded length, drifting in time */
+                info("[ZSim] the device phase is phaseLength x %u / %u = %.3f of its cycles, not whole: the device's k-th phase "
+                     "boundary is its cycle floor(k x %.3f), so its phases are %lu or %lu cycles and every boundary is the host's to "
+                     "within one device cycle [(1.14.0)]", fDev, fHost, (double)num / fHost, (double)num / fHost,
+                     (unsigned long)(num / fHost), (unsigned long)(num / fHost + 1));
         }
     }
 
@@ -2634,6 +2644,7 @@ void SimInit(const char* configFile, const char* outputDir, uint32_t shmid) {
 
     zinfo->phaseLength = config.get<uint32_t>("sim.phaseLength", 10000);
     zinfo->phaseLengthDev = 0;   // (1.12.277): set in InitSystem for an offload co-simulation with two clocks
+    zinfo->clkNum = zinfo->clkDen = 1;   // (1.14.0): likewise (one clock: every helper in zsim.h the identity)
     zinfo->statsPhaseInterval = config.get<uint32_t>("sim.statsPhaseInterval", 100);
     zinfo->freqMHz = config.get<uint32_t>("sys.frequency", 2000);
 

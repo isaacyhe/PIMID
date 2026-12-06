@@ -301,7 +301,7 @@ uint64_t OOOCore::getInstrs() const {return instrs;}
 uint64_t OOOCore::pimidClkIn(uint64_t t) const { return pimidDevClock ? pimidHostToDev(t) : t; }   // (1.12.288), core.h
 uint64_t OOOCore::pimidClkOut(uint64_t c) const { return pimidDevClock ? pimidDevToHost(c) : c; }
 
-uint64_t OOOCore::getPhaseCycles() const {return curCycle % (pimidDevClock ? pimidPlDev() : zinfo->phaseLength);}   // (1.12.288): core.h
+uint64_t OOOCore::getPhaseCycles() const {return pimidDevClock ? pimidDevPhaseCycles(curCycle) : curCycle % zinfo->phaseLength;}   // (1.12.288): core.h; (1.14.0): exact
 
 void OOOCore::contextSwitch(int32_t gid) {
     if (gid == -1) {
@@ -842,7 +842,7 @@ void OOOCore::join() {
         if (pimidCommParked) insWindow.longAdvance(curCycle, targetCycle);
         else advance(targetCycle);
     }
-    phaseEndCycle = pimidDevClock ? pimidHostToDev(zinfo->globPhaseCycles) + pimidPlDev()   // (1.12.288): core.h
+    phaseEndCycle = pimidDevClock ? pimidHostToDev(zinfo->globPhaseCycles + zinfo->phaseLength)   // (1.12.288): core.h; (1.14.0): exact
                                   : zinfo->globPhaseCycles + zinfo->phaseLength;
     // assert(targetCycle <= phaseEndCycle);
     DEBUG_MSG("[%s] Joined, curCycle %ld phaseEnd %ld", name.c_str(), curCycle, phaseEndCycle);
@@ -862,7 +862,7 @@ void OOOCore::cutHoldWait(uint64_t t) {   /* (1.12.188), see core.h */
 
 void OOOCore::heldPhase() {   /* (1.12.216), see core.h */
     cutHoldWait(phaseEndCycle + 1);
-    phaseEndCycle += pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+    phaseEndCycle = pimidDevClock ? pimidDevNext(phaseEndCycle) : phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
 }
 
 uint64_t OOOCore::syncToWaker(uint64_t t) {   /* 1.12.21, see core.h */
@@ -995,7 +995,7 @@ void OOOCore::BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {
     core->bbl(bblAddr, bblInfo);
 
     while (core->curCycle > core->phaseEndCycle) {
-        core->phaseEndCycle += core->pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+        core->phaseEndCycle = core->pimidDevClock ? pimidDevNext(core->phaseEndCycle) : core->phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
 
         uint32_t cid = getCid(tid);
         // NOTE: TakeBarrier may take ownership of the core, and so it will be used by some other thread. If TakeBarrier context-switches us,
@@ -1010,7 +1010,7 @@ void OOOCore::BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {
         /* (1.12.188): held by the cut hold (core.h): the next barrier without running, the clock frozen */
         while (cid < MAX_THREADS && g_peCutHold[cid].load(std::memory_order_acquire)) {
             core->cutHoldWait(core->phaseEndCycle + 1);   // the held phase (past its end, as the loop above), booked as waiting (core.h)
-            core->phaseEndCycle += core->pimidDevClock ? pimidPlDev() : zinfo->phaseLength;   // (1.12.288): core.h
+            core->phaseEndCycle = core->pimidDevClock ? pimidDevNext(core->phaseEndCycle) : core->phaseEndCycle + zinfo->phaseLength;   // (1.12.288): core.h; (1.14.0): exact
             newCid = TakeBarrier(tid, cid);
             if (newCid != cid) break;
         }
