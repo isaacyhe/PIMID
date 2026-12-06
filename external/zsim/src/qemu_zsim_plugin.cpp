@@ -3448,6 +3448,7 @@ static void dumpTerminationStats() {
              (unsigned long)(ep - bp), (unsigned long)(eh - bh), (unsigned long)bp, (unsigned long)bh,
              (unsigned long)(tp - ep), (unsigned long)(th - eh));
     }
+    PEMemoryInterface::addressMapReport();   // (1.14.0) WP4 phase 1, PIMID_MAP_COUNT=1 only
     zinfo->trigger = 20000;
     for (StatsBackend* backend : *(zinfo->statsBackends)) {
         if (zinfo->dramReplay) zinfo->dramReplay->finalize();   // 1.11.98: replay the tail, fold the controller totals

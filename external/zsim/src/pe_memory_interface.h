@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <mutex>
+#include <cstring>   // (1.14.0) strcmp (mapCountOn)
 #include "g_std/g_string.h"
 #include "garnet_network.h"
 #include "common/debug_checks.h"   // (1.12.264): the shared bank wait's counters
@@ -2605,6 +2606,10 @@ protected:
     }
 
   public:
+    /* (1.14.0) WP4 phase 1: the address map's report (PIMID_MAP_COUNT=1), from the plugin's end of the run (it ends with
+     * _exit, so no exit handler runs) */
+    static void addressMapReport() { if (mapCountOn() && mapOcc().bits) mapReport(); }
+  public:
     /* 1.12.18: the bank a HOST access to the shared array
      * lands on, for the DRAM epoch replay -- the device's own placement of the
      * line, read WITHOUT claiming anything: a stack placed by its owner maps
@@ -2875,6 +2880,10 @@ protected:
                     __sync_synchronize();
                     zinfo->stackOwner[i] = (int32_t)mcId_ + 1;
                     own = zinfo->stackOwner[i];
+                    if (mapCountOn() && zinfo->hierarchy.slotRowBytes == 0)   // (1.14.0) WP4 phase 1: the stack's pages (DRAM)
+                        for (uint64_t a = lo & ~4095ull; a < zinfo->stackHi[i]; a += 4096)
+                            mapClaim(zinfo->stackCovLo[i] + blockUnitOf((a - lo) >> 12, ppu, zinfo->stackCovN[i]), a >> 12, ppu,
+                                     totalUnits_, true);
                 }
                 if (own > 0)
                     return zinfo->stackCovLo[i] + (zinfo->hierarchy.slotRowBytes > 0   // (1.12.256): the SRAM/NVM row layout
@@ -2968,6 +2977,43 @@ protected:
         }
     };
     static FirstTouchTable& ftTable() { static FirstTouchTable t; return t; }
+    /* (1.14.0) WS2c WP4 phase 1, PIMID_MAP_COUNT=1 (a diagnostic; nothing placed differently): the SE-mode device address
+     * map's occupancy. A placed page's row comes from its VA, so its place in its unit is the slot (VA page mod
+     * pagesPerUnit); one bit per (unit, slot) over the device. A page placed on a held bit shares another page's rows
+     * (the map is not a bijection there: two data as one row). Claimed at first-touch placement and, for a registered
+     * stack, for its whole range when its owner is known; counted by rule, reported once at exit. */
+    struct MapOcc {
+        std::atomic<uint64_t>* bits = nullptr;
+        uint64_t nbits = 0;
+        std::atomic<uint64_t> claims{0}, collFt{0}, collStack{0}, outOfRange{0};
+    };
+    static bool mapCountOn() {
+        static const bool on = []() { const char* e = getenv("PIMID_MAP_COUNT"); return e && !strcmp(e, "1"); }();
+        return on;
+    }
+    static MapOcc& mapOcc() { static MapOcc m; return m; }
+    static void mapReport() {
+        MapOcc& m = mapOcc();
+        info("[mem] address map (PIMID_MAP_COUNT): %lu page(s) placed by first touch or a stack; %lu share a unit and row slot"
+             " with another page (first touch %lu, stack %lu); %lu out of the map's range",
+             (unsigned long)m.claims.load(), (unsigned long)(m.collFt.load() + m.collStack.load()),
+             (unsigned long)m.collFt.load(), (unsigned long)m.collStack.load(), (unsigned long)m.outOfRange.load());
+    }
+    static void mapClaim(uint32_t unit, uint64_t page, uint32_t ppu, uint32_t totalUnits, bool stack) {
+        MapOcc& m = mapOcc();
+        static std::once_flag once;
+        std::call_once(once, [&]() {
+            m.nbits = (uint64_t)totalUnits * ppu;
+            m.bits = (std::atomic<uint64_t>*)calloc((m.nbits + 63) / 64, sizeof(std::atomic<uint64_t>));
+            if (!m.bits) panic("[address map] occupancy bitmap allocation failed");
+        });
+        const uint64_t b = (uint64_t)unit * ppu + page % ppu;
+        if (b >= m.nbits) { m.outOfRange.fetch_add(1, std::memory_order_relaxed); return; }
+        const uint64_t mask = 1ull << (b & 63);
+        const uint64_t old = m.bits[b >> 6].fetch_or(mask, std::memory_order_relaxed);
+        m.claims.fetch_add(1, std::memory_order_relaxed);
+        if (old & mask) (stack ? m.collStack : m.collFt).fetch_add(1, std::memory_order_relaxed);
+    }
     static uint32_t ftWait(std::atomic<uint32_t>& u) {
         uint32_t v;
         while ((v = u.load(std::memory_order_acquire)) == 0) {}
@@ -3010,6 +3056,7 @@ protected:
                 if (outSeq) { *outSeq = (uint32_t)idx + 1; *outCov = (coverageStart_ << 12) | covN; }
             }
             t.unit[h].store(u + 1, std::memory_order_release);
+            if (mapCountOn() && !t.seq) mapClaim(u, page, ppu, totalUnits_, false);   // (1.14.0) WP4 phase 1 (DRAM)
             roiInc(profFtPages_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             *out = u;
             return true;

@@ -6,6 +6,18 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.7 -- A count of SE mode's shared DRAM rows (`PIMID_MAP_COUNT=1`), a diagnostic
+
+In SE mode a placed page's unit comes from the order it is first touched, while its DRAM row comes from its virtual
+address, so its place in the unit is its virtual page modulo the unit's pages, and two pages can share a unit and row
+slot: two data timed as one row. With `PIMID_MAP_COUNT=1` an occupancy map over (unit, slot) is kept, claimed at
+first-touch placement and for each registered stack's range when its owner is known, and the end of the run reports
+how many placed pages share a unit and row slot with another page, by rule. Off by default.
+- Measured: the 15 small SE cells 0-109 such pages; the 230 DRAM device smoke cells 41-393 with ALU PEs (the in-order
+  and out-of-order MPI cells claim whole stack ranges, an upper bound); the 9 cells sampled from the 1.12.300
+  design-space runs, at full size, 8,038-42,262 pages (OpenMP bfs on 16 PEs: 42,262 of 105,187).
+- **Data impact.** None: nothing is placed differently, and with it off nothing is printed.
+
 ## 1.14.6 -- The analytical NoC model: only the attached unit is local, and its overlap is the PE's own window
 
 Under `noc.model: analytical` on a DRAM device, only the unit a PE is attached to is local; the other units of its
