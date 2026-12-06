@@ -6,6 +6,19 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.5 -- An uneven PE split is refused, not snapped; at the bank and below a memory unit belongs to at most one PE
+
+- The automatic PE-to-unit map needs the PE count to split the placement level's units evenly (a divisor of the unit
+  count, or at a coarse level a multiple). Another count was snapped to one of them with a warning, so the run
+  simulated another design than the one configured. It is now refused at config load (rc 2), with the counts that fit.
+- At `BANK`, `SUBARRAY`, `SUBBANK` and `MAT` a memory unit belongs to at most one PE. More PEs than units, an M:1
+  ratio (`pim.mapping.pes_per_mem_org`), a 1:N ratio that runs out of units and an explicit map that gives one unit to
+  two PEs are refused (rc 2), naming the unit count and the coarser levels. At `BANK_GROUP`, `CHIP`, `RANK`, `CHANNEL`
+  and `LOGIC_DIE` several PEs may still share a unit and its banks.
+- **Data impact.** None for a configuration that loads: 1,322 configurations (the examples, the 1.12.300 design-space
+  configurations and two earlier sweep sets) load before and after, none was snapped before, and the 841 emitted
+  simulator configurations are byte-identical.
+
 ## 1.14.4 -- The logic die's NoC routers at the logic node when the PEs are on the DRAM die
 
 With PEs on the DRAM die and `process.dram_die` given, the off-die (logic-die) NoC routers took the DRAM die's node

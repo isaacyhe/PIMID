@@ -314,11 +314,20 @@ pim:
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `pim.mapping.mode` | string | `"uniform"` | Mapping mode: `uniform` (auto-computed) or `explicit` (user-specified table). |
-| `pim.mapping.pes_per_mem_org` | int | `0` | M:1 mapping -- M PEs share each memory org. Mutually exclusive with `mem_orgs_per_pe`. |
+| `pim.mapping.pes_per_mem_org` | int | `0` | M:1 mapping -- M PEs share each memory org, at a coarse placement level (`BANK_GROUP`, `CHIP`, `RANK`, `CHANNEL`, `LOGIC_DIE`) only; refused at `BANK` and below (since 1.14.5). Mutually exclusive with `mem_orgs_per_pe`. |
 | `pim.mapping.mem_orgs_per_pe` | int | `0` | 1:N mapping -- each PE covers N memory orgs. Mutually exclusive with `pes_per_mem_org`. |
 | `pim.mapping.map` | list | `[]` | Explicit mapping (mode=`explicit`). Each entry: `{pe: <id>, mem_orgs: [<ids>]}`. |
 
 If neither `pes_per_mem_org` nor `mem_orgs_per_pe` is set, PIMID auto-derives a 1:N mapping.
+
+The automatic map needs the PE count to split the placement level's memory units evenly: a divisor of the unit
+count (each PE owns the same number of units) or, at a coarse level, a multiple of it (each unit holds the same number
+of PEs). Since 1.14.5 another count is refused at config load (rc 2) with the counts that fit; before, PIMID changed
+the PE count to one of them with a warning, and so simulated another design than the one configured.
+
+At `BANK` and below (`SUBARRAY`, `SUBBANK`, `MAT`) a memory unit belongs to at most one PE (since 1.14.5): more PEs
+than units, an M:1 ratio, a 1:N ratio that runs out of units, or an explicit map that gives one unit to two PEs is
+refused at config load (rc 2). At the coarser levels several PEs may share a unit, and they share its banks.
 
 ### Distributed Memory Controllers (`pim.mc`)
 

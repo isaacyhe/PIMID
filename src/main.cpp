@@ -7894,6 +7894,22 @@ static int hostInterleaveOf(const UnifiedConfig& config, std::string& src) {
     src = "the " + t + " part record, params/dram/" + lt + ".yaml";
     return rec.host_interleave_bytes;
 }
+/* (1.14.0) WS2a: the placement levels whose unit is one row buffer or finer -- a bank, or one tier below it (subarray,
+ * SRAM subbank, NVM mat). There a unit belongs to at most one PE. The coarser levels (bank group, chip, rank, channel,
+ * logic die) may hold several PEs, which share the unit's banks. */
+static bool fineUnitLevel(const std::string& level) {
+    std::string lvl = level;
+    for (auto& ch : lvl) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return lvl == "BANK" || lvl == "SUBARRAY" || lvl == "SUBBANK" || lvl == "MAT";
+}
+[[noreturn]] static void refuseSharedFineUnit(const UnifiedConfig& c, const std::string& what) {
+    std::cerr << "[config] FATAL: " << what << " at placement level " << c.placement_level
+              << ": a bank or a unit below it belongs to at most one PE. Use at most " << c.total_mem_orgs
+              << (c.total_mem_orgs == 1 ? " PE" : " PEs") << " here, or a coarser placement level (BANK_GROUP, CHIP,"
+                 " RANK, CHANNEL, LOGIC_DIE), where several PEs may share a unit." << std::endl;
+    std::exit(2);
+}
+
 static void computeHierarchyLatencies(UnifiedConfig& config) {
     // Map placement_level string to integer
     /* 1.11.106: lowercase is accepted (case-folded); an unknown word is refused below. */
@@ -9106,36 +9122,34 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
     // tier must be UNIFORM -- either M PEs per mem-org (pes >= orgs, M = pes/orgs)
     // or 1 PE per N mem-orgs (orgs >= pes, N = orgs/pes). That requires one side
     // to divide the other; otherwise the coverage is lopsided (some PEs own one
-    // extra unit). We only adjust the AUTO-generated mapping (an explicit or
-    // sentinel pe_mem_map is the user's choice -- left untouched). num_pes is the
-    // design knob, so we snap IT (never the physically-derived org count): for
-    // pes < orgs, down to the largest divisor of orgs <= pes; for pes >= orgs, to
-    // the nearest multiple of orgs.
+    // extra unit). Only the AUTO-generated mapping is checked (an explicit or
+    // sentinel pe_mem_map is the user's choice).
+    /* (1.14.0) WS2a: an uneven split is refused, with the PE counts that fit; before, the PE count was silently
+     * snapped to one (down to a divisor of the units, or to the nearest multiple), so the run simulated another
+     * design than the one configured. At BANK and below more PEs than units is refused as sharing a fine unit. */
     if (config.pe_mem_map.empty() && config.num_pes > 0 && config.total_mem_orgs > 0) {
-        int pes  = config.num_pes;
-        int orgs = config.total_mem_orgs;
-        bool clean = (pes <= orgs) ? (orgs % pes == 0) : (pes % orgs == 0);
+        const int pes  = config.num_pes;
+        const int orgs = config.total_mem_orgs;
+        if (pes > orgs && fineUnitLevel(config.placement_level))
+            refuseSharedFineUnit(config, "pim.pe.count = " + std::to_string(pes) + " is more than the " +
+                                 std::to_string(orgs) + " memory units");
+        const bool clean = (pes <= orgs) ? (orgs % pes == 0) : (pes % orgs == 0);
         if (!clean) {
-            int adj;
-            const char* mode;
+            std::string fit;
             if (pes < orgs) {
-                adj = pes;
-                while (adj > 1 && (orgs % adj) != 0) --adj;   // largest divisor <= pes
-                mode = "1:N (one PE per N mem orgs)";
+                int lo = pes, hi = pes;
+                while (lo > 1 && (orgs % lo) != 0) --lo;            // the largest divisor below
+                while (hi < orgs && (orgs % hi) != 0) ++hi;         // the smallest divisor above
+                fit = std::to_string(lo) + (hi != lo ? " or " + std::to_string(hi) : std::string());
             } else {
-                int lo = (pes / orgs) * orgs;                 // multiple of orgs <= pes
-                int hi = lo + orgs;
-                adj = (pes - lo <= hi - pes) ? lo : hi;        // nearest multiple
-                if (adj < orgs) adj = orgs;
-                mode = "M:1 (M PEs per mem org)";
+                const int lo = (pes / orgs) * orgs;
+                fit = std::to_string(lo) + " or " + std::to_string(lo + orgs);
             }
-            if (adj >= 1 && adj != pes) {
-                std::cerr << "WARNING: num_pes=" << pes << " does not divide evenly "
-                          << "with " << orgs << " mem orgs at placement level "
-                          << config.placement_level << "; adjusting num_pes -> " << adj
-                          << " for a uniform " << mode << " distribution.\n";
-                config.num_pes = adj;
-            }
+            std::cerr << "[config] FATAL: pim.pe.count = " << pes << " does not split the " << orgs
+                      << " memory units at placement level " << config.placement_level << " evenly: every PE must own"
+                         " the same number of units (or every unit hold the same number of PEs). PE counts that fit: "
+                      << fit << " (" << (pes < orgs ? "a divisor" : "a multiple") << " of " << orgs << ")." << std::endl;
+            std::exit(2);
         }
     }
 
@@ -9886,13 +9900,20 @@ static void autoGeneratePEMemMap(UnifiedConfig& config) {
                     if (mo < num_orgs)
                         m.mem_org_ids.push_back(mo);
                 }
-                if (m.mem_org_ids.empty())
+                if (m.mem_org_ids.empty()) {
+                    if (fineUnitLevel(config.placement_level))   // (1.14.0) WS2a
+                        refuseSharedFineUnit(config, "pim.mapping.mem_orgs_per_pe = " + std::to_string(mos_per_pe) +
+                                             " with " + std::to_string(num_pes) + " PEs needs more than the " +
+                                             std::to_string(num_orgs) + " memory units");
                     m.mem_org_ids.push_back(pe % num_orgs);
+                }
                 config.pe_mem_map.push_back(m);
             }
         } else {
             // M:1 mode -- M PEs share each mem org
             int pes_per_mo = -sentinel_pe_id;
+            if (fineUnitLevel(config.placement_level) && pes_per_mo > 1)   // (1.14.0) WS2a
+                refuseSharedFineUnit(config, "pim.mapping.pes_per_mem_org = " + std::to_string(pes_per_mo));
             config.pe_mem_map.clear();
             for (int pe = 0; pe < num_pes; pe++) {
                 UnifiedConfig::PEMemMapping m;
@@ -9957,11 +9978,19 @@ static void validatePEMemMapping(const UnifiedConfig& config) {
 
     // Check all PEs are mapped
     std::vector<bool> pe_mapped(num_pes, false);
+    std::vector<int> owner(fineUnitLevel(config.placement_level) ? num_orgs : 0, -1);   // (1.14.0) WS2a
     for (const auto& m : config.pe_mem_map) {
         if (m.pe_id < 0 || m.pe_id >= num_pes) {
             std::cerr << "WARNING: PE mapping has invalid pe_id=" << m.pe_id << "\n";
             continue;
         }
+        for (int mo : m.mem_org_ids)   // (1.14.0) WS2a: a fine unit belongs to at most one PE
+            if (mo >= 0 && mo < (int)owner.size()) {
+                if (owner[mo] >= 0 && owner[mo] != m.pe_id)
+                    refuseSharedFineUnit(config, "pim.mapping gives memory unit " + std::to_string(mo) + " to PE " +
+                                         std::to_string(owner[mo]) + " and to PE " + std::to_string(m.pe_id));
+                owner[mo] = m.pe_id;
+            }
         pe_mapped[m.pe_id] = true;
         for (int mo : m.mem_org_ids) {
             if (mo < 0 || mo >= num_orgs) {
