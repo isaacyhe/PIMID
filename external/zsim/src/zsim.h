@@ -409,6 +409,7 @@ struct GlobSimInfo {
         // from 'simple' for A/B validation against detailed before replacing it.
         uint32_t nocMlpModel  = 0;   // 1 => use the unified hop+M/D/1+MLP model
         uint32_t nocMlpDegree = 1;   // M, the outstanding-access window (>=1)
+        uint32_t nocMlpAnaDegree = 0;   // (1.14.0) the analytical overlap's M: the PE's structural window (0 = nocMlpDegree)
 
         // Set (via __sync) while an inline Garnet batch drain runs on a PE
         // thread (detailed mode's only accounting path). The phase clock

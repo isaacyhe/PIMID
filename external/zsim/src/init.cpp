@@ -812,6 +812,7 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.nocCalQueue = config.get<uint32_t>("sys.hierarchy.nocCalQueue", 0);
         zinfo->hierarchy.nocMlpModel = config.get<uint32_t>("sys.hierarchy.nocMlpModel", 0);
         zinfo->hierarchy.nocMlpDegree = config.get<uint32_t>("sys.hierarchy.nocMlpDegree", 1);
+        zinfo->hierarchy.nocMlpAnaDegree = config.get<uint32_t>("sys.hierarchy.nocMlpAnaDegree", zinfo->hierarchy.nocMlpDegree);   // (1.14.0)
 #ifdef HAVE_GARNET
         if (zinfo->hierarchy.nocInjectorCalib &&
             !config.get<bool>("sys.network.cycleAccurate", false)) {

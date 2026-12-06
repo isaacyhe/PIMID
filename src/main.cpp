@@ -7595,6 +7595,16 @@ static int analyticalMlpWindow(const UnifiedConfig& config) {
     return 1;
 }
 
+/* (1.14.0) WS2a WP7, ruling OR-7: the analytical overlap's M, the element's structural window on every technology:
+ * noc.mlp when given, else the L1D fill buffers for ooo_core and 1 for the blocking cores (alu_core, in_order_core).
+ * Only the analytical model's overlap reads it (sys.hierarchy.nocMlpAnaDegree); analyticalMlpWindow (10 on DRAM)
+ * still sizes the packet tag and bounds the shared-bank wait in both models. */
+static int analyticalOverlapWindow(const UnifiedConfig& config) {
+    if (config.noc_mlp_degree > 0) return config.noc_mlp_degree;
+    if (config.pe_type == "ooo_core") return std::max(1, (int)g_core_rec.ooo.l1d_fill_buffers);
+    return 1;
+}
+
 static void reportStatedConstants(const UnifiedConfig& config) {
     struct Row { const char* what; std::string value; const char* knob; const char* governs; };
     std::vector<Row> rows;
@@ -7685,7 +7695,7 @@ static void reportStatedConstants(const UnifiedConfig& config) {
                     "flits-per-access on the detailed path"});
     if (!config.noc_cycle_accurate) {
         rows.push_back({"MLP degree M",
-                        std::to_string(analyticalMlpWindow(config)),   // (1.12.260): the PE's own window on SRAM/NVM
+                        std::to_string(analyticalOverlapWindow(config)),   // (1.14.0): the PE's structural window on every technology
                         "noc.mlp",
                         "the PE outstanding-access window in the M/D/1 model"});
     }
@@ -10367,6 +10377,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
     {
         int mlpM = analyticalMlpWindow(config);   // (1.12.260): no explicit noc.mlp: 10 on DRAM, the PE's own window on SRAM/NVM
         out << "        nocMlpDegree = " << mlpM << ";\n";
+        out << "        nocMlpAnaDegree = " << analyticalOverlapWindow(config) << ";\n";   // (1.14.0) the analytical overlap's M
         out << "        peOooTags = " << (config.pe_type == "ooo_core" ? "true" : "false") << ";\n";   // the header tag's source (PIMID's own packet header)
     }
 

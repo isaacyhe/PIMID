@@ -1118,6 +1118,12 @@ public:
         const bool caNet = zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate();
         bool wantLocal = (caNet && (zinfo->hierarchy.routeAllAccesses || !zinfo->hierarchy.localBusCycles))
                          ? false : isLocal(targetUnit);
+        /* (1.14.0) WS2a, ruling OR-7: one definition of local in both models. On a DRAM device under the analytical
+         * model only the unit the element is attached to is local; the other units of its slot (owned, extended) take
+         * the analytical remote path, the tree walk the detailed fabric routes them on. SRAM/NVM (their local bus) and
+         * the garnet local paths are unchanged. (ORG3's prototype, measured: detailed 33/33 identical.) */
+        if (!caNet && !zinfo->hierarchy.localBusCycles && !zinfo->hierarchy.routeAllAccesses)
+            wantLocal = (targetUnit == representativeUnit());
         if (wantLocal) {
             bool byReplay = false;
             uint32_t lat = (zinfo->hierarchy.routeAllAccesses ? localRouterAccess(req, &byReplay, targetUnit)   // (1.12.258)
@@ -1595,7 +1601,9 @@ public:
                 //         /M overlap from exceeding the physical channel rate.
                 // M=1, low load -> L+W_q (today's simple). M large -> bandwidth.
                 uint32_t L = networkLat + remoteLat + 2 * localLinkLat_;
-                uint32_t M = zinfo->hierarchy.nocMlpDegree;
+                /* (1.14.0) ruling OR-7: the overlap is the element's structural window (1 for alu / in-order, the L1D
+                 * fill buffers for ooo; noc.mlp when given), not 10 for every core on DRAM */
+                uint32_t M = zinfo->hierarchy.nocMlpAnaDegree ? zinfo->hierarchy.nocMlpAnaDegree : zinfo->hierarchy.nocMlpDegree;
                 if (M < 1) M = 1;
                 double overlapped = (double)(L + nocContentionLat) / (double)M;
                 double bwFloor = 0.0;

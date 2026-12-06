@@ -6,6 +6,18 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.6 -- The analytical NoC model: only the attached unit is local, and its overlap is the PE's own window
+
+Under `noc.model: analytical` on a DRAM device, only the unit a PE is attached to is local; the other units of its
+slot take the analytical remote path, as the detailed model routes them. The overlap M is the PE's structural window
+(1 for the ALU and in-order cores, the L1D fill buffers for the out-of-order core; `noc.mlp` when given) instead of 10
+for every core. It is read only by the analytical overlap: the packet tag width and the shared-bank wait's bound keep
+their value, so detailed runs do not change.
+- **Data impact.** Analytical runs only. On 230 DRAM device cells, analytical against detailed: median error
+  -12.4 % -> -2.2 %, median magnitude 12.4 % -> 4.4 %, 90th percentile 47.9 % -> 22.5 % (DDR3 -48.0 -> -9.0 %, DDR5
+  -28.9 -> -2.8 %, HBM3 -10.5 -> -1.1 %, LPDDR5 -42.9 -> -12.4 %, `SUBARRAY` -24.8 -> -3.5 %; the out-of-order cells
+  unchanged). Detailed runs identical.
+
 ## 1.14.5 -- An uneven PE split is refused, not snapped; at the bank and below a memory unit belongs to at most one PE
 
 - The automatic PE-to-unit map needs the PE count to split the placement level's units evenly (a divisor of the unit
