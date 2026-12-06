@@ -3512,7 +3512,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -12267,12 +12267,21 @@ static bool applyProcessFamily(pimid::McPATWrapper::SystemConfig& mcfg,
  * there is no table below 22 nm (16nm.dat is a stub). */
 /* 1.14 (WS1 S3): the device tables in use (simulation.device_tables; PIMID_DEVICE_TABLES for one run): ptm (default,
  * PTM's cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm) or itrs (CACTI's ITRS tables at
- * 22-90 nm, as 1.13 read them). external/cacti/parameter.cc reads the same variable. */
+ * 22-90 nm, as 1.13 read them), and at 7, 10 and 14 nm under ptm the fin pitch (simulation.fin_pitch; PIMID_FIN_PITCH
+ * for one run): drawn (default, 0.027 um x F_geo(N)/F_geo(7)) or ptm (each card's own fin pitch, tech_params/ptm_fin/).
+ * external/cacti/parameter.cc and src/memory/nvsim_wrapper.cpp read the same variables. */
 static bool deviceTablesItrs() {
     const char* e = getenv("PIMID_DEVICE_TABLES");
     if (!e || !e[0] || !strcmp(e, "ptm")) return false;
     if (!strcmp(e, "itrs")) return true;
     std::cerr << "[config] FATAL: PIMID_DEVICE_TABLES is '" << e << "'; it is ptm or itrs." << std::endl;
+    std::exit(2);
+}
+static bool finPitchPtm() {
+    const char* e = getenv("PIMID_FIN_PITCH");
+    if (!e || !e[0] || !strcmp(e, "drawn")) return false;
+    if (!strcmp(e, "ptm")) return true;
+    std::cerr << "[config] FATAL: PIMID_FIN_PITCH is '" << e << "'; it is drawn or ptm." << std::endl;
     std::exit(2);
 }
 static const int kItrsTableNodes[] = {22, 32, 45, 65, 90};
@@ -12334,14 +12343,24 @@ static void noteSubTableNode(int nm) {
               << std::endl;
 }
 static int validateTechNodeNm(int requested_nm, const char* site) {
-    {   // 1.14 (WS1 S3): which device tables, once
+    {   // 1.14 (WS1 S3): which device tables and FinFET fin pitch, once
         static bool said = false;
         if (!said) {
             said = true;
-            std::cout << "[tech] device tables: " << (deviceTablesItrs()
-                ? "itrs (CACTI's ITRS projections at 22-90 nm; below 22 nm the 22 nm table; simulation.device_tables)"
-                : "ptm (PTM's device cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm, a node"
-                  " between two tables blended; simulation.device_tables)") << std::endl;
+            const bool itrs = deviceTablesItrs();
+            const bool ptm_fp = finPitchPtm();
+            if (itrs) {
+                std::cout << "[tech] device tables: itrs (CACTI's ITRS projections at 22-90 nm; below 22 nm the 22 nm"
+                             " table; simulation.device_tables; simulation.fin_pitch="
+                          << (ptm_fp ? "ptm" : "drawn") << " has no effect under itrs)" << std::endl;
+            } else {
+                std::cout << "[tech] device tables: ptm, fin_pitch=" << (ptm_fp ? "ptm" : "drawn")
+                          << " (PTM's device cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm"
+                          << (ptm_fp ? " at each card's fin pitch, 32/28/22 nm"
+                                     : " at the drawn fin pitch, 27 nm x F_geo/F_geo(7)")
+                          << ", a node between two tables blended; simulation.device_tables, simulation.fin_pitch)"
+                          << std::endl;
+            }
         }
     }
     if (requested_nm <= 0) return 22;  // unset: the calibrated default
@@ -26149,8 +26168,9 @@ int main(int argc, char** argv) {
                     if (cli_pre_roi_cpi.empty()) setenv("PIMID_PRE_ROI_CPI", std::to_string(c).c_str(), 1);
                 }
                 /* 1.14 (WS1 S3) simulation.device_tables: ptm (default) | itrs -- the device tables CACTI, McPAT and NVSim
-                 * read: PTM's cards measured in one way, or CACTI's ITRS projections (1.13 and before). The environment's
-                 * PIMID_DEVICE_TABLES still wins, for one run. */
+                 * read: PTM's cards measured in one way, or CACTI's ITRS projections (1.13 and before).
+                 * simulation.fin_pitch: drawn (default) | ptm -- the fin pitch of the 7, 10 and 14 nm PTM FinFET tables.
+                 * PIMID_DEVICE_TABLES and PIMID_FIN_PITCH in the environment still win, for one run. */
                 if (yaml_cfg["simulation"]["device_tables"]) {
                     std::string dt = yamlString(yaml_cfg["simulation"]["device_tables"], "ptm", "simulation.device_tables");
                     for (auto& ch : dt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -26159,6 +26179,15 @@ int main(int argc, char** argv) {
                         std::exit(2);
                     }
                     if (!getenv("PIMID_DEVICE_TABLES")) setenv("PIMID_DEVICE_TABLES", dt.c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["fin_pitch"]) {
+                    std::string fp = yamlString(yaml_cfg["simulation"]["fin_pitch"], "drawn", "simulation.fin_pitch");
+                    for (auto& ch : fp) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (fp != "drawn" && fp != "ptm") {
+                        std::cerr << "[config] FATAL: simulation.fin_pitch must be drawn or ptm (got " << fp << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    if (!getenv("PIMID_FIN_PITCH")) setenv("PIMID_FIN_PITCH", fp.c_str(), 1);
                 }
                 if (yaml_cfg["simulation"]["warm_instructions"]) {
                     long long wi = -1;
@@ -26248,6 +26277,8 @@ int main(int argc, char** argv) {
                 // UnifiedConfig::sim_parallel).
                 config.sim_parallel = yamlBool(yaml_cfg["simulation"]["parallel"], config.sim_parallel, "simulation.parallel");
             }
+            (void)deviceTablesItrs();
+            (void)finPitchPtm();
 
             // Power analysis toggle (CLI --power/--no-power overrides YAML)
             if (!cli_power_set && yaml_cfg["power"] && yaml_cfg["power"]["enabled"]) {

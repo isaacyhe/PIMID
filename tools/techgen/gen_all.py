@@ -2,10 +2,18 @@
 """PIMID 1.14 WS1 S3: CACTI device tables at 7, 10, 14, 22, 32, 45, 65 and 90 nm from the PTM cards (ruled 12-04:
 PTM bulk at 22-90 nm, PTM-MG FinFET at 14, 10 and 7 nm), measured by measure.py in Xyce.
 
-gen_all.py ITRS_DIR OUT_DIR   (run in techgen/, beside the n<node><cls>.json measurements and ./fo4h)
+gen_all.py [--fin-pitch drawn|ptm] ITRS_DIR OUT_DIR   (run in techgen/, beside n<node><cls>.json and ./fo4h)
 
-Per node the template is CACTI's ITRS table of that node (22 nm's for 7, 10 and 14). Columns:
-- hp and lstp: the measured PTM HP and LP/LSTP devices, per um of footprint (FinFET: fin pitch) or of W (bulk):
+Per node the template is CACTI's ITRS table of that node (22 nm's for 7, 10 and 14).
+--fin-pitch chooses the fin pitch fp that divides every FinFET per-fin capacitance and current into per-um values
+and sizes the 6T SRAM cell's transistor widths (simulation.fin_pitch; 22-90 nm bulk tables are unaffected):
+- drawn (default): fp(N) = 0.027 um x F_geo(N) / F_geo(7) at 7, 10 and 14 nm (27.0, 32.3 and 38.2 nm), matching
+  ASAP7's layout geometry at F_geo; writes OUT_DIR/{7,10,14,22,32,45,65,90}nm.dat.
+- ptm: each PTM-MG card's own fin pitch (fpitch_um: 22, 28 and 32 nm at 7, 10 and 14 nm); writes the three FinFET
+  tables into OUT_DIR/ptm_fin/{7,10,14}nm.dat.
+
+Columns:
+- hp and lstp: the measured PTM HP and LP/LSTP devices, per um of footprint (FinFET: fp) or of W (bulk):
   C_g_ideal = gate charge's part proportional to L ((2L) - (L)), C_fringe = (Cgg(L) - 1.2 C_g_ideal) / 3 (CACTI's
   gate_C counts C_g_ideal + C_overlap(0.2 C_g_ideal) + 3 C_fringe), I_on = Idsat at |Vgs| = |Vds| = Vdd, I_off and
   I_g_on at 300-400 K, Vth by constant current (100 nA x W/L), lch_lk_rdc = Ioff(1.1 L) / Ioff(L), n2p = Idsat_n/p,
@@ -16,11 +24,18 @@ Per node the template is CACTI's ITRS table of that node (22 nm's for 7, 10 and 
 - Held from the template: junction capacitances at the bulk nodes (0 at the FinFET nodes: the cards carry none),
   t_ox, Mobility_n, Vdsat, gmp_to_gmn_multiplier, the DRAM columns and cells, CAM cells, wires (WS1 S5), TSVs, the
   sense amplifier and layout overheads. At 7, 10 and 14 nm the SRAM cell is ASAP7's 122 cell (pass gate 2 fins,
-  pull-up 1, pull-down 2) at the node's fin pitch, 190.075 F^2 at F_geo (its definition), aspect 2.5; logic_scaling
+  pull-up 1, pull-down 2) at the chosen fin pitch fp, 190.075 F^2 at F_geo (its definition), aspect 2.5; logic_scaling
   and core_tx_density continue 22 nm's per-F rule at F_geo."""
-import json, math, os, re, subprocess, sys, shutil
+import argparse, json, math, os, re, subprocess, sys, shutil
 
-ITRS, OUT = sys.argv[1], sys.argv[2]
+ap = argparse.ArgumentParser(description='Generate CACTI/NVSim PTM device tables.')
+ap.add_argument('--fin-pitch', choices=('drawn', 'ptm'), default='drawn',
+                help='FinFET fin pitch at 7, 10, 14 nm: drawn (default, writes OUT_DIR) or ptm (writes OUT_DIR/ptm_fin)')
+ap.add_argument('itrs_dir')
+ap.add_argument('out_dir')
+args = ap.parse_args()
+ITRS = args.itrs_dir
+OUT = os.path.join(args.out_dir, 'ptm_fin') if args.fin_pitch == 'ptm' else args.out_dir
 os.makedirs(OUT, exist_ok=True)
 NODES = {   # node: (template, hp json, lstp json or None, FinFET?)
     7: ('22', 'n7hp.json', 'n7l.json', True), 10: ('22', 'n10hp.json', 'n10l.json', True),
@@ -46,8 +61,8 @@ def parse(path):
         elif k in SCALAR and k not in d and len(v) == 5: d[k] = [float(x) for x in v]
     return d, t
 
-def measured(js, cls):
-    M = json.load(open(js)); fp = M['fpitch_um']; V = M['vdd']; L = M['l'] * 1e6
+def measured(js, cls, fp=None):
+    M = json.load(open(js)); fp = fp if fp is not None else M['fpitch_um']; V = M['vdd']; L = M['l'] * 1e6
     f = M['flavours'][cls]; n, p = f['n'], f['p']
     ci = (n['qg_2L'] - n['qg_L']) / V / fp; cg = n['qg_L'] / V / fp
     return {'C_g_ideal': ci, 'C_fringe': (cg - 1.2 * ci) / 3.0, 'l_phy': L, 'l_elec': L, 'Vdd': V, 'Vth': n['vt_cc'],
@@ -112,16 +127,20 @@ def write(node, tmpl, cols, finfet, path, fp=None):
 
 def cacti_fo4(node, path, dtype):
     d = os.path.abspath('fo4run'); shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/tech_params')
-    shutil.copy(path, d + '/tech_params/%snm.dat' % ('22' if node < 22 else node))
-    r = subprocess.run(['./fo4h', d, str(node), str(dtype), '300'], capture_output=True, text=True)
+    shutil.copy(path, d + '/tech_params/%dnm.dat' % node)
+    if node < 22: shutil.copy(path, d + '/tech_params/22nm.dat')
+    env = dict(os.environ, PIMID_DEVICE_TABLES='ptm', PIMID_FIN_PITCH='drawn')
+    r = subprocess.run(['./fo4h', d, str(node), str(dtype), '300'], capture_output=True, text=True, env=env)
     return float(r.stdout.split()[1])
 
 report = []
 for node, (tn, hpj, lj, finfet) in NODES.items():
+    if args.fin_pitch == 'ptm' and not finfet: continue
     tmpl = os.path.join(ITRS, '%snm.dat' % tn)
     itrs_d, itrs_t = parse(tmpl)
-    hp = measured(hpj, 'hp'); cols = {'hp': dict(hp)}
-    if lj: cols['lstp'] = measured(lj, 'lstp')
+    fp_um = (0.027 * fgeo(node) / fgeo(7)) if (finfet and args.fin_pitch == 'drawn') else None
+    hp = measured(hpj, 'hp', fp_um); cols = {'hp': dict(hp)}
+    if lj: cols['lstp'] = measured(lj, 'lstp', fp_um)
     else: cols['lstp'] = scaled(itrs_d, itrs_t, 'lstp', hp)
     cols['lop'] = scaled(itrs_d, itrs_t, 'lop', hp)
     for c in cols: cols[c]['nmos_effective_resistance_multiplier'] = 1.0
@@ -137,7 +156,8 @@ for node, (tn, hpj, lj, finfet) in NODES.items():
     for c in cols: cols[c]['nmos_effective_resistance_multiplier'] = m[c]
     write(node, tmpl, cols, finfet, path, hp['fp'])
     chk = [cacti_fo4(node, path, dt) * 1e12 for dt in (0, 1, 2)]
-    report.append('%3d nm (F_geo %.2f): mult hp %.3f lstp %.3f lop %.3f | CACTI FO4 hp %.2f lstp %.2f lop %.2f ps (measured hp %.2f%s)'
-                  % (node, fgeo(node), m['hp'], m['lstp'], m['lop'], chk[0], chk[1], chk[2], hp['fo4'] * 1e12,
+    fp_note = (', fp %.2f nm' % (hp['fp'] * 1e3)) if finfet else ''
+    report.append('%3d nm (F_geo %.2f%s): mult hp %.6g lstp %.6g lop %.6g | CACTI FO4 hp %.2f lstp %.2f lop %.2f ps (measured hp %.2f%s)'
+                  % (node, fgeo(node), fp_note, m['hp'], m['lstp'], m['lop'], chk[0], chk[1], chk[2], hp['fo4'] * 1e12,
                      (', lstp %.2f' % (cols['lstp']['fo4'] * 1e12)) if 'fo4' in cols['lstp'] else ''))
 print('\n'.join(report))

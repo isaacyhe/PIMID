@@ -40,17 +40,26 @@ using namespace nvsim;
 
 /* PIMID 1.14 (WS1 S3): NVSim's device parameters from the run's device tables. Under simulation.device_tables ptm (the
  * default) NVSim's HP, LSTP and LOP devices at 7-90 nm are CACTI's hp, lstp and lop columns of
- * external/cacti/tech_params (PTM's cards measured in one way), a node between two tables blended linearly as CACTI
- * blends them; under itrs, and above 90 nm, NVSim's own (MASTAR/ITRS) branches. Units: the tables' per-um values x 1e6
+ * external/cacti/tech_params (PTM's cards measured in one way; at 7, 10 and 14 nm simulation.fin_pitch=ptm /
+ * PIMID_FIN_PITCH=ptm reads tech_params/ptm_fin/), a node between two tables blended linearly as CACTI blends them;
+ * under itrs, and above 90 nm, NVSim's own (MASTAR/ITRS) branches. Units: the tables' per-um values x 1e6
  * (per m), areas per um^2 x 1e12, lengths x 1e-6, mobility (um^2/V/s) x 1e-12; NVSim's on-currents over temperature
  * are the tables' -nvsim_I_on_n/_p rows, PMOS leakage -nvsim_I_off_p. The hole mobility is the electron mobility x the
  * PMOS/NMOS drive ratio (no PTM hole mobility in the tables). */
 namespace {
+bool pimidFinPitchPtm() {
+    const char* fp = std::getenv("PIMID_FIN_PITCH");
+    if (!fp || !fp[0] || !std::strcmp(fp, "drawn")) return false;
+    if (!std::strcmp(fp, "ptm")) return true;
+    std::cerr << "[config] FATAL: PIMID_FIN_PITCH is '" << fp << "'; it is drawn or ptm." << std::endl;
+    std::exit(2);
+}
 bool pimidTableRow(int nm, const char* tag, double col[3], int temp) {
 #ifndef CACTI_DATA_DIR
     (void)nm; (void)tag; (void)col; (void)temp; return false;
 #else
-    std::ifstream f(std::string(CACTI_DATA_DIR) + "/tech_params/" + std::to_string(nm) + "nm.dat");
+    const char* sub = (nm < 22 && pimidFinPitchPtm()) ? "/tech_params/ptm_fin/" : "/tech_params/";
+    std::ifstream f(std::string(CACTI_DATA_DIR) + sub + std::to_string(nm) + "nm.dat");
     if (!f) return false;
     std::string line;
     const size_t tl = std::strlen(tag);
@@ -1012,9 +1021,14 @@ static std::string nvsimCellHash(const std::string& path, const std::string& ext
         h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
     };
     mix(std::string("rev ") + kNvsimCalibrationRev);
-    {   /* 1.14 (WS1 S3): the device tables the run reads (simulation.device_tables) */
+    {   /* 1.14 (WS1 S3): the device tables and FinFET fin pitch the run reads (simulation.device_tables,
+         * simulation.fin_pitch). Keeping "tables ptm" alone for fin_pitch=ptm preserves rev-2 entries written
+         * before fin_pitch was split out (those entries used the card's fin pitch), while drawn hashes
+         * separately so drawn and ptm never share an entry. */
         const char* t = getenv("PIMID_DEVICE_TABLES");
-        mix(std::string("tables ") + ((t && !strcmp(t, "itrs")) ? "itrs" : "ptm"));
+        const bool itrs = t && !strcmp(t, "itrs");
+        mix(std::string("tables ") + (itrs ? "itrs" : "ptm"));
+        if (!itrs && !pimidFinPitchPtm()) mix("fin_pitch drawn");
     }
     if (!extra.empty()) mix(extra);
     std::ifstream f(path);

@@ -6,6 +6,22 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.10 -- FinFET device tables at the drawn fin pitch (`simulation.fin_pitch: drawn`, default)
+
+1.14.9's 7, 10 and 14 nm multi-gate tables divided each PTM card's per-fin capacitance and currents by the card's own
+fin pitch (22, 28 and 32 nm), while CACTI and NVSim draw transistor widths at the node's geometric scale (F_geo,
+1.14.8): per um of drawn width the tables counted 15-23 % too many fins. They now divide by the drawn pitch,
+27 nm (ASAP7's fin pitch) x F_geo(N) / F_geo(7): 27.0, 32.3 and 38.2 nm at 7, 10 and 14 nm, so the widths and the
+per-width device values agree.
+- The 6T SRAM cell's transistor widths follow the same pitch: 4.36 F for two fins, 2.18 F for one, at every FinFET
+  node. The FO4 fits do not change (the pitch scales current and capacitance alike).
+- `simulation.fin_pitch: ptm` (or `PIMID_FIN_PITCH=ptm` for one run) keeps each card's pitch and gives 1.14.9's
+  results. The run's `[tech]` line names the pitch, and a cached NVSim characterization is keyed by it.
+- **Data impact.** None at 22-90 nm or under `simulation.device_tables: itrs`. At 7-16 nm (15 and 16 nm blend the 14
+  and 22 nm tables), in the node sweep's SRAM cells: total power -1.5 to -3.6 %, area +0.01 to +0.13 %, run time
+  within 10 of about 11,400 cycles; the DRAM placement cells do not change. The 9 cells sampled from the 1.12.300
+  design-space runs do not change.
+
 ## 1.14.9 -- Device tables from PTM's device cards at 7-90 nm (`simulation.device_tables: ptm`, default); NVSim's cache answers as a fresh run
 
 **(1) The device tables.** CACTI's 22-90 nm tables are ITRS projections; at 22 nm (a 9 nm physical gate) CACTI's FO4

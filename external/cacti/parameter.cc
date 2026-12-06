@@ -36,7 +36,7 @@
 #include <iomanip>
 #include <stdexcept>
 #include <cmath>
-#include <cstdlib>   // PIMID 1.14: getenv (PIMID_DEVICE_TABLES)
+#include <cstdlib>   // PIMID 1.14: getenv (PIMID_DEVICE_TABLES, PIMID_FIN_PITCH)
 #include <cstring>
 
 #include "parameter.h"
@@ -782,13 +782,26 @@ bool ScalingFactor::isEqual(const ScalingFactor &  scal)
 
 /* PIMID 1.14 (WS1 S3): two sets of device tables (simulation.device_tables, PIMID_DEVICE_TABLES; main.cpp checks the
  * value). ptm (default): tech_params/{7,10,14,22,32,45,65,90}nm.dat, built by tools/techgen from PTM's cards measured
- * in one way (bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm); a node between two tables blends them linearly, as
- * CACTI does; 91-180 nm keeps CACTI's 90/180 nm tables. itrs: tech_params/itrs/, CACTI's ITRS tables as 1.13 read
- * them (below 22 nm the 22 nm table). */
+ * in one way (bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm; under simulation.fin_pitch=ptm / PIMID_FIN_PITCH=ptm
+ * the three FinFET tables come from tech_params/ptm_fin/, sized at each card's own fin pitch instead of the drawn
+ * 27 nm x F_geo/F_geo(7)); a node between two tables blends them linearly, as CACTI does; 91-180 nm keeps CACTI's
+ * 90/180 nm tables. itrs: tech_params/itrs/, CACTI's ITRS tables as 1.13 read them (below 22 nm the 22 nm table). */
 static bool pimid_itrs_tables()
 {
 	const char* e = getenv("PIMID_DEVICE_TABLES");
 	return e && !strcmp(e, "itrs");
+}
+
+static bool pimid_ptm_fin_pitch()
+{
+	const char* e = getenv("PIMID_FIN_PITCH");
+	return e && !strcmp(e, "ptm");
+}
+
+static string pimid_ptm_table_file(int node_nm)
+{
+	const char* dir = (node_nm < 22 && pimid_ptm_fin_pitch()) ? "tech_params/ptm_fin/" : "tech_params/";
+	return string(dir) + std::to_string(node_nm) + "nm.dat";
 }
 
 void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech_lo, string& in_file_lo, int &tech_hi, string& in_file_hi)
@@ -803,14 +816,14 @@ void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech
 			if (fabs(technology - t[i]) < 1.0)
 			{
 				tech_lo = tech_hi = t[i];
-				in_file_lo = in_file_hi = "tech_params/" + std::to_string(t[i]) + "nm.dat";
+				in_file_lo = in_file_hi = pimid_ptm_table_file(t[i]);
 				return;
 			}
 		for (int i = 0; i + 1 < n; i++)
 			if (technology > t[i] && technology < t[i + 1])
 			{
-				tech_lo = t[i + 1]; in_file_lo = "tech_params/" + std::to_string(t[i + 1]) + "nm.dat";
-				tech_hi = t[i];     in_file_hi = "tech_params/" + std::to_string(t[i]) + "nm.dat";
+				tech_lo = t[i + 1]; in_file_lo = pimid_ptm_table_file(t[i + 1]);
+				tech_hi = t[i];     in_file_hi = pimid_ptm_table_file(t[i]);
 				return;
 			}
 		throw std::runtime_error("CACTI: Unsupported technology node " + std::to_string((int)technology) + "nm (supported: 7-180nm)");
