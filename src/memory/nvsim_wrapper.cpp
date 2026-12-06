@@ -37,6 +37,85 @@
 
 // Use nvsim namespace to access NVSim types and globals
 using namespace nvsim;
+
+/* PIMID 1.14 (WS1 S3): NVSim's device parameters from the run's device tables. Under simulation.device_tables ptm (the
+ * default) NVSim's HP, LSTP and LOP devices at 7-90 nm are CACTI's hp, lstp and lop columns of
+ * external/cacti/tech_params (PTM's cards measured in one way), a node between two tables blended linearly as CACTI
+ * blends them; under itrs, and above 90 nm, NVSim's own (MASTAR/ITRS) branches. Units: the tables' per-um values x 1e6
+ * (per m), areas per um^2 x 1e12, lengths x 1e-6, mobility (um^2/V/s) x 1e-12; NVSim's on-currents over temperature
+ * are the tables' -nvsim_I_on_n/_p rows, PMOS leakage -nvsim_I_off_p. The hole mobility is the electron mobility x the
+ * PMOS/NMOS drive ratio (no PTM hole mobility in the tables). */
+namespace {
+bool pimidTableRow(int nm, const char* tag, double col[3], int temp) {
+#ifndef CACTI_DATA_DIR
+    (void)nm; (void)tag; (void)col; (void)temp; return false;
+#else
+    std::ifstream f(std::string(CACTI_DATA_DIR) + "/tech_params/" + std::to_string(nm) + "nm.dat");
+    if (!f) return false;
+    std::string line;
+    const size_t tl = std::strlen(tag);
+    while (std::getline(f, line)) {
+        if (line.compare(0, tl, tag) != 0 || (line.size() > tl && line[tl] != ' ' && line[tl] != '\t')) continue;
+        std::istringstream is(line.substr(tl));
+        std::string unit; is >> unit;
+        std::vector<double> v; double x;
+        while (is >> x) v.push_back(x);
+        if (temp >= 0) { if (v.size() < 4 || (int)(v[0] + 0.5) != temp) continue; v.erase(v.begin()); }
+        if (v.size() < 3) return false;
+        for (int i = 0; i < 3; i++) col[i] = v[i];
+        return true;
+    }
+    return false;
+#endif
+}
+bool pimidTableRowAt(int nm, const char* tag, double col[3], int temp) {
+    static const int t[] = {7, 10, 14, 22, 32, 45, 65, 90};
+    for (int i = 0; i < 8; i++) if (nm == t[i]) return pimidTableRow(nm, tag, col, temp);
+    for (int i = 0; i + 1 < 8; i++)
+        if (nm > t[i] && nm < t[i + 1]) {
+            double a[3], b[3];
+            if (!pimidTableRow(t[i + 1], tag, a, temp) || !pimidTableRow(t[i], tag, b, temp)) return false;
+            const double al = (double)(nm - t[i]) / (double)(t[i + 1] - t[i]);
+            for (int k = 0; k < 3; k++) col[k] = al * a[k] + (1 - al) * b[k];
+            return true;
+        }
+    return false;
+}
+bool pimidNvsimTechHook(Technology* t, int nm, DeviceRoadmap r) {
+    const char* e = std::getenv("PIMID_DEVICE_TABLES");
+    if ((e && !std::strcmp(e, "itrs")) || nm < 7 || nm > 90) return false;
+    const int c = (r == HP) ? 0 : (r == LSTP) ? 1 : 2;
+    double v[3];
+    auto need = [&](const char* tag, int temp = -1) -> double {
+        if (!pimidTableRowAt(nm, tag, v, temp)) {
+            std::cerr << "[NVSimWrapper] FATAL: the device table at " << nm << " nm has no " << tag
+                      << (temp >= 0 ? " row at +" + std::to_string(temp) + " K" : std::string(" row"))
+                      << " (external/cacti/tech_params; simulation.device_tables ptm)" << std::endl;
+            std::exit(3);
+        }
+        return v[c];
+    };
+    t->vdd = need("-Vdd");
+    t->vth = need("-Vth");
+    t->phyGateLength = need("-l_phy") * 1e-6;
+    t->capIdealGate = need("-C_g_ideal") * 1e6;
+    t->capFringe = need("-C_fringe") * 1e6;
+    t->capOx = need("-C_ox") * 1e12;
+    t->capJunction = 0;   // Initialize's common part sets the junction terms
+    const double n2p = need("-n2p_drv_rt");
+    t->effectiveElectronMobility = need("-Mobility_n") * 1e-12;
+    t->effectiveHoleMobility = t->effectiveElectronMobility / n2p;
+    t->pnSizeRatio = n2p;
+    t->effectiveResistanceMultiplier = need("-nmos_effective_resistance_multiplier");
+    for (int k = 0; k <= 100; k += 10) {
+        t->currentOnNmos[k] = need("-nvsim_I_on_n", k) * 1e6;
+        t->currentOnPmos[k] = need("-nvsim_I_on_p", k) * 1e6;
+        t->currentOffNmos[k] = need("-I_off_n", k) * 1e6;
+        t->currentOffPmos[k] = need("-nvsim_I_off_p", k) * 1e6;
+    }
+    return true;
+}
+}   // namespace
 #endif
 
 namespace pimid {
@@ -159,7 +238,7 @@ void NVSimWrapper::initialize() {
         std::cout << "  Word Width: " << config_.word_width_bits << " bits" << std::endl;
         std::cout << "  Technology: " << config_.process_node_nm << " nm" << std::endl;
 
-        if (valid_ && nvsim_result_) {
+        if (valid_ && (nvsim_result_ || cached_)) {   // 1.14: a cache hit prints the same summary
             std::cout << "  Read Latency: " << (getReadLatency() * 1e9) << " ns" << std::endl;
             std::cout << "  Write Latency: " << (getWriteLatency() * 1e9) << " ns" << std::endl;
             std::cout << "  Area: " << getArea() << " mm^2" << std::endl;
@@ -493,6 +572,11 @@ namespace {
             return cell_hash < o.cell_hash;
         }
     };
+    /* 1.14: the accessors a fresh characterization answers from NVSim's result tree, stored with each cache entry so
+     * a cache hit (disk or memory) answers them exactly as the fresh run did. Before, a hit had none of them: the
+     * SET/RESET latencies, the decoder/wordline/bitline/sense-amp delays and energies were absent, and a model built
+     * its inner-bank terms from the bus and IO alone, so one configuration gave two answers. */
+    static const char* const kNvsimExtras[] = {"getBitlineCapacitance", "getBitlineDelay", "getBitlineEnergy", "getBitlineLength", "getBitlineResistance", "getColumnDecoderDelay", "getDecoderDelay", "getDecoderEnergy", "getDecoderLeakage", "getHeight", "getMatArea", "getPrechargeDelay", "getPrechargerEnergy", "getResetLatency", "getSenseAmpDelay", "getSenseAmpEnergy", "getSenseAmpLeakage", "getSetLatency", "getSubarrayArea", "getWidth", "getWordlineCapacitance", "getWordlineDelay", "getWordlineEnergy", "getWordlineLeakage", "getWordlineLength", "getWordlineResistance"};
     struct NVMCacheVal {
         double read_latency_s, write_latency_s, read_energy_nj,
                write_energy_nj, leakage_mw, area_mm2;
@@ -529,6 +613,7 @@ namespace {
          * the search was run at temperature_k instead. -1 = not applicable
          * (temperature_k == design_temperature_k) or absent. */
         int    design_held    = -1;
+        std::map<std::string, double> extra;   // 1.14: kNvsimExtras, by name
     };
     static std::map<NVMCacheKey, NVMCacheVal> g_nvsim_cache;
 
@@ -813,6 +898,19 @@ namespace {
         { double t; v.subarray_cols  = get("subarray_cols",  t) ? static_cast<int>(t) : -1; }
         { double t; v.mat_row_bits   = get("mat_row_bits",   t) ? static_cast<int>(t) : -1; }   // (1.12.256)
         { double t; v.design_held    = get("design_held",    t) ? static_cast<int>(t) : -1; }
+        {   /* 1.14: an entry must carry every per-component value, else it is recharacterized */
+            double ne = -1;
+            if (!get("extras", ne) || ne < (double)(sizeof(kNvsimExtras) / sizeof(kNvsimExtras[0]))) {
+                std::cout << "[NVSimWrapper] cached characterization " << path << " carries no per-component values"
+                             " (written before 1.14): recharacterized" << std::endl;
+                return false;
+            }
+            for (const char* n : kNvsimExtras) {
+                double x;
+                if (!get((std::string("x_") + n).c_str(), x)) return false;
+                v.extra[n] = x;
+            }
+        }
         if (v.subarray_rows <= 0 || v.subarray_cols <= 0) {
             /* 1.11.102: an entry without the subarray geometry cannot build the
              * array architecture. Under PIMID_NVSIM_CACHE_REQUIRE_FULL it is a
@@ -894,7 +992,9 @@ namespace {
           << "  <subarray_cols>" << v.subarray_cols << "</subarray_cols>\n"
           << "  <mat_row_bits>" << v.mat_row_bits << "</mat_row_bits>\n"   // (1.12.256)
           << "  <design_held>" << v.design_held << "</design_held>\n"
-          << "</nvsim_characterization>\n";
+          << "  <extras>" << v.extra.size() << "</extras>\n";   // 1.14
+        for (const auto& kv : v.extra) f << "  <x_" << kv.first << ">" << kv.second << "</x_" << kv.first << ">\n";
+        f << "</nvsim_characterization>\n";
     }
 }
 
@@ -903,7 +1003,7 @@ namespace {
  * or another tree's cell file under the same name, gets its own entry; comments do not change it. The
  * calibration revision joins it: bump kNvsimCalibrationRev whenever the NVSim characterization code changes
  * what a cell's numbers produce. FNV-1a, 64 bit. */
-static const char* kNvsimCalibrationRev = "1";
+static const char* kNvsimCalibrationRev = "2";   // 1.14: per-component values stored (and the device tables below)
 /* (1.12.299): extra = what the run changed in the cell after reading it ("" = nothing: the hash exactly as before). */
 static std::string nvsimCellHash(const std::string& path, const std::string& extra = "") {
     uint64_t h = 1469598103934665603ULL;
@@ -912,6 +1012,10 @@ static std::string nvsimCellHash(const std::string& path, const std::string& ext
         h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
     };
     mix(std::string("rev ") + kNvsimCalibrationRev);
+    {   /* 1.14 (WS1 S3): the device tables the run reads (simulation.device_tables) */
+        const char* t = getenv("PIMID_DEVICE_TABLES");
+        mix(std::string("tables ") + ((t && !strcmp(t, "itrs")) ? "itrs" : "ptm"));
+    }
     if (!extra.empty()) mix(extra);
     std::ifstream f(path);
     if (!f.good()) {
@@ -977,6 +1081,7 @@ void NVSimWrapper::runNVSim() {
         }
         if (hit) {
             cached_ = true;
+            cached_extra_ = v.extra;   // 1.14
             cached_read_latency_s_  = v.read_latency_s;
             cached_write_latency_s_ = v.write_latency_s;
             cached_mat_latency_s_ = v.mat_latency_s;
@@ -1042,8 +1147,14 @@ void NVSimWrapper::runNVSim() {
          * the node's label. NVSim initialised nothing below 22 nm. No interpolation follows: there is no
          * second table. */
         int pn = nvsim_input_->processNode;
-        const bool below_tables = (pn > 0 && pn < 22);
-        if (below_tables) {
+        nvsim::pimid_tech_hook = pimidNvsimTechHook;   // 1.14 (WS1 S3)
+        const char* dtab = std::getenv("PIMID_DEVICE_TABLES");
+        const bool ptm_tables = !(dtab && !std::strcmp(dtab, "itrs")) && pn >= 7 && pn <= 90;
+        const bool below_tables = !ptm_tables && (pn > 0 && pn < 22);
+        if (ptm_tables) {   // the hook reads the tables at the node itself (blended between two), no interpolation below
+            tech->Initialize(pn, nvsim_input_->deviceRoadmap);
+            if (pn < 22) tech->featureSize = pimid_geo_nm(pn) * 1e-9;   // the label stays featureSizeInNano
+        } else if (below_tables) {
             tech->Initialize(22, nvsim_input_->deviceRoadmap);
             tech->featureSizeInNano = pn;
             tech->featureSize = pimid_geo_nm(pn) * 1e-9;
@@ -1075,7 +1186,7 @@ void NVSimWrapper::runNVSim() {
             techHigh.Initialize(32, nvsim_input_->deviceRoadmap);
             alpha = (pn - 22.0) / 10;
         }
-        if (!below_tables) tech->InterpolateWith(techHigh, alpha);
+        if (!below_tables && !ptm_tables) tech->InterpolateWith(techHigh, alpha);
 
         // Set global cell pointer
         cell = nvsim_cell_;
@@ -1311,6 +1422,11 @@ void NVSimWrapper::runNVSim() {
                            getReadDynamicEnergy(), getWriteDynamicEnergy(),
                            getLeakagePower(), getArea() };
             v.design_held = design_held;   // (1.12.103)
+            {   /* 1.14: every per-component accessor, from the result tree (cached_ is false here) */
+                static double (NVSimWrapper::* const fns[])() const = {&NVSimWrapper::getBitlineCapacitance, &NVSimWrapper::getBitlineDelay, &NVSimWrapper::getBitlineEnergy, &NVSimWrapper::getBitlineLength, &NVSimWrapper::getBitlineResistance, &NVSimWrapper::getColumnDecoderDelay, &NVSimWrapper::getDecoderDelay, &NVSimWrapper::getDecoderEnergy, &NVSimWrapper::getDecoderLeakage, &NVSimWrapper::getHeight, &NVSimWrapper::getMatArea, &NVSimWrapper::getPrechargeDelay, &NVSimWrapper::getPrechargerEnergy, &NVSimWrapper::getResetLatency, &NVSimWrapper::getSenseAmpDelay, &NVSimWrapper::getSenseAmpEnergy, &NVSimWrapper::getSenseAmpLeakage, &NVSimWrapper::getSetLatency, &NVSimWrapper::getSubarrayArea, &NVSimWrapper::getWidth, &NVSimWrapper::getWordlineCapacitance, &NVSimWrapper::getWordlineDelay, &NVSimWrapper::getWordlineEnergy, &NVSimWrapper::getWordlineLeakage, &NVSimWrapper::getWordlineLength, &NVSimWrapper::getWordlineResistance};
+                static_assert(sizeof(fns) / sizeof(fns[0]) == sizeof(kNvsimExtras) / sizeof(kNvsimExtras[0]), "kNvsimExtras");
+                for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) v.extra[kNvsimExtras[i]] = (this->*fns[i])();
+            }
             if (nvsim_result_ && nvsim_result_->bank) {
                 const double mat = nvsim_result_->bank->mat.readLatency;
                 v.mat_latency_s      = (mat > 0.0) ? mat : -1.0;
@@ -1446,12 +1562,14 @@ double NVSimWrapper::getMatLatency() const {
 }
 
 double NVSimWrapper::getSetLatency() const {
+    if (cached_) { auto it = cached_extra_.find("getSetLatency"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return -1.0;
     double v = nvsim_result_->bank->setLatency;
     return (v > 0.0) ? v : -1.0;
 }
 
 double NVSimWrapper::getResetLatency() const {
+    if (cached_) { auto it = cached_extra_.find("getResetLatency"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return -1.0;
     double v = nvsim_result_->bank->resetLatency;
     return (v > 0.0) ? v : -1.0;
@@ -1491,11 +1609,13 @@ double NVSimWrapper::getArea() const {
 }
 
 double NVSimWrapper::getHeight() const {
+    if (cached_) { auto it = cached_extra_.find("getHeight"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->height * 1e3;  // m -> mm
 }
 
 double NVSimWrapper::getWidth() const {
+    if (cached_) { auto it = cached_extra_.find("getWidth"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->width * 1e3;  // m -> mm
 }
@@ -1515,7 +1635,7 @@ double NVSimWrapper::getCellWriteLatency() const {
 double NVSimWrapper::getCellArea() const {
     if (!valid_ || !nvsim_cell_) return 0.0;
     // cell->area is in units of F^2 (feature size squared)
-    double F = nvsim_cell_->processNode * 1e-3;  // nm -> um
+    double F = pimid_geo_nm(nvsim_cell_->processNode) * 1e-3;  // nm -> um; 1.14 (WS1 S2): the node's geometric scale
     return nvsim_cell_->area * F * F;  // um^2
 }
 
@@ -1560,7 +1680,8 @@ bool NVSimWrapper::isValid() const {
  * needs the tree, so this is the one predicate a caller must consult before
  * attributing a component number to NVSim. */
 bool NVSimWrapper::hasComponentBreakdown() const {
-    return valid_ && nvsim_result_ != nullptr && nvsim_result_->bank != nullptr;
+    /* 1.14: a cache entry carries every per-component value (kNvsimExtras), so a hit has the breakdown too */
+    return valid_ && ((nvsim_result_ != nullptr && nvsim_result_->bank != nullptr) || (cached_ && !cached_extra_.empty()));
 }
 
 std::string NVSimWrapper::getErrorMessage() const {
@@ -1612,6 +1733,7 @@ std::string NVSimWrapper::getErrorMessage() const {
  * figures. That is the pre-existing contract for these six and is unchanged.
  */
 double NVSimWrapper::getDecoderDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getDecoderDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     const auto& mat = nvsim_result_->bank->mat;
     // Predecode + row decode + wordline drive: NVSim's row-access path.
@@ -1619,6 +1741,7 @@ double NVSimWrapper::getDecoderDelay() const {
 }
 
 double NVSimWrapper::getWordlineDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     /* Folded into the row decoder above (RowDecoder drives the wordline and
      * its capLoad IS the wordline capacitance). Reporting a separate term here
      * would double-count the same picoseconds. */
@@ -1626,16 +1749,19 @@ double NVSimWrapper::getWordlineDelay() const {
 }
 
 double NVSimWrapper::getBitlineDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getBitlineDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.bitlineDelay;
 }
 
 double NVSimWrapper::getSenseAmpDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getSenseAmpDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.senseAmp.readLatency;
 }
 
 double NVSimWrapper::getColumnDecoderDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getColumnDecoderDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     const auto& sub = nvsim_result_->bank->mat.subarray;
     // The ADDITIVE column path: bitline mux + both sense-amp mux levels.
@@ -1645,6 +1771,7 @@ double NVSimWrapper::getColumnDecoderDelay() const {
 }
 
 double NVSimWrapper::getPrechargeDelay() const {
+    if (cached_) { auto it = cached_extra_.find("getPrechargeDelay"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.precharger.readLatency;
 }
@@ -1702,12 +1829,14 @@ uint32_t NVSimWrapper::getNumSenseAmps() const {
 }
 
 double NVSimWrapper::getWordlineLength() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineLength"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     // Mat width gives the physical extent of the wordline
     return nvsim_result_->bank->mat.width;  // meters
 }
 
 double NVSimWrapper::getBitlineLength() const {
+    if (cached_) { auto it = cached_extra_.find("getBitlineLength"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.height;  // meters
 }
@@ -1744,6 +1873,7 @@ double NVSimWrapper::getBitlineLength() const {
  * all four is printDetailedResults(), which has no callers. A wrong constant
  * here could not reach a printed number, let alone a reported one. */
 double NVSimWrapper::getWordlineCapacitance() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineCapacitance"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     // Estimate from wire model
     if (localWire && localWire->initialized)
         return getWordlineLength() * localWire->capWirePerUnit;
@@ -1752,6 +1882,7 @@ double NVSimWrapper::getWordlineCapacitance() const {
 }
 
 double NVSimWrapper::getWordlineResistance() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineResistance"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (localWire && localWire->initialized)
         return getWordlineLength() * localWire->resWirePerUnit;
     // fallback: 10e6 ohm/m = 10 ohm/um, local wire
@@ -1759,6 +1890,7 @@ double NVSimWrapper::getWordlineResistance() const {
 }
 
 double NVSimWrapper::getBitlineCapacitance() const {
+    if (cached_) { auto it = cached_extra_.find("getBitlineCapacitance"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (localWire && localWire->initialized)
         return getBitlineLength() * localWire->capWirePerUnit;
     // fallback: 0.3e-9 F/m = 0.3 fF/um (bitlines run denser than wordlines)
@@ -1766,6 +1898,7 @@ double NVSimWrapper::getBitlineCapacitance() const {
 }
 
 double NVSimWrapper::getBitlineResistance() const {
+    if (cached_) { auto it = cached_extra_.find("getBitlineResistance"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (localWire && localWire->initialized)
         return getBitlineLength() * localWire->resWirePerUnit;
     // fallback: 15e6 ohm/m = 15 ohm/um
@@ -1814,18 +1947,21 @@ double NVSimWrapper::getBitlineResistance() const {
  * nJ, leakages in mW, 0.0 when there is no result tree to read (see
  * hasComponentBreakdown -- notably every cache hit). */
 double NVSimWrapper::getDecoderEnergy() const {
+    if (cached_) { auto it = cached_extra_.find("getDecoderEnergy"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     // Row decode + wordline drive: NVSim folds the wordline in here.
     return nvsim_result_->bank->mat.subarray.rowDecoder.readDynamicEnergy * 1e9;
 }
 
 double NVSimWrapper::getWordlineEnergy() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineEnergy"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     /* Folded into the row decoder above; reporting it separately would
      * double-count the same joules. See the block comment. */
     return 0.0;
 }
 
 double NVSimWrapper::getBitlineEnergy() const {
+    if (cached_) { auto it = cached_extra_.find("getBitlineEnergy"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     const auto& sub = nvsim_result_->bank->mat.subarray;
     // NVSim's own sum, inverted: the array charge is the total less the
@@ -1845,31 +1981,37 @@ double NVSimWrapper::getBitlineEnergy() const {
 }
 
 double NVSimWrapper::getSenseAmpEnergy() const {
+    if (cached_) { auto it = cached_extra_.find("getSenseAmpEnergy"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.senseAmp.readDynamicEnergy * 1e9;
 }
 
 double NVSimWrapper::getPrechargerEnergy() const {
+    if (cached_) { auto it = cached_extra_.find("getPrechargerEnergy"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.precharger.readDynamicEnergy * 1e9;
 }
 
 double NVSimWrapper::getDecoderLeakage() const {
+    if (cached_) { auto it = cached_extra_.find("getDecoderLeakage"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.rowDecoder.leakage * 1000.0;  // W -> mW
 }
 
 double NVSimWrapper::getWordlineLeakage() const {
+    if (cached_) { auto it = cached_extra_.find("getWordlineLeakage"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     // Folded into the row decoder, as with the energy and the delay.
     return 0.0;
 }
 
 double NVSimWrapper::getSenseAmpLeakage() const {
+    if (cached_) { auto it = cached_extra_.find("getSenseAmpLeakage"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.subarray.senseAmp.leakage * 1000.0;  // W -> mW
 }
 
 double NVSimWrapper::getSubarrayArea() const {
+    if (cached_) { auto it = cached_extra_.find("getSubarrayArea"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     // Mat area / subarrays_per_mat
     double mat_area_mm2 = nvsim_result_->bank->mat.area * 1e6;  // m^2 -> mm^2
@@ -1878,6 +2020,7 @@ double NVSimWrapper::getSubarrayArea() const {
 }
 
 double NVSimWrapper::getMatArea() const {
+    if (cached_) { auto it = cached_extra_.find("getMatArea"); if (it != cached_extra_.end()) return it->second; }   // 1.14
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0.0;
     return nvsim_result_->bank->mat.area * 1e6;  // m^2 -> mm^2
 }

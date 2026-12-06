@@ -36,6 +36,8 @@
 #include <iomanip>
 #include <stdexcept>
 #include <cmath>
+#include <cstdlib>   // PIMID 1.14: getenv (PIMID_DEVICE_TABLES)
+#include <cstring>
 
 #include "parameter.h"
 #include "area.h"
@@ -778,84 +780,118 @@ bool ScalingFactor::isEqual(const ScalingFactor &  scal)
 	return true;
 }
 
+/* PIMID 1.14 (WS1 S3): two sets of device tables (simulation.device_tables, PIMID_DEVICE_TABLES; main.cpp checks the
+ * value). ptm (default): tech_params/{7,10,14,22,32,45,65,90}nm.dat, built by tools/techgen from PTM's cards measured
+ * in one way (bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm); a node between two tables blends them linearly, as
+ * CACTI does; 91-180 nm keeps CACTI's 90/180 nm tables. itrs: tech_params/itrs/, CACTI's ITRS tables as 1.13 read
+ * them (below 22 nm the 22 nm table). */
+static bool pimid_itrs_tables()
+{
+	const char* e = getenv("PIMID_DEVICE_TABLES");
+	return e && !strcmp(e, "itrs");
+}
+
 void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech_lo, string& in_file_lo, int &tech_hi, string& in_file_hi)
 {
+	if (!pimid_itrs_tables())
+	{
+		static const int t[] = {7, 10, 14, 22, 32, 45, 65, 90, 180};
+		const int n = sizeof(t) / sizeof(t[0]);
+		if (technology < 6.5 || technology > 181)
+			throw std::runtime_error("CACTI: Unsupported technology node " + std::to_string((int)technology) + "nm (supported: 7-180nm)");
+		for (int i = 0; i < n; i++)
+			if (fabs(technology - t[i]) < 1.0)
+			{
+				tech_lo = tech_hi = t[i];
+				in_file_lo = in_file_hi = "tech_params/" + std::to_string(t[i]) + "nm.dat";
+				return;
+			}
+		for (int i = 0; i + 1 < n; i++)
+			if (technology > t[i] && technology < t[i + 1])
+			{
+				tech_lo = t[i + 1]; in_file_lo = "tech_params/" + std::to_string(t[i + 1]) + "nm.dat";
+				tech_hi = t[i];     in_file_hi = "tech_params/" + std::to_string(t[i]) + "nm.dat";
+				return;
+			}
+		throw std::runtime_error("CACTI: Unsupported technology node " + std::to_string((int)technology) + "nm (supported: 7-180nm)");
+	}
+
 	if (technology < 181 && technology > 179)
 	{
 		tech_lo = 180;
-		in_file_lo = "tech_params/180nm.dat";
+		in_file_lo = "tech_params/itrs/180nm.dat";
 		tech_hi = 180;
-		in_file_hi = "tech_params/180nm.dat"; 
+		in_file_hi = "tech_params/itrs/180nm.dat"; 
 	}
 	else if (technology < 91 && technology > 89)
 	{
 		tech_lo = 90;
-		in_file_lo = "tech_params/90nm.dat";
+		in_file_lo = "tech_params/itrs/90nm.dat";
 		tech_hi = 90;
-		in_file_hi = "tech_params/90nm.dat";
+		in_file_hi = "tech_params/itrs/90nm.dat";
 	}
 	else if (technology < 66 && technology > 64)
 	{
 		tech_lo = 65;
-		in_file_lo = "tech_params/65nm.dat";
+		in_file_lo = "tech_params/itrs/65nm.dat";
 		tech_hi = 65;
-		in_file_hi = "tech_params/65nm.dat";
+		in_file_hi = "tech_params/itrs/65nm.dat";
 	}
 	else if (technology < 46 && technology > 44)
 	{
 		tech_lo = 45;
-		in_file_lo = "tech_params/45nm.dat";
+		in_file_lo = "tech_params/itrs/45nm.dat";
 		tech_hi = 45;
-		in_file_hi = "tech_params/45nm.dat";
+		in_file_hi = "tech_params/itrs/45nm.dat";
 	}
 	else if (technology < 33 && technology > 31)
 	{
 		tech_lo = 32;
-		in_file_lo = "tech_params/32nm.dat";
+		in_file_lo = "tech_params/itrs/32nm.dat";
 		tech_hi = 32;
-		in_file_hi = "tech_params/32nm.dat";
+		in_file_hi = "tech_params/itrs/32nm.dat";
 	}
 	else if (technology < 23 && technology > 21)
 	{
 		tech_lo = 22;
-		in_file_lo = "tech_params/22nm.dat";
+		in_file_lo = "tech_params/itrs/22nm.dat";
 		tech_hi = 22;
-		in_file_hi = "tech_params/22nm.dat";
+		in_file_hi = "tech_params/itrs/22nm.dat";
 	}
 	else if (technology < 180 && technology > 90)
     {
 		tech_lo = 180;
-		in_file_lo = "tech_params/180nm.dat";
+		in_file_lo = "tech_params/itrs/180nm.dat";
 		tech_hi = 90;
-		in_file_hi = "tech_params/90nm.dat";
+		in_file_hi = "tech_params/itrs/90nm.dat";
     }
 	else if (technology < 90 && technology > 65)
 	{
 		tech_lo = 90;
-		in_file_lo = "tech_params/90nm.dat";
+		in_file_lo = "tech_params/itrs/90nm.dat";
 		tech_hi = 65;
-		in_file_hi = "tech_params/65nm.dat";
+		in_file_hi = "tech_params/itrs/65nm.dat";
 	}
 	else if (technology < 65 && technology > 45)
 	{
 		tech_lo = 65;
-		in_file_lo = "tech_params/65nm.dat";
+		in_file_lo = "tech_params/itrs/65nm.dat";
 		tech_hi = 45;
-		in_file_hi = "tech_params/45nm.dat";
+		in_file_hi = "tech_params/itrs/45nm.dat";
 	}
 	else if (technology < 45 && technology > 32)
 	{
 		tech_lo = 45;
-		in_file_lo = "tech_params/45nm.dat";
+		in_file_lo = "tech_params/itrs/45nm.dat";
 		tech_hi = 32;
-		in_file_hi = "tech_params/32nm.dat";
+		in_file_hi = "tech_params/itrs/32nm.dat";
 	}
 	else if (technology < 32 && technology > 22)
 	{
 		tech_lo = 32;
-		in_file_lo = "tech_params/32nm.dat";
+		in_file_lo = "tech_params/itrs/32nm.dat";
 		tech_hi = 22;
-		in_file_hi = "tech_params/22nm.dat";
+		in_file_hi = "tech_params/itrs/22nm.dat";
 	}
 	else if (technology < 22 && technology >= 7)
 	{
@@ -865,9 +901,9 @@ void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech
 		 * itself). It used to blend 22nm.dat with 16nm.dat, a stub that carries no table (16-21 nm), and
 		 * to throw below 16 nm. */
 		tech_lo = 22;
-		in_file_lo = "tech_params/22nm.dat";
+		in_file_lo = "tech_params/itrs/22nm.dat";
 		tech_hi = 22;
-		in_file_hi = "tech_params/22nm.dat";
+		in_file_hi = "tech_params/itrs/22nm.dat";
 	}
 	else
 	{
@@ -990,7 +1026,7 @@ void TechnologyParameter::init(double technology, bool is_tag)
 	
 	find_upper_and_lower_tech(technology, tech_lo,in_file_lo,tech_hi,in_file_hi);
 	// excluding some cases.
-	if((tech_lo==22) && (tech_hi==22))
+	if((tech_lo<=22) && (tech_hi<=22))   /* PIMID 1.14: every table at or below 22 nm (7, 10, 14 included) */
 	{
 		if (ram_cell_tech_type == 3 )
 		{

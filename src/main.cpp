@@ -3512,7 +3512,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -12265,18 +12265,32 @@ static bool applyProcessFamily(pimid::McPATWrapper::SystemConfig& mcfg,
  * tables with the same blend (mcpat_wrapper.cpp cactiRow). A table node reads
  * its own table exactly as before. Outside 22-90 nm the node is still refused:
  * there is no table below 22 nm (16nm.dat is a stub). */
-static const int kCactiTableNodes[] = {22, 32, 45, 65, 90};
+/* 1.14 (WS1 S3): the device tables in use (simulation.device_tables; PIMID_DEVICE_TABLES for one run): ptm (default,
+ * PTM's cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm) or itrs (CACTI's ITRS tables at
+ * 22-90 nm, as 1.13 read them). external/cacti/parameter.cc reads the same variable. */
+static bool deviceTablesItrs() {
+    const char* e = getenv("PIMID_DEVICE_TABLES");
+    if (!e || !e[0] || !strcmp(e, "ptm")) return false;
+    if (!strcmp(e, "itrs")) return true;
+    std::cerr << "[config] FATAL: PIMID_DEVICE_TABLES is '" << e << "'; it is ptm or itrs." << std::endl;
+    std::exit(2);
+}
+static const int kItrsTableNodes[] = {22, 32, 45, 65, 90};
+static const int kPtmTableNodes[] = {7, 10, 14, 22, 32, 45, 65, 90};
 /* (1.12.294): the bracketing tables of a node between two of them (lo < nm < hi), else false. */
 static bool cactiBracket(int nm, int& lo, int& hi) {
-    for (int i = 0; i + 1 < 5; ++i)
-        if (nm > kCactiTableNodes[i] && nm < kCactiTableNodes[i + 1]) {
-            lo = kCactiTableNodes[i]; hi = kCactiTableNodes[i + 1]; return true;
+    const bool itrs = deviceTablesItrs();
+    const int* t = itrs ? kItrsTableNodes : kPtmTableNodes;
+    const int n = itrs ? 5 : 8;
+    for (int i = 0; i + 1 < n; ++i)
+        if (nm > t[i] && nm < t[i + 1]) {
+            lo = t[i]; hi = t[i + 1]; return true;
         }
     return false;
 }
 /* (1.12.294): the table a node reads, as the run prints it: "22nm.dat" for a table node. */
 static std::string cactiTableLabel(int nm) {
-    if (nm > 0 && nm < 22) return std::to_string(nm) + " nm (22nm.dat, held)";   // (1.12.298): below the finest table
+    if (nm > 0 && nm < 22 && deviceTablesItrs()) return std::to_string(nm) + " nm (22nm.dat, held)";   // (1.12.298): below the finest table
     int lo = 0, hi = 0;
     if (!cactiBracket(nm, lo, hi)) return std::to_string(nm) + "nm.dat";
     return std::to_string(nm) + " nm (" + std::to_string(lo) + "nm.dat/" + std::to_string(hi) + "nm.dat blend)";
@@ -12288,7 +12302,7 @@ static void noteInterpolatedNode(int nm) {
     static std::set<int> said;
     if (!said.insert(nm).second) return;
     const double w = static_cast<double>(nm - lo) / static_cast<double>(hi - lo);
-    std::cout << "[tech] " << nm << " nm lies between CACTI's " << lo << " and " << hi << " nm tables: CACTI,"
+    std::cout << "[tech] " << nm << " nm lies between the " << lo << " and " << hi << " nm device tables: CACTI,"
                  " NVSim (devices and wires) and the DRAM-periphery factors blend the two tables linearly, "
               << w << " of the " << hi << " nm table and " << (1.0 - w) << " of the " << lo
               << " nm table (interpolated)" << std::endl;
@@ -12305,6 +12319,13 @@ static void noteSubTableNode(int nm) {
     static std::set<int> said;
     if (!said.insert(nm).second) return;
     char g[32]; snprintf(g, sizeof(g), "%.1f", pimid_geo_nm(nm));
+    if (!deviceTablesItrs()) {   // 1.14 (WS1 S3): PTM's multi-gate tables at 7, 10 and 14 nm, blended between
+        std::cout << "[tech] " << nm << " nm: every geometry (devices, cells, wire cross-sections) is drawn at the"
+                     " node's geometric scale, " << g << " nm (the scale at which a 6T SRAM bitcell is 22 nm's 0.092 um^2:"
+                     " ASAP7's at 7 nm, log-log interpolated up to 22 nm); wires hold the 22 nm table's materials" << std::endl;
+        noteInterpolatedNode(nm);
+        return;
+    }
     std::cout << "[tech] " << nm << " nm is below CACTI's finest table (22 nm): CACTI, McPAT and NVSim run on the"
                  " 22 nm table's per-micrometre device parameters and wire materials, every geometry (devices, cells,"
                  " wire cross-sections) drawn at the node's geometric scale, " << g << " nm (the scale at which a 6T"
@@ -12313,6 +12334,16 @@ static void noteSubTableNode(int nm) {
               << std::endl;
 }
 static int validateTechNodeNm(int requested_nm, const char* site) {
+    {   // 1.14 (WS1 S3): which device tables, once
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::cout << "[tech] device tables: " << (deviceTablesItrs()
+                ? "itrs (CACTI's ITRS projections at 22-90 nm; below 22 nm the 22 nm table; simulation.device_tables)"
+                : "ptm (PTM's device cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm, a node"
+                  " between two tables blended; simulation.device_tables)") << std::endl;
+        }
+    }
     if (requested_nm <= 0) return 22;  // unset: the calibrated default
     if (requested_nm >= 22 && requested_nm <= 90) {   // (1.12.294): a node between two tables is interpolated
         noteInterpolatedNode(requested_nm);
@@ -12328,10 +12359,10 @@ static int validateTechNodeNm(int requested_nm, const char* site) {
         std::exit(1);
     }
     std::cerr << "ERROR: technology node " << requested_nm << " nm (" << site
-              << ") is not supported. Valid nodes: 7 to 90 nm (CACTI's tables "
-                 "at 22, 32, 45, 65 and 90 nm; a node between two tables is "
-                 "interpolated from them; a node below 22 nm runs on the 22 nm table "
-                 "at its geometric scale)." << std::endl;
+              << ") is not supported. Valid nodes: 7 to 90 nm (device tables at "
+              << (deviceTablesItrs() ? "22, 32, 45, 65 and 90 nm; a node below 22 nm runs on the 22 nm table at its"
+                                       " geometric scale" : "7, 10, 14, 22, 32, 45, 65 and 90 nm")
+              << "; a node between two tables is interpolated from them)." << std::endl;
     std::exit(1);
 }
 
@@ -26116,6 +26147,18 @@ int main(int argc, char** argv) {
                         std::exit(2);
                     }
                     if (cli_pre_roi_cpi.empty()) setenv("PIMID_PRE_ROI_CPI", std::to_string(c).c_str(), 1);
+                }
+                /* 1.14 (WS1 S3) simulation.device_tables: ptm (default) | itrs -- the device tables CACTI, McPAT and NVSim
+                 * read: PTM's cards measured in one way, or CACTI's ITRS projections (1.13 and before). The environment's
+                 * PIMID_DEVICE_TABLES still wins, for one run. */
+                if (yaml_cfg["simulation"]["device_tables"]) {
+                    std::string dt = yamlString(yaml_cfg["simulation"]["device_tables"], "ptm", "simulation.device_tables");
+                    for (auto& ch : dt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (dt != "ptm" && dt != "itrs") {
+                        std::cerr << "[config] FATAL: simulation.device_tables must be ptm or itrs (got " << dt << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    if (!getenv("PIMID_DEVICE_TABLES")) setenv("PIMID_DEVICE_TABLES", dt.c_str(), 1);
                 }
                 if (yaml_cfg["simulation"]["warm_instructions"]) {
                     long long wi = -1;

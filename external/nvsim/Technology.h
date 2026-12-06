@@ -86,5 +86,11 @@ public:
 	double capPolywire;	/* Poly wire capacitance, Unit: F/m */
 };
 
+/* PIMID 1.14 (WS1 S3): when set and it returns true, the hook has filled this node's and roadmap's device parameters
+ * (vdd, vth, phyGateLength, capIdealGate, capFringe, capOx, the mobilities, pnSizeRatio,
+ * effectiveResistanceMultiplier and currentOn/Off Nmos/Pmos at 0, 10, ..., 100 K above 300 K) from the run's device
+ * tables, and Initialize skips its built-in branches (the common derivations after them still run). */
+extern bool (*pimid_tech_hook)(Technology* t, int featureSizeInNano, DeviceRoadmap roadmap);
+
 } // namespace nvsim
 #endif /* TECHNOLOGY_H_ */

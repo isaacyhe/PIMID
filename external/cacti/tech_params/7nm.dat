@@ -1,0 +1,149 @@
+parameters (unit) hp  lstp   lop  lp-dram   comm-dram  
+-C_g_ideal (F/um) 4.61131e-16 1.62053e-16 4.45619e-16 0 1.99e-16
+-C_fringe (F/um) 3.76832e-16 3.65965e-16 5.02443e-16 0 5.3e-17
+-C_junc (F/um^2) 0 0 0 0 1e-15
+-C_junc_sw (F/um^2) 0 0 0 2.5e-16 2.5e-16
+-l_phy (um) 0.011 0.011 0.0134444 0 0.022
+-l_elec (um) 0.011 0.011 0.0141966 0 0.0181
+-nmos_effective_resistance_multiplier (-) 1.21659 1.22446 1.45152 0 1.69
+-Vdd (V) 0.7 0.7 0.525 0 0.9
+-Vth (V) 0.140303 0.353226 0.232303 0 1
+-Vdsat (V) 0.0233 0.0664 0.0181 0 0.0972
+-I_on_n (A/um) 0.0045919 0.00213164 0.00160168 0 0.0009105
+-I_on_p (A/um) 0.00373772 0.00173572 0.00130373 0 0.00045525
+
+
+
+parameters (unit) temp hp  lstp   lop  lp-dram   comm-dram  
+-I_off_n (A/um) 0 2.70161e-07 2.59166e-10 2.91045e-08 0 1.1e-13
+-I_off_n (A/um) 10 3.29416e-07 3.92103e-10 6.90712e-08 0 2.11e-13
+-I_off_n (A/um) 20 3.58097e-07 5.20872e-10 1.44703e-07 0 3.88e-13
+-I_off_n (A/um) 30 3.12066e-07 5.46697e-10 2.36836e-07 0 6.9e-13
+-I_off_n (A/um) 40 1.76567e-07 3.68128e-10 2.34648e-07 0 1.19e-12
+-I_off_n (A/um) 50 1.97822e-07 4.89967e-10 3.6678e-07 0 1.98e-12
+-I_off_n (A/um) 60 2.61011e-07 7.61578e-10 7.05845e-07 0 3.22e-12
+-I_off_n (A/um) 70 3.44855e-07 1.17514e-09 9.45165e-07 0 5.09e-12
+-I_off_n (A/um) 80 4.51468e-07 1.78235e-09 1.74541e-06 0 7.85e-12
+-I_off_n (A/um) 90 5.84669e-07 2.65444e-09 3.21456e-06 0 1.18e-11
+-I_off_n (A/um) 100 7.48985e-07 3.88388e-09 3.35915e-06 0 1.72e-11
+-I_g_on_n (A/um) 0 1.49242e-08 7.48373e-09 2.25924e-08 0 0
+-I_g_on_n (A/um) 10 1.62316e-08 8.22615e-09 2.45716e-08 0 0
+-I_g_on_n (A/um) 20 1.76123e-08 9.01938e-09 2.66618e-08 0 0
+-I_g_on_n (A/um) 30 1.90686e-08 9.86553e-09 2.88662e-08 0 0
+-I_g_on_n (A/um) 40 2.06026e-08 1.07668e-08 3.11885e-08 0 0
+-I_g_on_n (A/um) 50 2.22168e-08 1.17253e-08 3.3632e-08 0 0
+-I_g_on_n (A/um) 60 2.39135e-08 1.27434e-08 3.62005e-08 0 0
+-I_g_on_n (A/um) 70 2.56951e-08 1.38234e-08 3.88976e-08 0 0
+-I_g_on_n (A/um) 80 2.75642e-08 1.49675e-08 4.1727e-08 0 0
+-I_g_on_n (A/um) 90 2.95231e-08 1.61782e-08 4.46924e-08 0 0
+-I_g_on_n (A/um) 100 3.15744e-08 1.74578e-08 4.77977e-08 0 0
+
+
+parameters (unit) hp  lstp   lop  lp-dram   comm-dram  
+-C_ox (F/um^2) 4.1921e-14 1.47321e-14 3.31442e-14 0 9.06e-15
+-t_ox (um) 0.00055 0.0011 0.0008 0 0.0035
+-n2p_drv_rt (-) 1.22853 1.2281 1.22853 0 1.95
+-lch_lk_rdc (-) 0.339686 0.3296 0.467282 0 1
+-Mobility_n (um^2/V.sec) 4.2607e+10 7.3809e+10 6.9837e+10 0 3.6729e+10
+-gmp_to_gmn_multiplier (-) 1.38 0.99 1.11 0 0.9
+-vpp (V) 0 0 0 0 2.3
+
+SRAM
+parameters cell_type hp  lstp   lop  lp-dram   comm-dram  
+-Wmemcella (um) 0 3.55247 3.55247 3.55247 3.55247 3.55247
+-Wmemcellpmos (um) 0 1.77623 1.77623 1.77623 1.77623 1.77623
+-Wmemcellnmos (um) 0 3.55247 3.55247 3.55247 3.55247 3.55247
+-area_cell (um^2) 0 190.083 190.083 190.083 190.083 190.083
+-asp_ratio_cell (-) 0 2.5 2.5 2.5 2.5 2.5
+
+CAM
+parameters cell_type hp  lstp   lop  lp-dram   comm-dram  
+-Wmemcella (um) 1 1.31 1.31 1.31 1.31 1.31
+-Wmemcellpmos (um) 1 1.23 1.23 1.23 1.23 1.23
+-Wmemcellnmos (um) 1 2.08 2.08 2.08 2.08 2.08
+-area_cell (um^2) 1 292 292 292 292 292
+-asp_ratio_cell (-) 1 2.92 2.92 2.92 2.92 2.92
+
+DRAM
+parameters cell_type hp  lstp   lop  lp-dram   comm-dram  
+-vdd_cell (V) 2 0 0 0 0 0
+-Wmemcella (um) 2 0 0 0 0 0.022
+-Wmemcellpmos (um) 2 0 0 0 0 0
+-Wmemcellnmos (um) 2 0 0 0 0 0
+-area_cell (um^2) 2 0 0 0 0 0.001936
+-asp_ratio_cell (-) 2 0 0 0 0 1
+
+parameters hp  lstp   lop  lp-dram   comm-dram  
+-dram_cell_I_on (A/um) 0 0 0 0 2e-05
+-dram_cell_Vdd (V) 0 0 0 0 0.9
+-dram_cell_C (F) 0 0 0 0 3e-14
+-dram_cell_I_off_worst_case_len_temp (A/um) 0 0 0 0 1e-15
+
+
+-logic_scaling_co_eff (-) 0.135174
+-core_tx_density (1/um^2) 4.53121
+-sckt_co_eff (-) 1.1296
+-chip_layout_overhead (-) 1.2
+-macro_layout_overhead (-) 1.1
+-sense_delay (sec) 3e-11
+-sense_dy_power (J) 2.16e-15
+
+parameters 0/0 0/1 0/2 0/3 1/0 1/1 1/2 1/3 
+-wire_pitch (um) 2.5 4 8 0 2.5 4 8 2
+-barrier_thickness (um) 0 0 0 0 0.003 0.003 0.003 0
+-dishing_thickness (um) 0 0 0 0 0 0 0.01936 0
+-alpha_scatter (-) 1 1 1 0 1.05 1.05 1.05 0
+-aspect_ratio (-) 3 3 3 0 2 2 2.2 0
+-miller_value (-) 1.5 1.5 1.5 0 1.5 1.5 1.5 0
+-horiz_dielectric_constant (-) 1.414 1.414 1.414 0 2.104 2.104 2.104 0
+-vert_dielectric_constant (-) 3.9 3.9 3.9 0 3.9 3.9 3.9 0
+-ild_thickness (um) 0.15 0.15 0.3 0 0.15 0.15 0.275 0
+-fringe_cap (F/um) 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16
+-resistivity (u-ohm.m) 0.018 0.018 0.018 0.018 0.022 0.022 0.022 0.022
+
+parameters 0/0 0/1 0/2 1/0 1/1 1/2 
+-wire_r_per_micron (ohm/um) 0 0 0 0 0 0 0 545.455
+-wire_c_per_micron (F/um) 0 0 0 0 0 0 0 2.75213e-15
+-tsv_pitch (um) 0.8 40 0 1.5 9 0
+-tsv_diameter (um) 0.4 7.5 0 0.8 4.5 0
+-tsv_length (um) 4 50 0 10 25 0
+-tsv_dielec_thickness (um) 0.1 0.2 0 0.1 0.1 0
+-tsv_contact_resistance (ohm) 0.1 0.2 0 0.1 0.1 0
+-tsv_depletion_width (um) 0.6 0.6 0 0.6 0.6 0
+-tsv_liner_dielectric_cons (-) 1.414 1.414 0 2.104 2.104 0
+
+NVSim (PIMID 1.14): on-currents and PMOS leakage over temperature, read by src/memory/nvsim_wrapper.cpp
+parameters (unit) temp hp  lstp   lop  lp-dram   comm-dram
+-nvsim_I_on_n (A/um) 0 0.0045919 0.00213164 0.00160168 0 0
+-nvsim_I_on_n (A/um) 10 0.00437098 0.00201524 0.00152462 0 0
+-nvsim_I_on_n (A/um) 20 0.00402334 0.00182318 0.00140336 0 0
+-nvsim_I_on_n (A/um) 30 0.00339447 0.00147636 0.00118401 0 0
+-nvsim_I_on_n (A/um) 40 0.00222147 0.000883975 0.000774857 0 0
+-nvsim_I_on_n (A/um) 50 0.00197523 0.000780336 0.000688969 0 0
+-nvsim_I_on_n (A/um) 60 0.001946 0.000778145 0.000678772 0 0
+-nvsim_I_on_n (A/um) 70 0.00193596 0.000784736 0.00067527 0 0
+-nvsim_I_on_n (A/um) 80 0.0019314 0.000793831 0.000673681 0 0
+-nvsim_I_on_n (A/um) 90 0.00192922 0.000804007 0.000672919 0 0
+-nvsim_I_on_n (A/um) 100 0.0019283 0.000814762 0.000672599 0 0
+-nvsim_I_on_p (A/um) 0 0.00373772 0.00173572 0.00130373 0 0
+-nvsim_I_on_p (A/um) 10 0.00339831 0.00151753 0.00118534 0 0
+-nvsim_I_on_p (A/um) 20 0.00264526 0.00102742 0.000922679 0 0
+-nvsim_I_on_p (A/um) 30 0.00160807 0.000576061 0.000560904 0 0
+-nvsim_I_on_p (A/um) 40 0.00155034 0.000568168 0.000540766 0 0
+-nvsim_I_on_p (A/um) 50 0.00154957 0.00057901 0.000540497 0 0
+-nvsim_I_on_p (A/um) 60 0.00155778 0.000593424 0.00054336 0 0
+-nvsim_I_on_p (A/um) 70 0.00156909 0.000609259 0.000547307 0 0
+-nvsim_I_on_p (A/um) 80 0.00158188 0.000625883 0.000551766 0 0
+-nvsim_I_on_p (A/um) 90 0.00159549 0.00064304 0.000556513 0 0
+-nvsim_I_on_p (A/um) 100 0.0016096 0.0006606 0.000561436 0 0
+-nvsim_I_off_p (A/um) 0 2.33806e-07 2.28736e-10 2.5188e-08 0 0
+-nvsim_I_off_p (A/um) 10 2.56715e-07 3.02495e-10 5.38273e-08 0 0
+-nvsim_I_off_p (A/um) 20 1.90672e-07 2.48347e-10 7.70483e-08 0 0
+-nvsim_I_off_p (A/um) 30 1.03882e-07 1.80004e-10 7.88389e-08 0 0
+-nvsim_I_off_p (A/um) 40 1.43462e-07 3.04725e-10 1.90653e-07 0 0
+-nvsim_I_off_p (A/um) 50 2.06483e-07 5.23761e-10 3.82839e-07 0 0
+-nvsim_I_off_p (A/um) 60 2.94625e-07 8.82879e-10 7.96747e-07 0 0
+-nvsim_I_off_p (A/um) 70 4.1468e-07 1.45491e-09 1.13654e-06 0 0
+-nvsim_I_off_p (A/um) 80 5.75402e-07 2.34479e-09 2.22455e-06 0 0
+-nvsim_I_off_p (A/um) 90 7.87434e-07 3.7e-09 4.32939e-06 0 0
+-nvsim_I_off_p (A/um) 100 1.06345e-06 5.7238e-09 4.76951e-06 0 0

@@ -6,6 +6,57 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.9 -- Device tables from PTM's device cards at 7-90 nm (`simulation.device_tables: ptm`, default); NVSim's cache answers as a fresh run
+
+**(1) The device tables.** CACTI's 22-90 nm tables are ITRS projections; at 22 nm (a 9 nm physical gate) CACTI's FO4
+delay is 3.2 ps, against 5.75 ps for the Predictive Technology Model's (PTM) 22 nm bulk card and 7.2 ps for its 20 nm
+FinFET card. Every table is now built from PTM's device cards, all measured the same way in Xyce 7.10
+(`tools/techgen`: `measure.py`, `gen_all.py`): the planar bulk high-performance (HP) and low-power (LP) cards at 22,
+32 and 45 nm, the 65 and 90 nm cards, and the multi-gate (FinFET) HP and LSTP cards at 14, 10 and 7 nm.
+- Per device, per um of drawn width (bulk) or of fin pitch (FinFET): the saturation current, the off current and the
+  on-state gate leakage at 300-400 K, the threshold at 100 nA x W/L, the long-channel leakage ratio (at 1.1 L), the
+  gate charge split into the part proportional to L (`C_g_ideal`) and the rest (`C_fringe`, as CACTI's gate
+  capacitance counts it), and `nmos_effective_resistance_multiplier` fitted so CACTI's own FO4 equals the device's
+  measured FO4.
+- High-performance FO4: 90/65/45/32/22 nm 17.9/14.1/7.7/6.6/5.75 ps; 14/10/7 nm 2.8/2.5/2.2 ps.
+- A class no card covers (low operating power everywhere; LSTP at 65 and 90 nm) is CACTI's ITRS column scaled by the
+  node's measured high-performance correction, quantity by quantity. Its FO4 is therefore not monotonic in every case:
+  the low-operating-power FO4 rises from 14.3 ps at 32 nm to 17.0 ps at 22 nm, and LSTP is flat from 32 to 22 nm.
+- Junction capacitances (bulk), oxide thickness, mobility, the DRAM columns and cells, wires and TSVs stay CACTI's.
+- At 7, 10 and 14 nm the SRAM cell is ASAP7's 122 cell (pass gate 2 fins, pull-up 1, pull-down 2), 190 F^2 at F_geo
+  (1.14.8), aspect 2.5.
+- Cross-checks: Xyce reproduces ASAP7's published saturation currents, off currents and saturation thresholds, and
+  FreePDK15's FinFET matches PTM's 14 nm card (FO4 2.86 ps). ASAP7's own 7 nm devices are slower than PTM's 7 nm
+  card: FO4 4.7 ps (its 20 nm gate) against 2.2 ps (PTM's 11 nm gate). The tables follow PTM at every node; sizes
+  below 22 nm follow ASAP7's bitcell (F_geo).
+- PTM's multi-gate cards give `TNOM = 300.15`, read as kelvin (27 C): at that reading the cards meet PTM's stated
+  off-current targets (HP 100 nA/um and LSTP 0.1 nA/um of effective width) within 14-32 % and 0-22 %; read as
+  300 C they would be 2-3x off.
+- CACTI chooses tables by the node's label: 7, 10, 14, 22, 32, 45, 65, 90 (and 180) nm; a node between two blends
+  them. `simulation.device_tables: itrs` (or `PIMID_DEVICE_TABLES=itrs`) reads `tech_params/itrs/`, 1.13's tables
+  and rules. The DRAM-periphery class ratios read the ITRS tables under both (no card covers the comm-dram class).
+  The run prints which tables it reads.
+
+**(2) NVSim's devices** at 7-90 nm are the same tables' hp, lstp and lop columns under `ptm`, a node between two
+tables blended as CACTI blends them; under `itrs`, and above 90 nm, NVSim keeps its own branches. Read latency
+(ns) itrs -> ptm at 22 nm: PCM 50.8 -> 52.7, ReRAM 4.81 -> 5.13, STT-MRAM 3.30 -> 3.54; at 90 nm PCM 54.4 -> 52.2,
+ReRAM 11.2 -> 7.4, STT-MRAM 7.81 -> 5.30. The PCM example does not characterize at 14-16 nm under `ptm` (from 18 nm
+it does), as at 7 and 10 nm under either table set.
+
+**(3) NVSim's cache.** A cached characterization held only the top-level figures, so on a hit the 26 values read from
+NVSim's result tree (SET/RESET latency, the decoder, wordline, bitline and sense-amplifier delays, energies and
+leakage, the column decoder, precharge, mat and subarray areas, the bank's size) were absent: the PCM, ReRAM and
+STT-MRAM models then built their inner-bank terms from the bus and IO alone and took RESET as the SET path, so one
+configuration gave different results by whether its array had been characterized before. Each entry now stores those
+values and a hit answers as the fresh run did; older entries are recharacterized. The device-table set joins the
+entry's identity.
+
+- **Data impact.** Under `ptm` (default), power, energy and area at every node change, and timing where an array's
+  delay sets it. The 9 cells sampled from the 1.12.300 design-space runs: run time +0.00 to +1.84 %; total power
+  13.34 -> 10.66 W (baseline bfs), 0.473 -> 0.526 W (out-of-order core), 0.661 -> 0.487 W and 0.950 -> 0.733 W
+  (co-simulations), and within 3 % in the five PE-count cells. `simulation.device_tables: itrs` gives 1.14.8's
+  results (NVSim's cache fix aside: a run that hit a cached entry now matches its fresh run).
+
 ## 1.14.8 -- Below 22 nm, geometry is drawn at the node's geometric scale (F_geo)
 
 A process node's name N is a label; every geometry (device widths, cells in F^2, wire pitches and cross-sections,

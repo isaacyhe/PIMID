@@ -4,6 +4,7 @@
 #include "common/types.h"
 #include <string>
 #include <memory>
+#include <map>
 
 // Forward declarations for NVSim types (in nvsim:: namespace)
 namespace nvsim {
@@ -258,6 +259,9 @@ private:
     // per-instance fields hold the cached values; cached_ selects them in the
     // getters that matter for timing/power.
     bool cached_ = false;
+    /* 1.14: every per-component value a fresh characterization gives, as stored with the cache entry: a cache hit
+     * answers each accessor exactly as the fresh run did (NVMCacheVal::extra) */
+    std::map<std::string, double> cached_extra_;
     double cached_read_latency_s_ = 0.0;
     double cached_write_latency_s_ = 0.0;
     /* 1.11.25: the sub-bank ladder, carried through the pregenerated

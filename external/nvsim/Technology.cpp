@@ -50,6 +50,8 @@ Technology::~Technology() {
 	// TODO Auto-generated destructor stub
 }
 
+bool (*pimid_tech_hook)(Technology* t, int featureSizeInNano, DeviceRoadmap roadmap) = nullptr;   /* PIMID 1.14 */
+
 void Technology::Initialize(int _featureSizeInNano, DeviceRoadmap _deviceRoadmap) {
 	if (initialized)
 		cout << "Warning: Already initialized!" << endl;
@@ -58,7 +60,9 @@ void Technology::Initialize(int _featureSizeInNano, DeviceRoadmap _deviceRoadmap
 	featureSize = _featureSizeInNano * 1e-9;
 	deviceRoadmap = _deviceRoadmap;
 
-	if (_featureSizeInNano >= 200) { //TO-DO : only for test
+	if (pimid_tech_hook && pimid_tech_hook(this, _featureSizeInNano, _deviceRoadmap)) {
+		/* PIMID 1.14 (WS1 S3): the device parameters come from the run's device tables */
+	} else if (_featureSizeInNano >= 200) { //TO-DO : only for test
 		if (_deviceRoadmap == HP) {
 			vdd = 1.5;
 			vth = 300e-3;
