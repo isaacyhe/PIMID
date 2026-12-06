@@ -787,11 +787,12 @@ struct GlobSimInfo {
     uint32_t peMiN = 0;
 
     /* 1.12.17: guest thread stacks [stackLo, stackHi), registered by the plugin
-     * (thread stacks at clone, the main stack at roi_begin). stackSp is the
-     * thread's initial stack pointer: the first PE-MI to touch the stack below
-     * it is the owner (stackOwner = MI id + 1; 0 = not yet touched, -1 = being
-     * claimed), and stackCovLo/stackCovN its coverage. addrToUnit maps the
-     * stack's pages into that coverage, so a PE's stack is in its own memory. */
+     * (thread stacks at clone, the main stack at roi_begin). (1.14.0) WS2c WP4:
+     * stackOwner (= MI id + 1; 0 = not owned by a PE, -1 = being claimed) and
+     * stackCovLo/stackCovN are set by the plugin from the PE of the thread that
+     * runs on the stack; accesses by other threads never decide the owner.
+     * addrToUnit maps the stack's pages into that coverage, so a PE's stack is
+     * in its own memory. */
     static const uint32_t kMaxStackRanges = 1024;
     uint64_t stackLo[kMaxStackRanges] = {};
     uint64_t stackHi[kMaxStackRanges] = {};

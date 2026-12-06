@@ -426,13 +426,41 @@ public:
     uint32_t unitOfLine(Address lineAddr) const { return addrToUnit(lineAddr); }
 
     /* 1.12.18: the registered guest stack holding byteAddr, if this PE owns
-     * it. addrToUnit makes the first-touch claim (1.12.17) as for any access,
-     * so a stack priced in the PE's scratchpad is owned exactly as before.
+     * it. (1.14.0) WS2c WP4: ownership is set by the plugin from the PE that
+     * runs the stack's thread (claimStack); addrToUnit records the page's
+     * per-unit stack frame under touch_order as for any stack access.
      * (1.13.2): [*lo, *hi) are the stack's frames (zsim.h stackTop). */
     bool ownsStack(uint64_t byteAddr, uint64_t* lo, uint64_t* hi) {
         if (!zinfo->stackRanges || byteAddr < zinfo->stackMin || byteAddr >= zinfo->stackMax) return false;
         (void)addrToUnit((Address)(byteAddr >> 6));
         return stackOwned(byteAddr, lo, hi);
+    }
+    /* (1.14.0) WS2c WP4: set registered stack slot i's owner to this interface (the PE of the thread that runs on
+     * that stack). Accesses by other threads never decide the owner. */
+    void claimStack(uint32_t i, const char* how = nullptr) const {
+        if (!zinfo || i >= GlobSimInfo::kMaxStackRanges) return;
+        if (nonContiguous_ || coverageEnd_ <= coverageStart_)
+            panic("[%s] stack ownership needs a contiguous PE coverage", name_.c_str());
+        if (!__sync_bool_compare_and_swap(&zinfo->stackOwner[i], 0, -1)) return;
+        zinfo->stackCovLo[i] = coverageStart_;
+        zinfo->stackCovN[i] = coverageEnd_ - coverageStart_;
+        __sync_synchronize();
+        zinfo->stackOwner[i] = (int32_t)mcId_ + 1;
+        if (mapCountOn()) {
+            if (how && *how) {
+                info("[stack] stack [0x%lx, 0x%lx) owned by %s (%s)",
+                     (unsigned long)zinfo->stackLo[i], (unsigned long)zinfo->stackHi[i], name_.c_str(), how);
+            } else {
+                info("[stack] stack [0x%lx, 0x%lx) owned by %s",
+                     (unsigned long)zinfo->stackLo[i], (unsigned long)zinfo->stackHi[i], name_.c_str());
+            }
+        }
+        const uint32_t ppu = (zinfo->hierarchy.pagesPerUnit > 0) ? zinfo->hierarchy.pagesPerUnit : 1;
+        if (((mapCountOn() && pageRowsMode() == 0) || pageRowsMode() == 2) && zinfo->hierarchy.slotRowBytes == 0)
+            for (uint64_t a = zinfo->stackLo[i] & ~4095ull; a < zinfo->stackHi[i]; a += 4096)   // (1.14.0) WP4: the stack's VA frames (DRAM)
+                mapClaim(stackUnitOf(i, a, ppu), a >> 12, ppu,
+                         totalUnits_, true);
+        moveStackPages(i, ppu);   // (1.14.0) WP4: its pages first touched before ownership
     }
     /* the registered stack holding byteAddr, whoever owns it */
     static bool stackRange(uint64_t byteAddr, uint64_t* lo, uint64_t* hi) {
@@ -445,8 +473,7 @@ public:
             }
         return false;
     }
-    /* the same lookup without making a claim (stack in DRAM: the access
-     * itself claims, as in 1.12.17; the PE only measures its stack). */
+    /* the same lookup without recording a frame (stack in DRAM: the PE only measures its stack). */
     bool stackOwned(uint64_t byteAddr, uint64_t* lo, uint64_t* hi) const {
         if (!zinfo->stackRanges || byteAddr < zinfo->stackMin || byteAddr >= zinfo->stackMax) return false;
         const uint32_t n = zinfo->stackRanges;
@@ -2911,32 +2938,17 @@ protected:
                 }
             }
         }
-        // 1.12.17: a thread's stack lives in its PE's own memory. A registered
-        // stack (zsim.h stackLo) maps into its owner's coverage; the owner is the
-        // first PE-MI that touches it below the thread's initial stack pointer.
+        // 1.12.17 / (1.14.0) WS2c WP4: a thread's stack lives in its PE's own memory,
+        // at the top of its PE's own unit, the one it is attached to (stackUnitOf). A
+        // registered stack (zsim.h stackLo) maps into that coverage; its owner is the
+        // plugin's PE of the thread that runs on it, so other threads never decide it.
         const uint64_t byteAddr = (uint64_t)lineAddr << 6;
         if (zinfo->stackRanges && byteAddr >= zinfo->stackMin && byteAddr < zinfo->stackMax) {
             const uint32_t n = zinfo->stackRanges;
             for (uint32_t i = 0; i < n; i++) {
                 const uint64_t lo = zinfo->stackLo[i];
                 if (byteAddr < lo || byteAddr >= zinfo->stackHi[i]) continue;
-                int32_t own = zinfo->stackOwner[i];
-                if (own == 0 && byteAddr < zinfo->stackSp[i] &&
-                    __sync_bool_compare_and_swap(&zinfo->stackOwner[i], 0, -1)) {
-                    if (nonContiguous_ || coverageEnd_ <= coverageStart_)
-                        panic("[%s] stack ownership needs a contiguous PE coverage", name_.c_str());
-                    zinfo->stackCovLo[i] = coverageStart_;
-                    zinfo->stackCovN[i] = coverageEnd_ - coverageStart_;
-                    __sync_synchronize();
-                    zinfo->stackOwner[i] = (int32_t)mcId_ + 1;
-                    own = zinfo->stackOwner[i];
-                    if (((mapCountOn() && pageRowsMode() == 0) || pageRowsMode() == 2) && zinfo->hierarchy.slotRowBytes == 0)
-                        for (uint64_t a = lo & ~4095ull; a < zinfo->stackHi[i]; a += 4096)   // (1.14.0) WP4: the stack's VA frames (DRAM)
-                            mapClaim(stackUnitOf(i, a, ppu), a >> 12, ppu,
-                                     totalUnits_, true);
-                    moveStackPages(i, ppu);   // (1.14.0) WP4: its pages first touched before ownership
-                }
-                if (own > 0) {
+                if (zinfo->stackOwner[i] > 0) {
                     const uint32_t su = stackUnitOf(i, byteAddr, ppu);
                     if (zinfo->hierarchy.slotRowBytes == 0 && pageRowsMode() == 1)
                         return stackFrame(byteAddr >> 12, su, ppu, i);   // its place in the owner's memory

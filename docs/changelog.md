@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.12 -- A thread's stack belongs to the PE of the thread that runs on it, in every core model
+
+In SE mode a registered thread stack is placed in its owner PE's memory. The owner was the first PE to access the
+stack below the thread's starting stack pointer, so the order in which a core model simulated the threads' accesses
+could decide it. Now the simulator sets the owner to the PE of the thread that runs on the stack (the PE it is pinned
+to, else the core it runs on), in every core model (ALU, in-order, out-of-order); accesses by other threads never
+decide it. Pages the creating thread touched before then move into the owner's memory (1.14.11).
+- With `PIMID_MAP_COUNT=1` the run prints each stack's owner and how it was decided.
+- **Data impact.** SE mode only. The thread-based MPI cells on in-order and out-of-order PEs keep their run time: each
+  of the 16 stacks already belonged to its own rank's PE, and 9 of the 10 cells are identical line for line (in the
+  tenth one row miss became a hit). Smoke cells: 227 of 230 unchanged, none refused; three OpenMP cells on
+  out-of-order PEs take longer (bfs +0.10 %, histogram +0.13 %, stream triad +0.70 %), and three on in-order PEs keep
+  their run time but differ in a few DRAM statistics. Small DDR5 cells: run time unchanged in all 15; in each MPI cell
+  six of the eight PEs place one stack page before the ROI instead of in it, which turns six row misses into hits and
+  changes the memory array's power by at most 3 µW. The 9 cells sampled from the 1.12.300 design-space runs are
+  unchanged in run time and power.
+
 ## 1.14.11 -- SE mode's DRAM address map is one-to-one (`memory.page_rows: touch_order`, default); a PE whose pages outgrow its memory is refused (`memory.capacity_overflow: refuse`, default)
 
 In SE mode a placed page's unit came from the order its PE first touches it, but its DRAM row came from its virtual

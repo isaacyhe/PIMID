@@ -269,6 +269,10 @@ static std::map<int, int> g_cloneDom;   // child OS tid -> domain read at the pa
 /* (1.12.172): each thread's exit-clear word (CLONE_CHILD_CLEARTID at its clone, or its set_tid_address), by OS tid */
 static std::map<int, uint64_t> g_clearTidByHost;
 static uint64_t g_cloneClearPending[MAX_VCPU_SLOTS];
+/* (1.14.0) WS2c WP4: child stack pointer at clone, registered on the child's vCPU before its creator continues */
+struct CloneStackRec { uint64_t sp = 0; int32_t tid = -1; int32_t slot = -1; };
+static uint64_t g_cloneStackPending[MAX_VCPU_SLOTS];
+static std::map<int, CloneStackRec> g_cloneStack;
 static std::mutex tidMutex;
 
 /* 1.9.20 (defect #15): deterministic device-PE homes.
@@ -1556,7 +1560,10 @@ static void stackAtRoiBegin(uint32_t tid);   /* 1.12.17: defined with the stack 
 /* (1.13.2) the stack pointer a co-simulation's opener had at its roi_begin, which it reached on its host core: the PE
  * the thread then moves to claims the stack under it when the thread binds to that PE (setCid). 0: none pending. */
 static uint64_t g_stackClaimSp[MAX_THREADS];
-static void stackAtRoiBeginReg();
+/* (1.14.0) WS2c WP4: registered stack slot + 1 of each thread (0: none), claimed for its PE when known or on setCid */
+static std::atomic<uint32_t> g_threadStackSlot[MAX_THREADS];
+static PEMemoryInterface* mpiHomeMi(uint32_t cid);
+static int32_t stackAtRoiBeginReg(uint32_t tid);
 static std::atomic<bool> rcx_lookup_done{false};
 static __thread PimidGByteArray* rcx_buf = nullptr;  /* per-host-thread reusable buf */
 
@@ -1660,6 +1667,13 @@ static void spmApplyPending(uint32_t tid);
 static inline void setCid(uint32_t tid, uint32_t cid) {
     cids[tid] = cid;
     cores[tid] = zinfo->cores[cid];
+    if (!g_sysMode && !(g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) &&
+        tid < MAX_THREADS) {   // (1.14.0) WS2c WP4
+        const uint32_t s1 = g_threadStackSlot[tid].load(std::memory_order_acquire);
+        if (s1 > 0 && s1 - 1 < GlobSimInfo::kMaxStackRanges && zinfo->stackOwner[s1 - 1] == 0) {
+            if (PEMemoryInterface* mi = mpiHomeMi(cid)) mi->claimStack(s1 - 1, "at bind");
+        }
+    }
     if (tid < MAX_THREADS && g_stackClaimSp[tid] && cores[tid] && cores[tid]->pimidDeviceGrid()) {   // (1.13.2)
         const uint64_t sp = g_stackClaimSp[tid];
         g_stackClaimSp[tid] = 0;
@@ -3676,13 +3690,15 @@ static const g_vector<bool>& hostMaskFor(uint32_t tid) {
     m[host_core_list[idx]] = true;
     return m;
 }
+static inline const g_vector<bool>& schedMaskFor(uint32_t tid) {
+    return (thread_domain[tid].load() == DOMAIN_DEVICE) ? deviceMaskFor(tid)
+                                                        : hostMaskFor(tid);   // (1.12.76): pinned host home
+}
 static void ensureThreadInit(uint32_t tid) {
     if (thread_initialized[tid]) return;
     thread_initialized[tid] = true;
 
-    const g_vector<bool>& mask =
-        (thread_domain[tid].load() == DOMAIN_DEVICE) ? deviceMaskFor(tid)
-                                                     : hostMaskFor(tid);   // (1.12.76): pinned host home
+    const g_vector<bool>& mask = schedMaskFor(tid);
 
     if (g_sysDet && tid < MAX_THREADS) g_sysStartLine[tid] = 1;   // system mode: printed at its first join, in turn order
     else info("Thread %d starting (domain=%s)", tid,
@@ -5086,9 +5102,8 @@ static inline int32_t ffWarmCid(uint32_t tid) {   // the core the thread runs on
     const uint32_t cid = cids[tid];
     return (cid < zinfo->numCores && zinfo->cores[cid]) ? (int32_t)cid : -1;
 }
-static PEMemoryInterface* mpiHomeMi(uint32_t cid);
 /* page placement by first touch: a detailed run claims a data page in the memory interface its first access reaches
- * (pe_memory_interface.h addrToUnit: the page, a registered stack's ownership), so the fast phase makes the same claim
+ * (pe_memory_interface.h addrToUnit: the data page, a registered stack's frame), so the fast phase makes the same claim
  * for each access a detailed run would send there, untimed: an element with its own interface (ALU) through its own
  * rules (Core::ffAccess), a cache-based element at its home interface (HomeRoutedMemory: core id / elements per
  * interface). A host core claims nothing, as in a detailed run (an offloading co-simulation's claims are
@@ -9787,8 +9802,47 @@ static const uint32_t kStackMaps = 256;            /* recent MAP_STACK mappings,
 static uint64_t g_stackMapLo[kStackMaps], g_stackMapHi[kStackMaps];
 static uint32_t g_stackMapNext = 0;
 
+/* (1.14.0) WS2c WP4: the single core schedMaskFor(tid) allows thread tid to run on, or ~0u when >1 core is allowed */
+static uint32_t pinnedPeCoreFor(uint32_t tid) {
+    if (tid >= MAX_THREADS || tidToVcpu[tid] == UNINITIALIZED_CID) return ~0u;
+    if (g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) return ~0u;
+    const g_vector<bool>& m = schedMaskFor(tid);
+    uint32_t only = ~0u;
+    for (uint32_t c = 0; c < m.size(); c++) {
+        if (!m[c]) continue;
+        if (only != ~0u) return ~0u;
+        only = c;
+    }
+    return only;
+}
+
+/* (1.14.0) WS2c WP4: claim registered stack slot for the PE that runs thread tid; in an offloading co-simulation
+ * while tid is still in DOMAIN_HOST, setCid claims it when tid binds to its device PE. */
+static void stackClaimForThread(uint32_t tid, uint32_t slot) {
+    if (g_sysMode || !zinfo || !zinfo->peMiN || tid >= MAX_THREADS || slot >= GlobSimInfo::kMaxStackRanges) return;
+    if (g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) return;
+    uint32_t cid = (cids[tid] < zinfo->numCores) ? cids[tid] : ~0u;
+    const char* how = (cid != ~0u) ? "running core" : nullptr;
+    if (cid == ~0u) { cid = pinnedPeCoreFor(tid); if (cid != ~0u) how = "pin"; }
+    if (cid == ~0u && zinfo->sched) { cid = zinfo->sched->scheduledCid(procIdx, tid); if (cid != ~0u) how = "scheduler"; }
+    if (PEMemoryInterface* mi = mpiHomeMi(cid)) mi->claimStack(slot, how);
+}
+
+/* (1.14.0) WS2c WP4: after clone settles in syscall_ret_cb, claim a PE-domain stack whose thread had no single-core
+ * mask (PIMID_NO_PE_PIN=1 or modulo collision) once the scheduler has assigned its core; if still queued, setCid
+ * claims it when the thread binds. */
+static void stackFinishClone(uint32_t tid, uint32_t slot) {
+    if (g_sysMode || !zinfo || !zinfo->peMiN || tid >= MAX_THREADS || slot >= GlobSimInfo::kMaxStackRanges) return;
+    if (zinfo->stackOwner[slot] > 0) return;
+    if (g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) return;
+    uint32_t cid = (cids[tid] < zinfo->numCores) ? cids[tid] : ~0u;
+    const char* how = (cid != ~0u) ? "running core" : nullptr;
+    if (cid == ~0u && zinfo->sched) { cid = zinfo->sched->scheduledCid(procIdx, tid); if (cid != ~0u) how = "scheduler"; }
+    if (PEMemoryInterface* mi = mpiHomeMi(cid)) mi->claimStack(slot, how);
+}
+
 /* Caller holds g_stackMu. A stack glibc reuses for a new thread is re-armed. */
-static void stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* what) {
+static int32_t stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* what) {
     uint32_t n = zinfo->stackRanges, slot = n;
     const uint64_t top = strcmp(what, "thread") == 0 ? sp : 0;   // (1.13.2): zsim.h stackTop
     for (uint32_t i = 0; i < n; i++) {
@@ -9797,7 +9851,7 @@ static void stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* wha
             zinfo->stackTop[i] = top;
             __sync_synchronize();
             zinfo->stackOwner[i] = 0;
-            return;
+            return (int32_t)i;
         }
         if (slot == n && zinfo->stackLo[i] == 0 && zinfo->stackHi[i] == 0) slot = i;
     }
@@ -9814,22 +9868,35 @@ static void stackRangeAdd(uint64_t lo, uint64_t hi, uint64_t sp, const char* wha
     if (slot == n) zinfo->stackRanges = n + 1;
     info("[stack] %s stack [0x%lx, 0x%lx) registered: its pages map into the PE that runs on it (1.12.17)",
          what, (unsigned long)lo, (unsigned long)hi);
+    return (int32_t)slot;
 }
 
-static void stackOnClone(uint64_t sp) {
-    std::lock_guard<std::mutex> g(g_stackMu);
-    for (uint32_t i = 0; i < kStackMaps; i++)
-        if (g_stackMapHi[i] && sp > g_stackMapLo[i] && sp <= g_stackMapHi[i]) {
-            stackRangeAdd(g_stackMapLo[i], g_stackMapHi[i], sp, "thread");
-            return;
+static int32_t stackOnClone(uint64_t sp, uint32_t tid) {
+    int32_t slot = -1;
+    {
+        std::lock_guard<std::mutex> g(g_stackMu);
+        for (uint32_t i = 0; i < kStackMaps && slot < 0; i++)
+            if (g_stackMapHi[i] && sp > g_stackMapLo[i] && sp <= g_stackMapHi[i])
+                slot = stackRangeAdd(g_stackMapLo[i], g_stackMapHi[i], sp, "thread");
+        for (uint32_t i = 0; i < zinfo->stackRanges && slot < 0; i++)
+            if (sp > zinfo->stackLo[i] && sp <= zinfo->stackHi[i])
+                slot = stackRangeAdd(zinfo->stackLo[i], zinfo->stackHi[i], sp, "thread");
+        if (slot >= 0 && tid < MAX_THREADS) {
+            const uint32_t s1 = (uint32_t)slot + 1;
+            for (uint32_t t = 0; t < MAX_THREADS; t++) {
+                uint32_t exp = s1;
+                g_threadStackSlot[t].compare_exchange_strong(exp, 0, std::memory_order_acq_rel);
+            }
+            g_threadStackSlot[tid].store(s1, std::memory_order_release);
         }
-    for (uint32_t i = 0; i < zinfo->stackRanges; i++)
-        if (sp > zinfo->stackLo[i] && sp <= zinfo->stackHi[i]) {
-            stackRangeAdd(zinfo->stackLo[i], zinfo->stackHi[i], sp, "thread");
-            return;
-        }
-    info("[stack] WARNING: clone onto stack pointer 0x%lx outside any MAP_STACK mapping: "
-         "that thread's stack keeps the global address map", (unsigned long)sp);
+    }
+    if (slot < 0) {
+        info("[stack] WARNING: clone onto stack pointer 0x%lx outside any MAP_STACK mapping: "
+             "that thread's stack keeps the global address map", (unsigned long)sp);
+        return -1;
+    }
+    stackClaimForThread(tid, (uint32_t)slot);
+    return slot;
 }
 
 static void stackOnUnmap(uint64_t addr, uint64_t len) {
@@ -9842,6 +9909,11 @@ static void stackOnUnmap(uint64_t addr, uint64_t len) {
         if (zinfo->stackHi[i] && zinfo->stackLo[i] < end && addr < zinfo->stackHi[i]) {
             zinfo->stackOwner[i] = 0;
             zinfo->stackLo[i] = zinfo->stackHi[i] = 0;
+            const uint32_t s1 = i + 1;
+            for (uint32_t t = 0; t < MAX_THREADS; t++) {
+                uint32_t exp = s1;
+                g_threadStackSlot[t].compare_exchange_strong(exp, 0, std::memory_order_acq_rel);
+            }
         }
 }
 
@@ -9924,7 +9996,8 @@ static void imageArgArea(uint64_t lo, uint64_t hi, uint64_t sp) {
 
 static void stackAtRoiBegin(uint32_t tid) {
     imageRangesLoad();   // (1.12.281)
-    stackAtRoiBeginReg();
+    const int32_t slot = stackAtRoiBeginReg(tid);
+    if (slot >= 0) stackClaimForThread(tid, (uint32_t)slot);   // (1.14.0) WS2c WP4
     uint64_t sp = 0;
     if (zinfo && tid < MAX_THREADS && cores[tid] &&
         readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp) {
@@ -9939,33 +10012,41 @@ static void stackAtRoiBegin(uint32_t tid) {
 }
 
 /* The main thread's stack: the mapping that holds its stack pointer. */
-static void stackAtRoiBeginReg() {
+static int32_t stackAtRoiBeginReg(uint32_t tid) {
     uint64_t sp = 0;
-    if (!zinfo) return;
+    if (!zinfo) return -1;
     if (!readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) || sp == 0) {
         info("[stack] WARNING: stack pointer unreadable at roi_begin: the main stack keeps the global address map");
-        return;
+        return -1;
     }
     std::lock_guard<std::mutex> g(g_stackMu);
     for (uint32_t i = 0; i < zinfo->stackRanges; i++)
-        if (sp > zinfo->stackLo[i] && sp <= zinfo->stackHi[i]) return;   /* a registered thread stack */
+        if (sp > zinfo->stackLo[i] && sp <= zinfo->stackHi[i]) return -1;   /* a registered thread stack */
     FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) { info("[stack] WARNING: /proc/self/maps unreadable: the main stack keeps the global address map"); return; }
+    if (!f) { info("[stack] WARNING: /proc/self/maps unreadable: the main stack keeps the global address map"); return -1; }
     char line[512];
-    bool found = false;
+    int32_t slot = -1;
     while (fgets(line, sizeof line, f)) {
         unsigned long lo = 0, hi = 0;
         if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && sp >= lo && sp < hi) {
-            stackRangeAdd(lo, hi, sp, "main");
+            slot = stackRangeAdd(lo, hi, sp, "main");
+            if (slot >= 0 && tid < MAX_THREADS) {
+                const uint32_t s1 = (uint32_t)slot + 1;
+                for (uint32_t t = 0; t < MAX_THREADS; t++) {
+                    uint32_t exp = s1;
+                    g_threadStackSlot[t].compare_exchange_strong(exp, 0, std::memory_order_acq_rel);
+                }
+                g_threadStackSlot[tid].store(s1, std::memory_order_release);
+            }
             imageArgArea(lo, hi, sp);   // (1.12.281)
-            found = true;
             break;
         }
     }
     fclose(f);
-    if (!found)
+    if (slot < 0)
         info("[stack] WARNING: stack pointer 0x%lx at roi_begin is in no mapping: the main stack keeps the global address map",
              (unsigned long)sp);
+    return slot;
 }
 
 static uint32_t g_detFutexOp[MAX_VCPU_SLOTS];   // (1.12.123): the futex op and nr_wake at entry
@@ -10075,7 +10156,12 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
             }
         }
     }
+    if (num == 56 && ret <= 0 && vcpu_index < MAX_VCPUS) g_cloneStackPending[vcpu_index] = 0;
     if (num == 56 && ret > 0 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // (1.12.76): hand the domain to the child
+        const uint64_t sp = g_cloneStackPending[vcpu_index];   // (1.14.0) WS2c WP4
+        g_cloneStackPending[vcpu_index] = 0;
+        int hostTid = 0;
+        int32_t lateTid = -1;
         {
             /* (1.12.124): clone returns the guest's ID of the child; the child looks
              * itself up by its host ID. (1.12.157): QEMU's -tid-base gives IDs in order of
@@ -10086,14 +10172,53 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
             typedef int64_t (*PidG2h)(int64_t);
             static const PidG2h g2h = (PidG2h)dlsym(RTLD_DEFAULT, "pid_g2h");
             static const int64_t kGuestTidBase = 10000000;
-            const int hostTid = (int)(g2h ? g2h(ret) : (ret > kGuestTidBase ? ret - kGuestTidBase : ret));
+            hostTid = (int)(g2h ? g2h(ret) : (ret > kGuestTidBase ? ret - kGuestTidBase : ret));
             std::lock_guard<std::mutex> g(g_cloneMu);
-            g_cloneDom[hostTid] = g_cloneDomPending[vcpu_index];
+            auto st = g_cloneStack.find(hostTid);
+            if (st != g_cloneStack.end() && st->second.tid >= 0 && st->second.sp == 0) {
+                lateTid = st->second.tid;
+                g_cloneStack.erase(st);
+            } else {
+                g_cloneDom[hostTid] = g_cloneDomPending[vcpu_index];
+                if (sp) g_cloneStack[hostTid] = CloneStackRec{sp, -1, -1};
+            }
             if (g_cloneClearPending[vcpu_index]) g_clearTidByHost[hostTid] = g_cloneClearPending[vcpu_index];   // (1.12.172)
         }
         /* (1.12.123) fixed thread order: the new thread joins before its creator goes
          * on, so new threads take their cores in the order they were created */
         if (g_detOrder && detActive()) detSettle();
+        if (sp) {   // (1.14.0) WS2c WP4: child stack registered and owned before the creator's next block simulates __clone stores
+            int32_t childTid = lateTid, slot = -1;
+            bool timedOut = false;
+            if (childTid >= 0) {
+                slot = stackOnClone(sp, (uint32_t)childTid);
+            } else {
+                for (int spin = 0; spin < 200000; spin++) {
+                    {
+                        std::lock_guard<std::mutex> g(g_cloneMu);
+                        auto st = g_cloneStack.find(hostTid);
+                        if (st == g_cloneStack.end()) break;
+                        if (st->second.tid >= 0 || pimidPostRoiFree()) {
+                            childTid = st->second.tid;
+                            slot = st->second.slot;
+                            g_cloneStack.erase(st);
+                            break;
+                        }
+                        if (spin == 199999) {
+                            g_cloneStack.erase(st);
+                            timedOut = true;
+                        }
+                    }
+                    if (timedOut) break;
+                    usleep(10);
+                }
+            }
+            if (timedOut) {
+                info("[stack] WARNING: child thread (guest tid %ld, host tid %d, sp 0x%lx) did not register its stack "
+                     "within 2 s: its stack keeps the global address map", (long)ret, hostTid, (unsigned long)sp);
+            }
+            if (slot >= 0 && childTid >= 0) stackFinishClone((uint32_t)childTid, (uint32_t)slot);
+        }
     }
     if (num == 202 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // 1.12.18 (sync to waker)
         const uint32_t t = vcpuToTid[vcpu_index];
@@ -10133,18 +10258,31 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
         /* Inherit DEVICE domain if spawned inside an active offload region,
          * so device-worker threads map to device PEs, not host cores. */
         int dom = g_in_device_region.load() ? DOMAIN_DEVICE : DOMAIN_HOST;
+        uint64_t cloneSp = 0;   // (1.14.0) WS2c WP4
+        bool haveCloneSp = false;
+        bool domTimedOut = false;
+        int me = 0;
         if (vcpu_index > 0 && !g_sysMode) {   // (1.12.76): the domain its parent read at the clone (the parent records it as the clone returns); system mode: a guest CPU has no parent
-            const int me = (int)syscall(SYS_gettid);
+            me = (int)syscall(SYS_gettid);
             bool found = false;
             for (int spin = 0; spin < 200000 && !found; spin++) {   // at most ~2 s
                 {
                     std::lock_guard<std::mutex> g(g_cloneMu);
                     auto it = g_cloneDom.find(me);
-                    if (it != g_cloneDom.end()) { dom = it->second; g_cloneDom.erase(it); found = true; }
+                    if (it != g_cloneDom.end()) {
+                        dom = it->second;
+                        g_cloneDom.erase(it);
+                        auto st = g_cloneStack.find(me);
+                        if (st != g_cloneStack.end()) { cloneSp = st->second.sp; haveCloneSp = true; }
+                        found = true;
+                    }
                 }
                 if (!found) usleep(10);
             }
-            if (!found) warn("[ZSim] thread %d: no clone record from its parent; its domain is read now", tid);
+            if (!found) {
+                domTimedOut = true;
+                warn("[ZSim] thread %d: no clone record from its parent; its domain is read now", tid);
+            }
         }
         if (g_sysMode && vcpu_index < MAX_VCPUS && g_sysPeIndexFn) {   // system mode: a PE CPU of the PE device
             const int pe = g_sysPeIndexFn(vcpu_index);
@@ -10161,6 +10299,25 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
             }
         }
         thread_domain[tid].store(dom);
+        if (domTimedOut && me > 0) {
+            std::lock_guard<std::mutex> g(g_cloneMu);
+            auto it = g_cloneDom.find(me);
+            if (it != g_cloneDom.end()) {
+                dom = it->second;
+                g_cloneDom.erase(it);
+                thread_domain[tid].store(dom);
+                auto st = g_cloneStack.find(me);
+                if (st != g_cloneStack.end()) { cloneSp = st->second.sp; haveCloneSp = true; }
+            } else {
+                g_cloneStack[me] = CloneStackRec{0, (int32_t)tid, -1};
+            }
+        }
+        if (haveCloneSp) {   // (1.14.0) WS2c WP4: register and claim on the child's vCPU once its tid and domain are set
+            const int32_t slot = stackOnClone(cloneSp, tid);
+            std::lock_guard<std::mutex> g(g_cloneMu);
+            auto st = g_cloneStack.find(me);
+            if (st != g_cloneStack.end()) { st->second.tid = (int32_t)tid; st->second.slot = slot; }
+        }
         if (g_sysDet) g_sysOut[tid].store(1);   // system mode: off its core until its first join (credited by its wake or the hand-over)
         else if (g_detOrder && vcpu_index > 0 && !(g_sysMode && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]))
             g_detCredit[tid].store(1);   // (1.12.123): a new thread's first join; a PE CPU joins when a launch starts it
@@ -10175,6 +10332,7 @@ static void vcpu_exit_cb(unsigned int vcpu_index, void *userdata) {
     if (vcpu_index < MAX_VCPUS) {
         uint32_t tid = vcpuToTid[vcpu_index];
         if (tid != UNINITIALIZED_CID && tid < MAX_THREADS) {
+            g_threadStackSlot[tid].store(0, std::memory_order_release);   // (1.14.0) WS2c WP4
             if (!thread_initialized[tid]) return;  // never started
             if (pimidPostRoiFree()) return;   // (1.12.121): after the ROI a thread ends unsimulated (see syscall_cb)
             /* Leave scheduler if still scheduled */
@@ -10951,9 +11109,9 @@ static void syscall_cb(unsigned int vcpu_index,
     /* Guard: skip if we're already inside ZSim code (e.g., reentrant
      * callback from barrier/scheduler futex operations). */
     if (in_zsim[vcpu_index]) return;
-    /* 1.12.17: guest thread stacks (MAP_STACK = 0x20000, CLONE_THREAD = 0x10000) */
+    /* 1.12.17 / (1.14.0) WS2c WP4: guest thread stacks (MAP_STACK = 0x20000, CLONE_THREAD = 0x10000) */
     if (num == 9 && (a4 & 0x20000)) g_stackMapLen[vcpu_index] = a2;
-    else if (num == 56 && (a1 & 0x10000) && a2 && zinfo) stackOnClone(a2);
+    if (num == 56) g_cloneStackPending[vcpu_index] = ((a1 & 0x10000) && a2 && zinfo) ? a2 : 0;
     if (g_detOrder && num == 202 && vcpu_index < MAX_VCPUS) { g_detFutexOp[vcpu_index] = (uint32_t)(a2 & 0x7f); g_detFutexNr[vcpu_index] = a3; }
     if (num == 56) g_cloneClearPending[vcpu_index] = (a1 & 0x200000) ? a4 : 0;   // (1.12.172): CLONE_CHILD_CLEARTID's word
     if (num == 218) { std::lock_guard<std::mutex> g(g_cloneMu); g_clearTidByHost[(int)syscall(SYS_gettid)] = a1; }   // (1.12.172): set_tid_address
