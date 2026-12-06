@@ -23188,6 +23188,16 @@ static void execGuestLinux(const UnifiedConfig& config, const std::string& qemu,
         int code = 0;
         for (int i = 1; i < 8; i++) if (lvl == kLevels[i]) code = i;
         const int guestCpus = host->os_cpus > 0 ? host->os_cpus : host->num_cores;
+        /* (1.14.0) PIMID_PE_WAIT=poll: a rank that waits for its PE polls the device and keeps its guest CPU, so a rank
+         * without a CPU never starts its PE and the ranks wait for each other for ever: refused, not run into the hang */
+        if (const char* pw = getenv("PIMID_PE_WAIT"); pw && !strcmp(pw, "poll") && config.workload_type == "mpi" &&
+            config.mpi_ranks > guestCpus) {
+            std::cerr << "[guest] FATAL: PIMID_PE_WAIT=poll with " << config.mpi_ranks << " MPI ranks on " << guestCpus
+                      << " guest CPU(s): a rank that polls its PE keeps its CPU, so a rank without one never starts its PE"
+                      << " and the run would hang. Give os_config.cpus " << config.mpi_ranks << " or more, or leave"
+                      << " PIMID_PE_WAIT unset (a waiting rank sleeps until its PE's interrupt)." << std::endl;
+            _exit(2);
+        }
         if (config.num_pes + guestCpus > 2048) {
             std::cerr << "[guest] FATAL: os: linux runs at most 2048 CPUs, the guest's and the PE device's together; this run"
                       << " has " << guestCpus << " guest CPU(s) and " << config.num_pes << " PEs" << std::endl;

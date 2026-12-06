@@ -578,7 +578,8 @@ line of the run log counts what these rules took out. A kernel's scratchpad foll
 default); a continuation pins the thread's stacks and the whole of every private mapping up to `PIMID_PE_PIN_MB`
 (256 MiB). The kernels' device data is PE-local memory: each PE's slot lies in that PE's own placement units of the
 device's memory node (`pimid_alloc_pe`, `pimid_alloc_spread`). With `PIMID_PE_WAIT=poll` the waiting threads poll
-the device instead of sleeping. When the region begins on the PE, the PE first writes the host's dirty cache lines
+the device instead of sleeping; a polling thread keeps its guest CPU, so an MPI program then needs a guest CPU for
+each rank (with more ranks than guest CPUs the run is refused, rc 2: it would hang). When the region begins on the PE, the PE first writes the host's dirty cache lines
 back (the coherence flush), as SE mode does at the region's start, and then runs the region.
 
 ### 4.6 Launch models

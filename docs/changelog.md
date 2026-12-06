@@ -6,6 +6,21 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.3 -- OS mode refuses a polled PE wait that could not start; a settlement diagnostic (`PIMID_SETTLE_DIAG=1`)
+
+**(1)** A rank that waits for its PE by polling (`PIMID_PE_WAIT=poll`) keeps its guest CPU, so with more MPI ranks
+than guest CPUs a rank without a CPU never started its PE and the ranks waited for each other for ever. OS mode now
+refuses that run (rc 2) and names the fix: `os_config.cpus` at least the ranks, or the interrupt wait (the default).
+
+**(2) `PIMID_SETTLE_DIAG=1`** (SE mode, off by default; no timing change). Each positive move a rank takes at a
+rendezvous (its barrier exit, a receive) is compared, in program order, with the latency its core measured since its
+previous rendezvous for the accesses it waited for (each access's measured latency, a DMA transfer's measured time, a
+flush fence's wait). A ratio above 1 would move the rank later than its accesses took, a wait counted twice. The run
+log's `[settle]` line gives the moves, the largest ratio and its core, and how many are above 1. On the 5 small MPI
+cells on 8 PEs the largest ratios are 0.874 (bfs), 0.920 (stencil_2d), 0.331 (histogram), 0.012 (gemv) and 0.010
+(stream_triad): none above 1.
+- **Data impact.** None.
+
 ## 1.14.2 -- OS mode: the wake-up cost as cycles, a time or split (`wake.cost`), and by halt length (`wake.by_halt`)
 
 Both are options with defaults that keep 1.13's results.

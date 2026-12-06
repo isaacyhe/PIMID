@@ -2042,6 +2042,31 @@ static uint64_t g_setBarN = 0, g_setMsgN = 0, g_setForced = 0, g_setUnsettled = 
 static std::atomic<uint64_t> g_setHeldN{0};
 static double g_setMoveLater = 0.0, g_setMoveEarlier = 0.0;
 static bool g_setUsed = false;
+/* (1.14.0) THE SETTLEMENT DIAGNOSTIC (PIMID_SETTLE_DIAG=1; no timing change, off by default): each positive move a
+ * rank takes at a rendezvous (its barrier exit, a receive; settleApply), against the latency its core measured for the
+ * accesses it waited for since its previous such rendezvous (the replay's measured ledger), in the rank's own program
+ * order. A positive balance is the sum of measured - charged over those accesses (plus the replay's other entries:
+ * refund accounting, a flush's wait, a DMA transfer), so a ratio above 1 moves the rank later than its accesses took:
+ * a wait counted twice, the class of the out-of-order case of 1.12.291. A sender's balance moves its message's arrival
+ * and stays with the sender until its own next such rendezvous. */
+static bool g_setDiag = false;
+static uint64_t g_setDiagN = 0, g_setDiagOver = 0;
+static double g_setDiagMax = 0.0;
+static uint32_t g_setDiagMaxCore = 0;
+static double g_setDiagCum[MAX_THREADS];
+static std::mutex g_setDiagMu;
+static void setDiagNote(DramEpochReplay* r, uint32_t core, uint64_t seq, int64_t adj) {   // on the rank's thread
+    if (!g_setDiag || !r || core >= MAX_THREADS || !seq) return;
+    const double cum = r->measuredBefore(core, seq);
+    std::lock_guard<std::mutex> g(g_setDiagMu);
+    const double win = cum - g_setDiagCum[core];
+    g_setDiagCum[core] = cum;
+    if (adj <= 0) return;
+    const double ratio = (double)adj / std::max(win, 1.0);
+    g_setDiagN++;
+    if (ratio > 1.0) g_setDiagOver++;
+    if (ratio > g_setDiagMax) { g_setDiagMax = ratio; g_setDiagMaxCore = core; }
+}
 static inline bool setPe(uint32_t c) {   // a device PE (device scope: every core)
     return c < zinfo->numCores && zinfo->cores[c] && (!g_cosim_mode || (c < device_mask.size() && device_mask[c]));
 }
@@ -2117,6 +2142,10 @@ static void setReport() {
          (unsigned long)g_setBarN, (unsigned long)g_setMsgN, (unsigned long)g_setForced, (unsigned long)g_setUnsettled,
          (unsigned long)g_setHeldN.load(), (unsigned long)calls, (unsigned long)ticks, dl, rw, g_setMoveLater, g_setMoveEarlier,
          (unsigned long)lateN, late);
+    if (g_setDiag)   // (1.14.0)
+        info("[settle] diagnostic (PIMID_SETTLE_DIAG): %lu positive move(s) taken at a barrier exit or a receive; the largest"
+             " against the latency its core measured since its previous one %.3f (core %u); %lu above 1 (a wait counted twice)",
+             (unsigned long)g_setDiagN, g_setDiagMax, g_setDiagMaxCore, (unsigned long)g_setDiagOver);
 }
 
 /* ---- Phase actions (called by scheduler at end of phase) ---- */
@@ -2293,6 +2322,15 @@ static void setProcess() {
     if (!r || zinfo->terminationConditionMet) return;
     const bool rt = !(g_cosim_mode && g_cosim_no_offload);   // a no-offload run's records are on the phase grid
     r->setRealTime(rt);
+    {   // (1.14.0) the settlement diagnostic: its measured ledger from the first phase on
+        static bool diagRead = false;
+        if (!diagRead) {
+            diagRead = true;
+            const char* e = getenv("PIMID_SETTLE_DIAG");
+            g_setDiag = e && !strcmp(e, "1");
+            if (g_setDiag) r->setMeasuredLedger(true);
+        }
+    }
     if (!rt || g_setPinned) return;   // until every rank has entered and run (the cut hold's pin), as the cut stays at 0
     std::lock_guard<std::mutex> g(g_setMu);
     const uint32_t n = std::min<uint32_t>(zinfo->numCores, MAX_THREADS);
@@ -6241,6 +6279,7 @@ static int setAdvance(uint32_t tid, int64_t& mv, bool drop) {
     { std::lock_guard<std::mutex> g(g_setMu); a = b->a[i]; rel = b->rel; }
     leave();
     if (!ok) return -1;
+    setDiagNote(zinfo->dramReplay, a.core, a.m.seq, a.adj);   // (1.14.0)
     zinfo->dramReplay->settleApply(a.core, a.adj);
     g_setSkipped[tid] = false;
     mv = (int64_t)rel - (int64_t)roiRelCycles(tid);
@@ -6288,6 +6327,7 @@ static int setRecvWait(uint32_t tid, SetMsg* m, uint64_t arrival, uint64_t cur, 
     if (!ok) return -1;
     int64_t adjS = 0, adjR = 0;
     const int64_t res = setRecvAt(x, adjS, adjR);
+    setDiagNote(zinfo->dramReplay, x.core, x.m.seq, adjR);   // (1.14.0)
     zinfo->dramReplay->settleApply(x.core, adjR);
     g_setSkipped[tid] = false;
     {

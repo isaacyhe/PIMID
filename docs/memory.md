@@ -127,7 +127,10 @@ once the controller has run for it; nor does a rank parked in message passing co
 its wait ends. The run log's `[settle]` line counts the settled barriers and messages, these
 unbounded runs, the held PE-phases, the balance applied at the rendezvous, how far the senders' balances moved the
 arrivals, and the accesses issued behind the controller's clock. A rank on a host core, and a rendezvous outside the
-ROI, keep the settling at message-passing entry.
+ROI, keep the settling at message-passing entry. With `PIMID_SETTLE_DIAG=1` (since 1.14.3; no timing change) a second
+`[settle] diagnostic` line compares each later move a rank takes at a barrier exit or a receive with the latency its
+core measured, since its previous one, for the accesses it waited for (a DMA transfer and a flush's wait included): a
+ratio above 1 would move the rank later than its accesses took, a wait counted twice.
 
 **DDR5 host commands at bank-parallel placements (1.12.169, 1.12.173).** At `BANK` and
 `BANK_GROUP` placement the replayed controller is bank-parallel: a PE's data stays inside its

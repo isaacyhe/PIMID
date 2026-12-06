@@ -1456,6 +1456,7 @@ void DramEpochReplay::recDmaClose(CoreCL& k) {
         const double d = ((double)k.dmaComp - k.dmaChgEnd) / k.dmaTpc;
         k.diff += d; recDma_ += d; recDmaN_++;
         ledAdd(k, k.dmaSeq, d);   // (1.12.216): at the transfer's latest line
+        if (k.dmaComp > k.dmaT0) ledMAdd(k, k.dmaSeq, ((double)k.dmaComp - k.dmaT0) / k.dmaTpc);   // (1.14.0): the transfer's measured time
     }
     if (k.dmaComp) { k.lastDoneT = k.dmaComp; k.lastChgEndS = k.pendChgEndS; k.roiDoneT = k.dmaComp; k.roiChgEndS = k.pendChgEndS; }   // (1.12.189): the core goes on after its last line (dmaComp: ROI lines only)
     k.dmaOpen = 0; k.dmaComp = 0; k.dmaChgEnd = 0.0;
@@ -1542,6 +1543,7 @@ void DramEpochReplay::clRelease(CoreCL& k) {
                 const double w = (k.fenceT - t) / ticksPerCycle_;
                 k.diff += w;
                 ledAdd(k, h.r.seq, w);
+                ledMAdd(k, h.r.seq, w);   // (1.14.0): a wait the core took
                 fenceWait_ += w;
                 fenceHeldN_++;
                 t = k.fenceT;
@@ -1655,6 +1657,7 @@ void DramEpochReplay::recDone(std::map<uint64_t, EpochAcc>::iterator a, uint32_t
     }
     k->second.diff += (double)d / ov;
     ledAdd(k->second, seq, (double)d / ov);   // (1.12.216)
+    ledMAdd(k->second, seq, (double)meas / ov);   // (1.14.0): the settlement diagnostic's measured ledger
     k->second.host = host;
     recCredit_[cls] += (double)d / ov;
 }
@@ -2042,6 +2045,19 @@ double DramEpochReplay::balanceAt(uint32_t core, uint64_t seq) {
     return b;
 }
 
+double DramEpochReplay::measuredBefore(uint32_t core, uint64_t seq) {   // (1.14.0)
+    if (!sys_ || !clOn() || !ledMOn_) return 0.0;
+    futex_lock(&lock_);
+    double m = 0.0;
+    auto it = cl_.find(core);
+    if (it != cl_.end()) {
+        m = it->second.ledMBase;
+        for (auto e = it->second.ledM.begin(); e != it->second.ledM.end() && e->first < seq; ++e) m += e->second;
+    }
+    futex_unlock(&lock_);
+    return m;
+}
+
 bool DramEpochReplay::openBefore(uint32_t core, uint64_t seq) {
     if (!sys_ || !clOn()) return false;
     futex_lock(&lock_);
@@ -2106,6 +2122,9 @@ void DramEpochReplay::settlePrune(uint32_t core, uint64_t below) {
         auto e = k.led.begin();
         for (; e != k.led.end() && e->first < below; ++e) k.ledBase += e->second;
         k.led.erase(k.led.begin(), e);
+        auto em = k.ledM.begin();   // (1.14.0)
+        for (; em != k.ledM.end() && em->first < below; ++em) k.ledMBase += em->second;
+        k.ledM.erase(k.ledM.begin(), em);
         k.ledCut = below;
     }
     futex_unlock(&lock_);
@@ -3105,6 +3124,7 @@ std::vector<size_t> DramEpochReplay::settleNext(const std::vector<std::vector<st
 }
 void DramEpochReplay::runTo(uint64_t) {}
 double DramEpochReplay::balanceAt(uint32_t, uint64_t) { return 0.0; }
+double DramEpochReplay::measuredBefore(uint32_t, uint64_t) { return 0.0; }
 bool DramEpochReplay::openBefore(uint32_t, uint64_t) { return false; }
 double DramEpochReplay::shiftOf(uint32_t) { return 0.0; }
 uint64_t DramEpochReplay::clockCycles() { return 0; }

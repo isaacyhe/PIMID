@@ -301,6 +301,10 @@ class DramEpochReplay {
     std::vector<size_t> settleNext(const std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& sets, uint64_t until, bool& ran, bool& step);
     void runTo(uint64_t until);
     double balanceAt(uint32_t core, uint64_t seq);
+    /* (1.14.0) the settlement diagnostic (PIMID_SETTLE_DIAG): the measured latency of the accesses the core waited for,
+     * before sequence number seq, since the ROI (the replay's cycles, as balanceAt's) */
+    double measuredBefore(uint32_t core, uint64_t seq);
+    void setMeasuredLedger(bool on) { ledMOn_ = on; }
     bool openBefore(uint32_t core, uint64_t seq);
     double shiftOf(uint32_t core);
     uint64_t clockCycles();   // the controller's clock on the stamps' axis
@@ -352,6 +356,8 @@ class DramEpochReplay {
         std::multiset<uint64_t> live;         // (1.12.216) the sequence numbers of its accesses it waits for, fed and not completed
         std::map<uint64_t, double> led;       // (1.12.216) its balance by sequence number (settleMark): what each event added
         double ledBase = 0.0; uint64_t ledCut = 0;   //   the entries folded (before ledCut)
+        std::map<uint64_t, double> ledM;      // (1.14.0) the settlement diagnostic (measuredBefore): each waited-for access's
+        double ledMBase = 0.0;                //   measured latency by sequence number, the folded entries in ledMBase
         uint64_t dmaSeq = 0;                  // (1.12.216) the open DMA transfer's latest line (its sequence number)
         bool rt = false;                      // (1.12.216) a settling core: an access released behind the clock makes it wait
         double repNeed = 0.0;                 // the delays it must have received, by the gate (REP throttle, clRelease)
@@ -373,10 +379,15 @@ class DramEpochReplay {
     void recDone(std::map<uint64_t, EpochAcc>::iterator a, uint32_t core, uint32_t mi, bool wr, bool hold, bool out, bool boot,
                  uint64_t meas, uint32_t chg, uint64_t doneTick = 0, uint32_t dmab = 0, uint64_t seq = 0);   // (1.12.216): seq, the record's
     void ledAdd(CoreCL& k, uint64_t key, double v) { if (key < k.ledCut) k.ledBase += v; else k.led[key] += v; }   // (1.12.216)
+    void ledMAdd(CoreCL& k, uint64_t key, double v) {   // (1.14.0) the settlement diagnostic's measured ledger
+        if (!ledMOn_) return;
+        if (key < k.ledCut) k.ledMBase += v; else k.ledM[key] += v;
+    }
     void liveDone(uint32_t core, uint64_t seq);   // (1.12.216): an access its core waited for completed
     void feedAll();                               // (1.12.216): every pending record to its core's queue (setRealTime)
     std::unique_ptr<uint64_t[]> seqA_, maxS_;     // (1.12.216) per core: its sequence (settleMark), its latest ROI stamp recorded
     bool realTime_ = false;                       // (1.12.216): see setRealTime
+    bool ledMOn_ = false;                         // (1.14.0): the measured ledger (setMeasuredLedger), off by default
     uint64_t setCalls_ = 0, setTicks_ = 0, lateN_ = 0, lateT_ = 0;   // (1.12.216): settleNext / runTo; ROI accesses a core issued behind the clock
     double setDelayed_ = 0.0, setRewound_ = 0.0;
     void recDmaClose(CoreCL& k);   // (1.12.189)
