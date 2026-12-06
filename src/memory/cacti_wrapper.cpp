@@ -542,12 +542,14 @@ int CACTIWrapper::generationTableNm(const std::string& tech) {
     const int table_nm = (tech == "DDR3") ? 32 : 22;
     static std::set<std::string> announced_techs;
     if (announced_techs.insert(tech).second) {
-        std::cerr << "[dram] NOTE: CACTI's DRAM columns exist at 32 nm and "
-                     "22 nm only. Every generation class from 1x to 1a is "
-                     "characterized from the SAME 22 nm table (DDR3's 3x/2x "
-                     "from the 32 nm one), so a printed generation class names "
-                     "the die generation the vendor sells, NOT a node this run "
-                     "simulated separately. '" << tech << "' -> CACTI "
+        /* (1.14.0) the vendored tables: comm-dram in all five (22, 32, 45, 65, 90 nm), lp-dram from 32 nm up */
+        std::cerr << "[dram] NOTE: a DRAM generation is characterized from one "
+                     "CACTI table: every generation class from 1x to 1a from "
+                     "the 22 nm table (DDR3's 3x/2x from the 32 nm one), so a "
+                     "printed generation class names the die generation the "
+                     "vendor sells, NOT a node this run simulated separately "
+                     "(CACTI's DRAM columns: comm-dram at 22, 32, 45, 65 and 90 "
+                     "nm, lp-dram at 32 nm and above). '" << tech << "' -> CACTI "
                   << table_nm << " nm." << std::endl;
     }
     return table_nm;

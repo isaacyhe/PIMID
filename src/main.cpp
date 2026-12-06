@@ -14082,16 +14082,16 @@ static void applyDieProcessNode(pimid::McPATWrapper::SystemConfig& mcfg, const U
         mcfg.dram_periph_table_nm = dn;
         mcfg.tech_node_nm = dn;
         if (config.proc_dram_family > 0) mcfg.dram_periph_device = config.proc_dram_family;
-        if (config.proc_logic_node_nm > 0) mcfg.logic_die_node_nm = config.proc_logic_node_nm;
+        /* (1.14.0) the logic die's routers at the logic node, as its links (dieProcessLogicNode): before, without
+         * process.logic_die.node_nm they took the chip node, the DRAM die's */
+        mcfg.logic_die_node_nm = dieProcessLogicNode(config);
         std::cout << "  [tech] " << label << "per-die process: DRAM die (PEs, their caches and controllers, on-die"
                      " NoC levels) at " << dn << " nm, CACTI " << (mcfg.dram_periph_device == 3 ? "lp-dram" : "comm-dram")
                   << " periphery (" << (config.proc_dram_node_nm > 0 ? "process.dram_die.node_nm"
                                       : !config.proc_dram_generation.empty() ? "process.dram_die.generation " + config.proc_dram_generation
                                       : "the memory technology's generation")
-                  << "); logic die (off-die NoC levels, link controller) at "
-                  << (config.proc_logic_node_nm > 0 ? std::to_string(config.proc_logic_node_nm) + " nm (process.logic_die.node_nm)"
-                                                    : std::string("the chip node ") + std::to_string(dn) + " nm for its routers and "
-                                                      + std::to_string(dieProcessLogicNode(config)) + " nm for its links (today's default)")
+                  << "); logic die (off-die NoC levels, link controller) at " << dieProcessLogicNode(config) << " nm"
+                  << (config.proc_logic_node_nm > 0 ? " (process.logic_die.node_nm)" : " (the run's logic node)")
                   << std::endl;
     } else {
         if (config.proc_logic_node_nm > 0) mcfg.tech_node_nm = config.proc_logic_node_nm;
@@ -28692,8 +28692,8 @@ int main(int argc, char** argv) {
             std::ostringstream ns;
             for (int n : off22) ns << (ns.tellp() > 0 ? ", " : "") << n;
             std::cout << "[config] held at every process node (measured parts and interface figures, not scaled with"
-                         " the node; this run configures " << ns.str() << " nm): the DRAM array's area and IDD energy"
-                         " (its part record), the DRAM interface PHY energy, idle and static (CACTI-IO and the measured"
+                         " the node; this run configures " << ns.str() << " nm): the DRAM array's area, IDD energy and JEDEC"
+                         " timing (its part record), the DRAM interface PHY energy, idle and static (CACTI-IO and the measured"
                          " HBM PHYs), the SerDes link classes (each at its published node), the RDIMM register and the TSV"
                          " capacitance"
                       << (*off22.rbegin() > 45 ? "; above 45 nm the device element's gate-level wire-load (1.62) and"

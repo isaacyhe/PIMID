@@ -6,6 +6,19 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.4 -- The logic die's NoC routers at the logic node when the PEs are on the DRAM die
+
+With PEs on the DRAM die and `process.dram_die` given, the off-die (logic-die) NoC routers took the DRAM die's node
+unless `process.logic_die.node_nm` was set, while the off-die links already took the run's logic node. The routers now
+take it too, and the per-die process line says which node and why. Two text lines change as well: the line that lists
+what stays held off 22 nm names the DRAM's JEDEC timing (its part record) with its area and IDD, and the DRAM table
+note no longer says CACTI's DRAM columns exist at 32 and 22 nm only (comm-dram has a column in all five tables, 22-90
+nm, and lp-dram from 32 nm up; the table each generation uses does not change).
+- **Data impact.** Only a configuration with a `process.dram_die` block and no `process.logic_die.node_nm`. DDR4,
+  `BANK` placement, 4 ALU PEs, `process.dram_die.node_nm: 32`: the logic-die router at 22 nm instead of 32 nm, its NoC
+  power 3.94 -> 1.13 mW and logic-die area 0.060 -> 0.023 mm^2. No shipped example and none of the 1.12.300
+  design-space configurations has a process block.
+
 ## 1.14.3 -- OS mode refuses a polled PE wait that could not start; a settlement diagnostic (`PIMID_SETTLE_DIAG=1`)
 
 **(1)** A rank that waits for its PE by polling (`PIMID_PE_WAIT=poll`) keeps its guest CPU, so with more MPI ranks
