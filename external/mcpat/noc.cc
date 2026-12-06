@@ -101,8 +101,7 @@ router_accesses(0)
 	 * reads -- wire RC, repeaters, TSV geometry, device leakage -- follows. */
 	if (XML->sys.NoC[ithNoC].tech_node > 0)
 	{
-		interface_ip.F_sz_nm = XML->sys.NoC[ithNoC].tech_node;
-		interface_ip.F_sz_um = interface_ip.F_sz_nm / 1000;
+		pimid_set_node(&interface_ip, XML->sys.NoC[ithNoC].tech_node);   /* 1.14 (WS1 S2): label + geometric scale */
 	}
 	local_result=init_interface(&interface_ip);
 	scktRatio = g_tp.sckt_co_eff;
@@ -386,9 +385,9 @@ void NoC::init_router()
 		const double xbar = router->crossbar.power.readOp.dynamic;
 		const double kAbsurdRatio = 100.0;
 		if (xbar > 0.0 && buf / xbar > kAbsurdRatio &&
-		    warned_nodes.insert(g_ip->F_sz_nm).second) {
+		    warned_nodes.insert((int)pimid_node_label(g_ip)).second) {
 			std::cerr
-			  << "[NoC] WARNING: at " << g_ip->F_sz_nm << " nm the router's"
+			  << "[NoC] WARNING: at " << pimid_node_label(g_ip) << " nm the router's"
 			     " input BUFFER is priced at " << (buf / xbar)
 			  << "x its own crossbar (buffer " << buf << " J/access,"
 			     " crossbar " << xbar << ", arbiter "
@@ -408,7 +407,7 @@ void NoC::init_router()
 	{   /* PIMID (1.12.150): the published-router calibration, per shape (pimid_router_cal) */
 		const PimidRouterCal c = pimid_router_cal(M_traffic_pattern);
 		const double I = nocdynp.input_ports;
-		const double fl = (nocdynp.clockRate / 1e9) * g_ip->F_sz_nm;   /* GHz x nm */
+		const double fl = (nocdynp.clockRate / 1e9) * pimid_node_label(g_ip);   /* GHz x nm (the node's label, 1.14) */
 		bool shape_sourced = false; const char* shape_src = "";
 		const double s_shape = pimid_router_shape(nocdynp.input_ports, nocdynp.flit_size, M_traffic_pattern, &shape_sourced, &shape_src);
 		const double k = pimid_router_k(c, fl) * s_shape;
@@ -435,7 +434,7 @@ void NoC::init_router()
 		const double bits = I * nocdynp.virtual_channel_per_port * nocdynp.input_buffer_entries_per_vc * nocdynp.flit_size;
 		pimid::debugStream(std::cerr) << "  [noc] noc" << ithNoC << " router (" << nocdynp.input_ports << " ports, "
 		          << nocdynp.flit_size << " b, " << nocdynp.virtual_channel_per_port << " VCs x "
-		          << nocdynp.input_buffer_entries_per_vc << " entries, " << g_ip->F_sz_nm << " nm, "
+		          << nocdynp.input_buffer_entries_per_vc << " entries, " << pimid_node_label(g_ip) << " nm, "
 		          << nocdynp.clockRate / 1e6 << " MHz): model " << a0 << " mm^2, leakage " << l0 << " W; "
 		          << (high ? "high radix: crossbar x kW + buffers x k" : "x k") << "; k " << k << " kW " << c.kW
 		          << " = " << a1 << " mm^2, leakage " << router->power.readOp.leakage << " W; buffered bits " << bits
@@ -643,7 +642,7 @@ void NoC ::init_link_bus(double link_len_)
 		          << " J (reference, not charged)" << std::endl;
 		pimid::debugStream(std::cerr) << "  [link] noc" << ithNoC << " TSV driver chain and table geometry (CACTI-3DD, Coarse = industry"
 		          << " reported, interconnect projection " << g_ip->ic_proj_type
-		          << ", " << g_ip->F_sz_nm << " nm table): pitch " << g_tp.tsv_pitch
+		          << ", " << pimid_node_label(g_ip) << " nm table): pitch " << g_tp.tsv_pitch
 		          << " um, diameter " << g_tp.tsv_diameter << " um, length "
 		          << g_tp.tsv_length << " um; C " << link_tsv->cap * 1e15
 		          << " fF, R " << link_tsv->res * 1e3 << " mOhm; driver stages "
@@ -677,7 +676,7 @@ void NoC ::init_link_bus(double link_len_)
 			const double bits = nocdynp.flit_size;
 			pimid::debugStream(std::cerr) << "  [link] noc" << ithNoC << " wire (McPAT interconnect, CACTI "
 			          << "wire model, type Global_ho (repeaters 0.8x size, 1.4x spacing of delay-optimal; Ho 2003), interconnect projection "
-			          << g_ip->ic_proj_type << ", " << g_ip->F_sz_nm << " nm table): "
+			          << g_ip->ic_proj_type << ", " << pimid_node_label(g_ip) << " nm table): "
 			          << "length " << link_len << " um ("
 			          << ((XML->sys.NoC[ithNoC].link_span_processor == 2)
 			                  ? "2 x sqrt(die area) / stops, ring loop"   /* PIMID */
@@ -704,7 +703,7 @@ void NoC ::init_link_bus(double link_len_)
 			const double bits = nocdynp.flit_size;
 			pimid::debugStream(std::cerr) << "  [link] noc" << ithNoC << " bus wire (McPAT interconnect, CACTI "
 			          << "wire model, type Global_ho (repeaters 0.8x size, 1.4x spacing of delay-optimal; Ho 2003), interconnect projection "
-			          << g_ip->ic_proj_type << ", " << g_ip->F_sz_nm << " nm table): "
+			          << g_ip->ic_proj_type << ", " << pimid_node_label(g_ip) << " nm table): "
 			          << "length " << link_len << " um (upstream bus derivation over "
 			          << nocdynp.horizontal_nodes << "x" << nocdynp.vertical_nodes << " nodes), "
 			          << bits << " b; per access: dynamic "

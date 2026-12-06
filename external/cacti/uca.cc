@@ -278,7 +278,7 @@ UCA::UCA(const DynamicParameter & dyn_p)
 				(int) (g_ip->cache_sz) << endl;
 		cout << "	Number of banks: " << (int) g_ip->nbanks << endl;
 		cout << "	Technology size (nm): " <<
-				g_ip->F_sz_nm << endl;
+				pimid_node_label(g_ip) << endl;
 		cout << "	Page size (bits): " << g_ip->page_sz_bits << endl;
 		cout << "	Burst depth: " << g_ip->burst_depth << endl;
 		cout << "	Chip IO width: " << g_ip->io_width << endl;

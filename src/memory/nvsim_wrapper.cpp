@@ -28,6 +28,7 @@
 #include "Wire.h"
 #include "global.h"
 #include "formula.h"
+#include "cacti/pimid_node.h"   // 1.14 (WS1 S2): the node's geometric scale
 #include "macros.h"
 
 // NVSim global pointers are declared as 'extern' in global.h and defined
@@ -1035,15 +1036,17 @@ void NVSimWrapper::runNVSim() {
             tech = new Technology();
         }
         /* (1.12.299): below NVSim's finest device table (7-21 nm) the 22 nm branch is read, its per-micrometre
-         * device parameters held, and the feature size set to the node, so every geometry NVSim draws from
-         * it (cells in F^2, transistor widths, the wire pitches) is at the node, as CACTI does there. NVSim
-         * initialised nothing below 22 nm. No interpolation follows: there is no second table. */
+         * device parameters held, and the feature size set to the node's geometric scale (since 1.14 F_geo,
+         * pimid_node.h; before, the node itself), so every geometry NVSim draws from it (cells in F^2,
+         * transistor widths, the wire pitches) is at that scale, as CACTI does there; featureSizeInNano keeps
+         * the node's label. NVSim initialised nothing below 22 nm. No interpolation follows: there is no
+         * second table. */
         int pn = nvsim_input_->processNode;
         const bool below_tables = (pn > 0 && pn < 22);
         if (below_tables) {
             tech->Initialize(22, nvsim_input_->deviceRoadmap);
             tech->featureSizeInNano = pn;
-            tech->featureSize = pn * 1e-9;
+            tech->featureSize = pimid_geo_nm(pn) * 1e-9;
         } else {
             tech->Initialize(nvsim_input_->processNode, nvsim_input_->deviceRoadmap);
         }

@@ -40,6 +40,7 @@
 #include <list>
 #include <iostream>
 #include "const.h"
+#include "pimid_node.h"   // PIMID 1.14 (WS1 S2): node label and geometric scale
 
 using namespace std;
 
@@ -197,8 +198,10 @@ class InputParameter
     unsigned int obj_func_leak_power;
     unsigned int obj_func_cycle_t;
 
-    double   F_sz_nm;          // feature size in nm
-    double   F_sz_um;          // feature size in um
+    double   F_sz_nm;          // feature size in nm (PIMID 1.14: the geometric scale F_geo of the node, pimid_node.h)
+    double   F_sz_um;          // feature size in um (the same)
+    double   node_nm = 0;      // PIMID 1.14 (WS1 S2): the node's label N (0: not set, the label is F_sz_nm); it chooses
+                               // the device tables and published node rows and is what is printed (pimid_set_node)
     // McPAT compatibility: voltage override fields (CACTI 6.5-P had these)
     bool     specific_hp_vdd;      // whether to have user defined vdd for HP
     double   hp_Vdd;               // user specified vdd for HP
@@ -361,6 +364,22 @@ class InputParameter
 
 	
 };
+
+/* PIMID 1.14 (WS1 S2): set a parameter set's node: the label N, and the geometric scale F_geo(N) every geometry is
+ * drawn at (pimid_node.h). At and above 22 nm the two are the same number. */
+static inline void pimid_set_node(InputParameter* ip, double node_nm)
+{
+	ip->node_nm = node_nm;
+	ip->F_sz_nm = pimid_geo_nm(node_nm);
+	ip->F_sz_um = ip->F_sz_nm / 1000.0;
+}
+/* the node's label: what chooses tables and published rows and what is printed. A label that no longer matches
+ * the feature size (F_sz set directly afterwards, as CACTI's own code may) is not used: F_sz is then the label. */
+static inline double pimid_node_label(const InputParameter* ip)
+{
+	if (!ip) return 0.0;
+	return (ip->node_nm > 0 && std::fabs(pimid_geo_nm(ip->node_nm) - ip->F_sz_nm) < 1e-9) ? ip->node_nm : ip->F_sz_nm;
+}
 
 
 typedef struct{

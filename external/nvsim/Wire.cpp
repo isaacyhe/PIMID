@@ -39,6 +39,7 @@
 #include "global.h"
 #include "formula.h"
 #include "constant.h"
+#include "../cacti/pimid_node.h"   /* PIMID 1.14 (WS1 S2): the node's geometric scale */
 #include <math.h>
 
 namespace nvsim {
@@ -472,13 +473,14 @@ void Wire::Initialize(int _featureSizeInNano, WireType _wireType, WireRepeaterTy
 		}
 	}
 
-	/* PIMID (1.12.299): below the finest wire table (7-21 nm) the 22 nm wire is drawn at the node: its pitch and
-	 * its absolute thicknesses (barrier, inter-layer dielectric) x N / 22, the cross-section kept in
-	 * proportion, as CACTI does there (external/cacti/parameter.cc). The chain above gave the 22 nm
-	 * geometry to every node at or below 22 nm. */
+	/* PIMID (1.12.299): below the finest wire table (7-21 nm) the 22 nm wire is drawn at the node's geometric
+	 * scale F (since 1.14 F_geo, pimid_node.h; before, the node itself): its pitch and its absolute thicknesses
+	 * (barrier, inter-layer dielectric) x F / 22, the cross-section kept in proportion, as CACTI does there
+	 * (external/cacti/parameter.cc). The chain above gave the 22 nm geometry to every node at or below 22 nm. */
 	if (_featureSizeInNano > 0 && _featureSizeInNano < 22) {
-		const double s = _featureSizeInNano / 22.0;
-		featureSize = _featureSizeInNano * 1e-9;
+		const double fgeo = pimid_geo_nm(_featureSizeInNano);
+		const double s = fgeo / 22.0;
+		featureSize = fgeo * 1e-9;
 		wirePitch *= s;
 		ildThickness *= s;
 		barrierThickness *= s;

@@ -523,7 +523,8 @@ void InterconnectType::assign(const string & in_file, int projection_type, int t
 		}
 	}
 	
-	/* PIMID (1.12.298): below the finest table (7-21 nm) the wire is drawn at the node: its absolute thicknesses
+	/* PIMID (1.12.298): below the finest table (7-21 nm) the wire is drawn at F_sz (since 1.14 the node's geometric
+	 * scale F_geo, pimid_node.h; before, the node itself): its absolute thicknesses
 	 * (barrier, dishing, inter-layer dielectric) shrink with F as the pitch does just below, so the wire keeps
 	 * the 22 nm cross-section in proportion (capacitance per um held, resistance per um ~ 1/F^2). Unscaled,
 	 * the 3 nm barriers would take a growing share of a wire 1.25 F wide. */
@@ -859,9 +860,10 @@ void TechnologyParameter::find_upper_and_lower_tech(double technology, int &tech
 	else if (technology < 22 && technology >= 7)
 	{
 		/* PIMID (1.12.298): a node below the finest table (7 to 21 nm) reads the 22 nm table alone: its
-		 * per-micrometre device and wire parameters are held, and every geometry is drawn at the
-		 * node itself (devices, cells and wire pitches are sized from F_sz_um below). It used to blend
-		 * 22nm.dat with 16nm.dat, a stub that carries no table (16-21 nm), and to throw below 16 nm. */
+		 * per-micrometre device and wire parameters are held. Every geometry is drawn at F_sz_um, since
+		 * 1.14 the node's geometric scale F_geo (pimid_node.h; 1.12.298 to 1.13 drew it at the node
+		 * itself). It used to blend 22nm.dat with 16nm.dat, a stub that carries no table (16-21 nm), and
+		 * to throw below 16 nm. */
 		tech_lo = 22;
 		in_file_lo = "tech_params/22nm.dat";
 		tech_hi = 22;
@@ -981,6 +983,10 @@ void TechnologyParameter::init(double technology, bool is_tag)
 
 
 	technology  = technology * 1000.0;  // in the unit of nm
+	/* PIMID 1.14 (WS1 S2): the tables are chosen by the node's label; the argument is the parameter set's own
+	 * feature size, the geometric scale (pimid_node.h), when the node was set with pimid_set_node */
+	if (g_ip && fabs(technology - g_ip->F_sz_nm) < 1e-9)
+		technology = pimid_node_label(g_ip);
 	
 	find_upper_and_lower_tech(technology, tech_lo,in_file_lo,tech_hi,in_file_hi);
 	// excluding some cases.

@@ -124,10 +124,9 @@ Processor::Processor(ParseXML *XML_interface)
    * wins inside noc.cc. */
   ip_logic_die = interface_ip;
   logic_die_override = false;
-  if (XML->sys.pimid_logic_die_node > 0 && XML->sys.pimid_logic_die_node != (int)interface_ip.F_sz_nm)
+  if (XML->sys.pimid_logic_die_node > 0 && XML->sys.pimid_logic_die_node != (int)pimid_node_label(&interface_ip))
   {
-	  ip_logic_die.F_sz_nm = XML->sys.pimid_logic_die_node;
-	  ip_logic_die.F_sz_um = ip_logic_die.F_sz_nm / 1000;
+	  pimid_set_node(&ip_logic_die, XML->sys.pimid_logic_die_node);   /* 1.14 (WS1 S2): label + geometric scale */
 	  logic_die_override = true;
   }
   if (XML->sys.pimid_logic_die_device_type >= 0 && XML->sys.pimid_logic_die_device_type != XML->sys.device_type)
@@ -147,10 +146,10 @@ Processor::Processor(ParseXML *XML_interface)
 	  return pimid_ip(pimid_fam1 && XML->sys.NoC[ni].on_dram_die);
   };
   if (logic_die_override)
-	  pimid::debugStream(std::cerr) << "[mcpat tech] per-die process: logic die " << ip_logic_die.F_sz_nm << " nm device "
+	  pimid::debugStream(std::cerr) << "[mcpat tech] per-die process: logic die " << pimid_node_label(&ip_logic_die) << " nm device "
 	            << ip_logic_die.data_arr_peri_global_tech_type << "; "
 	            << (pimid_fam1 ? "DRAM die (cores, caches, controllers, on-die NoC levels) " : "every component is on the logic die; chip ")
-	            << interface_ip.F_sz_nm << " nm device " << interface_ip.data_arr_peri_global_tech_type << std::endl;
+	            << pimid_node_label(&interface_ip) << " nm device " << interface_ip.data_arr_peri_global_tech_type << std::endl;
 
   for (i = 0;i < numCore; i++)
   {
@@ -1231,7 +1230,7 @@ Processor::Processor(ParseXML *XML_interface)
 		  tip.wt = Global;
 		  PimidTrunkDie td;
 		  td.name = (d == 1) ? "dram_die" : "logic_die";
-		  td.count = cnt; td.area_mm2 = a_die_um2 * 1e-6; td.leaves = 0; td.node_nm = tip.F_sz_nm; td.on = 0;
+		  td.count = cnt; td.area_mm2 = a_die_um2 * 1e-6; td.leaves = 0; td.node_nm = pimid_node_label(&tip); td.on = 0;
 		  td.peak_w = td.rt_w = td.ungated_w = td.leak_w = td.gate_w = 0;
 		  Component dsum;
 		  for (const auto &e : dom)
@@ -1263,7 +1262,7 @@ Processor::Processor(ParseXML *XML_interface)
 			  td.rt_w += tr.rt_power.readOp.dynamic;
 			  td.ungated_w += tr.rt_ungated;
 			  pimid::debugStream(std::cerr) << "[mcpat clock] " << own.str() << ": " << cnt << " die(s) of " << a_die_um2*1e-6 << " mm^2 (" << a_src
-			            << "), " << n_die << " root(s) per die, L " << tr.tree_len_um << " um at " << tip.F_sz_nm
+			            << "), " << n_die << " root(s) per die, L " << tr.tree_len_um << " um at " << pimid_node_label(&tip)
 			            << " nm; " << e_cyc << " J/cycle/die x " << f*1e-6 << " MHz x on " << on << " x " << cnt
 			            << (d == 1 && pimid_fam1 ? " x periphery dyn factor" : "") << " = " << tr.rt_power.readOp.dynamic
 			            << " W runtime (ungated " << tr.rt_ungated << " W); leakage " << tr.power.readOp.leakage
@@ -1646,8 +1645,7 @@ void Processor::set_proc_param()
 	interface_ip.int_prefetch_w = 1;
 	interface_ip.page_sz_bits   = 0;
 	interface_ip.temp = debug?360: XML->sys.temperature;
-	interface_ip.F_sz_nm         = debug?90:XML->sys.core_tech_node;//XML->sys.core_tech_node;
-	interface_ip.F_sz_um         = interface_ip.F_sz_nm / 1000;
+	pimid_set_node(&interface_ip, debug?90:XML->sys.core_tech_node);   /* 1.14 (WS1 S2): label + geometric scale */
 
 	//***********This section of code does not have real meaning, they are just to ensure all data will have initial value to prevent errors.
 	//They will be overridden  during each components initialization

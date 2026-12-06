@@ -6,6 +6,21 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.8 -- Below 22 nm, geometry is drawn at the node's geometric scale (F_geo)
+
+A process node's name N is a label; every geometry (device widths, cells in F^2, wire pitches and cross-sections,
+McPAT's area- and F-scaled energy rules, NVSim's cell area and feature size) is now drawn at its geometric scale
+F_geo(N) = 22 nm x sqrt(A(N) / 0.092 um^2), A the published 6T SRAM bitcell. At and above 22 nm F_geo = N. At 7 nm
+ASAP7's 122 bitcell (108 x 270 nm, 0.02916 um^2) gives 12.39 nm; between 7 and 22 nm no open bitcell is published, and
+F_geo is interpolated on log-log axes between the two anchors: 10 nm -> 14.8, 15 -> 18.2, 16 -> 18.8 nm. Since
+1.12.298 sub-22 nm geometry was drawn at N itself, about 3x too small in area at 7 nm.
+
+The label keeps choosing the device tables and every published per-node row (cell libraries, the wire-load and scaling
+trends, the router and clock-wire rows), and it is what the run prints.
+- **Data impact.** None at 22-90 nm (node sweep at 22, 28, 32, 45, 65 and 90 nm identical). Below 22 nm areas and the
+  energies drawn from geometry grow: at 7 nm an SRAM array is 0.00682 -> 0.02136 mm^2 (x3.13). The PCM example now
+  characterizes at 15 and 16 nm (before, NVSim found no design); at 7 and 10 nm it still does not.
+
 ## 1.14.7 -- A count of SE mode's shared DRAM rows (`PIMID_MAP_COUNT=1`), a diagnostic
 
 In SE mode a placed page's unit comes from the order it is first touched, while its DRAM row comes from its virtual

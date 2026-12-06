@@ -399,7 +399,7 @@ PCIeController::PCIeController(ParseXML *XML_interface,InputParameter* interface
 		  ucie_ref_ctrl_pj = (bits_per_cycle > 0.0) ? ctrl_dyn_per_cycle / bits_per_cycle * 1e12 : 0.0;
 		  pimid::debugStream(std::cerr) << "[link] CROSS-CHECK (McPAT PIMID 1.12.18, reference only, NOT charged): McPAT's own"
 		               " link controller dynamic (Cadence ChipEstimate 65 nm PCIe controller, scaled by McPAT"
-		               " to " << interface_ip.F_sz_nm << " nm, Vdd " << g_tp.peri_global.Vdd
+		               " to " << pimid_node_label(&interface_ip) << " nm, Vdd " << g_tp.peri_global.Vdd
 		            << " V) for this link (" << XML->sys.pcie.lanes << " lanes x " << XML->sys.pcie.lane_rate_gts
 		            << " GT/s, clock " << clock_mhz << " MHz) = " << ctrl_dyn_per_cycle << " J/cycle / "
 		            << bits_per_cycle << " bit/cycle = " << ucie_ref_ctrl_pj << " pJ/bit, beside the applied digital"
@@ -911,7 +911,7 @@ void PCIeController::set_pcie_param()
 		   *   node row. */
 		  ucie_user_pj = (XML->sys.pcie.phy_pj_per_bit >= 0.0);
 		  ucie_node_nm = (XML->sys.pcie.link_node_nm > 0) ? XML->sys.pcie.link_node_nm
-		                                                  : (int)(interface_ip.F_sz_nm + 0.5);
+		                                                  : (int)(pimid_node_label(&interface_ip) + 0.5);
 		  const char* pkg_s = (pkg == 1) ? "advanced" : "standard";
 		  const double cdn_ap = 0.29, cdn_sp = 0.52;   /* [CDN26], 3 nm, 16 Gb/s */
 		  const double int_sp = 1.2;                   /* [INT26], 22 nm, 48 Gb/s */

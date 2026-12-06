@@ -279,7 +279,7 @@ void Router::buffer_stats()
      * follow this exit was unreachable and is deleted (1.11.88). */
     std::cerr << "[cacti] FATAL: the router input-buffer Mat returned a"
                  " non-finite dynamic energy (" << buff.power.readOp.dynamic
-              << ") at " << g_ip->F_sz_nm << " nm for a " << (int)vc_buffer_size
+              << ") at " << pimid_node_label(g_ip) << " nm for a " << (int)vc_buffer_size
               << " x " << ((int)flit_size*(int)vc_count) << " buffer ("
               << (int)vc_count << " VCs x " << (int)flit_size << " b). The"
                  " analytical estimate this build used to substitute was"
@@ -319,7 +319,7 @@ void Router::buffer_stats()
       !std::isfinite(buffer.area.get_area())) {
     std::cerr << "[cacti] FATAL: the router input-buffer Mat returned a"
                  " non-finite AREA (w " << buffer.area.w << " um, h "
-              << buffer.area.h << " um) at " << g_ip->F_sz_nm << " nm for a "
+              << buffer.area.h << " um) at " << pimid_node_label(g_ip) << " nm for a "
               << (int)vc_buffer_size << " x "
               << ((int)flit_size*(int)vc_count) << " buffer ("
               << (int)vc_count << " VCs x " << (int)flit_size << " b). This"

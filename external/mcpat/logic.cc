@@ -209,7 +209,7 @@ bool pimid_dst_energy_at(double nm, double &e)
 double pimid_logic_op_scale(double src_nm, double src_vdd, bool *silicon)
 {
 	double es = 0, er = 0;
-	const double run_nm = g_ip ? g_ip->F_sz_nm : 0.0;
+	const double run_nm = g_ip ? pimid_node_label(g_ip) : 0.0;   /* 1.14 (WS1 S2): published rows by the label */
 	if (pimid_dst_energy(src_nm, es) && pimid_dst_energy(run_nm, er) && es > 0)
 	{
 		if (silicon) *silicon = true;
@@ -232,12 +232,12 @@ double pimid_node_energy_scale(double src_nm, double src_vdd, double *c_src_o, d
 	 * be the run node's width with the source node's per-um capacitance: the linear shrink
 	 * F_run/F_src was missing from k (45 -> 32 nm 0.876 instead of ~0.62; 45 -> 22 nm 0.541 instead
 	 * of ~0.26), and C_inv(45 nm) came out 0.371 fF in a 32 nm run but 0.252 fF in a 22 nm run. */
-	const double f_um_saved = g_ip->F_sz_um, f_nm_saved = g_ip->F_sz_nm;
-	g_ip->F_sz_um = src_nm/1000.0; g_ip->F_sz_nm = src_nm;
-	init_tech_params(src_nm/1000.0, false);
+	const double f_um_saved = g_ip->F_sz_um, f_nm_saved = g_ip->F_sz_nm, node_saved = g_ip->node_nm;
+	pimid_set_node(g_ip, src_nm);   /* 1.14 (WS1 S2): the source node's label, drawn at its geometric scale */
+	init_tech_params(g_ip->F_sz_um, false);
 	const double c_src = pimid_min_inv_switch_cap();
 	const double v_src_cacti = g_tp.peri_global.Vdd;
-	g_ip->F_sz_um = f_um_saved; g_ip->F_sz_nm = f_nm_saved;
+	g_ip->F_sz_um = f_um_saved; g_ip->F_sz_nm = f_nm_saved; g_ip->node_nm = node_saved;
 	g_tp = tp_saved;   /* the run's tables, exactly as they were */
 	if (c_src_o) *c_src_o = c_src;
 	if (c_run_o) *c_run_o = c_run;
@@ -529,13 +529,13 @@ void DFFCell::compute_DFF_cell()
 	    * published libraries, node-scaled (pimid_dff_published above); McPAT's NAND2 values are printed beside. */
 	   {
 		   PimidDffPub pub;
-		   if (g_ip && pimid_dff_published(g_ip->F_sz_nm, g_tp.peri_global.Vdd, pub))
+		   if (g_ip && pimid_dff_published(pimid_node_label(g_ip), g_tp.peri_global.Vdd, pub))
 		   {
 			   const double v2 = g_tp.peri_global.Vdd * g_tp.peri_global.Vdd;
 			   static std::set<std::pair<long, long> > shown;
-			   const std::pair<long, long> key((long)(g_ip->F_sz_nm * 100), (long)(g_tp.peri_global.Vdd * 1000));
+			   const std::pair<long, long> key((long)(pimid_node_label(g_ip) * 100), (long)(g_tp.peri_global.Vdd * 1000));
 			   if (shown.insert(key).second)
-				   pimid::debugStream(std::cerr) << "[mcpat dff] register at " << g_ip->F_sz_nm << " nm, " << g_tp.peri_global.Vdd << " V: "
+				   pimid::debugStream(std::cerr) << "[mcpat dff] register at " << pimid_node_label(g_ip) << " nm, " << g_tp.peri_global.Vdd << " V: "
 				             << pub.lib << " (the nearest published library), energy ratio APPLIED " << pub.ratio
 				             << (pub.dst ? " (DeepScaleTool, Sarangi & Baas ISCAS 2021, 45 nm -> run node, x (1.0/1.10)^2; voltage-less "
 				                         : " (Stillmaker & Baas pair midpoint; DeepScaleTool does not cover this case")
@@ -854,7 +854,7 @@ void ClockNetwork::compute(const InputParameter *configure_interface, const stri
 	if (span_is_clocked_logic)
 	{   /* PIMID (1.12.67): a core's local clock nets at measured silicon capacitance */
 		double c_sil = 0.0; std::string s;
-		if (pimid_clock_local_wire_c(l_ip.F_sz_nm, c_sil, s)) { c_local_per_um = c_sil; c_local_source = s; }
+		if (pimid_clock_local_wire_c(pimid_node_label(&l_ip), c_sil, s)) { c_local_per_um = c_sil; c_local_source = s; }
 		else c_local_source = "CACTI local wire (NO PUBLISHED SOURCE FOUND for a silicon value at this node)";
 	}
 	const double c_net_local = local_len_um * c_local_per_um;
@@ -1309,7 +1309,7 @@ FunctionalUnit::FunctionalUnit(ParseXML *XML_interface, int ithCore_, InputParam
 		bool sil = false;
 		const double k45 = pimid_logic_op_scale(45.0, 0.9, &sil);   /* (1.12.33, Z12): published silicon */
 		pimid_pub = (k45 > 0);
-		pimid::debugStream(std::cerr) << "[mcpat fpu] core" << ithCore << " node scaling 45 -> " << interface_ip.F_sz_nm
+		pimid::debugStream(std::cerr) << "[mcpat fpu] core" << ithCore << " node scaling 45 -> " << pimid_node_label(&interface_ip)
 		          << " nm (CACTI tables, device type of this core): C_inv " << c_src*1e15 << " fF -> " << c_run*1e15
 		          << " fF, Vdd 0.9 V (source, as printed) -> " << v_run << " V (CACTI run node; CACTI's own 45 nm Vdd is "
 		          << v_src_cacti << " V) => factor " << k45_cacti << " (reference); USED: "
@@ -1383,7 +1383,7 @@ FunctionalUnit::FunctionalUnit(ParseXML *XML_interface, int ithCore_, InputParam
 		}
 		pimid::debugStream(std::cerr) << "[mcpat int] core" << ithCore << " " << (alu ? "ALU" : "MUL") << " published (Horowitz ISSCC 2014"
 		          << " Fig. 1.1.9, 45 nm 0.9 V): " << (alu ? "Add 8 bit 0.03 pJ, 32 bit 0.1 pJ" : "Mult 8 bit 0.2 pJ, 32 bit 3.1 pJ")
-		          << "; node scaling 45 -> " << interface_ip.F_sz_nm << " nm: C_inv " << c_src*1e15 << " fF -> " << c_run*1e15
+		          << "; node scaling 45 -> " << pimid_node_label(&interface_ip) << " nm: C_inv " << c_src*1e15 << " fF -> " << c_run*1e15
 		          << " fF, Vdd 0.9 V -> " << v_run << " V => CACTI factor " << k45_cacti << " (reference); USED "
 		          << (sil ? "published-silicon ratio (DeepScaleTool, ISCAS 2021; voltage-less) " : "CACTI ratio (node outside the silicon fit) ")
 		          << k45 << ": 8 bit " << pimid_int_e[0]*1e12

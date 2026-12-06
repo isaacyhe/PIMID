@@ -216,7 +216,7 @@ InputParameter::parse_cfg(const string & in_file)
 
     if (!strncmp("-technology", line, strlen("-technology"))) {
       sscanf(line, "-technology (u) %lf", &(F_sz_um));
-      F_sz_nm = F_sz_um*1000;
+      pimid_set_node(this, F_sz_um*1000);   // PIMID 1.14 (WS1 S2): the label, and F_sz at its geometric scale
       continue;
     }
 
@@ -1130,7 +1130,7 @@ InputParameter::display_ip()
 	  cout << "Search ports                  : " << num_search_ports << endl;
   }
   cout << "Cache banks (UCA)             : " << nbanks << endl;
-  cout << "Technology                    : " << F_sz_um << endl;
+  cout << "Technology                    : " << pimid_node_label(this) / 1000 << endl;
   cout << "Temperature                   : " << temp << endl;
   cout << "Tag size                      : " << tag_w << endl;
   if (is_cache) 
@@ -1531,8 +1531,7 @@ uca_org_t cacti_interface(
   g_ip->temp = temp;
   g_ip->ed = ed_ed2_none;
 
-  g_ip->F_sz_nm         = tech_node;
-  g_ip->F_sz_um         = tech_node / 1000;
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache ==1) ? true : false;
   g_ip->pure_ram        = (cache ==0) ? true : false;
@@ -1788,8 +1787,7 @@ uca_org_t cacti_interface(
 
   g_ip->temp = temp;
 
-  g_ip->F_sz_nm         = tech_node;
-  g_ip->F_sz_um         = tech_node / 1000;
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache != 0) ? true : false;
   g_ip->rpters_in_htree = (REPEATERS_IN_HTREE_SEGMENTS_in != 0) ? true : false;
@@ -1928,8 +1926,7 @@ uca_org_t cacti_interface(
   g_ip->temp = temp;
   g_ip->ed = ed_ed2_none;
 
-  g_ip->F_sz_nm         = tech_node;
-  g_ip->F_sz_um         = tech_node / 1000;
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache ==1) ? true : false;
   g_ip->pure_ram        = (cache ==0) ? true : false;
@@ -2437,7 +2434,7 @@ void output_data_csv_3dd(const uca_org_t & fin_res)
       file << "area_IOSA, ";
       file << endl;
     }
-    file << g_ip->F_sz_nm << ", ";
+    file << pimid_node_label(g_ip) << ", ";
     file << g_ip->num_die_3d << ", ";
     file << g_ip->cache_sz * 1024 / g_ip->num_die_3d << ", ";
     file << g_ip->nbanks << ", ";
@@ -2704,7 +2701,7 @@ void output_data_csv(const uca_org_t & fin_res, string fn)
 //      file << "Aspect ratio";
       file << endl;
     }
-    file << g_ip->F_sz_nm << ", ";
+    file << pimid_node_label(g_ip) << ", ";
     file << g_ip->cache_sz << ", ";
     file << g_ip->nbanks << ", ";
     file << g_ip->tag_assoc << ", ";
@@ -2836,7 +2833,7 @@ void output_UCA(uca_org_t *fr)
 				cout << "	TSV projection: ITRS aggressive"  << endl;
 		}
 		cout << "	Number of banks: " << (int) g_ip->nbanks << endl;
-		cout << "	Technology size (nm): " << g_ip->F_sz_nm << endl;
+		cout << "	Technology size (nm): " << pimid_node_label(g_ip) << endl;
 		cout << "	Page size (bits): " << g_ip->page_sz_bits << endl;
 		cout << "	Burst depth: " << g_ip->burst_depth << endl;
 		cout << "	Chip IO width: " << g_ip->io_width << endl;
@@ -2940,7 +2937,7 @@ void output_UCA(uca_org_t *fr)
 	  cout << "    search ports: " <<
 	      g_ip->num_search_ports << endl;
   cout << "    Technology size (nm): " <<
-    g_ip->F_sz_nm << endl << endl;
+    pimid_node_label(g_ip) << endl << endl;
 
   cout << "    Access time (ns): " << fr->access_time*1e9 << endl;
   cout << "    Cycle time (ns):  " << fr->cycle_time*1e9 << endl;
@@ -3721,7 +3718,7 @@ uca_org_t cacti_interface(InputParameter  * const local_interface)
     // CACTI exploration failed (e.g., structure too small for technology).
     // Return invalid result so McPAT can fall back to analytical estimates.
     cerr << "CACTI warning: " << e.what() << " (cache_sz=" << g_ip->cache_sz
-         << " line_sz=" << g_ip->line_sz << " F_sz_nm=" << g_ip->F_sz_nm << ")" << endl;
+         << " line_sz=" << g_ip->line_sz << " node_nm=" << pimid_node_label(g_ip) << ")" << endl;
     fin_res.valid = false;
     return fin_res;
   }

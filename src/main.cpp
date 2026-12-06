@@ -65,6 +65,7 @@
 #include "memory/nvsim_wrapper.h"
 #include "util/cache_warehouse.h"
 #include "memory/cacti_wrapper.h"
+#include "cacti/pimid_node.h"   // 1.14 (WS1 S2): the node's geometric scale F_geo
 #include "memory/ramulator_wrapper.h"
 #include "params/part_records.h"   // 1.11.94: shipped part records
 #include "memory/memory_model.h"
@@ -12293,18 +12294,22 @@ static void noteInterpolatedNode(int nm) {
               << " nm table (interpolated)" << std::endl;
 }
 /* (1.12.298): a node below CACTI's finest table (7-21 nm). It used to be refused, so such a run had no
- * timing, area or power. The tools now run at the node itself on the 22 nm table's per-micrometre
- * device and wire parameters, every geometry drawn at N (CACTI sizes devices, cells and wire pitches
- * from F: external/cacti/parameter.cc); McPAT's own node rules (the per-operation energies, the
- * published cells, the gate-level factors, the UCIe rows) apply at N as they are. One line says so. */
+ * timing, area or power. The tools run on the 22 nm table's per-micrometre device and wire parameters;
+ * since 1.14 (WS1 S2) every geometry is drawn at the node's geometric scale F_geo (external/cacti/
+ * pimid_node.h: the scale at which the published 6T bitcell matches 22 nm's 0.092 um^2; ASAP7's gives
+ * 12.4 nm at 7 nm, log-log to 22 nm between), not at N, which drew 7 nm areas about 3x too small.
+ * McPAT's own node rules (the per-operation energies, the published cells, the gate-level factors, the
+ * UCIe rows) apply at the label N as they are. One line says so. */
 static void noteSubTableNode(int nm) {
     if (!(nm > 0 && nm < 22)) return;
     static std::set<int> said;
     if (!said.insert(nm).second) return;
-    std::cout << "[tech] " << nm << " nm is below CACTI's finest table (22 nm): CACTI, McPAT and NVSim run at " << nm
-              << " nm on the 22 nm table's per-micrometre device parameters and wire materials, every geometry"
-                 " (devices, cells, wire cross-sections) drawn at " << nm << " nm, so the timing, energy and area all"
-                 " come from the tools at " << nm << " nm (extrapolated)"
+    char g[32]; snprintf(g, sizeof(g), "%.1f", pimid_geo_nm(nm));
+    std::cout << "[tech] " << nm << " nm is below CACTI's finest table (22 nm): CACTI, McPAT and NVSim run on the"
+                 " 22 nm table's per-micrometre device parameters and wire materials, every geometry (devices, cells,"
+                 " wire cross-sections) drawn at the node's geometric scale, " << g << " nm (the scale at which a 6T"
+                 " SRAM bitcell is 22 nm's 0.092 um^2: ASAP7's at 7 nm, log-log interpolated up to 22 nm), so the"
+                 " timing, energy and area come from the tools at that scale (extrapolated)"
               << std::endl;
 }
 static int validateTechNodeNm(int requested_nm, const char* site) {
@@ -12326,7 +12331,7 @@ static int validateTechNodeNm(int requested_nm, const char* site) {
               << ") is not supported. Valid nodes: 7 to 90 nm (CACTI's tables "
                  "at 22, 32, 45, 65 and 90 nm; a node between two tables is "
                  "interpolated from them; a node below 22 nm runs on the 22 nm table "
-                 "at its own feature size)." << std::endl;
+                 "at its geometric scale)." << std::endl;
     std::exit(1);
 }
 

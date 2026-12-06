@@ -73,7 +73,7 @@
 static const double PIMID_F1_ACT_LOGIC = 0.099, PIMID_F1_ACT_RF = 0.3;
 static double pimid_f1_wireload()
 {
-	const double nm = g_ip ? g_ip->F_sz_nm : 45.0;
+	const double nm = g_ip ? pimid_node_label(g_ip) : 45.0;   /* 1.14 (WS1 S2): published rows by the label */
 	if (!(nm > 0) || nm >= 45.0) return 1.62;
 	if (nm >= 15.0) return 1.62 + (1.83 - 1.62) * log(45.0 / nm) / log(45.0 / 15.0);
 	if (nm > 7.0) return 1.83 + (1.61 - 1.83) * log(15.0 / nm) / log(15.0 / 7.0);
@@ -99,7 +99,7 @@ static double pimid_f1_wireload()
 static bool pimid_front_energy(double ilen, double pcw, double &e_fetch, double &e_cycle, double &regs, double &ratio)
 {
 	PimidDffPub pub;
-	if (!(g_ip && pimid_dff_published(g_ip->F_sz_nm, g_tp.peri_global.Vdd, pub)) || !(ilen > 0)) return false;
+	if (!(g_ip && pimid_dff_published(pimid_node_label(g_ip), g_tp.peri_global.Vdd, pub)) || !(ilen > 0)) return false;
 	const double V = 1.10, V2 = V*V, fJ = 1e-15;
 	const double mux_cab = 0.945598, mux_cs = 1.919942, mux_ezs = 3.638282, mux_ezab = 2.853287;
 	const double dff_clk = 0.949653*V2 + 6.916056;
@@ -1347,7 +1347,7 @@ MemManU::MemManU(ParseXML* XML_interface, int ithCore_, InputParameter* interfac
 static bool pimid_scm_rf_energy(double n, double w, double r, double &e_rd, double &e_wr, double &e_cyc, double &ratio)
 {
 	PimidDffPub pub;
-	if (!(g_ip && pimid_dff_published(g_ip->F_sz_nm, g_tp.peri_global.Vdd, pub)) || !(n > 1) || !(w > 0)) return false;
+	if (!(g_ip && pimid_dff_published(pimid_node_label(g_ip), g_tp.peri_global.Vdd, pub)) || !(n > 1) || !(w > 0)) return false;
 	const double V = 1.10, V2 = V*V, fJ = 1e-15;
 	const double mux_cab = 0.945598, mux_cs = 1.919942, mux_ezs = 3.638282, mux_ezab = 2.853287;
 	const double dff_clk = 0.949653*V2 + 6.916056;
@@ -1513,7 +1513,7 @@ RegFU::RegFU(ParseXML* XML_interface, int ithCore_, InputParameter* interface_ip
 static bool pimid_fwd_energy(double w, double ops, double wire_um, double &e, double &e_mux, double &e_wire)
 {
 	PimidDffPub pub;
-	if (!(g_ip && pimid_dff_published(g_ip->F_sz_nm, g_tp.peri_global.Vdd, pub)) || !(w > 0)) return false;
+	if (!(g_ip && pimid_dff_published(pimid_node_label(g_ip), g_tp.peri_global.Vdd, pub)) || !(w > 0)) return false;
 	const double V = 1.10, V2 = V*V, fJ = 1e-15;
 	const double mux_cab = 0.945598, mux_cs = 1.919942, mux_ezs = 3.638282, mux_ezab = 2.853287;
 	const double dff_clk = 0.949653*V2 + 6.916056;
@@ -2487,7 +2487,7 @@ Core::Core(ParseXML* XML_interface, int ithCore_, InputParameter* interface_ip_)
   if (coredynp.core_ty == Inorder && XML->sys.Embedded && ifu && ifu->exist && ifu->ID_inst)
   {
 	  PimidDffPub pub;
-	  if (g_ip && pimid_dff_published(g_ip->F_sz_nm, g_tp.peri_global.Vdd, pub))
+	  if (g_ip && pimid_dff_published(pimid_node_label(g_ip), g_tp.peri_global.Vdd, pub))
 	  {
 		  const double ge_um2 = 0.798 * pow(interface_ip.F_sz_nm / 45.0, 2);
 		  const double ff_ge = 4.522 / 0.798, mux_ge = 1.862 / 0.798;
@@ -2532,7 +2532,7 @@ Core::Core(ParseXML* XML_interface, int ithCore_, InputParameter* interface_ip_)
 		  const double n_en = ifu->pimid_struct_en;   /* extra non-CSR enable flip-flops (set with the clock sinks) */
 		  const double t_extra = n_en*0.0749 + (n_en*97.0/696.0)*0.0223;   /* plain extra = n_en x 97/696 */
 		  ifu->pimid_struct_cycle = t_extra * pub.e_switch;
-		  const double tn = std::min(1.0, std::max(0.0, log(45.0/interface_ip.F_sz_nm)/log(45.0/7.0)));
+		  const double tn = std::min(1.0, std::max(0.0, log(45.0/pimid_node_label(&interface_ip))/log(45.0/7.0)));
 		  const double f_rep = 0.188 + (0.300 - 0.188)*tn, f_hold = 0.198*tn;
 		  ifu->pimid_rep_frac = f_rep + f_hold;
 		  if (exu && exu->exist) exu->pimid_rep_frac = f_rep + f_hold;
@@ -5245,7 +5245,7 @@ void Core::computeEnergy(bool is_tdp)
 				                   + ifu->ID_misc->rt_power.readOp.dynamic;
 				const double dec_pj = e_dec / ni * 1e12;
 				const double clk_pj = clockNetwork.power.readOp.dynamic * 1e12;   /* peak: J per cycle of one core, ungated */
-				const int node = (int)(interface_ip.F_sz_nm + 0.5);
+				const int node = (int)(pimid_node_label(&interface_ip) + 0.5);
 				const int row = (node == 22) ? 20 : node;
 				const double v = g_tp.peri_global.Vdd;
 				double fs[2], ft[2]; const char *ts[2], *tt[2];

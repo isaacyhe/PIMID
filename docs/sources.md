@@ -89,6 +89,7 @@ comments and in the changelog.
 | DDR3 tRFC (1.12.25) | 260 ns default (`trfc_basis: datasheet`), 300 ns (`jedec`) | MT41K Rev. R Table 58 p.86 "tRFC - 4Gb MIN = 260"; JESD79-3E Table 61 p.158 | Timing (Ramulator tRFC override) and refresh energy; was 350 ns (the 8 Gb value) |
 | Array fraction of die | BLSA 8-15%, LWD 5-10% (structure statement) | Vogelsang, MICRO 2010 | on-pitch boundary rationale |
 | SRAM 6T cell area per CACTI node (1.12.263) | 22 nm 190 F^2 (0.092 um^2), 32 nm 167 F^2 (0.171 um^2), 45 nm 171 F^2 (0.346 um^2), 65 nm 135 F^2 (0.57 um^2), 90 nm 123 F^2 (1.0 um^2), 180 nm 118 F^2 (3.84 um^2); the same in every device column; the 2-port (CAM) cell and the aspect ratio unchanged | 22 nm: Intel high-density cell, Karl et al., ISSCC 2012 / JSSC 2013; 32 nm: Natarajan et al., IEDM 2008; 45 nm: Mistry et al., IEDM 2007; 65 nm: Intel 4 Mb SRAM (2004); 90 nm: Thompson et al., IEDM 2002; 180 nm: Hargrove et al. (IBM), IEDM 1998 | `external/cacti/tech_params/*.dat` (SRAM -area_cell): every CACTI SRAM array, the caches and the SRAM device arrays |
+| Geometric scale below 22 nm, F_geo (1.14.8) | F_geo(N) = 22 nm x sqrt(A(N) / 0.092 um^2); 7 nm: 12.39 nm from ASAP7's 122 bitcell (108 x 270 nm, 0.02916 um^2); 10, 15 and 16 nm: 14.8, 18.2 and 18.8 nm, log-log between the 7 and 22 nm anchors; N >= 22 nm: N | ASAP7 predictive PDK (Clark et al., Microelectronics Journal 53, 2016; the ASAP7 design rule manual), BSD-3 licence | external/cacti/pimid_node.h, read by CACTI, McPAT and NVSim |
 
 ## DRAM-process compute (the family + pitch model)
 
