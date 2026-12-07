@@ -31,6 +31,7 @@ git apply ../qemu-patches/0012-system-pimid-pe-many-contexts.patch
 git apply ../qemu-patches/0013-system-pimid-pe-replayable-faults.patch
 git apply ../qemu-patches/0015-system-device-clocks-at-the-vcpus-own-time.patch
 git apply ../qemu-patches/0016-system-pimid-pe-launch-models.patch
+git apply ../qemu-patches/0017-linux-user-fixed-step-guest-counters-riscv.patch
 mkdir build && cd build
 ../configure --target-list=x86_64-linux-user --enable-plugins --enable-tcg \
              --disable-docs --disable-werror
@@ -38,7 +39,22 @@ ninja -j$(nproc) qemu-x86_64
 ```
 
 `scripts/build_qemu.sh` runs these steps in one command and builds the OS-mode QEMU
-([below](#os-mode-qemu)) from the same tree; `scripts/build_qemu.sh user` builds `qemu-x86_64` only.
+([below](#os-mode-qemu)) from the same tree. It also configures a second directory,
+`external/qemu/build-isa/`, with
+`--target-list=riscv64-linux-user,aarch64-linux-user` and the same
+other flags, and builds `qemu-riscv64` and `qemu-aarch64` there; runs
+look for the RISC-V binary at `external/qemu/build-isa/qemu-riscv64`, then in the
+system's directories (`/usr/bin`, `/usr/local/bin`), then in `PATH`.
+`scripts/build_qemu.sh user` builds both user-mode directories.
+
+A tree that an earlier version's patches already changed is neither a clean v11.1.2 checkout nor
+a tree with this version's whole patch set, and `build_qemu.sh` stops with
+"neither a clean tree nor one with every patch applied", naming the patch that does not undo.
+Reset the tree to v11.1.2 and run the script again:
+
+```bash
+git -C external/qemu checkout -- .
+```
 
 > **QEMU 11.1.2 is required (since PIMID 1.12.16).** The ZSim and trace plugins are built
 > against its plugin API (version 7; QEMU 9.2 refuses them), and from 10.2.0 QEMU flushes its
@@ -48,7 +64,10 @@ ninja -j$(nproc) qemu-x86_64
 > development headers (found through `pkg-config glib-2.0`), which building QEMU needs anyway.
 >
 > **Every patch in `external/qemu-patches/` is applied to the one source tree.** 0001-0008 are required by
-> `qemu-x86_64`; 0009 to 0013, 0015 and 0016 change only the OS-mode binary ([below](#os-mode-qemu)). 0001: QEMU 10 and later run a `REP`
+> `qemu-x86_64`; 0009 to 0013, 0015 and 0016 change only the OS-mode binary ([below](#os-mode-qemu)); 0017
+> gives the non-x86 linux-user targets the fixed-step guest counter 0004 gives x86-64 (it also supplies
+> the symbol 0004 defined only in the x86 target, so `qemu-riscv64` and `qemu-aarch64`
+> link). 0001: QEMU 10 and later run a `REP`
 > string instruction (`memset`, `memcpy`) for up to 65535 iterations inside one block execution;
 > ZSim ends a phase only at a block boundary, so a long one piled its timing events into one phase
 > and overflowed ZSim's global heap. With a plugin loaded the patch runs one iteration per block
@@ -256,6 +275,64 @@ scripts/build_guest_shim.sh --check   # rebuilds in a scratch directory and comp
   `PIMID_GUEST_SHIM=local` runs it with a warning.
 - `-DPIMID_BUILD_GUEST_SHIM=ON` compiles the shim from source instead (development; run with
   `PIMID_GUEST_SHIM=local`).
+
+## Cross-built PE ISA guests (rv64)
+
+`pim.pe.isa: rv64` ([cores.md](cores.md#pe-instruction-set-pimpeisa)) runs the workload under
+`qemu-riscv64` with the same `libzsim_qemu.so` plugin. On Ubuntu 24.04 the cross compiler, the
+emulator and the guest are three commands:
+
+```bash
+sudo apt install g++-13-riscv64-linux-gnu   # Ubuntu 24.04's cross g++ 13.3, the x86 build's version
+scripts/build_qemu.sh user                  # qemu-x86_64 and external/qemu/build-isa/qemu-riscv64
+scripts/build_guest_isa.sh rv64             # guest sysroot, MPI shim and kernels, where PIMID looks
+```
+
+`build_qemu.sh user` builds `qemu-x86_64` and, in `external/qemu/build-isa/`, `qemu-riscv64`
+(the same configure also keeps the `aarch64` linux-user target linkable). PIMID
+looks for `qemu-riscv64` there, then in the system's directories (`/usr/bin`, `/usr/local/bin`),
+then in `PATH`.
+
+`build_guest_isa.sh rv64` installs, by default, where PIMID reads:
+
+- `guest-sysroot/noble-riscv64/`: the guest libraries, the Ubuntu 24.04 packages `libc6
+  2.39-0ubuntu8.9`, `libgcc-s1`/`libgomp1`/`libstdc++6` `14.2.0-4ubuntu2~24.04.1`, `zlib1g
+  1.3.dfsg-3.1ubuntu2.2`, `libexpat1 2.6.1-2ubuntu0.6` and `libffi8 3.4.6-1build1` for
+  `riscv64`, downloaded from Launchpad and checked against the sha256 values in the script. The
+  directory is replaced whole on every run, so no file of an earlier set survives. It has no
+  C.UTF-8 locale (that comes from `libc-bin`, which this package set does not carry), so the
+  guest runs in the C locale.
+- `guest-shim/rv64/libpimid_mpi.so` and its `.sum`: the cross-built guest MPI shim.
+- `benchmarks/pim_kernels/<kernel>/rv64/<kernel>`, `<kernel>_omp` and `<kernel>_mpi`: the
+  kernels, with the flags of the native x86-64 build.
+
+The script holds the pinned package set and its sha256 values; a mismatch stops it. Without
+`DEBS` it downloads the seven `.deb` files; `DEBS=<dir>` takes them from a directory instead (for
+a machine without network) and checks them against the same values (there is no sums file to
+supply). `CXX` names another compiler (default `riscv64-linux-gnu-g++-13` from `PATH`); the
+script accepts only Ubuntu 24.04's `13.3.0-6ubuntu2~24.04.1`. `OUT=<dir>` writes the older
+layout, all under one directory and nothing in the tree: `<dir>/sysroot/`, `<dir>/lib/` and
+`<dir>/bench/<kernel>/`.
+
+```bash
+scripts/build_guest_isa.sh rv64                          # install into the tree
+OUT=$PWD/isa-guest/rv64 scripts/build_guest_isa.sh rv64  # keep the guest in one directory
+scripts/build_guest_isa.sh --check                       # rebuild the shim in a scratch directory and compare
+scripts/build_guest_isa.sh --shim-only                   # rebuild and install only the shim and its .sum
+```
+
+`--check` compares the rebuilt shim with `guest-shim/rv64/libpimid_mpi.so` by size, FNV-1a 64 and
+md5, and exits 1 on a difference. `--shim-only` is for a version change, which changes the
+version stamp the shim embeds.
+
+The sysroot is not tracked by git, like the x86 one; the shim is, like the x86 one. At every
+launch PIMID checks the libraries the rv64 guest loads against sizes and hashes compiled into it,
+and the shim against its `.sum`; a mismatch stops the run with the command that rebuilds it. The
+run prints one `[pe] isa: rv64 ...` line naming the emulator, the guest sysroot and the guest MPI
+shim; an x86-64 run prints nothing new. `examples/pe_isa_rv64.yaml` is a small device-scope
+`gemv_omp` cell that uses these files. `aarch64` is refused: not available in this
+version (x86_64 and rv64 are); a guest kernel (`os: linux`) runs x86-64 only and is refused with
+the key named.
 
 ## Build PIMID
 

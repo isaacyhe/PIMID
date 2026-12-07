@@ -21,7 +21,8 @@
 // Minimal uop types (needed by core.h / BblInfo)
 enum UopType : uint8_t {UOP_GENERAL, UOP_LOAD, UOP_STORE, UOP_STORE_ADDR, UOP_FENCE};
 
-#define MAX_UOP_SRC_REGS 2
+/* (1.14.14) three source registers: a RISC-V FMA reads rs1, rs2 and rs3. */
+#define MAX_UOP_SRC_REGS 3
 #define MAX_UOP_DST_REGS 2
 
 struct DynUop {
@@ -35,7 +36,7 @@ struct DynUop {
     uint8_t pad;
 
     void clear() {
-        rs[0] = rs[1] = 0;
+        rs[0] = rs[1] = rs[2] = 0;
         rd[0] = rd[1] = 0;
         lat = 0;
         decCycle = 0;

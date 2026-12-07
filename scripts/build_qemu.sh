@@ -2,11 +2,14 @@
 # build_qemu.sh [user|system|all] : build PIMID's QEMU (QEMU 11.1.2 with every patch in external/qemu-patches/)
 # from the one source tree in external/qemu (docs/build.md).
 #   user    external/qemu/build/qemu-x86_64: user mode, the binary exec and trace-gen runs use
+#           external/qemu/build-isa/qemu-riscv64, qemu-aarch64: the same source and
+#           patches for the other PE ISAs (pim.pe.isa: rv64; the build also keeps the
+#           aarch64 linux-user target linkable)
 #   system  external/qemu/build-system/qemu-system-x86_64: full system (TCG, plugins). It is installed, stripped of
 #           its debugging information, with the firmware it needs, into external/qemu-system/bin/ and
 #           external/qemu-system/share/qemu/: the binary finds its firmware relative to itself, so that directory
 #           can be copied anywhere. The unstripped binary stays in external/qemu/build-system/ (for a debugger)
-#   all     both (the default)
+#   all     every build above (the default)
 # The source: an empty external/qemu gets QEMU v11.1.2 (a git clone) and the patches. A tree already there must be a
 # git checkout of v11.1.2 (commit 4fc49f46) with either none of the patches applied or all of them.
 # Env:  QEMU_JOBS=N     build parallelism (default: nproc)
@@ -24,6 +27,10 @@ JOBS=${QEMU_JOBS:-$(nproc)}
 # The pinned configure flags. The system build turns off every optional feature, so the binary links only zlib and
 # glib whatever the build host has installed, and turns on what PIMID uses: TCG, plugins and 9p file sharing (virtfs).
 USER_FLAGS=(--target-list=x86_64-linux-user --enable-plugins --enable-tcg --disable-docs --disable-werror)
+# The PE ISA targets: the same flags, one build directory beside the x86 one. aarch64 is part of the
+# list because the patches (0017 in particular) must keep every non-x86 linux-user target linking.
+ISA_FLAGS=(--target-list=riscv64-linux-user,aarch64-linux-user
+           --enable-plugins --enable-tcg --disable-docs --disable-werror)
 SYS_FLAGS=(--target-list=x86_64-softmmu --enable-plugins --enable-tcg --disable-docs --disable-werror
            --without-default-features --enable-attr --enable-virtfs)
 # The firmware the system binary loads with PIMID's command line (-nic none): the BIOS, the -kernel loader, the
@@ -70,7 +77,26 @@ build() {  # build DIR TARGET FLAGS...
   ninja -C "$Q/$d" -j "$JOBS" "$t" > "$Q/$d.build.log" 2>&1 || { tail -20 "$Q/$d.build.log"; die "build failed (see $Q/$d.build.log)"; }
   echo "built $d/$t: $("$Q/$d/$t" --version | sed -n 1p), md5 $(md5sum < "$Q/$d/$t" | cut -c1-32)"
 }
-if [ "$MODE" != system ]; then build build qemu-x86_64 "${USER_FLAGS[@]}"; fi
+# The ISA build directory: one configure (two linux-user targets), two built binaries.
+build_isa() {
+  local d=build-isa
+  if [ -f "$Q/$d/build.ninja" ]; then
+    for f in "${ISA_FLAGS[@]}"; do grep -qF -- "'$f'" "$Q/$d/config.status" || die "$Q/$d was configured without $f (remove it and rerun)"; done
+  else
+    mkdir -p "$Q/$d"
+    (cd "$Q/$d" && ../configure "${ISA_FLAGS[@]}" "${DOWNLOAD[@]}") > "$Q/$d.configure.log" 2>&1 \
+      || { tail -20 "$Q/$d.configure.log"; die "configure failed (see $Q/$d.configure.log)"; }
+  fi
+  ninja -C "$Q/$d" -j "$JOBS" qemu-riscv64 qemu-aarch64 > "$Q/$d.build.log" 2>&1 \
+    || { tail -20 "$Q/$d.build.log"; die "build failed (see $Q/$d.build.log)"; }
+  for t in qemu-riscv64 qemu-aarch64; do
+    echo "built $d/$t: $("$Q/$d/$t" --version | sed -n 1p), md5 $(md5sum < "$Q/$d/$t" | cut -c1-32)"
+  done
+}
+if [ "$MODE" != system ]; then
+  build build qemu-x86_64 "${USER_FLAGS[@]}"
+  build_isa
+fi
 if [ "$MODE" != user ]; then
   build build-system qemu-system-x86_64 "${SYS_FLAGS[@]}"
   # 3. Install the system binary and its firmware (bin/ and share/qemu/: the layout QEMU searches from the binary),

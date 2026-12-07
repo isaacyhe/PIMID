@@ -1,0 +1,120 @@
+PIMID: fixed-step guest counters for the RISC-V linux-user targets (-tsc-step S)
+
+Linux-user QEMU answers a guest's time/cycle/instret reads (RISC-V) with the
+host's time stamp counter, as it answers RDTSC with it on x86-64. Patch 0004
+gives x86-64 a fixed-step counter with -tsc-step, so the guest's dynamic
+linker's startup timings and glibc's adaptive-mutex backoff do not carry host
+time into the measured region. The RISC-V guest needs the same: the guest
+reads the counter at start-up (glibc), and a counter that follows the host
+makes two runs of one program do different work.
+
+With -tsc-step S (or QEMU_TSC_STEP=S) the RISC-V guest's time, cycle and
+instret reads return 0, S, 2S, ... one step per read of the reading thread; a
+new thread or process starts from its creator's count (the CPU state is
+copied at clone and fork). S = 0 (the default) leaves QEMU unchanged.
+
+Patch 0004 defined qemu_tsc_step in the x86 target's cpu_loop.c only, so
+every non-x86 linux-user target (riscv64, aarch64, ...) failed to
+link linux-user/main.c against it. This patch defines the symbol for every
+non-x86 target (without changing what the x86 build compiles) and gives the
+RISC-V targets the counter.
+
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -1108,3 +1108,14 @@
+     /* never exits */
+     return 0;
+ }
++
++#if !defined(TARGET_I386) && !defined(TARGET_X86_64)
++/*
++ * PIMID patch 0017: the fixed-step guest counter of the non-x86 linux-user
++ * targets. Patch 0004 defines this symbol in the x86 target's cpu_loop.c, so
++ * every other target's build failed to link main.c. The RISC-V targets use it
++ * for their time/cycle/instret reads (target/riscv/tcg/csr.c); the other
++ * targets resolve the symbol and keep their host counter.
++ */
++uint64_t qemu_tsc_step;
++#endif
+--- a/target/riscv/cpu.h
++++ b/target/riscv/cpu.h
+@@ -300,6 +300,13 @@
+     uint8_t sw_check_code;
+ #ifdef CONFIG_USER_ONLY
+     uint32_t elf_flags;
++    /*
++     * PIMID patch 0017: the value of the guest's fixed-step time/cycle/instret
++     * counter (-tsc-step). It advances by the step on every read of the
++     * reading thread and is copied with the rest of the CPU state at clone;
++     * 0 in the step (the default) leaves every read the host's counter.
++     */
++    uint64_t pimid_tsc;
+ #endif
+ 
+     privilege_mode_t priv;
+--- a/target/riscv/tcg/csr.c
++++ b/target/riscv/tcg/csr.c
+@@ -1062,10 +1062,28 @@
+ }
+ 
+ #if defined(CONFIG_USER_ONLY)
++/*
++ * PIMID patch 0017: the same fixed-step guest counter RDTSC/RDTSCP read on
++ * x86-64 with -tsc-step (patch 0004). One value per thread in the CPU state,
++ * so a cloned thread starts from its creator's count; every read advances it
++ * by the step. time, cycle and instret read it, as the three counters one
++ * implementation's clock provides.
++ */
++extern uint64_t qemu_tsc_step;
++
++static target_ulong pimid_ticks(CPURISCVState *env)
++{
++    if (qemu_tsc_step) {
++        env->pimid_tsc += qemu_tsc_step;
++        return env->pimid_tsc;
++    }
++    return cpu_get_host_ticks();
++}
++
+ /* User Timers and Counters */
+-static target_ulong get_ticks(bool shift)
++static target_ulong get_ticks(CPURISCVState *env, bool shift)
+ {
+-    int64_t val = cpu_get_host_ticks();
++    int64_t val = pimid_ticks(env);
+     target_ulong result = shift ? val >> 32 : val;
+ 
+     return result;
+@@ -1074,28 +1092,28 @@
+ static RISCVException read_time(CPURISCVState *env, int csrno,
+                                 target_ulong *val)
+ {
+-    *val = cpu_get_host_ticks();
++    *val = pimid_ticks(env);
+     return RISCV_EXCP_NONE;
+ }
+ 
+ static RISCVException read_timeh(CPURISCVState *env, int csrno,
+                                  target_ulong *val)
+ {
+-    *val = cpu_get_host_ticks() >> 32;
++    *val = pimid_ticks(env) >> 32;
+     return RISCV_EXCP_NONE;
+ }
+ 
+ static RISCVException read_hpmcounter(CPURISCVState *env, int csrno,
+                                       target_ulong *val)
+ {
+-    *val = get_ticks(false);
++    *val = get_ticks(env, false);
+     return RISCV_EXCP_NONE;
+ }
+ 
+ static RISCVException read_hpmcounterh(CPURISCVState *env, int csrno,
+                                        target_ulong *val)
+ {
+-    *val = get_ticks(true);
++    *val = get_ticks(env, true);
+     return RISCV_EXCP_NONE;
+ }
+ 

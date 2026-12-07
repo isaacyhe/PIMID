@@ -160,9 +160,11 @@ static inline void dbgUnpack(uint16_t k, int& mapIdx, int& op, int& reg) {
 static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
                            uint16_t rs1, uint16_t rd0, uint16_t rd1,
                            uint16_t lat, uint8_t port, uint8_t extraSlots,
-                           uint32_t decCycle) {
+                           uint32_t decCycle, uint16_t rs2 = SB_NONE) {
     DynUop u; u.clear();
-    u.rs[0] = rs0; u.rs[1] = rs1;
+    /* (1.14.14) rs2 is the third source; SB_NONE (0) for every uop except an
+     * x86 FMA, whose VEX.vvvv operand the caller passes here. */
+    u.rs[0] = rs0; u.rs[1] = rs1; u.rs[2] = rs2;
     u.rd[0] = rd0; u.rd[1] = rd1;
     u.lat = lat;
     u.type = type;
@@ -842,6 +844,9 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
         setRegIds(RF_VEC, RF_VEC);
         if (op >= 0x96 && op <= 0xBF) {   /* vfmadd/vfmsub family (VEX) */
             d.cls = C_FMA;
+            /* (1.14.14) every FMA reads VEX.vvvv; xmm0 is encoded by a vvvv
+             * field of 1111, which the VEX decode above leaves as SB_NONE. */
+            if (vex && !d.vvvvId) d.vvvvId = xmmId(vvvv);
             {   /* 1.12.18: precision is VEX.W (W1 = double); the
                  * scalar forms are the odd low nibbles 9/B/D/F (vfmadd132ss
                  * 0x99, ...), the rest packed (VEX.L = 256-bit). */
@@ -1016,9 +1021,10 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     if (d.rmIsSrc && d.mem == MEM_NONE) addS(d.rmRegId);
     if (d.regIsSrc) addS(d.regId);
     /* VEX third operand (vvvv), lowest priority: consumed only when a source
-     * slot remains (e.g. BMI2 bzhi/pdep/pext reg forms; FMA's slots are already
-     * full with the loaded value + accumulator, so FMA timing is unchanged). */
-    if (d.vvvvId) addS(d.vvvvId);
+     * slot remains (e.g. BMI2 bzhi/pdep/pext reg forms). An FMA's slots are
+     * already full with the loaded value (or r/m register) and the
+     * accumulator; its vvvv operand is passed as the third source below. */
+    if (d.vvvvId && d.cls != C_FMA) addS(d.vvvvId);
     if (d.readsFlags) addS(SB_FLAGS);
 
     /* compute dests */
@@ -1033,8 +1039,11 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     if (d.writesFlags) addD(SB_FLAGS);
 
     UopType ct = (d.cls == C_BRANCH) ? UOP_GENERAL : UOP_GENERAL;
+    /* (1.14.14) an x86 FMA depends on all three sources: the loaded value (or
+     * r/m register) and the accumulator keep slots 0 and 1; VEX.vvvv is slot 2. */
+    uint16_t src2 = (d.cls == C_FMA) ? d.vvvvId : SB_NONE;
     pushUop(v, ct, src[0], src[1], dst[0], dst[1],
-            ci.lat, ci.port, ci.extraSlots, computeDec);
+            ci.lat, ci.port, ci.extraSlots, computeDec, src2);
 
     if (doStore) {
         pushUop(v, UOP_STORE, resultReg, d.baseId, SB_NONE, SB_NONE,

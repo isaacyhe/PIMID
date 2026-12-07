@@ -32,10 +32,12 @@ traffic, `null_core` remains.
 
 All four consume the same host instruction stream: the emulator executes the real
 guest binary and reports retired instruction counts and load/store addresses.
-There is no processing-element instruction set anywhere in the simulator.
+The instruction set is the guest's (`pim.pe.isa`, below): one ISA for the run,
+decoded into the same internal uop and instruction-class stream for every core
+model.
 
 The compute unit does not decode at all. It charges every instruction the same
-scaled cost, so it models no instruction set and cannot distinguish a
+scaled cost, so it does not distinguish a
 floating-point operation from an integer one. What it does model -- and what its
 knobs describe -- is the cost of an operation and the cost of reaching data: the
 memory-interface path, locality, and the in-memory network. Use it for
@@ -46,6 +48,94 @@ an element is modelled in detail, the compute side crudely. Processing in memory
 exists for memory-bound work, so the well-modelled half is the half that
 dominates -- but results about compute-bound kernels on these elements do not
 follow from this simulator.
+
+## PE instruction set (`pim.pe.isa`)
+
+A run has one instruction set. `pim.pe.isa` selects it; the default is
+`x86_64`, and the environment variable `PIMID_PE_ISA` overrides the YAML value
+(same key, as `PIMID_INORDER_WIDTH` overrides `pim.pe.issue_width`).
+
+| Value | Status | Guest emulator | Guest libraries | Guest MPI shim |
+|---|---|---|---|---|
+| `x86_64` | default | `qemu-x86_64` | `guest-sysroot/noble` | `guest-shim/libpimid_mpi.so` |
+| `rv64` | available (1.14.14) | `qemu-riscv64` | `guest-sysroot/noble-riscv64` | `guest-shim/rv64/libpimid_mpi.so` |
+| `aarch64` | not available | `qemu-aarch64` | | |
+
+**SE mode only.** In SE mode the workload is one guest process under QEMU
+user mode, so its host threads and its PE threads are the same threads and
+share the ISA: the host cores and the PE elements consume the same decoded
+instruction stream. A guest kernel (`os: linux`, [modes.md](modes.md)) and any
+co-simulation that boots one run x86-64; a non-x86 `pim.pe.isa` there is
+refused with a FATAL line naming the key.
+
+RV64 means RV64GC: I, M, A, F, D, C (compressed forms are expanded), Zicsr and
+Zifencei. The decoder (`external/zsim/src/riscv_decoder.h`) emits the same
+DynUop form as the x86-64 one (`x86_decoder.h`), with `x1`..`x31` and
+`f0`..`f31` on scoreboard indices 1..31 and 96..127; `x0` is never a
+dependency. Latency and port classes are the core models' own: integer ALU 1
+cycle on the ALU ports, multiply 3 on P0, divide 20 with 9 extra slots, FP
+add/sub 3, FP multiply and FMA 5, FP divide/sqrt 20 with 9 extra slots, loads
+P2, stores P4, branches P5; an FMA's micro-op, x86-64 or RISC-V, depends on
+all three source operands; an atomic is a load and a store, a
+fence is a serializing uop. The instruction-class census the power model reads is filled
+the same way (int ALU/multiply/divide by operand width, FP operations by
+precision, vector moves by form). An encoding the decoder does not know is
+counted, printed once per opcode when the run ends (`[pe] decoder: ...`) and
+executed as one generic ALU uop -- never fatal, the same policy as the x86
+decoder.
+
+The rv64 workload binary is cross-built by `scripts/build_guest_isa.sh` with
+Ubuntu 24.04's riscv64 cross g++ 13.3.0 (the x86 build's compiler version),
+against the same pinned noble packages (glibc 2.39, GCC 14.2 runtime); see
+[build.md](build.md#cross-built-pe-isa-guests-rv64). `examples/pe_isa_rv64.yaml`
+is a small device-scope `gemv_omp` cell that uses the files the script
+installs. The run prints one
+`[pe] isa: rv64 ...` line naming the emulator, the guest sysroot and the
+guest MPI shim; an x86-64 run prints nothing new.
+
+The OpenMP runtime's entry points are read the same way on both ISAs: the
+team size of `GOMP_parallel` is the third integer argument (`%rdx` on x86-64,
+`a2` on rv64), and the return address the implicit-barrier check reads is the
+word at the stack pointer on x86-64 and `ra` on rv64. The futex operation
+number is masked with `0x7f` on both, which drops `FUTEX_PRIVATE_FLAG` and
+`FUTEX_CLOCK_REALTIME` as the guest issues them. The raw clone argument order
+differs (x86-64 passes `child_tid` fourth and the thread pointer fifth; rv64
+passes the thread pointer fourth and `child_tid` fifth), so the clear-tid word
+of `CLONE_CHILD_CLEARTID` is taken from the ISA's own argument.
+
+A RISC-V spin-wait uses Zihintpause's `pause` (`0x0100000F`), the ISA's
+spin-loop hint: QEMU executes it as a no-op and the decoder classifies it as a
+NOP, as the x86-64 decoder classifies `PAUSE` (`F3 90`). The marker below is a
+separate HINT and is not confused with it.
+
+### Magic-op marker and register map
+
+PIMID's in-guest runtime ops -- ROI markers, MPI registration/send/receive,
+scratchpad transfers and the runtime primitives -- are carried by one marker
+instruction the plugin recognizes at execution time. On x86-64 it is
+`xchg %rcx,%rcx`; on RISC-V it is the HINT `addi x0, t0, 0` (rd = x0: no
+architectural effect; the unprivileged ISA reserves the rd = x0 HINT encodings
+with rs1 != x0 for custom use). The op code travels in one fixed register,
+and the plugin reads the guest's registers by name:
+
+| x86-64 | rv64 | use |
+|---|---|---|
+| `%rcx` | `t0` (x5) | the magic op code (read at the marker, so runtime-built values work) |
+| `%rdx` | `t1` (x6) | the marker's second argument: MPI parameter block, SPM message, runtime value |
+| `%rsp` | `sp` (x2) | the thread's stack pointer at `roi_begin` |
+| `%rdi` | `a0` (x10) | the first integer argument (`omp_set_num_threads`) |
+| `%rdx` | `a2` (x12) | the third integer argument (`GOMP_parallel`'s team size), a C argument, not the marker's |
+| `[%rsp]` | `ra` (x1) | the return address at a runtime entry point (x86-64 keeps it on the stack) |
+
+The hooks write only `t0` and `t1`, and the inline assembly writes them
+explicitly (`mv t1, ...; mv t0, ...; addi x0, t0, 0`), so every inlined copy
+places the values before the marker; `sp`, `a0`, `a2` and `ra` are read by the
+plugin and left to the guest. Guest syscall numbers the plugin interprets come
+from a per-ISA table: the x86-64 values are unchanged, rv64 uses Linux's
+asm-generic table, and calls asm-generic does not define (`open`, `stat`,
+`lstat`, `fork`, `gettimeofday`, `time`, `timer_create`, ...) never match.
+`-tsc-step`'s fixed counter is carried into the RISC-V guest's `time`, `cycle`
+and `instret` reads (QEMU patch 0017).
 
 ## Compute unit scaling factors
 

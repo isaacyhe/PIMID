@@ -9,6 +9,9 @@ cmake-build-*/
 *.so
 # the guest MPI shim ships prebuilt and hash-checked (docs/build.md, "Guest MPI shim")
 !guest-shim/libpimid_mpi.so
+!guest-shim/*/libpimid_mpi.so
+# (1.14.14) the directory PIMID makes at launch for the guest MPI library names
+guest-shim/*/guest_mpi/
 *.a
 *.out
 *.exe
@@ -55,6 +58,8 @@ external/mpich/
 # Compiled workload binaries
 workloads/hybrid_mpi_omp
 workloads/simple_vector_add
+# (1.14.14) cross-built PE ISA kernels: benchmarks/pim_kernels/<kernel>/rv64/
+benchmarks/pim_kernels/*/rv64/
 
 # Archives
 *.tar.gz
@@ -135,3 +140,4 @@ guest-sysroot/
 
 # guest kernel and image builds (guest/kernel/build.sh, guest/image/build_*.sh)
 guest/out/
+guest-shim/*/guest_mpi/

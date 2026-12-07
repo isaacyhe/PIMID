@@ -36,6 +36,21 @@ static inline void zsim_magic_op(uint64_t op) {
     __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op));
     COMPILER_BARRIER();
 }
+#elif defined(__riscv) && __riscv_xlen == 64
+/* (1.14.14) RISC-V: the marker is the HINT `addi x0, t0, 0` (rd=x0: no
+ * architectural effect; the unprivileged ISA reserves the HINT encodings with
+ * rd=x0 and rs1!=x0 for custom use), with the op code in t0. The simulator
+ * reads t0 at the marker, as it reads %rcx on x86-64, so runtime-built op
+ * values work the same way.
+ * (1.14.14) the op is moved into t0 by the asm itself: a fixed register
+ * variable initialised from a constant was not materialized at every inlined
+ * site, so the marker could read a stale t0. */
+#define HOOKS_STR  "HOOKS"
+static inline void zsim_magic_op(uint64_t op) {
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t0, %0\n\taddi x0, t0, 0" : : "r"(op) : "t0", "memory");
+    COMPILER_BARRIER();
+}
 #else
 #define HOOKS_STR  "NOP-HOOKS"
 static inline void zsim_magic_op(uint64_t op) {
@@ -177,6 +192,16 @@ static inline void zsim_mpi_register(PimidMpiParams* params) {
     COMPILER_BARRIER();
     /* Now pass the params address via a second magic op with the address */
     (void)params;  /* address passed via separate mechanism — see pimid_mpi.cpp */
+#elif defined(__riscv) && __riscv_xlen == 64
+    /* (1.14.14) the op code in t0, the params address in t1, as %rcx/%rdx on
+     * x86-64 (pe_isa.h's register table). The asm moves the address into t1
+     * first and the op into t0 second, so both are in place when the marker
+     * executes. */
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)params)
+                         : "t0", "t1", "memory");
+    COMPILER_BARRIER();
 #else
     (void)params;
 #endif

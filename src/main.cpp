@@ -93,6 +93,30 @@ static std::string alu_factor_text(double v) {
     return b;
 }
 
+/* (1.14.14) the run's PE instruction set after pim.pe.isa and PIMID_PE_ISA
+ * are resolved: "x86_64" (the default), "rv64" or "aarch64".
+ * Everything that selects an emulator, a guest sysroot or a guest MPI shim
+ * reads this. */
+static std::string g_runPeIsa = "x86_64";
+static bool peIsaIsX86() { return g_runPeIsa == "x86_64"; }
+static bool peIsaIsRiscv() { return g_runPeIsa == "rv64"; }
+/* the directory suffixes of a non-x86 ISA */
+static const char* peIsaArch() {   // the cross-toolchain triplet / QEMU target
+    if (g_runPeIsa == "rv64") return "riscv64";
+    if (g_runPeIsa == "aarch64") return "aarch64";
+    return "x86_64";
+}
+static const char* peIsaGuestDir() {   // the per-ISA sysroot directory suffix
+    if (g_runPeIsa == "rv64") return "riscv64";
+    if (g_runPeIsa == "aarch64") return "aarch64";
+    return "";
+}
+static const char* peIsaShimDir() {    // the per-ISA guest MPI shim directory
+    if (g_runPeIsa == "rv64") return "rv64";
+    if (g_runPeIsa == "aarch64") return "aarch64";
+    return "";
+}
+
 // Helper to get PIMID root directory (from executable path or environment)
 static std::string getPimidRoot() {
     // Check environment variable first
@@ -903,6 +927,12 @@ static std::string guestProgramName(const std::string& binary) {
  * path and the cache is not read. A workload.env LD_LIBRARY_PATH stays in
  * front of them. */
 static const char* const kGuestLibraryPath = "/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib:/usr/lib";
+/* (1.14.14) the same list for the cross-built guests. */
+static const char* guestLibraryPathIsa() {
+    if (peIsaIsRiscv()) return "/lib/riscv64-linux-gnu:/usr/lib/riscv64-linux-gnu:/lib:/usr/lib";
+    if (g_runPeIsa == "aarch64") return "/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib:/usr/lib";
+    return kGuestLibraryPath;
+}
 
 /* (1.12.135): THE GUEST RUNS ON PIMID'S OWN COPY OF ITS SYSTEM LIBRARIES.
  * Under QEMU user mode the guest loaded the HOST's C library, C++ library and
@@ -927,6 +957,16 @@ static const GuestLib kGuestSysrootLibs[] = {   // Ubuntu 24.04: libc6 2.39-0ubu
     {"libgcc_s.so.1", 183024, 0xaa0223f9e640a0c5ULL},
     {"libgomp.so.1.0.0", 352304, 0x8645911222e90ad2ULL},
     {"libstdc++.so.6.0.33", 2592224, 0xa24547f82ba0005bULL}};
+/* (1.14.14) the rv64 guest sysroot: the same Ubuntu 24.04 packages for
+ * riscv64, built by scripts/build_guest_isa.sh. The values are that build's
+ * pinned copies, checked before every launch like the x86 ones. */
+static const GuestLib kGuestSysrootLibsRv64[] = {
+    {"ld-linux-riscv64-lp64d.so.1", 154360, 0xe370d8d2dd7b295aULL},
+    {"libc.so.6", 1534120, 0x7e401cab51742317ULL},
+    {"libm.so.6", 514440, 0x33278d08e310e91eULL},
+    {"libgcc_s.so.1", 117288, 0xaf66b3b8e5fcd832ULL},
+    {"libgomp.so.1.0.0", 298792, 0x97fd4994e455c5d4ULL},
+    {"libstdc++.so.6.0.33", 2369296, 0xf34d812465f7e03bULL}};
 static const char* const kGuestSysrootName = "Ubuntu 24.04 (glibc 2.39-0ubuntu8.9, GCC 14.2.0 runtime)";
 
 static unsigned long long fnv1a64File(const std::string& path, long long* size) {
@@ -1025,6 +1065,13 @@ static const GuestLib kGuestSysrootExtra[] = {   // Ubuntu 24.04: libc-bin 2.39-
     {"usr/lib/x86_64-linux-gnu/libz.so.1.3", 113000, 0x04cc0428496cef05ULL},
     {"usr/lib/x86_64-linux-gnu/libexpat.so.1.9.1", 186624, 0x42ffa495eb1f0185ULL},
     {"usr/lib/x86_64-linux-gnu/libffi.so.8.1.4", 47672, 0x0c8ae9271e4ad301ULL}};
+/* (1.14.14) the rv64 sysroot's extra files. The C.UTF-8 locale comes from
+ * libc-bin, which the pinned riscv64 set does not carry, so it is absent and
+ * noted (the guest then runs in the C locale, its default). */
+static const GuestLib kGuestSysrootExtraRv64[] = {
+    {"usr/lib/riscv64-linux-gnu/libz.so.1.3", 92320, 0x6c2c05a47a6cf687ULL},
+    {"usr/lib/riscv64-linux-gnu/libexpat.so.1.9.1", 161856, 0xcfe381fb7eae25f7ULL},
+    {"usr/lib/riscv64-linux-gnu/libffi.so.8.1.4", 31040, 0x97ceeb9f9b90e869ULL}};
 static bool guestLocaleAndDirs(const std::string& d) {
     for (const char* rel : kGuestEmptyDirs) {
         std::string cur = d;
@@ -1032,13 +1079,19 @@ static bool guestLocaleAndDirs(const std::string& d) {
         std::string part;
         while (std::getline(parts, part, '/')) { cur += "/" + part; mkdir(cur.c_str(), 0755); }
     }
-    for (const auto& L : kGuestSysrootExtra) {
+    const bool x86 = peIsaIsX86();
+    const GuestLib* extra = x86 ? kGuestSysrootExtra : kGuestSysrootExtraRv64;
+    const size_t nextra = x86 ? sizeof(kGuestSysrootExtra) / sizeof(kGuestSysrootExtra[0])
+                              : sizeof(kGuestSysrootExtraRv64) / sizeof(kGuestSysrootExtraRv64[0]);
+    for (size_t i = 0; i < nextra; i++) {
+        const GuestLib& L = extra[i];
         long long sz;
         const std::string f = d + "/" + L.name;
         const unsigned long long h = fnv1a64File(f, &sz);
         if (sz < 0) {
             std::cerr << "[guest] NOTE: this guest sysroot has no " << L.name << ": a program that asks for it reads this host's;"
-                         " run scripts/fetch_guest_sysroot.sh to reinstall the sysroot [(1.12.285)]" << std::endl;
+                         " run " << (x86 ? "scripts/fetch_guest_sysroot.sh" : "scripts/build_guest_isa.sh")
+                      << (x86 ? "" : " rv64") << " to reinstall the sysroot [(1.12.285)]" << std::endl;
             continue;
         }
         if (sz != L.size || h != L.fnv) {
@@ -1056,26 +1109,47 @@ static std::string guestSysroot() {
     static std::string dir;
     if (done) return dir;
     done = true;
+    const bool x86 = peIsaIsX86();
+    const std::string libdir = x86 ? "/usr/lib/x86_64-linux-gnu"
+                                   : (peIsaIsRiscv() ? "/usr/lib/riscv64-linux-gnu" : "/usr/lib/aarch64-linux-gnu");
+    const char* tool = x86 ? "scripts/fetch_guest_sysroot.sh" : "scripts/build_guest_isa.sh";
     const char* e = getenv("PIMID_GUEST_SYSROOT");
     if (e && std::string(e) == "host") {
+        if (!x86) {
+            std::cerr << "[guest] FATAL: PIMID_GUEST_SYSROOT=host with pim.pe.isa: " << g_runPeIsa
+                      << " -- a " << g_runPeIsa << " guest cannot run on this host's libraries. Build its sysroot with "
+                      << tool << " " << g_runPeIsa << "." << std::endl;
+            std::exit(2);
+        }
         std::cerr << "[guest] NOTE: PIMID_GUEST_SYSROOT=host: the guest runs on this host's own system libraries;"
                      " results then depend on the host's distribution" << std::endl;
         return dir;
     }
-    std::string d = (e && e[0]) ? std::string(e) : getPimidRoot() + "/guest-sysroot/noble";
+    std::string d = (e && e[0]) ? std::string(e)
+                                : getPimidRoot() + (x86 ? "/guest-sysroot/noble"
+                                                        : "/guest-sysroot/noble-" + std::string(peIsaGuestDir()));
     struct stat st;
-    if (stat((d + "/usr/lib/x86_64-linux-gnu").c_str(), &st) != 0) {
+    if (stat((d + libdir).c_str(), &st) != 0) {
+        if (!x86) {
+            std::cerr << "[guest] FATAL: no " << g_runPeIsa << " guest sysroot at " << d << "; build it once with "
+                      << tool << " " << g_runPeIsa << "." << std::endl;
+            std::exit(2);
+        }
         std::cerr << "[guest] WARNING: no guest sysroot at " << d << ": the guest runs on this host's own system"
                      " libraries (C, C++, OpenMP), so results depend on the host's distribution. Run"
                      " scripts/fetch_guest_sysroot.sh once to install PIMID's pinned copy." << std::endl;
         return dir;
     }
-    for (const auto& L : kGuestSysrootLibs) {
+    const GuestLib* libs = x86 ? kGuestSysrootLibs : kGuestSysrootLibsRv64;
+    const size_t nlibs = x86 ? sizeof(kGuestSysrootLibs) / sizeof(kGuestSysrootLibs[0])
+                             : sizeof(kGuestSysrootLibsRv64) / sizeof(kGuestSysrootLibsRv64[0]);
+    for (size_t i = 0; i < nlibs; i++) {
+        const GuestLib& L = libs[i];
         long long sz;
-        const unsigned long long h = fnv1a64File(d + "/usr/lib/x86_64-linux-gnu/" + L.name, &sz);
+        const unsigned long long h = fnv1a64File(d + libdir + "/" + L.name, &sz);
         if (sz != L.size || h != L.fnv) {
             std::cerr << "[guest] FATAL: the guest sysroot " << d << " is not PIMID's pinned copy (" << L.name
-                      << (sz < 0 ? " missing" : " differs") << "); reinstall it with scripts/fetch_guest_sysroot.sh,"
+                      << (sz < 0 ? " missing" : " differs") << "); reinstall it with " << tool << ","
                          " or set PIMID_GUEST_SYSROOT=host to run on the host's libraries." << std::endl;
             std::exit(2);
         }
@@ -1083,7 +1157,7 @@ static std::string guestSysroot() {
     struct stat l1, l2;
     if (lstat((d + "/lib").c_str(), &l1) != 0 || lstat((d + "/lib64").c_str(), &l2) != 0) {
         std::cerr << "[guest] FATAL: the guest sysroot " << d << " lacks its lib and lib64 links;"
-                     " reinstall it with scripts/fetch_guest_sysroot.sh" << std::endl;
+                     " reinstall it with " << tool << std::endl;
         std::exit(2);
     }
     if (!guestEtcFiles(d)) std::exit(2);   // (1.12.280): the pinned name-service files
@@ -1242,7 +1316,7 @@ static std::vector<std::string> guestLaunchOptions(const std::string& binary,
         if (!viaHost) {
             auto it = genv.find("LD_LIBRARY_PATH");
             const std::string user = (it != genv.end()) ? it->second.substr(16) : std::string();
-            genv["LD_LIBRARY_PATH"] = "LD_LIBRARY_PATH=" + (user.empty() ? std::string() : user + ":") + kGuestLibraryPath;
+            genv["LD_LIBRARY_PATH"] = "LD_LIBRARY_PATH=" + (user.empty() ? std::string() : user + ":") + guestLibraryPathIsa();
         }
     }
     for (const auto& kv : inherited) {
@@ -1314,7 +1388,7 @@ static void noteGuestLaunch(size_t envVars, const std::string& binary) {
               << " time stamp counter +" << kGuestTscStep << " per read (-tsc-step), " << envVars << " environment variables in a fixed image"
               << " (the OpenMP runtime's, the guest-read PIMID_* and the dynamic loader's variables by name, then the other"
               << " workload.env variables in " << kGuestEnvSlots << " slots), libraries"
-              << " searched in " << kGuestLibraryPath << " before the host's loader cache, strings padded"
+              << " searched in " << guestLibraryPathIsa() << " before the host's loader cache, strings padded"
               << " to a multiple of " << kGuestStringBlock << " bytes [(1.12.64)]; guest libraries "
               << (guestSysroot().empty() ? std::string("this host's own (no pinned sysroot)") : guestSysroot() + ", " + kGuestSysrootName)
               << "; program " << binary << ", presented to the guest as " << guestProgramName(binary)
@@ -1508,6 +1582,20 @@ static void execGuestQemu(const std::vector<std::string>& argvOwned) {
     a.push_back(nullptr);
     execvp(a[0], a.data());
 }
+/* (1.14.14) one line when the PE ISA is not x86-64: what runs, from where, and
+ * with which guest libraries. The x86-64 path prints nothing new. */
+static void notePeIsa(const std::string& qemu) {
+    if (peIsaIsX86()) return;
+    static bool said = false;
+    if (said) return;
+    said = true;
+    const std::string sys = guestSysroot();
+    std::cout << "[pe] isa: " << g_runPeIsa << " (" << (peIsaIsRiscv() ? "RISC-V RV64GC" : "AArch64")
+              << ", SE mode): qemu-" << peIsaArch() << " " << qemu
+              << ", guest sysroot " << (sys.empty() ? std::string("this host's (none)") : sys)
+              << ", guest MPI shim guest-shim/" << peIsaShimDir() << "/libpimid_mpi.so" << std::endl;
+}
+
 static std::string findQemuBinary() {
     /* 1.11.55: an explicit override, first. Without it an A/B comparison
      * between two trees silently uses TWO DIFFERENT GUEST EMULATORS -- each
@@ -1524,19 +1612,32 @@ static std::string findQemuBinary() {
                   << std::endl;
     }
     std::string pimid_root = getPimidRoot();
-    std::vector<std::string> qemu_paths = {
-        // Prefer project-local QEMU build (built with --enable-plugins)
-        pimid_root + "/external/qemu/build/qemu-x86_64",
-        pimid_root + "/external/qemu/build/qemu-x86_64",
-        "/usr/bin/qemu-x86_64",
-        "/usr/local/bin/qemu-x86_64",
-    };
+    const std::string arch = peIsaArch();
+    const std::string archBin = "qemu-" + arch;
+    std::vector<std::string> qemu_paths;
+    if (peIsaIsX86()) {
+        qemu_paths = {
+            // Prefer project-local QEMU build (built with --enable-plugins)
+            pimid_root + "/external/qemu/build/qemu-x86_64",
+            pimid_root + "/external/qemu/build/qemu-x86_64",
+            "/usr/bin/qemu-x86_64",
+            "/usr/local/bin/qemu-x86_64",
+        };
+    } else {
+        /* (1.14.14) the cross-target emulators: the tree's ISA build directory
+         * (scripts/build_qemu.sh), then the system's. */
+        qemu_paths = {
+            pimid_root + "/external/qemu/build-isa/" + archBin,
+            "/usr/bin/" + archBin,
+            "/usr/local/bin/" + archBin,
+        };
+    }
     const char* path_env = getenv("PATH");
     if (path_env) {
         std::istringstream ss(path_env);
         std::string dir;
         while (std::getline(ss, dir, ':')) {
-            qemu_paths.push_back(dir + "/qemu-x86_64");
+            qemu_paths.push_back(dir + "/" + archBin);
         }
     }
     for (const auto& p : qemu_paths) {
@@ -1806,6 +1907,15 @@ static std::string findPimidMpiLib() {
     return locatePimidComponent("libpimid_mpi.so", "", "pimid_mpi");
 }
 
+/* (1.14.14) the guest's MPI shim. x86-64 uses the build's libpimid_mpi.so
+ * (the prebuilt copy is checked against guest-shim/libpimid_mpi.so.sum); a
+ * cross-built guest uses the tree's per-ISA copy, guest-shim/<isa>/
+ * libpimid_mpi.so, built by scripts/build_guest_isa.sh. */
+static std::string guestPimidMpiLib() {
+    if (peIsaIsX86()) return findPimidMpiLib();
+    return getPimidRoot() + "/guest-shim/" + peIsaShimDir() + "/libpimid_mpi.so";
+}
+
 /* (1.12.122): a directory, next to libpimid_mpi.so, that names it as the MPI
  * library the workloads link (libmpich.so.12, libmpi.so.12: the MPICH ABI the
  * shim implements). It goes first in the guest's LD_LIBRARY_PATH, so the
@@ -1820,7 +1930,11 @@ static std::string guestMpiLibDir(const std::string& shimPath) {
     if (slash == std::string::npos) return "";
     const std::string dir = shimPath.substr(0, slash) + "/guest_mpi";
     mkdir(dir.c_str(), 0755);   // EEXIST is fine (concurrent launches)
-    for (const char* name : {"libmpich.so.12", "libmpi.so.12"}) {
+    std::vector<const char*> names = {"libmpich.so.12", "libmpi.so.12"};
+    /* (1.14.14) a cross-built guest links the shim under its own name, so the
+     * directory also has to provide it there. */
+    if (!peIsaIsX86()) names.push_back("libpimid_mpi.so");
+    for (const char* name : names) {
         const std::string link = dir + "/" + name;
         char buf[4096];
         const ssize_t n = readlink(link.c_str(), buf, sizeof(buf) - 1);
@@ -1852,7 +1966,8 @@ static void checkGuestShim(const std::string& shimPath) {
     static bool done = false;
     if (done) return;
     done = true;
-    const std::string sumPath = getPimidRoot() + "/guest-shim/libpimid_mpi.so.sum";
+    const std::string shimDir = peIsaIsX86() ? std::string() : std::string(peIsaShimDir()) + "/";
+    const std::string sumPath = getPimidRoot() + "/guest-shim/" + shimDir + "libpimid_mpi.so.sum";
     std::ifstream sf(sumPath);
     std::string line, md5;
     long long wantSize = -1;
@@ -1887,7 +2002,8 @@ static void checkGuestShim(const std::string& shimPath) {
     }
     std::cerr << "[mpi] FATAL: the guest's MPI shim " << shimPath << " is not PIMID's prebuilt copy ("
               << (size < 0 ? "missing" : "differs from " + sumPath) << "); rebuild with the tree's"
-                 " guest-shim/libpimid_mpi.so (the default build), or set PIMID_GUEST_SHIM=local to run it anyway"
+                 " guest-shim/" << shimDir << "libpimid_mpi.so (" << (peIsaIsX86() ? "the default build" : "scripts/build_guest_isa.sh " + g_runPeIsa)
+              << "), or set PIMID_GUEST_SHIM=local to run it anyway"
               << std::endl;
     std::exit(2);
 }
@@ -3479,7 +3595,7 @@ static const char* kSchemaPaths[] = {
     "pim.mapping.map", "pim.mapping.mem_orgs_per_pe", "pim.mapping.mode", "pim.mapping.pes_per_mem_org", "pim.mc.activation_window", "pim.mc.bandwidth_mbs", "pim.mc.bank_parallel.channel_is_device", "pim.mc.clock_gear", "pim.mc.epoch_replay",
     "pim.mc.groups", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
     "pim.pe.access_factor", "pim.pe.arch_fp_regs", "pim.pe.arch_int_regs", "pim.pe.bit_serial", "pim.pe.branch_predictor", "pim.pe.compute_factor", "pim.pe.core_type", "pim.pe.count", "pim.pe.element_bits",
-    "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.issue_width", "pim.pe.lanes",
+    "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.issue_width", "pim.pe.lanes",
     "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
@@ -3837,6 +3953,11 @@ struct UnifiedConfig {
 
     // PE configuration
     std::string pe_type;
+    /* (1.14.14) the PE instruction set: "x86_64" (default), "rv64" or
+     * "aarch64". One guest process runs in SE mode, so its host threads and
+     * its PE threads share this ISA. aarch64 is not available in this
+     * version; OS mode runs x86-64 only. */
+    std::string pe_isa = "x86_64";
     std::string placement_level;
     int num_pes;
 
@@ -4713,6 +4834,7 @@ struct UnifiedConfig {
         /* 1.11.43 (E23): per-node FPU capability -- a PE property that must
          * not leak onto the host through a global. */
         bool     pe_has_fpu = true;
+        std::string pe_isa = "x86_64";   // (1.14.14) the run's PE ISA (one for every PE)
         uint32_t pe_fp_emul_cycles = 0;
         /* 1.11.56: the element's datapath shape, per node.
          * pim.pe.bit_serial and pim.pe.issue_width were parsed into the
@@ -10828,6 +10950,63 @@ static void requireCosimDeviceElementModel(const UnifiedConfig& config) {
                   << std::endl;
         std::exit(1);
     }
+}
+
+/* (1.14.14) RESOLVE pim.pe.isa. The value comes from the top-level pim.pe block
+ * or any device node's pim.pe block; the run has one ISA (one guest process
+ * in SE mode runs its host threads and its PE threads on it), so two
+ * different values are refused. PIMID_PE_ISA overrides both, as the tree's
+ * other per-key environment overrides do. aarch64 is named but is not
+ * available in this version; a guest kernel (os: linux) runs x86-64
+ * only. */
+static std::string resolvePeIsa(UnifiedConfig& config) {
+    std::string isa;
+    bool have = false;
+    std::string from = "pim.pe.isa";
+    for (const auto& n : config.system_nodes) {
+        if (n.role != UnifiedConfig::SystemNode::DEVICE || n.device_type != UnifiedConfig::SystemNode::COMPUTE ||
+            n.num_pes <= 0)
+            continue;
+        if (!have) { isa = n.pe_isa; have = true; from = n.cfg_path + ".pim.pe.isa"; }
+        else if (isa != n.pe_isa) {
+            std::cerr << "[config] FATAL: pim.pe.isa is one value for the run (one guest process in SE mode runs its host"
+                         " threads and its PE threads on one instruction set), and this configuration names " << isa
+                      << " (" << from << ") and " << n.pe_isa << " (" << n.cfg_path << ".pim.pe.isa)." << std::endl;
+            std::exit(2);
+        }
+    }
+    if (!have) { isa = config.pe_isa; from = "pim.pe.isa"; }
+    if (config.pe_isa != "x86_64" && config.pe_isa != isa) {
+        std::cerr << "[config] FATAL: pim.pe.isa is one value for the run, and this configuration names " << config.pe_isa
+                  << " at the top level and " << isa << " in a device node." << std::endl;
+        std::exit(2);
+    }
+    if (const char* e = getenv("PIMID_PE_ISA")) {
+        if (e[0]) {
+            isa = e;
+            for (auto& ch : isa) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            from = "PIMID_PE_ISA";
+        }
+    }
+    if (isa == "aarch64") {
+        std::cerr << "[config] FATAL: " << from << ": " << isa << " is not available in this version"
+                     " (x86_64 and rv64 are)." << std::endl;
+        std::exit(2);
+    }
+    if (isa != "x86_64" && isa != "rv64" && isa != "aarch64") {
+        std::cerr << "[config] FATAL: " << from << ": pim.pe.isa must be \"x86_64\", \"rv64\" or \"aarch64\""
+                     " (got \"" << isa << "\")." << std::endl;
+        std::exit(2);
+    }
+    if (isa != "x86_64" && config.guest_os == "linux") {
+        std::cerr << "[config] FATAL: " << from << ": " << isa << " runs in SE mode only (a user-mode guest process under"
+                     " qemu-" << (isa == "rv64" ? "riscv64" : "aarch64") << "). This configuration boots a guest kernel"
+                     " (os: linux), which runs x86-64 only. Remove the guest kernel, or set " << from << " to x86_64."
+                  << std::endl;
+        std::exit(2);
+    }
+    config.pe_isa = isa;
+    return isa;
 }
 
 static void normalizeSystemConfig(UnifiedConfig& config) {
@@ -23494,6 +23673,20 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
              * key the value came from (with the node's path in a node). */
             config.pe_type = normalizeCoreTypeName(config.pe_type,
                 sc.pfx + (root["pim"]["pe"]["core_type"] ? "pim.pe.core_type" : "pim.pe.type"));
+            /* (1.14.14) the PE instruction set. One guest process in SE mode
+             * means one ISA for its host threads and its PE threads, so the
+             * key is run-wide; a node that gives another value is refused at
+             * the run's resolution below. */
+            if (root["pim"]["pe"]["isa"]) {
+                config.pe_isa = yamlString(root["pim"]["pe"]["isa"], config.pe_isa, sc.pfx + "pim.pe.isa");
+                for (auto& ch : config.pe_isa) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (config.pe_isa != "x86_64" && config.pe_isa != "rv64" &&
+                    config.pe_isa != "aarch64") {
+                    std::cerr << "Error: " << sc.pfx << "pim.pe.isa must be \"x86_64\", \"rv64\" or "
+                                 "\"aarch64\" (got \"" << config.pe_isa << "\")." << std::endl;
+                    return 1;
+                }
+            }
             // PE frequency (alternative to system.frequency_mhz)
             if (root["pim"]["pe"]["frequency_mhz"])
                 config.frequency_mhz = yamlInt(root["pim"]["pe"]["frequency_mhz"],
@@ -27734,6 +27927,7 @@ int main(int argc, char** argv) {
                             node.alu_energy_factor = dev->alu_energy_factor;
                             node.pg_pe = dev->pg_pe;                        // 1.11.16
                             node.pe_has_fpu = dev->pe_has_fp;               // 1.11.43 (E23): per node
+                            node.pe_isa = dev->pe_isa;                      // (1.14.14): the run-wide PE ISA
                             node.pe_fp_emul_cycles = dev->pe_fp_emul_cycles;
                             node.alu_bit_serial = dev->alu_bit_serial;      // 1.11.56 (B054)
                             node.inorder_issue_width = dev->inorder_issue_width;
@@ -28372,6 +28566,11 @@ int main(int argc, char** argv) {
         }
         config = run;
     }
+
+    /* (1.14.14) the PE instruction set is final here (the top level's and every
+     * device node's pim.pe.isa, and PIMID_PE_ISA): validate it, refuse a guest
+     * kernel with a non-x86 ISA, and record it for the launch paths. */
+    g_runPeIsa = resolvePeIsa(config);
 
     /* 1.11.67: the four run-wide DRAM knobs are final here (every assignment
      * to them is inside the YAML block above; no CLI flag touches them), so
@@ -29762,11 +29961,12 @@ int main(int argc, char** argv) {
             std::string qemu_binary = findQemuBinary();
             noteGuestBindNow();   // 1.12.18
             if (qemu_binary.empty()) {
-                std::cerr << "Error: qemu-x86_64 not found" << std::endl;
+                std::cerr << "Error: qemu-" << peIsaArch() << " not found" << std::endl;
                 std::cerr << "Install with: sudo apt install qemu-user" << std::endl;
                 std::cerr << "Note: qemu-user-static does NOT support -plugin" << std::endl;
                 return 1;
             }
+            notePeIsa(qemu_binary);   // (1.14.14): the ISA line, only when not x86-64
             std::cout << "Using QEMU: " << qemu_binary << std::endl;
 
             // Find libpimid_trace.so plugin
@@ -29804,7 +30004,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Find libpimid_mpi.so (PIMID's in-scope shm-mailbox MPI transport)
-                std::string pimid_mpi_lib = findPimidMpiLib();   // exits 2 if missing (1.11.91)
+                std::string pimid_mpi_lib = guestPimidMpiLib();   // exits 2 if missing (1.11.91)
 
                 // Unique shm name per launch so concurrent pimid invocations don't collide
                 /* (1.12.64): fixed width, so each rank's guest environment (PIMID_MPI_SHM) has one length */
@@ -30041,10 +30241,11 @@ int main(int argc, char** argv) {
             std::string qemu_binary = findQemuBinary();
             noteGuestBindNow();   // 1.12.18
             if (qemu_binary.empty()) {
-                std::cerr << "Error: qemu-x86_64 not found" << std::endl;
+                std::cerr << "Error: qemu-" << peIsaArch() << " not found" << std::endl;
                 std::cerr << "Install with: sudo apt install qemu-user" << std::endl;
                 return 1;
             }
+            notePeIsa(qemu_binary);   // (1.14.14): the ISA line, only when not x86-64
             std::cout << "Using QEMU: " << qemu_binary << std::endl;
 
             // Find libzsim_qemu.so plugin
@@ -30278,7 +30479,7 @@ int main(int argc, char** argv) {
                 // exec mystery.
                 std::string mpi_thread_lib;
                 if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
-                    mpi_thread_lib = findPimidMpiLib();   // exits 2 if missing (1.11.91)
+                    mpi_thread_lib = guestPimidMpiLib();   // exits 2 if missing (1.11.91)
                 }
                 // Generate ZSim configuration file (reuse ZSimSimulator's logic)
                 ZSimSimulator zsim_helper(config);
@@ -30729,9 +30930,11 @@ int main(int argc, char** argv) {
             std::string qemu_binary = guestLinux ? findQemuSystemBinary() : findQemuBinary();
             if (!guestLinux) noteGuestBindNow();   // 1.12.18
             if (qemu_binary.empty()) {
-                std::cerr << "Error: " << (guestLinux ? "qemu-system-x86_64" : "qemu-x86_64") << " not found" << std::endl;
+                std::cerr << "Error: " << (guestLinux ? std::string("qemu-system-x86_64") : "qemu-" + std::string(peIsaArch()))
+                          << " not found" << std::endl;
                 return 1;
             }
+            if (!guestLinux) notePeIsa(qemu_binary);   // (1.14.14): the ISA line, only when not x86-64
             std::string plugin_path = findQemuPlugin("libzsim_qemu.so", "zsim_qemu");   // exits 2 if missing (1.11.91)
 
             // Output directory
@@ -30860,7 +31063,7 @@ int main(int argc, char** argv) {
                     std::cout << "MPI Mode: " << config.mpi_ranks << " ranks (processes started by MPICH's mpiexec in the guest,"
                                  " os_config.mpi_runtime: mpich)" << std::endl;
                 } else if (config.workload_type == "mpi" && config.mpi_ranks > 0) {
-                    sys_mpi_lib = findPimidMpiLib();   // exits 2 if missing (1.11.91)
+                    sys_mpi_lib = guestPimidMpiLib();   // exits 2 if missing (1.11.91)
                     std::cout << "MPI Mode: " << config.mpi_ranks
                               << (config.guest_os == "linux" ? " ranks (guest threads under the guest kernel)"
                                                              : " ranks (serial deterministic simulation)")

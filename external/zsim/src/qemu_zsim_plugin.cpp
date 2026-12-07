@@ -79,6 +79,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "ooo_core.h"     // CtrlFlowKind codes for the branch/indirect feed
 #include "filter_cache.h"   // the region's start (simulation.roi_start): functional warming, the filter's settle
 #include "x86_decoder.h"  // minimal x86-64 decoder -> DynUops for the real OOO path
+#include "riscv_decoder.h"   // (1.14.14) rv64 decoder -> the same DynUops and class census
+#include "pe_isa.h"          // (1.14.14) per-ISA register names and guest syscall numbers
 #include "sys_mode.h"     // system mode: a guest kernel runs under qemu-system
 #include "det_sched.h"    // system mode: the deterministic schedule of the untimed phase
 #include "debug_jitter.h"   // debug only: PIMID_DEBUG_JITTER, random host sleeps at the sync points
@@ -207,6 +209,16 @@ static uint32_t vcpuToTid[MAX_VCPU_SLOTS];
  * Every system-mode path below tests g_sysMode; a user-mode run (qemu-x86_64) executes none of them. A guest CPU is a
  * vCPU (tid = its index), each on one simulated core. */
 static bool g_sysMode = false;                // qemu_info_t.system_emulation, set at install
+/* (1.14.14) the guest instruction set, from the plugin install info's target
+ * name. x86_64 is the default and keeps every path below exactly as it was;
+ * rv64 adds a decoder, a magic-op marker and the asm-generic syscall table.
+ * aarch64 is refused at install: it is not available in this version. */
+static peisa::Isa g_peIsa = peisa::ISA_X86_64;
+static bool peIsX86() { return g_peIsa == peisa::ISA_X86_64; }
+/* (1.14.14) guest syscall number lookups (pe_isa.h; the x86 values are the
+ * ones the plugin compared directly before). */
+static inline bool gsys(int64_t num, peisa::SysKind k) { return peisa::sysIs(num, k, g_peIsa); }
+static inline peisa::SysKind gsysKind(int64_t num) { return peisa::sysKind(num, g_peIsa); }
 static SysParams g_sys;                       // the os record, read at install in system mode only
 static std::atomic<bool> g_sysTimed{true};    // false while the guest is untimed (before its first ROI begin)
 static inline bool sysUntimed() { return g_sysMode && !g_sysTimed.load(std::memory_order_relaxed); }
@@ -1556,6 +1568,10 @@ static std::atomic<struct qemu_plugin_register*> rcx_handle{nullptr};
 static std::atomic<struct qemu_plugin_register*> rdx_handle{nullptr};
 static std::atomic<struct qemu_plugin_register*> rsp_handle{nullptr};
 static std::atomic<struct qemu_plugin_register*> rdi_handle{nullptr};   /* 1.12.18: omp_set_num_threads(n) */   /* 1.12.17: main stack at roi_begin */
+/* (1.14.14) the third integer argument of a runtime entry point (GOMP_parallel's num_threads; %rdx / a2) and the
+ * return-address register of an ISA that keeps it in one (RISC-V x1; x86-64 reads it at the stack pointer). */
+static std::atomic<struct qemu_plugin_register*> carg2_handle{nullptr};
+static std::atomic<struct qemu_plugin_register*> ra_handle{nullptr};
 static void stackAtRoiBegin(uint32_t tid);   /* 1.12.17: defined with the stack registry below */
 /* (1.13.2) the stack pointer a co-simulation's opener had at its roi_begin, which it reached on its host core: the PE
  * the thread then moves to claims the stack under it when the thread binds to that PE (setCid). 0: none pending. */
@@ -1567,25 +1583,37 @@ static int32_t stackAtRoiBeginReg(uint32_t tid);
 static std::atomic<bool> rcx_lookup_done{false};
 static __thread PimidGByteArray* rcx_buf = nullptr;  /* per-host-thread reusable buf */
 
-/* Resolve and cache the %rcx register handle.  Must run in vCPU context (i.e.
+/* Resolve and cache the marker registers.  Must run in vCPU context (i.e.
  * from within an exec callback registered with QEMU_PLUGIN_CB_R_REGS).  Safe to
- * call repeatedly; only the first successful lookup populates the cache. */
+ * call repeatedly; only the first successful lookup populates the cache.
+ * The names are per-ISA (pe_isa.h): rcx/rdx/rsp/rdi on x86-64, t0/t1/sp/a0 on
+ * RISC-V. */
 static void resolveRcxHandle() {
     if (rcx_lookup_done.load(std::memory_order_acquire)) return;
+    const peisa::RegMap& rm = peisa::regMap(g_peIsa);
     PimidGArray* regs = qemu_plugin_get_registers();
     if (regs) {
         for (unsigned int i = 0; i < regs->len; i++) {
             pimid_qemu_plugin_reg_descriptor* d =
                 &PIMID_GARRAY_INDEX(regs, pimid_qemu_plugin_reg_descriptor, i);
             if (g_sysMode && d->name) sysRegNote(d->name, d->handle);
-            if (d->name && strcmp(d->name, "rcx") == 0) {
+            if (d->name && strcmp(d->name, rm.op) == 0) {
                 rcx_handle.store(d->handle, std::memory_order_release);
-            } else if (d->name && strcmp(d->name, "rdx") == 0) {
+            }
+            if (d->name && strcmp(d->name, rm.arg) == 0) {
                 rdx_handle.store(d->handle, std::memory_order_release);
-            } else if (d->name && strcmp(d->name, "rsp") == 0) {
+            }
+            if (d->name && strcmp(d->name, rm.sp) == 0) {
                 rsp_handle.store(d->handle, std::memory_order_release);
-            } else if (d->name && strcmp(d->name, "rdi") == 0) {
+            }
+            if (d->name && strcmp(d->name, rm.arg0) == 0) {
                 rdi_handle.store(d->handle, std::memory_order_release);
+            }
+            if (d->name && rm.arg2[0] && strcmp(d->name, rm.arg2) == 0) {   // (1.14.14)
+                carg2_handle.store(d->handle, std::memory_order_release);
+            }
+            if (d->name && rm.ra[0] && strcmp(d->name, rm.ra) == 0) {   // (1.14.14)
+                ra_handle.store(d->handle, std::memory_order_release);
             }
         }
         g_array_free(regs, 1 /* TRUE */);
@@ -1593,10 +1621,11 @@ static void resolveRcxHandle() {
     rcx_lookup_done.store(true, std::memory_order_release);
 }
 
-/* Read the current vCPU's %rcx as a uint64_t.  Returns true and writes *out on
- * success; false if the handle is unavailable or the read fails.  x86-64 is
- * little-endian and qemu_plugin_read_register returns target byte order, so the
- * low byte is first in the buffer. */
+/* Read the current vCPU's marker register (the op code register) as a
+ * uint64_t.  Returns true and writes *out on success; false if the handle is
+ * unavailable or the read fails.  x86-64 and RISC-V Linux are little-endian
+ * and qemu_plugin_read_register returns target byte order, so the low byte is
+ * first in the buffer. */
 static bool readGuestReg(struct qemu_plugin_register* h, uint64_t* out) {
     if (!h) return false;
     if (!rcx_buf) rcx_buf = g_byte_array_sized_new(16);
@@ -1613,11 +1642,13 @@ static bool readGuestReg(struct qemu_plugin_register* h, uint64_t* out) {
     return true;
 }
 
+/* The op code register (rcx / t0). */
 static bool readRcx(uint64_t* out) {
     return readGuestReg(rcx_handle.load(std::memory_order_acquire), out);
 }
 
-/* Read %rdx -- used to convey the MPI params-block address at MPI_REGISTER. */
+/* The second argument register (rdx / t1) -- used to convey the MPI
+ * params-block address at MPI_REGISTER and the SPM message address. */
 static bool readRdx(uint64_t* out) {
     return readGuestReg(rdx_handle.load(std::memory_order_acquire), out);
 }
@@ -3577,6 +3608,8 @@ void SimEnd() {
         g_guest_exit_status = kExitRoiNeverOpened;
     }
 
+    if (!peIsX86()) riscvdec::report();   // (1.14.14) the rv64 decoder's coverage and unknown opcodes
+
     /* Terminate the process.  Background threads (contention sim, scheduler
      * watchdog) won't exit on their own, same as the original ZSim behaviour.
      * Use _exit() rather than exit() to avoid re-entering atexit/plugin_exit. */
@@ -3863,7 +3896,12 @@ static BblInfo* getOrCreateBblInfo(uint64_t tbAddr, uint32_t numInsns, uint32_t 
             lenBuf[k] = (uint8_t)sz;
             qemu_plugin_insn_data(insn, bytesBuf[k], 16);
         }
-        if (g_ooo_dump) {
+        if (!peIsX86()) {
+            /* (1.14.14) rv64: the same DynUop stream and class census from the
+             * RISC-V decoder; the x86 opcode-profile dump is not decoded here
+             * (the decoder's own exit report lists rv64 unknowns). */
+            bbl = riscvdec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes);
+        } else if (g_ooo_dump) {
             std::vector<uint16_t> keys;
             bbl = x86dec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes, &keys);
             uint16_t* arr = nullptr;
@@ -4425,9 +4463,13 @@ static void rtOmpEntry(uint32_t tid, uint16_t sym, uint64_t va) {
     }
     uint64_t v = 0;
     if (arg == RT_ARG_TEAM_RDX) {
+        /* (1.14.14) the team size is the third C argument of GOMP_parallel, not the marker's second argument: %rdx on
+         * x86-64, a2 on RISC-V (t1 is a scratch register of the hook there). The parameter is an unsigned int, so
+         * only the low 32 bits are the team size on either ISA. */
         resolveRcxHandle();
+        const peisa::RegMap& rm = peisa::regMap(g_peIsa);
         uint64_t nt = 0;
-        if (!readRdx(&nt)) nt = 0;
+        if (!rm.arg2[0] || !readGuestReg(carg2_handle.load(std::memory_order_acquire), &nt)) nt = 0;
         const uint32_t P = (uint32_t)(nt ? nt : g_rtIcv.load());
         g_rtTeam.store(P ? P : 1);
     } else if (arg == RT_ARG_ICV_RDI) {
@@ -4439,13 +4481,21 @@ static void rtOmpEntry(uint32_t tid, uint16_t sym, uint64_t va) {
     /* A TAIL call from a region body (GOMP_critical_end, omp_unset_lock or
      * GOMP_barrier as the body's last statement, compiled to a jmp) returns
      * straight into libgomp: the body ends with this call, so its implicit
-     * barrier is charged here (the return address on the stack is in libgomp). */
-    uint64_t sp = 0;
+     * barrier is charged here (the return address is in libgomp: at the stack
+     * pointer on x86-64, in ra on RISC-V). */
+    uint64_t sp = 0, ret = 0;
+    bool haveRet = false;
     resolveRcxHandle();
-    if (readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp) {
-        const uint64_t ret = *(const uint64_t*)(uintptr_t)sp;   /* guest_base 0: guest memory is host memory */
-        if (rtRegionOf(ret) == RTR_GOMP) rtCharge(tid, RTK_OMP_BARRIER, g_rtTeam.load(), false);
+    if (peIsX86()) {
+        if (readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp) {
+            ret = *(const uint64_t*)(uintptr_t)sp;   /* guest_base 0: guest memory is host memory */
+            haveRet = true;
+        }
+    } else {   /* (1.14.14) RISC-V returns through x1, not through a word at the stack pointer */
+        const peisa::RegMap& rm = peisa::regMap(g_peIsa);
+        haveRet = rm.ra[0] && readGuestReg(ra_handle.load(std::memory_order_acquire), &ret);
     }
+    if (haveRet && rtRegionOf(ret) == RTR_GOMP) rtCharge(tid, RTK_OMP_BARRIER, g_rtTeam.load(), false);
 }
 /* Per executed block: the runtime state machine. Returns true when the block
  * is runtime code to be dropped (not fed to the core). */
@@ -9591,7 +9641,7 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
      * Since 1.11.15 g_decode_enabled defaults to TRUE for every core type
      * (census decode-always); only the PIMID_NODECODE escape restores the
      * old (ooo && !ooo_nodecode) || (inorder && !inorder_nodecode) gate. */
-    if (g_decode_enabled && n_insns > 0) {
+    if (g_decode_enabled && n_insns > 0 && peIsX86()) {
         struct qemu_plugin_insn* last = qemu_plugin_tb_get_insn(tb, n_insns - 1);
         uint64_t lpc = qemu_plugin_insn_vaddr(last);
         size_t lsz = qemu_plugin_insn_size(last);
@@ -9643,6 +9693,34 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
                 tud->termPc = lpc;
             }
         }
+    } else if (g_decode_enabled && n_insns > 0) {
+        /* (1.14.14) rv64: the same control-flow feed from the RISC-V terminator
+         * (branch, jal, jalr; compressed forms are expanded). */
+        struct qemu_plugin_insn* last = qemu_plugin_tb_get_insn(tb, n_insns - 1);
+        const uint64_t lpc = qemu_plugin_insn_vaddr(last);
+        const size_t lsz = qemu_plugin_insn_size(last);
+        uint8_t lb[16];
+        qemu_plugin_insn_data(last, lb, sizeof(lb));
+        const riscvdec::TermInfo ti = riscvdec::classify(lb, (uint32_t)lsz, lpc);
+        if (ti.valid) {
+            if (ti.conditional) {
+                tud->endsInCondBranch = true;
+                tud->brPc = lpc;
+                tud->brFallthrough = lpc + lsz;
+                tud->brTakenTarget = ti.target;
+            } else {
+                switch (ti.kind) {
+                    case riscvdec::TERM_DIR_CALL: tud->termKind = CF_DIR_CALL; break;
+                    case riscvdec::TERM_IND_CALL: tud->termKind = CF_IND_CALL; break;
+                    case riscvdec::TERM_RET:      tud->termKind = CF_RET; break;
+                    case riscvdec::TERM_DIR_JMP:  tud->termKind = CF_DIR_JMP; break;
+                    case riscvdec::TERM_IND_JMP:  tud->termKind = CF_IND_JMP; break;
+                    default: break;
+                }
+                tud->termPc = lpc;
+                tud->termRetAddr = ti.retAddr;
+            }
+        }
     }
 
     if (g_ooo_dump) {
@@ -9684,6 +9762,20 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         if (g_sysDet && insn_sz == 2 && bytes[0] == 0xf3 && bytes[1] == 0x90)
             qemu_plugin_register_vcpu_insn_exec_cb(insn, sysPauseCb, QEMU_PLUGIN_CB_NO_REGS, NULL);
 
+        /* (1.14.14) rv64 magic-op marker: addi x0, t0, 0 (pe_isa.h). The op
+         * code is read from t0 at execution time, as %rcx is on x86-64, so
+         * runtime-built op values work the same way. */
+        if (!peIsX86()) {
+            if (peisa::isRvMarker(bytes, insn_sz)) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, magic_insn_exec_cb, QEMU_PLUGIN_CB_R_REGS, NULL);
+                prev_magic_op = 0;
+                last_magic_mov_insn = NULL;
+                continue;
+            }
+            prev_magic_op = 0;
+            last_magic_mov_insn = NULL;
+        } else {
         /* Detect xchg %rcx, %rcx (48 87 c9) */
         if (insn_sz == 3 && bytes[0] == 0x48 && bytes[1] == 0x87
                 && bytes[2] == 0xc9) {
@@ -9743,6 +9835,7 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         if (prev_magic_op != 0) {
             last_magic_mov_insn = insn;
         }
+        }   /* end of the x86-64 marker detection (1.14.14) */
 
         /* Register BBL callback on first non-magic instruction of TB */
         if (!bbl_registered) {
@@ -9774,11 +9867,12 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         }
 
         /* Register memory callback for every instruction (REP strings tagged for the guard above;
-         * 1.12.18: atomic read-modify-writes tagged for the lock-word model, "model the lock word") */
+         * 1.12.18: atomic read-modify-writes tagged for the lock-word model, "model the lock word").
+         * (1.14.14) the x86 byte patterns are not looked for under another ISA. */
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS,
-            QEMU_PLUGIN_MEM_RW, isRepString(bytes, insn_sz) ? (void *)&rep_string_tag
-                                : (g_lockSync && isAtomicRmw(bytes, insn_sz)) ? (void *)&lock_rmw_tag : NULL);
+            QEMU_PLUGIN_MEM_RW, (peIsX86() && isRepString(bytes, insn_sz)) ? (void *)&rep_string_tag
+                                : (peIsX86() && g_lockSync && isAtomicRmw(bytes, insn_sz)) ? (void *)&lock_rmw_tag : NULL);
     }
 
     /* If the TB ends with a mov $imm, %rcx that wasn't consumed by an xchg
@@ -10078,18 +10172,41 @@ static uint64_t statGuestIno(uint64_t dev, uint64_t ino) {
     g_statIno[{dev, ino}] = n;
     return n;
 }
+/* (1.14.14) rv64's target struct stat (asm-generic LP64, glibc 2.39): the
+ * x86_64 guest's layout is the host's and is read directly. */
+struct Rv64Stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atim[2];
+    int64_t  st_mtim[2];
+    int64_t  st_ctim[2];
+    int32_t  __reserved[2];
+};
+static_assert(sizeof(Rv64Stat) == 128, "rv64 struct stat must stay 128 bytes");
+
 static void statCallEnter(unsigned int vcpu, int64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     if (vcpu >= MAX_VCPUS) return;
     g_statWant[vcpu] = 0; g_statFd[vcpu] = -1;
-    if (num == SYS_stat || num == SYS_lstat) g_statWant[vcpu] = a2;
-    else if (num == SYS_fstat) { g_statWant[vcpu] = a2; g_statFd[vcpu] = (int)a1; }
-    else if (num == SYS_newfstatat || num == SYS_statx) {
-        g_statWant[vcpu] = (num == SYS_newfstatat) ? a3 : a5;
-        const uint64_t flags = (num == SYS_newfstatat) ? a4 : a3;
+    const peisa::SysKind k = gsysKind(num);
+    if (k == peisa::SYSC_STAT || k == peisa::SYSC_LSTAT) g_statWant[vcpu] = a2;
+    else if (k == peisa::SYSC_FSTAT) { g_statWant[vcpu] = a2; g_statFd[vcpu] = (int)a1; }
+    else if (k == peisa::SYSC_NEWFSTATAT || k == peisa::SYSC_STATX) {
+        g_statWant[vcpu] = (k == peisa::SYSC_NEWFSTATAT) ? a3 : a5;
+        const uint64_t flags = (k == peisa::SYSC_NEWFSTATAT) ? a4 : a3;
         std::string path;
         if ((flags & AT_EMPTY_PATH) && (!a2 || (readGuestString(a2, &path) && path.empty()))) g_statFd[vcpu] = (int)a1;
     }
-    if (g_statWant[vcpu]) g_statWant[vcpu] |= (num == SYS_statx) ? (1ull << 63) : 0;
+    if (g_statWant[vcpu]) g_statWant[vcpu] |= (k == peisa::SYSC_STATX) ? (1ull << 63) : 0;
 }
 static void statCallReturn(unsigned int vcpu, int64_t ret) {
     if (vcpu >= MAX_VCPUS || !g_statWant[vcpu]) return;
@@ -10099,7 +10216,8 @@ static void statCallReturn(unsigned int vcpu, int64_t ret) {
     g_statWant[vcpu] = 0;
     if (ret != 0) return;
     const bool stream = fd >= 0 && fd <= 2;
-    const size_t len = sx ? sizeof(struct statx) : sizeof(struct stat);   // the x86_64 guest's layouts are the host's
+    const size_t len = sx ? sizeof(struct statx)
+                          : (peIsX86() ? sizeof(struct stat) : sizeof(Rv64Stat));
     GByteArray* b = g_byte_array_new();
     if (qemu_plugin_read_memory_vaddr(buf, b, len) && b->len == len) {
         if (sx) {
@@ -10113,12 +10231,23 @@ static void statCallReturn(unsigned int vcpu, int64_t ret) {
             memset(&x.stx_ctime, 0, sizeof(x.stx_ctime)); memset(&x.stx_mtime, 0, sizeof(x.stx_mtime));
             x.stx_mnt_id = 0;
             memcpy(b->data, &x, sizeof(x));
-        } else {
+        } else if (peIsX86()) {
             struct stat t; memcpy(&t, b->data, sizeof(t));
             const uint64_t ino = statGuestIno((uint64_t)t.st_dev, (uint64_t)t.st_ino);
             t.st_dev = 1; t.st_ino = (ino_t)ino;
             if (stream) t.st_size = 0;
             if (S_ISDIR(t.st_mode)) { t.st_size = 4096; t.st_nlink = 2; }   // (1.12.285): a directory's size and links follow its file system's history
+            t.st_blocks = (t.st_size + 511) / 512;
+            memset(&t.st_atim, 0, sizeof(t.st_atim)); memset(&t.st_mtim, 0, sizeof(t.st_mtim)); memset(&t.st_ctim, 0, sizeof(t.st_ctim));
+            memcpy(b->data, &t, sizeof(t));
+        } else {
+            /* (1.14.14) rv64: the same fixed identity fields in the guest's
+             * target struct stat layout (asm-generic LP64). */
+            Rv64Stat t; memcpy(&t, b->data, sizeof(t));
+            const uint64_t ino = statGuestIno(t.st_dev, t.st_ino);
+            t.st_dev = 1; t.st_ino = ino;
+            if (stream) t.st_size = 0;
+            if (S_ISDIR(t.st_mode)) { t.st_size = 4096; t.st_nlink = 2; }
             t.st_blocks = (t.st_size + 511) / 512;
             memset(&t.st_atim, 0, sizeof(t.st_atim)); memset(&t.st_mtim, 0, sizeof(t.st_mtim)); memset(&t.st_ctim, 0, sizeof(t.st_ctim));
             memcpy(b->data, &t, sizeof(t));
@@ -10129,11 +10258,12 @@ static void statCallReturn(unsigned int vcpu, int64_t ret) {
 }
 
 static void guestDeadlineRestore(unsigned int vcpu);   // (1.12.275): with the guest clock, below
-static void guestTimerCreated(unsigned int vcpu, int64_t num, int64_t ret);   // (1.12.280): with the guest clock, below
+static void guestTimerCreated(unsigned int vcpu, peisa::SysKind sk, int64_t ret);   // (1.12.280): with the guest clock, below
 static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, void* userdata) {
     guestDeadlineRestore(vcpu_index);   // (1.12.275): a deadline moved onto the host's clock for the call is the guest's again
-    if (vcpu_index < MAX_VCPUS && (num == SYS_timerfd_create || num == SYS_timer_create))   // (1.12.280): the new timer's clock
-        guestTimerCreated(vcpu_index, num, ret);
+    const peisa::SysKind sk = gsysKind(num);
+    if (vcpu_index < MAX_VCPUS && (sk == peisa::SYSC_TIMERFD_CREATE || sk == peisa::SYSC_TIMER_CREATE))   // (1.12.280): the new timer's clock
+        guestTimerCreated(vcpu_index, sk, ret);
     statCallReturn(vcpu_index, ret);   // (1.12.157): fixed host-identity fields of a file status
     if (vcpu_index < MAX_VCPUS && vcpuToTid[vcpu_index] < MAX_THREADS)   // (1.12.188): the call has returned (see g_cutInWait)
         g_cutInWait[vcpuToTid[vcpu_index]].store(0, std::memory_order_release);
@@ -10145,8 +10275,8 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
         /* (1.12.123) fixed thread order: a turn may not end before the threads it
          * woke (FUTEX_WAKE's count) or created (clone) have joined; a woken
          * waiter's or a new thread's next join settles one of them */
-        if (num == 56 && ret > 0) g_detPending.fetch_add(1);
-        if (num == 202) {
+        if (sk == peisa::SYSC_CLONE && ret > 0) g_detPending.fetch_add(1);
+        if (sk == peisa::SYSC_FUTEX) {
             const uint32_t c = g_detFutexOp[vcpu_index];
             if ((c == 1 || c == 10 || c == 5) && ret > 0) g_detPending.fetch_add(ret);
             else if ((c == 3 || c == 4) && ret > 0) g_detPending.fetch_add((int64_t)std::min<uint64_t>((uint64_t)ret, g_detFutexNr[vcpu_index]));
@@ -10156,8 +10286,8 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
             }
         }
     }
-    if (num == 56 && ret <= 0 && vcpu_index < MAX_VCPUS) g_cloneStackPending[vcpu_index] = 0;
-    if (num == 56 && ret > 0 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // (1.12.76): hand the domain to the child
+    if (sk == peisa::SYSC_CLONE && ret <= 0 && vcpu_index < MAX_VCPUS) g_cloneStackPending[vcpu_index] = 0;
+    if (sk == peisa::SYSC_CLONE && ret > 0 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // (1.12.76): hand the domain to the child
         const uint64_t sp = g_cloneStackPending[vcpu_index];   // (1.14)
         g_cloneStackPending[vcpu_index] = 0;
         int hostTid = 0;
@@ -10220,12 +10350,12 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
             if (slot >= 0 && childTid >= 0) stackFinishClone((uint32_t)childTid, (uint32_t)slot);
         }
     }
-    if (num == 202 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // 1.12.18 (sync to waker)
+    if (gsys(num, peisa::SYSC_FUTEX) && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // 1.12.18 (sync to waker)
         const uint32_t t = vcpuToTid[vcpu_index];
         if (t < MAX_THREADS) wakeSyncOnFutexReturn(t, ret);
         return;
     }
-    if (vcpu_index >= MAX_VCPUS || num != 9 /* mmap */) return;
+    if (vcpu_index >= MAX_VCPUS || !gsys(num, peisa::SYSC_MMAP)) return;
     const uint64_t len = g_stackMapLen[vcpu_index];
     if (!len) return;
     g_stackMapLen[vcpu_index] = 0;
@@ -10536,9 +10666,9 @@ static void guestTimerMove(unsigned int vcpu, uint64_t its, int32_t clk) {
     guestDeadlineMove(vcpu, its + 16, clk);
 }
 /* (1.12.280) a timerfd_create / timer_create returned: record the new timer's clock */
-static void guestTimerCreated(unsigned int vcpu, int64_t num, int64_t ret) {
+static void guestTimerCreated(unsigned int vcpu, peisa::SysKind sk, int64_t ret) {
     if (vcpu >= MAX_VCPUS || ret < 0) return;
-    if (num == SYS_timerfd_create) {
+    if (sk == peisa::SYSC_TIMERFD_CREATE) {
         std::lock_guard<std::mutex> lk(g_tmrMu);
         g_tfdClk[ret] = g_tmrNewClk[vcpu];
         return;
@@ -10590,6 +10720,7 @@ struct TimedWait {
     uint8_t run = 0;     // armed by this thread's syscall_cb: its filter call serves the wait
     uint8_t armed = 0;   // under g_twMu: not ended yet
     uint8_t kind = 0;
+    uint8_t sk = 0;      // the guest syscall kind (peisa::SysKind) that armed it
     int priv = 0;        // the futex's FUTEX_PRIVATE_FLAG
     int64_t num = 0;
     uint64_t a[6] = {0, 0, 0, 0, 0, 0};
@@ -10679,9 +10810,10 @@ static bool twArm(unsigned int vcpu, uint32_t tid, uint32_t cid, int64_t num, ui
     int64_t d = 0;
     uint8_t kind = TW_FD;
     int priv = 0;
-    switch (num) {
-        case 35: kind = TW_SLEEP; if (!twTimespecNs(a1, &d)) return false; break;                 // nanosleep(req, rem)
-        case 230: {                                                                               // clock_nanosleep(clk, flags, req, rem)
+    const peisa::SysKind sk = gsysKind(num);
+    switch (sk) {
+        case peisa::SYSC_NANOSLEEP: kind = TW_SLEEP; if (!twTimespecNs(a1, &d)) return false; break;   // nanosleep(req, rem)
+        case peisa::SYSC_CLOCK_NANOSLEEP: {                                                           // clock_nanosleep(clk, flags, req, rem)
             kind = TW_SLEEP;
             if (!twTimespecNs(a3, &d)) return false;
             if (a2 & TIMER_ABSTIME) {
@@ -10691,26 +10823,26 @@ static bool twArm(unsigned int vcpu, uint32_t tid, uint32_t cid, int64_t num, ui
             }
             break;
         }
-        case 7: d = (int64_t)(int32_t)a3 * 1000000ll; if (a2 == 0) kind = TW_SLEEP; break;         // poll(fds, n, ms)
-        case 271: if (a4 || !twTimespecNs(a3, &d)) return false; if (a2 == 0) kind = TW_SLEEP; break;   // ppoll(fds, n, ts, sigmask, size)
-        case 23: {                                                                                // select(n, r, w, e, tv)
+        case peisa::SYSC_POLL: d = (int64_t)(int32_t)a3 * 1000000ll; if (a2 == 0) kind = TW_SLEEP; break;   // poll(fds, n, ms)
+        case peisa::SYSC_PPOLL: if (a4 || !twTimespecNs(a3, &d)) return false; if (a2 == 0) kind = TW_SLEEP; break;   // ppoll(fds, n, ts, sigmask, size)
+        case peisa::SYSC_SELECT: {                                                                    // select(n, r, w, e, tv)
             int64_t s = 0, u = 0;
             if (!a5 || !twRead64x2(a5, &s, &u) || s < 0 || u < 0 || u >= 1000000) return false;
             d = s * 1000000000ll + u * 1000;
             if (!a2 && !a3 && !a4) kind = TW_SLEEP;
             break;
         }
-        case 270: {                                                                               // pselect6(n, r, w, e, ts, {sigmask, size})
+        case peisa::SYSC_PSELECT6: {                                                                  // pselect6(n, r, w, e, ts, {sigmask, size})
             if (!twTimespecNs(a5, &d)) return false;
             if (a6) { int64_t m = 0, sz = 0; if (!twRead64x2(a6, &m, &sz) || m) return false; }
             if (!a2 && !a3 && !a4) kind = TW_SLEEP;
             break;
         }
-        case 232: d = (int64_t)(int32_t)a4 * 1000000ll; break;                                    // epoll_wait(ep, ev, max, ms)
-        case 281: if (a5) return false; d = (int64_t)(int32_t)a4 * 1000000ll; break;              // epoll_pwait(ep, ev, max, ms, sigmask, size)
-        case 441: if (a5 || !twTimespecNs(a4, &d)) return false; break;                           // epoll_pwait2(ep, ev, max, ts, sigmask, size)
-        case 220: if (!twTimespecNs(a4, &d)) return false; break;                                 // semtimedop(id, sops, n, ts)
-        case 202: {                                                                               // futex(uaddr, op, val, timeout, uaddr2, bitset)
+        case peisa::SYSC_EPOLL_WAIT: d = (int64_t)(int32_t)a4 * 1000000ll; break;                     // epoll_wait(ep, ev, max, ms)
+        case peisa::SYSC_EPOLL_PWAIT: if (a5) return false; d = (int64_t)(int32_t)a4 * 1000000ll; break;   // epoll_pwait(ep, ev, max, ms, sigmask, size)
+        case peisa::SYSC_EPOLL_PWAIT2: if (a5 || !twTimespecNs(a4, &d)) return false; break;          // epoll_pwait2(ep, ev, max, ts, sigmask, size)
+        case peisa::SYSC_SEMTIMEDOP: if (!twTimespecNs(a4, &d)) return false; break;                  // semtimedop(id, sops, n, ts)
+        case peisa::SYSC_FUTEX: {                                                                     // futex(uaddr, op, val, timeout, uaddr2, bitset)
             const uint32_t c = (uint32_t)(a2 & 0x7f);
             if ((c != FUTEX_WAIT && c != FUTEX_WAIT_BITSET) || !a1 || !twTimespecNs(a4, &d)) return false;
             if (*(volatile uint32_t*)(uintptr_t)a1 != (uint32_t)a3) return false;   // EAGAIN at once (guest_base 0)
@@ -10735,7 +10867,7 @@ static bool twArm(unsigned int vcpu, uint32_t tid, uint32_t cid, int64_t num, ui
     const unsigned __int128 p = devAx ? pimidDevPhaseCeil((unsigned __int128)co->pimidRawCycle() + dc)   // (1.14.0): the exact boundaries
                                       : ((unsigned __int128)co->pimidRawCycle() + dc + pl - 1) / pl;
     TimedWait& w = g_tw[tid];
-    w.kind = kind; w.priv = priv; w.num = num;
+    w.kind = kind; w.sk = (uint8_t)sk; w.priv = priv; w.num = num;
     w.a[0] = a1; w.a[1] = a2; w.a[2] = a3; w.a[3] = a4; w.a[4] = a5; w.a[5] = a6;
     w.wakePhase = std::max<uint64_t>(zinfo->numPhases + 1, p > (unsigned __int128)UINT64_MAX ? UINT64_MAX : (uint64_t)p);
     w.dNs = (uint64_t)d; w.pl = pl; w.mhz = mhz; w.devAx = devAx;
@@ -10779,15 +10911,15 @@ static int64_t twFdCall(const TimedWait& w, int64_t ns) {
     struct timeval tv = {(time_t)(ns / 1000000000ll), (suseconds_t)((ns % 1000000000ll) / 1000)};
     const uint64_t* a = w.a;
     long r = -1;
-    switch (w.num) {
-        case 7: r = syscall(SYS_poll, a[0], a[1], ms); break;
-        case 271: r = syscall(SYS_ppoll, a[0], a[1], &ts, nullptr, 0); break;
-        case 23: r = syscall(SYS_select, a[0], a[1], a[2], a[3], &tv); break;
-        case 270: r = syscall(SYS_pselect6, a[0], a[1], a[2], a[3], &ts, nullptr); break;
-        case 232: r = syscall(SYS_epoll_wait, a[0], a[1], a[2], ms); break;
-        case 281: r = syscall(SYS_epoll_pwait, a[0], a[1], a[2], ms, nullptr, 0); break;
-        case 441: r = syscall(441, a[0], a[1], a[2], &ts, nullptr, 0); break;
-        case 220: r = syscall(SYS_semtimedop, a[0], a[1], a[2], &ts); break;
+    switch (w.sk) {
+        case peisa::SYSC_POLL: r = syscall(SYS_poll, a[0], a[1], ms); break;
+        case peisa::SYSC_PPOLL: r = syscall(SYS_ppoll, a[0], a[1], &ts, nullptr, 0); break;
+        case peisa::SYSC_SELECT: r = syscall(SYS_select, a[0], a[1], a[2], a[3], &tv); break;
+        case peisa::SYSC_PSELECT6: r = syscall(SYS_pselect6, a[0], a[1], a[2], a[3], &ts, nullptr); break;
+        case peisa::SYSC_EPOLL_WAIT: r = syscall(SYS_epoll_wait, a[0], a[1], a[2], ms); break;
+        case peisa::SYSC_EPOLL_PWAIT: r = syscall(SYS_epoll_pwait, a[0], a[1], a[2], ms, nullptr, 0); break;
+        case peisa::SYSC_EPOLL_PWAIT2: r = syscall(441, a[0], a[1], a[2], &ts, nullptr, 0); break;
+        case peisa::SYSC_SEMTIMEDOP: r = syscall(SYS_semtimedop, a[0], a[1], a[2], &ts); break;
         default: errno = ENOSYS; break;
     }
     return r < 0 ? -(int64_t)errno : (int64_t)r;
@@ -10816,10 +10948,10 @@ static bool twRun(unsigned int vcpu, int64_t* sysret) {
         }
     } else {
         std::vector<uint8_t> sets[3];
-        const bool sel = (w.num == 23 || w.num == 270);
+        const bool sel = (w.sk == peisa::SYSC_SELECT || w.sk == peisa::SYSC_PSELECT6);
         const size_t nb = sel ? (size_t)((uint32_t)w.a[0] + 7) / 8 : 0;
         if (sel) for (int i = 0; i < 3; i++) if (w.a[i + 1]) { sets[i].resize(nb); memcpy(sets[i].data(), (void*)(uintptr_t)w.a[i + 1], nb); }
-        const int64_t timedOut = (w.num == 220) ? -EAGAIN : 0;
+        const int64_t timedOut = (w.sk == peisa::SYSC_SEMTIMEDOP) ? -EAGAIN : 0;
         for (;;) {
             const bool last = w.expired.load();
             r = twFdCall(w, last ? 0 : kTwFdPollNs);
@@ -10835,14 +10967,14 @@ static bool twRun(unsigned int vcpu, int64_t* sysret) {
     }
     if (expired && r != -EINTR) { g_twSyncTo[t] = w.dlCyc; g_twSyncMhz[t] = w.mhz; }   // its rejoin resumes at the deadline
     const uint64_t rem = twRemainNs(w, expired);
-    if (w.num == 35 || w.num == 230) {   // an interrupted relative sleep reports what is left
-        const uint64_t ra = (w.num == 35) ? w.a[1] : ((w.a[1] & TIMER_ABSTIME) ? 0 : w.a[3]);
+    if (w.sk == peisa::SYSC_NANOSLEEP || w.sk == peisa::SYSC_CLOCK_NANOSLEEP) {   // an interrupted relative sleep reports what is left
+        const uint64_t ra = (w.sk == peisa::SYSC_NANOSLEEP) ? w.a[1] : ((w.a[1] & TIMER_ABSTIME) ? 0 : w.a[3]);
         if (r == -EINTR && ra) guestWrite64x2(ra, (int64_t)(rem / 1000000000ull), (int64_t)(rem % 1000000000ull));
-    } else if (w.num == 271 && w.a[2]) {   // the raw calls write back what is left
+    } else if (w.sk == peisa::SYSC_PPOLL && w.a[2]) {   // the raw calls write back what is left
         guestWrite64x2(w.a[2], (int64_t)(rem / 1000000000ull), (int64_t)(rem % 1000000000ull));
-    } else if (w.num == 270 && w.a[4]) {
+    } else if (w.sk == peisa::SYSC_PSELECT6 && w.a[4]) {
         guestWrite64x2(w.a[4], (int64_t)(rem / 1000000000ull), (int64_t)(rem % 1000000000ull));
-    } else if (w.num == 23 && w.a[4]) {
+    } else if (w.sk == peisa::SYSC_SELECT && w.a[4]) {
         guestWrite64x2(w.a[4], (int64_t)(rem / 1000000000ull), (int64_t)((rem % 1000000000ull) / 1000));
     }
     *sysret = r;
@@ -10851,14 +10983,15 @@ static bool twRun(unsigned int vcpu, int64_t* sysret) {
 static bool guestClockSyscall(unsigned int vcpu, int64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                               uint64_t a5, int64_t* sysret) {
     if (vcpu < MAX_VCPUS && twRun(vcpu, sysret)) return true;   // (1.12.284): armed by this thread's syscall_cb
-    if (num == SYS_clock_gettime) {   // (clockid, tp)
+    const peisa::SysKind sk = gsysKind(num);
+    if (sk == peisa::SYSC_CLOCK_GETTIME) {   // (clockid, tp)
         int64_t base = 0;
         if (!guestClockBase((int64_t)(int32_t)a1, &base)) return false;
         const int64_t t = base + (int64_t)guestSimNs(vcpu);
         *sysret = guestWrite64x2(a2, t / 1000000000ll, t % 1000000000ll) ? 0 : -EFAULT;
         return true;
     }
-    if (num == SYS_gettimeofday) {   // (tv, tz)
+    if (sk == peisa::SYSC_GETTIMEOFDAY) {   // (tv, tz)
         const int64_t t = kGuestRealtimeEpochSec * 1000000000ll + (int64_t)guestSimNs(vcpu);
         bool ok = !a1 || guestWrite64x2(a1, t / 1000000000ll, (t % 1000000000ll) / 1000);
         if (ok && a2) {   // struct timezone: UTC, no DST
@@ -10870,7 +11003,7 @@ static bool guestClockSyscall(unsigned int vcpu, int64_t num, uint64_t a1, uint6
         *sysret = ok ? 0 : -EFAULT;
         return true;
     }
-    if (num == SYS_time) {   // (tloc)
+    if (sk == peisa::SYSC_TIME) {   // (tloc)
         const int64_t s = kGuestRealtimeEpochSec + (int64_t)(guestSimNs(vcpu) / 1000000000ull);
         if (a1) {
             GByteArray* g = g_byte_array_new();
@@ -10882,7 +11015,7 @@ static bool guestClockSyscall(unsigned int vcpu, int64_t num, uint64_t a1, uint6
         *sysret = s;
         return true;
     }
-    if (num == SYS_futex && a4) {   // (uaddr, op, val, timeout, ...): the absolute-deadline waits
+    if (sk == peisa::SYSC_FUTEX && a4) {   // (uaddr, op, val, timeout, ...): the absolute-deadline waits
         const uint32_t c = (uint32_t)(a2 & 0x7f);
         const bool rt = (a2 & FUTEX_CLOCK_REALTIME) != 0;
         if (c == FUTEX_WAIT_BITSET || c == FUTEX_WAIT_REQUEUE_PI || c == 13 /* FUTEX_LOCK_PI2 */)
@@ -10891,24 +11024,24 @@ static bool guestClockSyscall(unsigned int vcpu, int64_t num, uint64_t a1, uint6
             guestDeadlineMove(vcpu, a4, CLOCK_REALTIME);
         return false;
     }
-    if (num == 449 && a4) {   // futex_waitv(waiters, nr, flags, timeout, clockid)
+    if (sk == peisa::SYSC_FUTEX_WAITV && a4) {   // futex_waitv(waiters, nr, flags, timeout, clockid)
         guestDeadlineMove(vcpu, a4, (int64_t)(int32_t)a5);
         return false;
     }
-    if (num == SYS_clock_nanosleep && (a2 & TIMER_ABSTIME)) {   // (clockid, flags, request, remain)
+    if (sk == peisa::SYSC_CLOCK_NANOSLEEP && (a2 & TIMER_ABSTIME)) {   // (clockid, flags, request, remain)
         guestDeadlineMove(vcpu, a3, (int64_t)(int32_t)a1);
         return false;
     }
-    if ((num == SYS_timerfd_create || num == SYS_timer_create) && vcpu < MAX_VCPUS) {   // (1.12.280): (clockid, ...)
+    if ((sk == peisa::SYSC_TIMERFD_CREATE || sk == peisa::SYSC_TIMER_CREATE) && vcpu < MAX_VCPUS) {   // (1.12.280): (clockid, ...)
         g_tmrNewClk[vcpu] = (int32_t)a1;
-        g_tmrNewIdAt[vcpu] = (num == SYS_timer_create) ? a3 : 0;
+        g_tmrNewIdAt[vcpu] = (sk == peisa::SYSC_TIMER_CREATE) ? a3 : 0;
         return false;
     }
-    if ((num == SYS_timerfd_settime || num == SYS_timer_settime) && (a2 & 1 /* TFD_TIMER_ABSTIME = TIMER_ABSTIME */) && a3) {
+    if ((sk == peisa::SYSC_TIMERFD_SETTIME || sk == peisa::SYSC_TIMER_SETTIME) && (a2 & 1 /* TFD_TIMER_ABSTIME = TIMER_ABSTIME */) && a3) {
         int32_t clk = -1;   // (1.12.280): (fd or timer id, flags, new value, old value)
         {
             std::lock_guard<std::mutex> lk(g_tmrMu);
-            auto& m = (num == SYS_timerfd_settime) ? g_tfdClk : g_ptmClk;
+            auto& m = (sk == peisa::SYSC_TIMERFD_SETTIME) ? g_tfdClk : g_ptmClk;
             auto it = m.find((int64_t)(int32_t)a1);
             if (it != m.end()) clk = it->second;
         }
@@ -11009,8 +11142,8 @@ static int64_t guestGetdents(int fd, uint64_t buf, uint64_t count) {
 /* true: answered here (*sysret); false: the host runs the call */
 static bool guestNodeFileCall(int64_t num, uint64_t a1, uint64_t a2, uint64_t a3, int64_t* sysret) {
     uint64_t pa = 0;
-    switch (num) {
-        case SYS_lseek: {
+    switch (gsysKind(num)) {
+        case peisa::SYSC_LSEEK: {
             const int fd = (int)a1;
             if (fd >= 0 && fd <= 2) { *sysret = -ESPIPE; return true; }
             std::lock_guard<std::mutex> g(g_dirMu);
@@ -11025,17 +11158,16 @@ static bool guestNodeFileCall(int64_t num, uint64_t a1, uint64_t a2, uint64_t a3
             g_dirList.erase(it);   // a rewind: the host seeks and the next getdents64 reads the directory again
             return false;
         }
-        case SYS_getdents64: *sysret = guestGetdents((int)a1, a2, a3); return true;
-        case SYS_close: {
+        case peisa::SYSC_GETDENTS64: *sysret = guestGetdents((int)a1, a2, a3); return true;
+        case peisa::SYSC_CLOSE: {
             std::lock_guard<std::mutex> g(g_dirMu);
             g_dirList.erase((int)a1);
             return false;
         }
-        case SYS_open: case SYS_access: case SYS_stat: case SYS_lstat: case SYS_readlink: pa = a1; break;
-        case SYS_openat: case SYS_faccessat: case SYS_newfstatat: case SYS_statx: case SYS_readlinkat: pa = a2; break;
-#ifdef SYS_faccessat2
-        case SYS_faccessat2: pa = a2; break;
-#endif
+        case peisa::SYSC_OPEN: case peisa::SYSC_ACCESS: case peisa::SYSC_STAT: case peisa::SYSC_LSTAT:
+        case peisa::SYSC_READLINK: pa = a1; break;
+        case peisa::SYSC_OPENAT: case peisa::SYSC_FACCESSAT: case peisa::SYSC_NEWFSTATAT: case peisa::SYSC_STATX:
+        case peisa::SYSC_READLINKAT: case peisa::SYSC_FACCESSAT2: pa = a2; break;
         default: return false;
     }
     if (!g_guestPinned) return false;
@@ -11055,7 +11187,7 @@ static bool guestCpuSyscallFilter(unsigned int vcpu_index, int64_t num, uint64_t
     const uint32_t n = g_guestCpus;
     if (!n) return false;
     const uint64_t need = ((uint64_t)n + 63) / 64 * 8;   // the kernel's cpumask size for n processors
-    if (num == SYS_sched_getaffinity) {   // (pid, len, mask)
+    if (gsys(num, peisa::SYSC_SCHED_GETAFFINITY)) {   // (pid, len, mask)
         const uint64_t len = a2;
         if (len < need || (len & 7)) { *sysret = -EINVAL; return true; }
         std::vector<unsigned char> m(need, 0);
@@ -11067,7 +11199,7 @@ static bool guestCpuSyscallFilter(unsigned int vcpu_index, int64_t num, uint64_t
         *sysret = ok ? (int64_t)need : -EFAULT;
         return true;
     }
-    if (num == SYS_sched_setaffinity) {   // (pid, len, mask)
+    if (gsys(num, peisa::SYSC_SCHED_SETAFFINITY)) {   // (pid, len, mask)
         const uint64_t len = a2;
         const uint64_t rd = len < need ? len : need;
         GByteArray* b = g_byte_array_new();
@@ -11079,8 +11211,8 @@ static bool guestCpuSyscallFilter(unsigned int vcpu_index, int64_t num, uint64_t
         return true;
     }
     uint64_t pathAddr = 0, flags = 0, mode = 0;
-    if (num == SYS_openat) { pathAddr = a2; flags = a3; mode = a4; }
-    else if (num == SYS_open) { pathAddr = a1; flags = a2; mode = a3; }
+    if (gsys(num, peisa::SYSC_OPENAT)) { pathAddr = a2; flags = a3; mode = a4; }
+    else if (gsys(num, peisa::SYSC_OPEN)) { pathAddr = a1; flags = a2; mode = a3; }
     else return false;
     std::string path, content;
     if (!readGuestString(pathAddr, &path) || path.empty() || path[0] != '/') return false;
@@ -11109,30 +11241,38 @@ static void syscall_cb(unsigned int vcpu_index,
     /* Guard: skip if we're already inside ZSim code (e.g., reentrant
      * callback from barrier/scheduler futex operations). */
     if (in_zsim[vcpu_index]) return;
+    /* (1.14.14) the guest's number, resolved once to the per-ISA kind */
+    const peisa::SysKind sk = gsysKind(num);
     /* 1.12.17 / (1.14): guest thread stacks (MAP_STACK = 0x20000, CLONE_THREAD = 0x10000) */
-    if (num == 9 && (a4 & 0x20000)) g_stackMapLen[vcpu_index] = a2;
-    if (num == 56) g_cloneStackPending[vcpu_index] = ((a1 & 0x10000) && a2 && zinfo) ? a2 : 0;
-    if (g_detOrder && num == 202 && vcpu_index < MAX_VCPUS) { g_detFutexOp[vcpu_index] = (uint32_t)(a2 & 0x7f); g_detFutexNr[vcpu_index] = a3; }
-    if (num == 56) g_cloneClearPending[vcpu_index] = (a1 & 0x200000) ? a4 : 0;   // (1.12.172): CLONE_CHILD_CLEARTID's word
-    if (num == 218) { std::lock_guard<std::mutex> g(g_cloneMu); g_clearTidByHost[(int)syscall(SYS_gettid)] = a1; }   // (1.12.172): set_tid_address
-    if (num == 56 && (a1 & 0x10000))   // (1.12.76): the child's domain, as its parent sees it at the clone
+    if (sk == peisa::SYSC_MMAP && (a4 & 0x20000)) g_stackMapLen[vcpu_index] = a2;
+    if (sk == peisa::SYSC_CLONE) g_cloneStackPending[vcpu_index] = ((a1 & 0x10000) && a2 && zinfo) ? a2 : 0;
+    if (g_detOrder && sk == peisa::SYSC_FUTEX && vcpu_index < MAX_VCPUS) { g_detFutexOp[vcpu_index] = (uint32_t)(a2 & 0x7f); g_detFutexNr[vcpu_index] = a3; }
+    if (sk == peisa::SYSC_CLONE) {   // (1.12.172): CLONE_CHILD_CLEARTID's word
+        /* (1.14.14) the raw clone argument order differs: x86-64 (flags, newsp, parent_tid, child_tid, tls) and
+         * riscv64 (flags, newsp, parent_tid, tls, child_tid), so the clear-tid word is a4 there and a5 here. Reading
+         * a4 on rv64 would clear the thread pointer and wake a futex nobody waits on. */
+        const uint64_t childTid = peIsX86() ? a4 : a5;
+        g_cloneClearPending[vcpu_index] = (a1 & 0x200000) ? childTid : 0;
+    }
+    if (sk == peisa::SYSC_SET_TID_ADDRESS) { std::lock_guard<std::mutex> g(g_cloneMu); g_clearTidByHost[(int)syscall(SYS_gettid)] = a1; }   // (1.12.172): set_tid_address
+    if (sk == peisa::SYSC_CLONE && (a1 & 0x10000))   // (1.12.76): the child's domain, as its parent sees it at the clone
         g_cloneDomPending[vcpu_index] = g_in_device_region.load() ? DOMAIN_DEVICE : DOMAIN_HOST;
-    else if (num == 11 && zinfo && zinfo->stackRanges) stackOnUnmap(a1, a2);
-    if (num == 231) { g_guest_exit_seen = true; g_guest_exit_status = (int)(a1 & 0xff); }   // (1.12.115): the guest's own exit, whatever its thread's state
+    else if (sk == peisa::SYSC_MUNMAP && zinfo && zinfo->stackRanges) stackOnUnmap(a1, a2);
+    if (sk == peisa::SYSC_EXIT_GROUP) { g_guest_exit_seen = true; g_guest_exit_status = (int)(a1 & 0xff); }   // (1.12.115): the guest's own exit, whatever its thread's state
     uint32_t tid = vcpuToTid[vcpu_index];
     /* (1.12.172): a thread that exits marks its core EXITED (exempt from the epoch cut) here, at its exit call, in
      * its own turn of the fixed order. SimThreadFini, which marked it before, runs when QEMU tears the vCPU down,
      * at a host-timed point: whether a phase barrier's cut still waited on the finished core, and so where the
      * NoC and DRAM replays split their phase buckets, followed the host (1 run in 32 of a 4-core co-sim MPI cell
      * folded one barrier earlier, and the published epoch latencies moved the ranks' post-ROI tail). */
-    if (num == 60 && (g_mpi_thread_mode || g_spCut) && tid < MAX_THREADS && cids[tid] < MAX_THREADS)
+    if (sk == peisa::SYSC_EXIT && (g_mpi_thread_mode || g_spCut) && tid < MAX_THREADS && cids[tid] < MAX_THREADS)
         g_coreRoiState[cids[tid]].store(2, std::memory_order_release);
     /* (1.12.172): the exit's clear-and-wake of the thread's ID word (what pthread_join waits on) is done here, in the
      * exiting thread's turn, and the threads it wakes are awaited like those of a FUTEX_WAKE. QEMU did it after the
      * thread had left the fixed order, when the host thread was torn down, so the phase in which a joining thread
      * (rank 0 joining the MPI rank threads) woke followed the host (about 1 run in 70 of a co-sim MPI cell moved its
      * post-ROI tail). QEMU's own clear and wake then find the word cleared and no waiter. */
-    if (num == 60 && g_detOrder && detActive() && tid < MAX_THREADS) {
+    if (sk == peisa::SYSC_EXIT && g_detOrder && detActive() && tid < MAX_THREADS) {
         uint64_t w = 0;
         { std::lock_guard<std::mutex> g(g_cloneMu); auto it = g_clearTidByHost.find((int)syscall(SYS_gettid)); if (it != g_clearTidByHost.end()) { w = it->second; g_clearTidByHost.erase(it); } }
         if (w) {
@@ -11154,10 +11294,10 @@ static void syscall_cb(unsigned int vcpu_index,
      * that has left the scheduler (post-ROI run to exit): end here with the
      * guest's own status. The return below skipped the exit hook, so QEMU's
      * exit path reached plugin_exit and the guest status was lost. */
-    if (num == 231 && pimidPostRoiFree()) {
+    if (sk == peisa::SYSC_EXIT_GROUP && pimidPostRoiFree()) {
         g_guest_exit_seen = true;   // (1.12.115)
         g_guest_exit_status = (int)(a1 & 0xff);
-        info("Caught exit syscall (231) after the ROI (program ran to its exit unsimulated), terminating simulation, guest status %d", g_guest_exit_status);
+        info("Caught exit syscall (%ld) after the ROI (program ran to its exit unsimulated), terminating simulation, guest status %d", (long)num, g_guest_exit_status);
         if (g_guest_exit_status != 0)
             info("Guest exit status %d: the workload did not complete normally", g_guest_exit_status);
         SimEnd();
@@ -11177,8 +11317,8 @@ static void syscall_cb(unsigned int vcpu_index,
      *   which forces a real leave after a timeout.
      * This prevents barrier state corruption from the real leave/join
      * cycle while still handling blocking syscalls correctly. */
-    switch (num) {
-        case 60:  /* exit -- single thread */
+    if (sk == peisa::SYSC_EXIT || sk == peisa::SYSC_EXIT_GROUP) {
+        if (sk == peisa::SYSC_EXIT) {   /* exit -- single thread */
             /* A worker (non-main) thread finishing must NOT end the sim and
              * must NOT be torn down here: vcpu_exit_cb already does
              * leave()+SimThreadFini() when the vCPU exits. Ending here
@@ -11186,49 +11326,39 @@ static void syscall_cb(unsigned int vcpu_index,
              * the scheduler gid (scheduler.h:234 assert). */
             if (tid != 0) return;
             /* main thread: fall through to terminate the whole simulation */
-        case 231: /* exit_group -- whole process */
-            info("Caught exit syscall (%ld), terminating simulation", (long)num);
-            g_guest_exit_seen = true;   // (1.12.115)
-            g_guest_exit_status = (int)(a1 & 0xff);   /* 1.11.94: carried to the host by SimEnd() */
-            if (g_guest_exit_status != 0)
-                info("Guest exit status %d: the workload did not complete normally", g_guest_exit_status);
-            if (g_detOrder && detActive()) { g_termHold = 1; __sync_synchronize(); }   // (1.12.180): no turn starts until the statistics are written
-            zinfo->sched->leave(procIdx, tid, cid);
-            SimEnd();
-            break;  /* not reached */
-        case 0:   /* read */
-        case 1:   /* write */
-        case 7:   /* poll */
-        case 23:  /* select */
-        case 35:  /* nanosleep */
-        case 43:  /* accept */
-        case 45:  /* recvfrom */
-        case 47:  /* recvmsg */
-        case 202: /* futex */
-        case 230: /* clock_nanosleep -- glibc >= 2.31 implements ALL sleeps
-                   * with this, never plain nanosleep(35) */
-        case 232: /* epoll_wait */
-        case 270: /* pselect6 */
-        case 271: /* ppoll -- glibc poll() uses this on modern kernels */
-        case 281: /* epoll_pwait */
-        case 288: /* accept4 */
-        case 220: /* semtimedop (1.12.284) */
-        case 441: /* epoll_pwait2 (1.12.284) */
-        case 449: /* futex_waitv -- glibc >= 2.35 pthread waits use this on
-                   * kernels >= 5.16. Without a syscallLeave here a guest
-                   * thread blocking in it kept its core slot and starved the
-                   * phase barrier: cosim hung at device-thread startup with
-                   * image-built (glibc 2.39) workloads on new kernels, while
-                   * the same run passed natively with glibc-2.34 binaries
-                   * (those fall back to futex(202)). */
-        {
+        }
+        /* exit_group -- whole process (and a main thread's exit) */
+        info("Caught exit syscall (%ld), terminating simulation", (long)num);
+        g_guest_exit_seen = true;   // (1.12.115)
+        g_guest_exit_status = (int)(a1 & 0xff);   /* 1.11.94: carried to the host by SimEnd() */
+        if (g_guest_exit_status != 0)
+            info("Guest exit status %d: the workload did not complete normally", g_guest_exit_status);
+        if (g_detOrder && detActive()) { g_termHold = 1; __sync_synchronize(); }   // (1.12.180): no turn starts until the statistics are written
+        zinfo->sched->leave(procIdx, tid, cid);
+        SimEnd();
+        return;  /* not reached */
+    } else if (sk == peisa::SYSC_READ || sk == peisa::SYSC_WRITE || sk == peisa::SYSC_POLL ||
+               sk == peisa::SYSC_SELECT || sk == peisa::SYSC_NANOSLEEP || sk == peisa::SYSC_ACCEPT ||
+               sk == peisa::SYSC_RECVFROM || sk == peisa::SYSC_RECVMSG || sk == peisa::SYSC_FUTEX ||
+               sk == peisa::SYSC_CLOCK_NANOSLEEP || sk == peisa::SYSC_EPOLL_WAIT || sk == peisa::SYSC_PSELECT6 ||
+               sk == peisa::SYSC_PPOLL || sk == peisa::SYSC_EPOLL_PWAIT || sk == peisa::SYSC_ACCEPT4 ||
+               sk == peisa::SYSC_SEMTIMEDOP || sk == peisa::SYSC_EPOLL_PWAIT2 || sk == peisa::SYSC_FUTEX_WAITV) {
+        /* read / write / poll / select / nanosleep / accept / recvfrom / recvmsg / futex /
+         * clock_nanosleep (glibc >= 2.31 implements ALL sleeps with it, never plain
+         * nanosleep) / epoll_wait / pselect6 / ppoll (glibc poll() uses this on modern
+         * kernels) / epoll_pwait / accept4 / semtimedop / epoll_pwait2 /
+         * futex_waitv (glibc >= 2.35 pthread waits use this on kernels >= 5.16.
+         * Without a syscallLeave here a guest thread blocking in it kept its core
+         * slot and starved the phase barrier: cosim hung at device-thread startup
+         * with image-built (glibc 2.39) workloads on new kernels, while the same
+         * run passed natively with glibc-2.34 binaries.) */
             /* MPI comm window: the rank is polling its shm mailbox. Keep the
              * core ATTACHED (no leave) so post-comm compute is counted and
              * cycles do not couple to the wall-clock poll duration. Gated to
              * the bracketed MPI transport only -- OMP/co-sim never set this. */
             if (tid < MAX_THREADS &&
                 mpi_comm_window[tid].load(std::memory_order_acquire)) {
-                break;
+                return;
             }
             /* Use syscall number as synthetic PC for the blacklist.
              * Offset by 0x1000 to avoid address 0 (which could confuse
@@ -11243,21 +11373,28 @@ static void syscall_cb(unsigned int vcpu_index,
              * keeps the core, as do the WAKE-class ops; the PI lock ops (LOCK_PI,
              * LOCK_PI2) take the blocking path. Guest and host addresses coincide
              * (guest_base 0). */
-            if (num == 202) {
+            if (sk == peisa::SYSC_FUTEX) {
                 const uint32_t c7 = (uint32_t)(a2 & 0x7f);
                 if (c7 == 6 || c7 == 13) synth_pc = kFutexWaitSynthPc;
                 else if ((c7 == 0 || c7 == 9 || c7 == 11) && a1 &&
                          *(volatile uint32_t*)(uintptr_t)a1 == (uint32_t)a3) synth_pc = kFutexWaitSynthPc;
             }
             if (tw) synth_pc = (g_tw[tid].kind == TW_FUTEX) ? kFutexWaitSynthPc : kTimedWaitSynthPc;   // (1.12.284): leaves the core at once
-            if (num == 202) wakeSyncOnFutexEntry(tid, cid, a1, a2, a5);   // 1.12.18 (sync to waker)
+            if (sk == peisa::SYSC_FUTEX) wakeSyncOnFutexEntry(tid, cid, a1, a2, a5);   // 1.12.18 (sync to waker)
             if (g_detOrder) {   // (1.12.123): before a leave, every thread this turn woke, created or moved has joined
                 if (in_roi.load() || tw) {   // (1.12.284): a timed wait at any time: its expiry finds it queued
                     detSettle();
-                    if (tid < MAX_THREADS && (synth_pc == kFutexWaitSynthPc || num == 449)) {
+                    if (tid < MAX_THREADS && (synth_pc == kFutexWaitSynthPc || sk == peisa::SYSC_FUTEX_WAITV)) {
                         /* the wait leaves the core: pending until the kernel has queued it */
                         g_detSleepHtid[tid] = (int)syscall(SYS_gettid);
-                        g_detSleepNr[tid] = (uint64_t)num;
+                        /* the /proc/<tid>/syscall the watchdog reads reports the
+                         * HOST's number: x86-64's numbers coincided with the
+                         * guest's, but an rv64 futex is 98 while the host's is
+                         * 202 (1.14.14). Record the host call the guest's call
+                         * becomes, so detAsleep can match it. */
+                        g_detSleepNr[tid] = (sk == peisa::SYSC_FUTEX) ? (uint64_t)SYS_futex
+                                            : (sk == peisa::SYSC_FUTEX_WAITV) ? 449ULL
+                                            : (uint64_t)num;
                         g_detSleepArg[tid] = a1;
                         if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1);
                         uint32_t top = g_detSleepTop.load();
@@ -11270,7 +11407,9 @@ static void syscall_cb(unsigned int vcpu_index,
             /* (1.12.188): for the cut hold's liveness test (mpiCutHold): a wait on another thread, or a call that returns by
              * itself (a futex wake, a write, a timed sleep) */
             if (tid < MAX_THREADS)
-                g_cutInWait[tid].store(((synth_pc == kFutexWaitSynthPc || (num != 202 && num != 1 && num != 35 && num != 230)) && !(tw && g_tw[tid].kind == TW_SLEEP)) ? 1 : 0,
+                g_cutInWait[tid].store(((synth_pc == kFutexWaitSynthPc || (sk != peisa::SYSC_FUTEX && sk != peisa::SYSC_WRITE &&
+                                                                         sk != peisa::SYSC_NANOSLEEP && sk != peisa::SYSC_CLOCK_NANOSLEEP)) &&
+                                        !(tw && g_tw[tid].kind == TW_SLEEP)) ? 1 : 0,
                                        std::memory_order_release);
             zinfo->sched->syscallLeave(procIdx, tid, cid, synth_pc,
                                        (int)num, a1, a2);
@@ -11280,10 +11419,6 @@ static void syscall_cb(unsigned int vcpu_index,
              * both cases: fakeLeave fast-path or full bar.join(). */
             clearCid(tid);
             fPtrs[tid] = joinPtrs;
-            break;
-        }
-        default:
-            break;
     }
 }
 
@@ -11452,6 +11587,7 @@ static void plugin_exit(void *userdata) {
                  (unsigned long)oc);
         qemu_plugin_outs(msg);
     }
+    if (!peIsX86()) riscvdec::report();   // (1.14.14) the rv64 decoder's coverage and unknown opcodes
 }
 
 /* ---- Plugin Install ---- */
@@ -11461,9 +11597,32 @@ int qemu_plugin_install(qemu_plugin_id_t id,
                         const qemu_info_t *info,
                         int argc, char **argv) {
     pluginId = id;
+    /* (1.14.14) the guest ISA from QEMU's target name. x86_64 keeps every path
+     * exactly as it was; rv64 gets the RISC-V decoder, marker and syscall
+     * table. aarch64 is refused: not available in this version. */
+    {
+        const char* tn = info ? info->target_name : nullptr;
+        if (tn && strcmp(tn, "x86_64") == 0) g_peIsa = peisa::ISA_X86_64;
+        else if (tn && strcmp(tn, "riscv64") == 0) g_peIsa = peisa::ISA_RV64;
+        else if (tn && strcmp(tn, "aarch64") == 0) g_peIsa = peisa::ISA_AARCH64;
+        else g_peIsa = peisa::ISA_UNKNOWN;
+        if (g_peIsa == peisa::ISA_AARCH64 || g_peIsa == peisa::ISA_UNKNOWN) {
+            char m[256];
+            snprintf(m, sizeof(m), "ERROR: the PE ISA this guest needs is not available in this version"
+                     " (QEMU target '%s'; x86_64 and riscv64 are)\n", tn ? tn : "?");
+            qemu_plugin_outs(m);
+            return -1;
+        }
+    }
     /* System mode: loaded by qemu-system, a guest kernel runs in the simulation (sys_mode.h). Its settings are read
      * here and nowhere in a user-mode run. */
     g_sysMode = info && info->system_emulation;
+    /* (1.14.14) SE mode only: a guest kernel and the PE ISA key are refused
+     * together by the launcher; the plugin refuses the combination too. */
+    if (g_sysMode && !peIsX86()) {
+        qemu_plugin_outs("ERROR: a guest kernel under qemu-system runs x86-64 only (the PE ISA key is SE mode only)\n");
+        return -1;
+    }
     if (g_sysMode) g_maxVcpus = MAX_VCPU_SLOTS;   // system mode: the guest's CPUs and the PE device's, one slot each
     if (g_sysMode) {
         std::string err;

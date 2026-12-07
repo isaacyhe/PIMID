@@ -71,6 +71,7 @@ typedef int MPI_Request;
 
 int MPI_Init(int *argc, char ***argv);
 int MPI_Finalize(void);
+int MPI_Abort(MPI_Comm comm, int errorcode);   /* (1.14.14): the kernels' error path; defined by the shim */
 int MPI_Comm_rank(MPI_Comm comm, int *rank);
 int MPI_Comm_size(MPI_Comm comm, int *size);
 

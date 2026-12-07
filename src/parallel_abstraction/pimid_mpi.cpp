@@ -43,6 +43,20 @@
 
 #define COMPILER_BARRIER() { __asm__ __volatile__("" ::: "memory"); }
 
+/* (1.14.14) the spin-wait hint: `pause` on x86-64, a compiler barrier elsewhere.
+ * (1.14.14) RISC-V uses Zihintpause's PAUSE (0x0100000F), the ISA's own
+ * spin-wait hint: QEMU executes it as a no-op, and the decoder treats it as a
+ * NOP, as it treats x86's PAUSE, so a spin loop costs the same on both ISAs
+ * instead of a serializing FENCE. Written as a word so it assembles with the
+ * baseline -march (Zihintpause is a hint the hardware may ignore). */
+#if defined(__x86_64__)
+#define PIMID_CPU_RELAX() __asm__ __volatile__("pause")
+#elif defined(__riscv)
+#define PIMID_CPU_RELAX() __asm__ __volatile__(".4byte 0x0100000F")   /* pause */
+#else
+#define PIMID_CPU_RELAX() __asm__ __volatile__("" ::: "memory")
+#endif
+
 #define ZSIM_MAGIC_OP_MPI_REGISTER  2048
 #define ZSIM_MAGIC_OP_MPI_SEND      2049
 #define ZSIM_MAGIC_OP_MPI_RECV      2050
@@ -109,6 +123,20 @@ static inline void zsim_magic_op(uint64_t op) {
     __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op));
 #endif
     COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    /* (1.14.14) the marker is the HINT `addi x0, t0, 0`, with the op code in
+     * t0 (t1 carries the parameter block when the build passes one), as
+     * %rcx/%rdx on x86-64; see external/zsim/src/pe_isa.h.
+     * (1.14.14) the asm writes t0 and t1 itself: a fixed register variable
+     * initialised from a constant was not materialized at every inlined site. */
+    COMPILER_BARRIER();
+#ifdef PIMID_FULL_SYSTEM
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"(op), "r"((uint64_t)(uintptr_t)&tl_mpi_params) : "t0", "t1", "memory");
+#else
+    __asm__ __volatile__("mv t0, %0\n\taddi x0, t0, 0" : : "r"(op) : "t0", "memory");
+#endif
+    COMPILER_BARRIER();
 #else
     (void)op;
 #endif
@@ -126,13 +154,13 @@ extern "C" void* pimid_map_local(size_t bytes, size_t slot_bytes, unsigned first
 extern "C" int pimid_page_in(void* p, int write);                                       /* (1.13.2): an engine's page */
 static int fs_mutex_lock(pthread_mutex_t* m) {
     if (!pimid_on_pe()) return pthread_mutex_lock(m);
-    while (pthread_mutex_trylock(m)) __asm__ __volatile__("pause");
+    while (pthread_mutex_trylock(m)) PIMID_CPU_RELAX();
     return 0;
 }
 static int fs_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
     if (!pimid_on_pe()) return pthread_cond_wait(c, m);
     pthread_mutex_unlock(m);
-    for (int i = 0; i < 16; i++) __asm__ __volatile__("pause");
+    for (int i = 0; i < 16; i++) PIMID_CPU_RELAX();
     return fs_mutex_lock(m);
 }
 static int fs_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
@@ -143,7 +171,7 @@ static __attribute__((unused)) int fs_cond_signal(pthread_cond_t* c) { return pi
 static int fs_cond_broadcast(pthread_cond_t* c) { return pimid_on_pe() ? 0 : pthread_cond_broadcast(c); }
 static int fs_usleep(useconds_t us) {
     if (!pimid_on_pe()) return usleep(us);
-    for (int i = 0; i < 16; i++) __asm__ __volatile__("pause");
+    for (int i = 0; i < 16; i++) PIMID_CPU_RELAX();
     return 0;
 }
 #define pthread_mutex_lock fs_mutex_lock
@@ -260,7 +288,7 @@ struct SharedHeader {
 static inline void mb_lock(Mailbox* mb) {
     for (int spin = 0; ; spin++) {
         if (__sync_bool_compare_and_swap(&mb->lk, 0u, 1u)) return;
-        if (spin < 64) { __asm__ __volatile__("pause"); continue; }
+        if (spin < 64) { PIMID_CPU_RELAX(); continue; }
         usleep(50);
     }
 }
@@ -293,7 +321,7 @@ static int      g_contend_dbg = 0;
 static inline void occ_lock(SharedHeader* h) {
     for (int spin = 0; ; spin++) {
         if (__sync_bool_compare_and_swap(&h->occ_lk, 0u, 1u)) return;
-        if (spin < 64) { __asm__ __volatile__("pause"); continue; }
+        if (spin < 64) { PIMID_CPU_RELAX(); continue; }
         usleep(20);
     }
 }
@@ -347,6 +375,12 @@ static inline void rt_op_rdx(uint64_t op, uint64_t v) {
 #ifdef __x86_64__
     COMPILER_BARRIER();
     __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op), "d"(v) : "memory");
+    COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    COMPILER_BARRIER();
+    /* (1.14.14) the asm places both values itself; see zsim_magic_op above. */
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"(op), "r"(v) : "t0", "t1", "memory");
     COMPILER_BARRIER();
 #else
     (void)op; (void)v;
@@ -573,6 +607,14 @@ static void register_mpi_params(void) {
     __asm__ __volatile__("xchg %%rcx, %%rcx;"
                          : : "c"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "d"(pp)
                          : "memory");
+    COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    /* (1.14.14) the op code in t0, the params address in t1 (pe_isa.h).
+     * (1.14.14) both moves are in the asm, the address first; see zsim_magic_op. */
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)&tl_mpi_params)
+                         : "t0", "t1", "memory");
     COMPILER_BARRIER();
 #endif
 }

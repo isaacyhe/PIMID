@@ -56,6 +56,13 @@ typedef struct {
 static inline void pimid__spm_op(uint64_t op, pimid_spm_msg_t* m) {
 #ifdef __x86_64__
     __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"(op), "d"(m) : "memory");
+#elif defined(__riscv) && __riscv_xlen == 64
+    /* (1.14.14) the op code in t0 and the message address in t1, as %rcx/%rdx
+     * on x86-64; see external/zsim/src/pe_isa.h.
+     * (1.14.14) both registers are written by the asm, so an inlined copy cannot
+     * lose the value of the op register to a stale one. */
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)op), "r"((uint64_t)(uintptr_t)m) : "t0", "t1", "memory");
 #else
     (void)op; (void)m;
 #endif

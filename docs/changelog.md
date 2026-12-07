@@ -6,6 +6,44 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.14 -- The PEs' instruction set is a key (`pim.pe.isa`): x86-64 (default) or RISC-V RV64GC
+
+`pim.pe.isa` selects the instruction set the run's guest program is built for and executes: `x86_64` (the default,
+as before) or `rv64` (RISC-V RV64GC: I, M, A, F, D, C, Zicsr, Zifencei). In SE mode the workload is one guest
+process, so its host threads and its PE threads share the ISA; a guest kernel (`os: linux`) runs x86-64 only and a
+non-x86 value there is refused, as is `aarch64`, which is not available in this version.
+`PIMID_PE_ISA` overrides the key for one run.
+- An rv64 run executes the program under `qemu-riscv64`, built from the same QEMU source and patches as
+  `qemu-x86_64` into `external/qemu/build-isa/` by `scripts/build_qemu.sh user`, on a pinned Ubuntu 24.04 riscv64
+  sysroot (`guest-sysroot/noble-riscv64`, the x86-64 sysroot's package versions) with the rv64 build of PIMID's guest
+  MPI library (`guest-shim/rv64/`). `scripts/build_guest_isa.sh rv64` fetches the pinned packages, checks their
+  hashes, and builds the sysroot, the library and the PIM kernels (`benchmarks/pim_kernels/<kernel>/rv64/`) with
+  Ubuntu 24.04's riscv64 cross g++ 13.3, the x86-64 build's compiler version. `examples/pe_isa_rv64.yaml` is a
+  small rv64 cell. The run prints one `[pe] isa:` line naming the emulator, the sysroot and the library.
+- A RISC-V decoder gives the core models the same micro-op stream and instruction-class census as the x86-64
+  decoder; an encoding it does not know is counted, reported at the end of the run and timed as one integer
+  operation. PIMID's in-guest markers are the HINT `addi x0, t0, 0` with the operation in `t0`
+  ([cores.md](cores.md#pe-instruction-set-pimpeisa) has the register table), and the RISC-V `time`, `cycle` and
+  `instret` counters advance by the fixed step of the x86-64 time stamp counter (`-tsc-step`; QEMU patch 0017).
+- An FMA's micro-op depends on all three of its source operands; micro-ops carry three source registers. The
+  RISC-V decoder reads `rs1`, `rs2` and `rs3` (the destination is not a source), and the x86-64 decoder adds the
+  `vvvv` operand of the `vfmadd`/`vfmsub`/`vfnmadd`/`vfnmsub` family, which it did not wait on before; no other
+  x86-64 instruction changes. The RV64GC base includes fused multiply-add and GCC contracts `a*b+c` into it, while
+  baseline x86-64 has none, so an rv64 kernel runs one FMA where the x86-64 build runs a multiply and a dependent
+  add. An in-order core finishes such code sooner on rv64; an out-of-order core finishes a reduction later, since
+  its loop-carried chain becomes the FMA's 5 cycles instead of the add's 3. A comparison between the ISAs should
+  state the compiler flags (`-ffp-contract=off` builds rv64 without FMA; on x86-64, `-mfma` adds it, and GCC's
+  generic tuning still keeps reductions as a multiply and an add unless `--param avoid-fma-max-bits=0`).
+- **Data impact.** None for x86-64 programs built for baseline x86-64 (the default): the node sweep, the 15 small SE
+  cells and the 9 cells sampled from the 1.12.300 design-space runs do not change. x86-64 programs built with FMA now
+  wait on all three FMA operands: on 8 PEs over DDR5 (`stream_triad` serial, `gemv` under OpenMP and under MPI, built
+  with `-mfma --param avoid-fma-max-bits=0`) the in-order cells do not change and the out-of-order cells run 1.7 to
+  4.3 % longer. With `rv64`, the same cells with the shipped kernels give the x86-64 cells' checksums and no unknown
+  encodings. Run time against x86-64: ALU core +4.9 % serial and within 0.1 % in parallel; in-order core -11 %
+  serial, -18 % OpenMP, -14 % MPI; out-of-order core +10 % serial, +4.2 % OpenMP, -7.4 % MPI. Total power is within
+  1.8 %. Against the x86-64 build with FMA, the in-order rv64 cells are within 5 % (-4.3 % serial, -5.1 % OpenMP,
+  +4.2 % MPI).
+
 ## 1.14.13 -- Wires below 22 nm from ASAP7's published metal stack
 
 Under the default device tables (`simulation.device_tables: ptm`) the wire rows of the 7, 10 and 14 nm tables were

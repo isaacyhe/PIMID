@@ -372,7 +372,9 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
         DynUop* uop = &(db->uop[i]);
 
         // --- RAW hazard: sources must be ready before issue (in-order stall) ---
-        uint64_t srcReady = MAX(regScoreboard[uop->rs[0]], regScoreboard[uop->rs[1]]);
+        // (1.14.14) all three source slots; slot 2 is SB_NONE (0), always ready, when unused
+        uint64_t srcReady = MAX(regScoreboard[uop->rs[0]],
+                                MAX(regScoreboard[uop->rs[1]], regScoreboard[uop->rs[2]]));
         uint64_t iss = curCycle;
         if (srcReady > iss) { depStalls += (srcReady - iss); iss = srcReady; }
 

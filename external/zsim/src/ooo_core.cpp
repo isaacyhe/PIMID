@@ -433,8 +433,10 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 
             uint64_t c0 = regScoreboard[uop->rs[0]];
             uint64_t c1 = regScoreboard[uop->rs[1]];
+            uint64_t cs2 = regScoreboard[uop->rs[2]];   /* (1.14.14) the third source slot; 0 when unused */
 
-            curCycleRFReads += ((c0 < curCycle)? 1 : 0) + ((c1 < curCycle)? 1 : 0);
+            curCycleRFReads += ((c0 < curCycle)? 1 : 0) + ((c1 < curCycle)? 1 : 0) +
+                               ((cs2 < curCycle)? 1 : 0);
             if (curCycleRFReads > RF_READS_PER_CYCLE) {
                 curCycleRFReads -= RF_READS_PER_CYCLE;
                 curCycleIssuedUops = 0;
@@ -444,7 +446,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             uint64_t c2 = rob.minAllocCycle();
             uint64_t c3 = curCycle;
 
-            uint64_t cOps = MAX(c0, c1);
+            uint64_t cOps = MAX(c0, MAX(c1, cs2));
             uint64_t dispatchCycle = MAX(cOps, MAX(c2, c3) + (DISPATCH_STAGE - ISSUE_STAGE));
 
             insWindow.schedule(curCycle, dispatchCycle, uop->portMask, uop->extraSlots);

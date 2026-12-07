@@ -1,0 +1,41 @@
+# PE ISA example (1.14.14): rv64, one device, 8 ALU PEs, SE mode, a small gemv_omp cell.
+#
+# The guest is cross-built once (docs/build.md, "Cross-built PE ISA guests (rv64)"):
+#   sudo apt install g++-13-riscv64-linux-gnu
+#   scripts/build_qemu.sh user
+#   scripts/build_guest_isa.sh rv64
+#
+# Then, from the tree:
+#   ./build/pimid --method exec --config examples/pe_isa_rv64.yaml --power
+#
+# pim.pe.isa: rv64 runs the workload under qemu-riscv64 with the rv64 guest
+# sysroot, MPI shim and kernels that build_guest_isa.sh installs. The run
+# prints one [pe] isa: rv64 line and ends with the kernel's checksum.
+
+workload:
+  binary: benchmarks/pim_kernels/gemv/rv64/gemv_omp
+  args: ["--size", "64"]
+  env:
+    OMP_NUM_THREADS: "4"
+
+simulation:
+  max_instructions: 10000000
+
+system:
+  devices:
+    - name: device
+      pe_type: alu_core
+      num_pes: 8
+      frequency_mhz: 1000
+      pim:
+        pe:
+          isa: rv64
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: DDR5
+      noc:
+        topology: MESH_2D
+        model: analytical
