@@ -73,7 +73,7 @@
 static const double PIMID_F1_ACT_LOGIC = 0.099, PIMID_F1_ACT_RF = 0.3;
 static double pimid_f1_wireload()
 {
-	const double nm = g_ip ? pimid_node_label(g_ip) : 45.0;   /* 1.14 (WS1 S2): published rows by the label */
+	const double nm = g_ip ? pimid_node_label(g_ip) : 45.0;   /* 1.14.8: published rows by the label */
 	if (!(nm > 0) || nm >= 45.0) return 1.62;
 	if (nm >= 15.0) return 1.62 + (1.83 - 1.62) * log(45.0 / nm) / log(45.0 / 15.0);
 	if (nm > 7.0) return 1.83 + (1.61 - 1.83) * log(15.0 / nm) / log(15.0 / 7.0);

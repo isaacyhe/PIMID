@@ -33,6 +33,8 @@
 #include "logic.h"
 #include <vector>      /* PIMID 1.12.18: guard lists */
 #include <algorithm>
+#include <cstdlib>     /* PIMID 1.14.13: getenv (simulation.device_tables) */
+#include <cstring>
 #include <set>       /* PIMID (1.12.31): print each published register once */
 #include <map>       /* PIMID (1.12.297): the 32 nm local-wire capacitance, once per projection */
 #include "wire.h"   /* PIMID 1.12.18: ClockNetwork prices its tree with CACTI wires */
@@ -209,7 +211,7 @@ bool pimid_dst_energy_at(double nm, double &e)
 double pimid_logic_op_scale(double src_nm, double src_vdd, bool *silicon)
 {
 	double es = 0, er = 0;
-	const double run_nm = g_ip ? pimid_node_label(g_ip) : 0.0;   /* 1.14 (WS1 S2): published rows by the label */
+	const double run_nm = g_ip ? pimid_node_label(g_ip) : 0.0;   /* 1.14.8: published rows by the label */
 	if (pimid_dst_energy(src_nm, es) && pimid_dst_energy(run_nm, er) && es > 0)
 	{
 		if (silicon) *silicon = true;
@@ -233,7 +235,7 @@ double pimid_node_energy_scale(double src_nm, double src_vdd, double *c_src_o, d
 	 * F_run/F_src was missing from k (45 -> 32 nm 0.876 instead of ~0.62; 45 -> 22 nm 0.541 instead
 	 * of ~0.26), and C_inv(45 nm) came out 0.371 fF in a 32 nm run but 0.252 fF in a 22 nm run. */
 	const double f_um_saved = g_ip->F_sz_um, f_nm_saved = g_ip->F_sz_nm, node_saved = g_ip->node_nm;
-	pimid_set_node(g_ip, src_nm);   /* 1.14 (WS1 S2): the source node's label, drawn at its geometric scale */
+	pimid_set_node(g_ip, src_nm);   /* 1.14.8: the source node's label, drawn at its geometric scale */
 	init_tech_params(g_ip->F_sz_um, false);
 	const double c_src = pimid_min_inv_switch_cap();
 	const double v_src_cacti = g_tp.peri_global.Vdd;
@@ -1021,15 +1023,50 @@ static bool pimid_clock_local_wire_c(double nm, double &c, std::string &src)
 		return true;
 	}
 	if (nm >= 7.0 && nm < 22.0)
-	{   /* PIMID (1.12.298): below 22 nm the tables hold their 22 nm per-micrometre wire parameters
-	     * (external/cacti/parameter.cc), and so does this net: the 22 nm silicon value. */
-		c = c22;
-		src = "the 22 nm silicon value (held)";
+	{
+		const char* dt = getenv("PIMID_DEVICE_TABLES");
+		if (dt && !strcmp(dt, "itrs"))
+		{   /* PIMID (1.12.298): under the ITRS tables below 22 nm the tables hold their 22 nm per-micrometre wire
+		     * parameters (external/cacti/parameter.cc), and so does this net: the 22 nm silicon value. */
+			c = c22;
+			src = "the 22 nm silicon value (held)";
+			static std::set<int> said;
+			if (said.insert((int)(nm + 0.5)).second)
+				std::cerr << "[mcpat clock] a core's local clock nets at " << nm << " nm: " << c * 1e15 << " fF/um, the"
+				             " 22 nm value: the per-micrometre wire capacitance of the 22 nm table, as every wire below"
+				             " 22 nm (held)" << std::endl;
+			return true;
+		}
+		/* PIMID 1.14.13: under the default tables below 22 nm the 22 nm silicon value x CACTI's local-wire
+		 * capacitance ratio N / 22 nm (as the branch above 32 nm does with 32 nm / N); ASAP7's extracted clock wire
+		 * is printed beside it as a guard, not applied. */
+		const double c_run = g_tp.wire_local.C_per_um;
+		static std::map<std::string, double> c22_cache;
+		const std::string key = std::to_string((int)g_ip->ic_proj_type) + ":" + std::to_string((int)g_ip->wt) + ":"
+		                      + std::to_string(g_ip->temp) + ":" + std::to_string(g_ip->data_arr_peri_global_tech_type);
+		double c_22 = 0.0;
+		const auto hit = c22_cache.find(key);
+		if (hit != c22_cache.end()) c_22 = hit->second;
+		else
+		{
+			const TechnologyParameter tp_saved = g_tp;
+			const double f_um_saved = g_ip->F_sz_um, f_nm_saved = g_ip->F_sz_nm;
+			g_ip->F_sz_um = 0.022; g_ip->F_sz_nm = 22;
+			init_tech_params(0.022, false);
+			c_22 = g_tp.wire_local.C_per_um;
+			g_ip->F_sz_um = f_um_saved; g_ip->F_sz_nm = f_nm_saved;
+			g_tp = tp_saved;
+			c22_cache[key] = c_22;
+		}
+		if (!(c_run > 0) || !(c_22 > 0)) return false;
+		c = c22 * c_run / c_22;
+		src = "the 22 nm silicon value x CACTI's local-wire capacitance ratio (interpolated)";
 		static std::set<int> said;
 		if (said.insert((int)(nm + 0.5)).second)
-			std::cerr << "[mcpat clock] a core's local clock nets at " << nm << " nm: " << c * 1e15 << " fF/um, the"
-			             " 22 nm value: the per-micrometre wire capacitance of the 22 nm table, as every wire below"
-			             " 22 nm (held)" << std::endl;
+			std::cerr << "[mcpat clock] a core's local clock nets at " << nm << " nm: " << c * 1e15 << " fF/um = "
+			          << c22 * 1e15 << " fF/um (derived at 22 nm) x " << c_run / c_22 << " (CACTI's local-wire"
+			             " capacitance " << nm << " nm / 22 nm); ASAP7's extracted clock wire is 0.145426 fF/um"
+			             " (setRC -clock, not applied)" << std::endl;
 		return true;
 	}
 	return false;

@@ -39,10 +39,13 @@
 #include "global.h"
 #include "formula.h"
 #include "constant.h"
-#include "../cacti/pimid_node.h"   /* PIMID 1.14 (WS1 S2): the node's geometric scale */
+#include "../cacti/pimid_node.h"   /* PIMID 1.14.8: the node's geometric scale */
 #include <math.h>
 
 namespace nvsim {
+
+/* PIMID 1.14.13: set by src/memory/nvsim_wrapper.cpp beside pimid_tech_hook; NULL means the 22 nm geometry. */
+PimidWireHook pimid_wire_hook = NULL;
 
 
 Wire::Wire() {
@@ -473,11 +476,24 @@ void Wire::Initialize(int _featureSizeInNano, WireType _wireType, WireRepeaterTy
 		}
 	}
 
+	/* PIMID 1.14.13: below 22 nm under the default device tables the wire takes the node's CACTI table row
+	 * (pimid_wire_hook, set by src/memory/nvsim_wrapper.cpp): its pitch, aspect ratio, ILD and barrier, and its
+	 * fringe capacitance converted from F/um to F/m; NVSim's own Miller value and dielectric constants apply, as
+	 * before. When no row is drawn (itrs, or no hook) the 1.12.298 geometry follows. */
+	double fringeCapPerM = 1.15e-10;   /* Fringe Capacitance (Unit: F/m), previously a fixed number */
+	bool row_drawn = false;
+	if (_featureSizeInNano > 0 && _featureSizeInNano < 22 && pimid_wire_hook != NULL
+			&& pimid_wire_hook(_featureSizeInNano, (int)wireType, &wirePitch, &aspectRatio, &ildThickness,
+				&barrierThickness, &fringeCapPerM)) {
+		featureSize = pimid_geo_nm(_featureSizeInNano) * 1e-9;
+		row_drawn = true;
+	}
+
 	/* PIMID (1.12.299): below the finest wire table (7-21 nm) the 22 nm wire is drawn at the node's geometric
 	 * scale F (since 1.14 F_geo, pimid_node.h; before, the node itself): its pitch and its absolute thicknesses
 	 * (barrier, inter-layer dielectric) x F / 22, the cross-section kept in proportion, as CACTI does there
 	 * (external/cacti/parameter.cc). The chain above gave the 22 nm geometry to every node at or below 22 nm. */
-	if (_featureSizeInNano > 0 && _featureSizeInNano < 22) {
+	if (_featureSizeInNano > 0 && _featureSizeInNano < 22 && !row_drawn) {
 		const double fgeo = pimid_geo_nm(_featureSizeInNano);
 		const double s = fgeo / 22.0;
 		featureSize = fgeo * 1e-9;
@@ -496,7 +512,7 @@ void Wire::Initialize(int _featureSizeInNano, WireType _wireType, WireRepeaterTy
 			0 /* Dishing Thickness */, 1 /* Alpha Scatter */);
 	capWirePerUnit = CalculateWireCapacitance(PERMITTIVITY, wireWidth, wireThickness, wireSpacing,
 		ildThickness, 1.5 /* miller value */, horizontalDielectric, 3.9 /* Vertical Dielectric */,
-		1.15e-10 /* Fringe Capacitance (Unit: F/m), TO-DO: CACTI assumes a fixed number here */);
+		fringeCapPerM /* Fringe Capacitance (Unit: F/m) */);
 
 	/* PIMID (1.12.294): a node BETWEEN two wire tables (23-89 nm other than 32, 45 and 65).
 	 * The chain above gave the wire the geometry of the next LARGER table, which until

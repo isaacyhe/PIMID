@@ -6,6 +6,29 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.13 -- Wires below 22 nm from ASAP7's published metal stack
+
+Under the default device tables (`simulation.device_tables: ptm`) the wire rows of the 7, 10 and 14 nm tables were
+the 22 nm table's, drawn at the node's feature size with their thicknesses scaled the same way (1.12.298). Now the
+7 nm rows come from ASAP7's published metal stack: the pitches of its technology LEF (36, 48 and 80 nm for the local,
+semi-global and global wires) and the resistance and capacitance per micrometre its place-and-route platform
+extracts for those layers (M2/M3, M4/M5 and M8/M9; ASAP7 as packaged in the OpenROAD flow scripts, BSD-3). CACTI's
+own wire formulas reproduce both: the aspect ratio is fitted to the resistance and the fringe capacitance to the
+capacitance (at Miller factor 1, the extraction's quiet neighbours; runs keep the table's Miller factor), the
+inter-layer dielectric keeps the feature-size scaling, and barrier and dishing are 0, an effective conductor whose
+extracted resistance already includes its barrier. The 10 and 14 nm rows are interpolated between the 22 nm table
+and the 7 nm rows, log-linearly in the node's geometric scale. NVSim draws its wires from the same rows (its result
+cache keeps runs below 22 nm under the default tables apart from earlier entries), and a core's local clock nets
+below 22 nm take the 22 nm value scaled by CACTI's local-wire capacitance at the node instead of holding it.
+`simulation.device_tables: itrs` keeps the earlier rule, to reproduce earlier results.
+- Below 22 nm each run prints one `[tech] wires:` line per wire class with CACTI's resistance and capacitance per
+  micrometre at the node (at 7 nm with ASAP7's extracted values beside them), and the clock line names ASAP7's
+  extracted clock-wire capacitance, 0.145 fF/um, as a check.
+- **Data impact.** None at 22-90 nm or under `simulation.device_tables: itrs`. At 7-16 nm, in the node sweep's SRAM
+  cells (default fin pitch): total power -2.5 % (16 nm) to -6.1 % (7 nm), area +0.8 to +3.7 %, run time 28 to 105
+  cycles shorter of about 11,400 (at most -0.9 %); the DRAM placement cells do not change. The 15 small SE cells and
+  the 9 cells sampled from the 1.12.300 design-space runs do not change.
+
 ## 1.14.12 -- A thread's stack belongs to the PE of the thread that runs on it, in every core model
 
 In SE mode a registered thread stack is placed in its owner PE's memory. The owner was the first PE to access the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PIMID 1.14 WS1 S3: device measurements for a CACTI/NVSim technology table from BSIM-CMG cards, with Xyce.
+"""PIMID 1.14.9: device measurements for a CACTI/NVSim technology table from BSIM-CMG cards, with Xyce.
 
 measure.py CARD_LIB OUT_JSON [--vdd 0.7] [--l 20e-9] [--fpitch 0.027] [--flavours n:p,...]
 Per flavour (an NMOS/PMOS model pair) and per 1-fin device: Idsat at |Vgs| = |Vds| = Vdd (300 K and 300-400 K),

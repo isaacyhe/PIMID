@@ -1,5 +1,5 @@
 #!/bin/bash
-# PIMID 1.14 WS1 S3: measure every PTM card the device tables are built from (Xyce in PATH as Xyce or ~/.local/pimid-xyce)
+# PIMID 1.14.9: measure every PTM card the device tables are built from (Xyce in PATH as Xyce or ~/.local/pimid-xyce)
 cd "$(dirname "$0")"   # cards in ./cards/ptm (PTM, mec.umn.edu/ptm; not shipped: derived numbers only), converted for Xyce (BSIM-CMG level 72 -> 107, TNOM 300.15 read as 27 C, the duplicate bulkmod removed; BSIM4 cards as they are)
 C=cards/ptm
 m() { echo "== $1"; nice -n 19 python3 measure.py "${@:2}" 2>&1 | tail -4 | grep -v "^wrote"; rm -rf /tmp/techgen_*; }

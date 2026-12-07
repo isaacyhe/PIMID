@@ -89,16 +89,16 @@ parameters hp  lstp   lop  lp-dram   comm-dram
 -sense_dy_power (J) 2.16e-15
 
 parameters 0/0 0/1 0/2 0/3 1/0 1/1 1/2 1/3 
--wire_pitch (um) 2.5 4 8 0 2.5 4 8 2
--barrier_thickness (um) 0 0 0 0 0.003 0.003 0.003 0
--dishing_thickness (um) 0 0 0 0 0 0 0.01936 0
+-wire_pitch (um) 2.7733 3.9138 6.90415 0 2.7733 3.9138 6.90415 2
+-barrier_thickness (um) 0 0 0 0 0.000934412 0.000934412 0.000934412 0
+-dishing_thickness (um) 0 0 0 0 0 0 0.00603007 0
 -alpha_scatter (-) 1 1 1 0 1.05 1.05 1.05 0
--aspect_ratio (-) 3 3 3 0 2 2 2.2 0
+-aspect_ratio (-) 2.12776 2.01897 1.68442 0 2.22674 2.11289 1.81589 0
 -miller_value (-) 1.5 1.5 1.5 0 1.5 1.5 1.5 0
 -horiz_dielectric_constant (-) 1.414 1.414 1.414 0 2.104 2.104 2.104 0
 -vert_dielectric_constant (-) 3.9 3.9 3.9 0 3.9 3.9 3.9 0
--ild_thickness (um) 0.15 0.15 0.3 0 0.15 0.15 0.275 0
--fringe_cap (F/um) 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16 1.15e-16
+-ild_thickness (um) 0.100996 0.100996 0.201991 0 0.100996 0.100996 0.185159 0
+-fringe_cap (F/um) 1.0796e-16 1.11171e-16 6.4419e-17 1.15e-16 7.63486e-17 8.25402e-17 3.27199e-17 1.15e-16
 -resistivity (u-ohm.m) 0.018 0.018 0.018 0.018 0.022 0.022 0.022 0.022
 
 parameters 0/0 0/1 0/2 1/0 1/1 1/2 

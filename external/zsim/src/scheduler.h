@@ -471,7 +471,7 @@ class Scheduler : public GlobAlloc, public Callee {
             futex_unlock(&schedLock);
         }
         bool detOthersToRun() const { return bar.detOthersToRun(); }   // (1.12.123): unlocked, benign
-        /* (1.14.0) WS2c WP4: the core a thread is scheduled on (RUNNING or OUT), or ~0u when not yet assigned */
+        /* (1.14): the core a thread is scheduled on (RUNNING or OUT), or ~0u when not yet assigned */
         uint32_t scheduledCid(uint32_t pid, uint32_t tid) {
             futex_lock(&schedLock);
             auto it = gidMap.find(getGid(pid, tid));

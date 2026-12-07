@@ -65,7 +65,7 @@
 #include "memory/nvsim_wrapper.h"
 #include "util/cache_warehouse.h"
 #include "memory/cacti_wrapper.h"
-#include "cacti/pimid_node.h"   // 1.14 (WS1 S2): the node's geometric scale F_geo
+#include "cacti/pimid_node.h"   // 1.14.8: the node's geometric scale F_geo
 #include "memory/ramulator_wrapper.h"
 #include "params/part_records.h"   // 1.11.94: shipped part records
 #include "memory/memory_model.h"
@@ -3710,7 +3710,7 @@ static void refuseUnknownKeys(const YAML::Node& root) { std::vector<std::string>
 
 /* (1.13.2): where an ALU PE's own stack lives. pim.pe.stack: auto (the default) puts it in the scratchpad when the PE has
  * one that holds the stack's share (pim.pe.spm_stack_bytes, a positive multiple of 64) and leaves the kernel at least
- * 128 bytes, and in the PE's DRAM otherwise; spm and dram choose. The user's ruling of 2026-11-30: a stack in DRAM
+ * 128 bytes, and in the PE's DRAM otherwise; spm and dram choose. A stack in DRAM
  * makes an uncached PE's run time depend on where each thread's stack starts within a DRAM row. */
 static bool peStackInSpm(const std::string& stack, int spmBytes, int stackBytes) {
     if (stack == "spm") return true;
@@ -3720,8 +3720,8 @@ static bool peStackInSpm(const std::string& stack, int spmBytes, int stackBytes)
 /* (1.13.2): whether a PE copies the messages of the one-copy MPI transport with its message engine (pim.pe.mpi_copy).
  * The engine is the scratchpad's DMA engine moving memory to memory (the same line buffer, address counters and adder,
  * priced by McPAT as pimid_dma_engine), so a compute-unit PE with a scratchpad and DMA staging has one: auto takes it
- * there and the library's fixed 8-byte-word copy loop, executed by the PE, everywhere else (the user's ruling of
- * 2026-11-29). */
+ * there and the library's fixed 8-byte-word copy loop, executed by the PE, everywhere else.
+ */
 static bool peHasMsgEngine(const std::string& type, int spmBytes, const std::string& staging) {
     return type == "alu_core" && spmBytes > 0 && staging == "dma";
 }
@@ -3914,10 +3914,10 @@ struct UnifiedConfig {
     int  pe_imem_bytes = 4096;
     /* 1.12.18: the compute unit's scratchpad -- a private RAM beside the
      * datapath that the kernel fills and drains a block at a time (UPMEM's
-     * WRAM, an HBM-PIM register file). 8192 bytes since 1.13.2 (the user,
-     * 2026-11-30: the stack in the scratchpad by default): the default stack
-     * share plus the 4096 bytes the kernel had (4096 was the user's default of
-     * 2026-10-23); the published reference point is UPMEM's 64 KB WRAM.
+     * WRAM, an HBM-PIM register file). 8192 bytes since 1.13.2 (with
+     * the stack in the scratchpad by default): the default stack
+     * share plus the 4096 bytes the kernel had (the default before
+     * 1.13.2); the published reference point is UPMEM's 64 KB WRAM.
      * 0 = none, only when given. spm_staging: "dma" (a per-PE DMA engine moves
      * the blocks) or "core" (the PE copies them with its own loads/stores). */
     int  pe_spm_bytes = 8192;
@@ -7596,7 +7596,7 @@ static int analyticalMlpWindow(const UnifiedConfig& config) {
     return 1;
 }
 
-/* (1.14.0) WS2a WP7, ruling OR-7: the analytical overlap's M, the element's structural window on every technology:
+/* (1.14): the analytical overlap's M, the element's structural window on every technology:
  * noc.mlp when given, else the L1D fill buffers for ooo_core and 1 for the blocking cores (alu_core, in_order_core).
  * Only the analytical model's overlap reads it (sys.hierarchy.nocMlpAnaDegree); analyticalMlpWindow (10 on DRAM)
  * still sizes the packet tag and bounds the shared-bank wait in both models. */
@@ -7905,7 +7905,7 @@ static int hostInterleaveOf(const UnifiedConfig& config, std::string& src) {
     src = "the " + t + " part record, params/dram/" + lt + ".yaml";
     return rec.host_interleave_bytes;
 }
-/* (1.14.0) WS2a: the placement levels whose unit is one row buffer or finer -- a bank, or one tier below it (subarray,
+/* (1.14): the placement levels whose unit is one row buffer or finer -- a bank, or one tier below it (subarray,
  * SRAM subbank, NVM mat). There a unit belongs to at most one PE. The coarser levels (bank group, chip, rank, channel,
  * logic die) may hold several PEs, which share the unit's banks. */
 static bool fineUnitLevel(const std::string& level) {
@@ -9135,7 +9135,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
     // to divide the other; otherwise the coverage is lopsided (some PEs own one
     // extra unit). Only the AUTO-generated mapping is checked (an explicit or
     // sentinel pe_mem_map is the user's choice).
-    /* (1.14.0) WS2a: an uneven split is refused, with the PE counts that fit; before, the PE count was silently
+    /* (1.14): an uneven split is refused, with the PE counts that fit; before, the PE count was silently
      * snapped to one (down to a divisor of the units, or to the nearest multiple), so the run simulated another
      * design than the one configured. At BANK and below more PEs than units is refused as sharing a fine unit. */
     if (config.pe_mem_map.empty() && config.num_pes > 0 && config.total_mem_orgs > 0) {
@@ -9912,7 +9912,7 @@ static void autoGeneratePEMemMap(UnifiedConfig& config) {
                         m.mem_org_ids.push_back(mo);
                 }
                 if (m.mem_org_ids.empty()) {
-                    if (fineUnitLevel(config.placement_level))   // (1.14.0) WS2a
+                    if (fineUnitLevel(config.placement_level))   // (1.14)
                         refuseSharedFineUnit(config, "pim.mapping.mem_orgs_per_pe = " + std::to_string(mos_per_pe) +
                                              " with " + std::to_string(num_pes) + " PEs needs more than the " +
                                              std::to_string(num_orgs) + " memory units");
@@ -9923,7 +9923,7 @@ static void autoGeneratePEMemMap(UnifiedConfig& config) {
         } else {
             // M:1 mode -- M PEs share each mem org
             int pes_per_mo = -sentinel_pe_id;
-            if (fineUnitLevel(config.placement_level) && pes_per_mo > 1)   // (1.14.0) WS2a
+            if (fineUnitLevel(config.placement_level) && pes_per_mo > 1)   // (1.14)
                 refuseSharedFineUnit(config, "pim.mapping.pes_per_mem_org = " + std::to_string(pes_per_mo));
             config.pe_mem_map.clear();
             for (int pe = 0; pe < num_pes; pe++) {
@@ -9989,13 +9989,13 @@ static void validatePEMemMapping(const UnifiedConfig& config) {
 
     // Check all PEs are mapped
     std::vector<bool> pe_mapped(num_pes, false);
-    std::vector<int> owner(fineUnitLevel(config.placement_level) ? num_orgs : 0, -1);   // (1.14.0) WS2a
+    std::vector<int> owner(fineUnitLevel(config.placement_level) ? num_orgs : 0, -1);   // (1.14)
     for (const auto& m : config.pe_mem_map) {
         if (m.pe_id < 0 || m.pe_id >= num_pes) {
             std::cerr << "WARNING: PE mapping has invalid pe_id=" << m.pe_id << "\n";
             continue;
         }
-        for (int mo : m.mem_org_ids)   // (1.14.0) WS2a: a fine unit belongs to at most one PE
+        for (int mo : m.mem_org_ids)   // (1.14): a fine unit belongs to at most one PE
             if (mo >= 0 && mo < (int)owner.size()) {
                 if (owner[mo] >= 0 && owner[mo] != m.pe_id)
                     refuseSharedFineUnit(config, "pim.mapping gives memory unit " + std::to_string(mo) + " to PE " +
@@ -12265,7 +12265,7 @@ static bool applyProcessFamily(pimid::McPATWrapper::SystemConfig& mcfg,
  * tables with the same blend (mcpat_wrapper.cpp cactiRow). A table node reads
  * its own table exactly as before. Outside 22-90 nm the node is still refused:
  * there is no table below 22 nm (16nm.dat is a stub). */
-/* 1.14 (WS1 S3): the device tables in use (simulation.device_tables; PIMID_DEVICE_TABLES for one run): ptm (default,
+/* 1.14.9: the device tables in use (simulation.device_tables; PIMID_DEVICE_TABLES for one run): ptm (default,
  * PTM's cards measured in one way: bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm) or itrs (CACTI's ITRS tables at
  * 22-90 nm, as 1.13 read them), and at 7, 10 and 14 nm under ptm the fin pitch (simulation.fin_pitch; PIMID_FIN_PITCH
  * for one run): drawn (default, 0.027 um x F_geo(N)/F_geo(7)) or ptm (each card's own fin pitch, tech_params/ptm_fin/).
@@ -12318,7 +12318,7 @@ static void noteInterpolatedNode(int nm) {
 }
 /* (1.12.298): a node below CACTI's finest table (7-21 nm). It used to be refused, so such a run had no
  * timing, area or power. The tools run on the 22 nm table's per-micrometre device and wire parameters;
- * since 1.14 (WS1 S2) every geometry is drawn at the node's geometric scale F_geo (external/cacti/
+ * since 1.14.8 every geometry is drawn at the node's geometric scale F_geo (external/cacti/
  * pimid_node.h: the scale at which the published 6T bitcell matches 22 nm's 0.092 um^2; ASAP7's gives
  * 12.4 nm at 7 nm, log-log to 22 nm between), not at N, which drew 7 nm areas about 3x too small.
  * McPAT's own node rules (the per-operation energies, the published cells, the gate-level factors, the
@@ -12328,7 +12328,7 @@ static void noteSubTableNode(int nm) {
     static std::set<int> said;
     if (!said.insert(nm).second) return;
     char g[32]; snprintf(g, sizeof(g), "%.1f", pimid_geo_nm(nm));
-    if (!deviceTablesItrs()) {   // 1.14 (WS1 S3): PTM's multi-gate tables at 7, 10 and 14 nm, blended between
+    if (!deviceTablesItrs()) {   // 1.14.9: PTM's multi-gate tables at 7, 10 and 14 nm, blended between
         std::cout << "[tech] " << nm << " nm: every geometry (devices, cells, wire cross-sections) is drawn at the"
                      " node's geometric scale, " << g << " nm (the scale at which a 6T SRAM bitcell is 22 nm's 0.092 um^2:"
                      " ASAP7's at 7 nm, log-log interpolated up to 22 nm); wires hold the 22 nm table's materials" << std::endl;
@@ -12343,7 +12343,7 @@ static void noteSubTableNode(int nm) {
               << std::endl;
 }
 static int validateTechNodeNm(int requested_nm, const char* site) {
-    {   // 1.14 (WS1 S3): which device tables and FinFET fin pitch, once
+    {   // 1.14.9: which device tables and FinFET fin pitch, once
         static bool said = false;
         if (!said) {
             said = true;
@@ -24481,7 +24481,7 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
          * keys, and a power: key is not a device key. */
         if (root["memory"]["array_pg"])
             config.mem_array_pg = yamlBool(root["memory"]["array_pg"], config.mem_array_pg, sc.pfx + "memory.array_pg");
-        /* (1.14.0) WS2c WP4 (ruling OR-8): the SE-mode DRAM address map. memory.page_rows: touch_order (default; a page's
+        /* (1.14): the SE-mode DRAM address map. memory.page_rows: touch_order (default; a page's
          * frame in its unit follows its owner's touch order, a stack sits at the top of its PE's own unit (the one it is
          * attached to), top-down; when a unit's data (from the bottom) and stacks (from the top) meet, both continue in
          * the PE's next unit, and a run stops only when the PE's whole memory is full; a stack page first touched by the
@@ -26198,7 +26198,7 @@ int main(int argc, char** argv) {
                     }
                     if (cli_pre_roi_cpi.empty()) setenv("PIMID_PRE_ROI_CPI", std::to_string(c).c_str(), 1);
                 }
-                /* 1.14 (WS1 S3) simulation.device_tables: ptm (default) | itrs -- the device tables CACTI, McPAT and NVSim
+                /* 1.14.9 simulation.device_tables: ptm (default) | itrs -- the device tables CACTI, McPAT and NVSim
                  * read: PTM's cards measured in one way, or CACTI's ITRS projections (1.13 and before).
                  * simulation.fin_pitch: drawn (default) | ptm -- the fin pitch of the 7, 10 and 14 nm PTM FinFET tables.
                  * PIMID_DEVICE_TABLES and PIMID_FIN_PITCH in the environment still win, for one run. */
@@ -26281,7 +26281,7 @@ int main(int argc, char** argv) {
                     static const char* const kRtTableKinds[] = { "omp_launch", "omp_barrier", "omp_reduction", "mpi_barrier" };
                     for (const char* k : kRtKinds) {
                         const std::string ck = std::string(k) + "_cycles", sk = std::string(k) + "_scaling";
-                        /* (1.13.2): the user's ruling of 2026-11-29: a message's handshake is the one-copy transport's
+                        /* (1.13.2): a message's handshake is the one-copy transport's
                          * header and FIN lines, priced as the PE's accesses, so the two handshake primitives are gone */
                         if ((!strcmp(k, "mpi_p2p_protocol") || !strcmp(k, "mpi_collective_step")) && (pr[ck] || pr[sk]))
                             refuse(std::string(pr[ck] ? ck : sk) + " was removed in 1.13.2: a message's handshake is its header "

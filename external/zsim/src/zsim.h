@@ -787,7 +787,7 @@ struct GlobSimInfo {
     uint32_t peMiN = 0;
 
     /* 1.12.17: guest thread stacks [stackLo, stackHi), registered by the plugin
-     * (thread stacks at clone, the main stack at roi_begin). (1.14.0) WS2c WP4:
+     * (thread stacks at clone, the main stack at roi_begin). (1.14):
      * stackOwner (= MI id + 1; 0 = not owned by a PE, -1 = being claimed) and
      * stackCovLo/stackCovN are set by the plugin from the PE of the thread that
      * runs on the stack; accesses by other threads never decide the owner.

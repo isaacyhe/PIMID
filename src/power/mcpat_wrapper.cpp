@@ -393,7 +393,7 @@ static bool cactiRowFile(int table_nm, const char* tag, double col[5], int temp)
 #ifndef CACTI_DATA_DIR
     (void)table_nm; (void)tag; (void)col; (void)temp; return false;
 #else
-    /* 1.14 (WS1 S3): these rows give RATIOS between device classes (the DRAM periphery's comm-dram device against
+    /* 1.14.9: these rows give RATIOS between device classes (the DRAM periphery's comm-dram device against
      * the baseline class, a DRAM die's node against the logic node), so they are read from CACTI's ITRS tables
      * (tech_params/itrs/) under either simulation.device_tables: no PTM card covers the comm-dram class, and a
      * ratio of one PTM column to one ITRS column would mix two definitions of a device (ITRS's physical gate length

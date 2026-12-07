@@ -225,7 +225,7 @@ InputParameter* CACTIWrapper::createCACTIInput(const SRAMConfig& config) {
     input->num_search_ports = config.cam ? 1 : 0;  // a pure CAM searches on one port
 
     // Technology
-    pimid_set_node(input, config.tech_node_nm);   // 1.14 (WS1 S2): the node's label, geometry at its geometric scale
+    pimid_set_node(input, config.tech_node_nm);   // 1.14.8: the node's label, geometry at its geometric scale
     input->temp = config.temperature;
 
     // Cache or scratchpad

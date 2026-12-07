@@ -216,7 +216,7 @@ InputParameter::parse_cfg(const string & in_file)
 
     if (!strncmp("-technology", line, strlen("-technology"))) {
       sscanf(line, "-technology (u) %lf", &(F_sz_um));
-      pimid_set_node(this, F_sz_um*1000);   // PIMID 1.14 (WS1 S2): the label, and F_sz at its geometric scale
+      pimid_set_node(this, F_sz_um*1000);   // PIMID 1.14.8: the label, and F_sz at its geometric scale
       continue;
     }
 
@@ -1531,7 +1531,7 @@ uca_org_t cacti_interface(
   g_ip->temp = temp;
   g_ip->ed = ed_ed2_none;
 
-  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14.8
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache ==1) ? true : false;
   g_ip->pure_ram        = (cache ==0) ? true : false;
@@ -1787,7 +1787,7 @@ uca_org_t cacti_interface(
 
   g_ip->temp = temp;
 
-  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14.8
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache != 0) ? true : false;
   g_ip->rpters_in_htree = (REPEATERS_IN_HTREE_SEGMENTS_in != 0) ? true : false;
@@ -1926,7 +1926,7 @@ uca_org_t cacti_interface(
   g_ip->temp = temp;
   g_ip->ed = ed_ed2_none;
 
-  pimid_set_node(g_ip, tech_node);   // PIMID 1.14 (WS1 S2)
+  pimid_set_node(g_ip, tech_node);   // PIMID 1.14.8
   g_ip->is_main_mem     = (main_mem != 0) ? true : false;
   g_ip->is_cache        = (cache ==1) ? true : false;
   g_ip->pure_ram        = (cache ==0) ? true : false;

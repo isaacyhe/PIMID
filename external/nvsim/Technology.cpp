@@ -61,7 +61,7 @@ void Technology::Initialize(int _featureSizeInNano, DeviceRoadmap _deviceRoadmap
 	deviceRoadmap = _deviceRoadmap;
 
 	if (pimid_tech_hook && pimid_tech_hook(this, _featureSizeInNano, _deviceRoadmap)) {
-		/* PIMID 1.14 (WS1 S3): the device parameters come from the run's device tables */
+		/* PIMID 1.14.9: the device parameters come from the run's device tables */
 	} else if (_featureSizeInNano >= 200) { //TO-DO : only for test
 		if (_deviceRoadmap == HP) {
 			vdd = 1.5;

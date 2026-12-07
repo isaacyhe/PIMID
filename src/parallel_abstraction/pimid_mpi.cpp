@@ -748,7 +748,7 @@ static void recv_slot(MessageSlot* out) {
 
 /* ==== (1.13.2) THREAD MODE: THE ONE-COPY TRANSPORT ====
  * A message moves once, from the sender's memory to the receiver's, over the device's own datapaths, as a PIM device
- * with an in-memory network moves it (the user's ruling of 2026-11-29: the emulation transport -- copy buffers, mailbox
+ * with an in-memory network moves it (the emulation transport -- copy buffers, mailbox
  * slots, staging, all unpriced -- is gone, and with it the latency charged for a message by the simulator).
  *  - Endpoints. Each rank owns a slice of one region (g_ep), placed in the memory of the PE that runs the rank
  *    (MPI_PLACE): a ring of kRing header lines per source (the source's k-th message to it in line k mod kRing) and a
@@ -761,7 +761,7 @@ static void recv_slot(MessageSlot* out) {
  *    header and FIN lines and make the copies (MPI_ENGINE): one command each, its lines priced by the PE's memory
  *    interface. Any other PE runs the fixed 8-byte-word copy loop below (pe_copy), its loads and stores priced as the
  *    PE's own. A host rank copies a message twice through host memory (its caches), into a copy the receiver reads,
- *    and writes the header with its own stores, priced as any host access (the user's ruling of 2026-11-30).
+ *    and writes the header with its own stores, priced as any host access.
  *  - Timing. The SEND marker after the header line is written stamps the message with the sender's clock; the RECV
  *    marker places the receiver no earlier than that stamp; a FIN is a marker pair of its own channel. Waits are comm
  *    windows (wall-clock only, their time erased), as before. A receive from any source (MPI_ANY_SOURCE) takes the
@@ -854,7 +854,7 @@ static void tx_engine(int kind, int peer, void* dst, const void* src, size_t byt
         return;
     }
 }
-/* the fixed 8-byte-word copy loop of a PE without a message engine (the user's ruling of 2026-11-29: never the C
+/* the fixed 8-byte-word copy loop of a PE without a message engine (never the C
  * library's memcpy, whose code differs between the user-mode and the system-mode guest): volatile word accesses, so the
  * compiler neither calls memcpy for it nor widens it */
 typedef uint64_t __attribute__((aligned(1), may_alias)) tx_u64u;

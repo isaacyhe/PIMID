@@ -28,7 +28,7 @@
 #include "Wire.h"
 #include "global.h"
 #include "formula.h"
-#include "cacti/pimid_node.h"   // 1.14 (WS1 S2): the node's geometric scale
+#include "cacti/pimid_node.h"   // 1.14.8: the node's geometric scale
 #include "macros.h"
 
 // NVSim global pointers are declared as 'extern' in global.h and defined
@@ -38,7 +38,7 @@
 // Use nvsim namespace to access NVSim types and globals
 using namespace nvsim;
 
-/* PIMID 1.14 (WS1 S3): NVSim's device parameters from the run's device tables. Under simulation.device_tables ptm (the
+/* PIMID 1.14.9: NVSim's device parameters from the run's device tables. Under simulation.device_tables ptm (the
  * default) NVSim's HP, LSTP and LOP devices at 7-90 nm are CACTI's hp, lstp and lop columns of
  * external/cacti/tech_params (PTM's cards measured in one way; at 7, 10 and 14 nm simulation.fin_pitch=ptm /
  * PIMID_FIN_PITCH=ptm reads tech_params/ptm_fin/), a node between two tables blended linearly as CACTI blends them;
@@ -54,9 +54,9 @@ bool pimidFinPitchPtm() {
     std::cerr << "[config] FATAL: PIMID_FIN_PITCH is '" << fp << "'; it is drawn or ptm." << std::endl;
     std::exit(2);
 }
-bool pimidTableRow(int nm, const char* tag, double col[3], int temp) {
+bool pimidTableRow(int nm, const char* tag, double col[3], int temp, int block = 0) {
 #ifndef CACTI_DATA_DIR
-    (void)nm; (void)tag; (void)col; (void)temp; return false;
+    (void)nm; (void)tag; (void)col; (void)temp; (void)block; return false;
 #else
     const char* sub = (nm < 22 && pimidFinPitchPtm()) ? "/tech_params/ptm_fin/" : "/tech_params/";
     std::ifstream f(std::string(CACTI_DATA_DIR) + sub + std::to_string(nm) + "nm.dat");
@@ -70,25 +70,50 @@ bool pimidTableRow(int nm, const char* tag, double col[3], int temp) {
         std::vector<double> v; double x;
         while (is >> x) v.push_back(x);
         if (temp >= 0) { if (v.size() < 4 || (int)(v[0] + 0.5) != temp) continue; v.erase(v.begin()); }
-        if (v.size() < 3) return false;
-        for (int i = 0; i < 3; i++) col[i] = v[i];
+        if ((int)v.size() < 3 + 4 * block) return false;
+        for (int i = 0; i < 3; i++) col[i] = v[4 * block + i];
         return true;
     }
     return false;
 #endif
 }
-bool pimidTableRowAt(int nm, const char* tag, double col[3], int temp) {
+bool pimidTableRowAt(int nm, const char* tag, double col[3], int temp, int block = 0) {
     static const int t[] = {7, 10, 14, 22, 32, 45, 65, 90};
-    for (int i = 0; i < 8; i++) if (nm == t[i]) return pimidTableRow(nm, tag, col, temp);
+    for (int i = 0; i < 8; i++) if (nm == t[i]) return pimidTableRow(nm, tag, col, temp, block);
     for (int i = 0; i + 1 < 8; i++)
         if (nm > t[i] && nm < t[i + 1]) {
             double a[3], b[3];
-            if (!pimidTableRow(t[i + 1], tag, a, temp) || !pimidTableRow(t[i], tag, b, temp)) return false;
+            if (!pimidTableRow(t[i + 1], tag, a, temp, block) || !pimidTableRow(t[i], tag, b, temp, block)) return false;
             const double al = (double)(nm - t[i]) / (double)(t[i + 1] - t[i]);
             for (int k = 0; k < 3; k++) col[k] = al * a[k] + (1 - al) * b[k];
             return true;
         }
     return false;
+}
+/* PIMID 1.14.13: below 22 nm under the default tables, the wire geometry the CACTI row carries at the node
+ * (pitch in F x F_geo, aspect ratio, ILD and barrier in um, fringe in F/um); block 0 is the aggressive projection's
+ * columns 0-2, block 1 the conservative projection's 4-6. The DRAM word line has no row here and keeps NVSim's. */
+bool pimidWireHook(int nm, int wireType, double* pitch_m, double* aspect, double* ild_m, double* barrier_m,
+                   double* fringe_f_per_m) {
+    const char* e = std::getenv("PIMID_DEVICE_TABLES");
+    if ((e && !std::strcmp(e, "itrs")) || nm < 7 || nm >= 22 || wireType < 0 || wireType > 5) return false;
+    const int cls = wireType / 2;                    /* local, semi-global, global */
+    const int block = (wireType % 2) ? 1 : 0;        /* aggressive / conservative */
+    double v[3];
+    auto need = [&](const char* tag) -> double {
+        if (!pimidTableRowAt(nm, tag, v, -1, block)) {
+            std::cerr << "[NVSimWrapper] FATAL: the wire table at " << nm << " nm has no " << tag
+                      << " row (external/cacti/tech_params; simulation.device_tables ptm)" << std::endl;
+            std::exit(3);
+        }
+        return v[cls];
+    };
+    *pitch_m = need("-wire_pitch") * pimid_geo_nm(nm) * 1e-9;   /* the row's pitch is in F */
+    *aspect = need("-aspect_ratio");
+    *ild_m = need("-ild_thickness") * 1e-6;
+    *barrier_m = need("-barrier_thickness") * 1e-6;
+    *fringe_f_per_m = need("-fringe_cap") * 1e6;                /* F/um -> F/m */
+    return true;
 }
 bool pimidNvsimTechHook(Technology* t, int nm, DeviceRoadmap r) {
     const char* e = std::getenv("PIMID_DEVICE_TABLES");
@@ -1014,14 +1039,14 @@ namespace {
  * what a cell's numbers produce. FNV-1a, 64 bit. */
 static const char* kNvsimCalibrationRev = "2";   // 1.14: per-component values stored (and the device tables below)
 /* (1.12.299): extra = what the run changed in the cell after reading it ("" = nothing: the hash exactly as before). */
-static std::string nvsimCellHash(const std::string& path, const std::string& extra = "") {
+static std::string nvsimCellHash(const std::string& path, const std::string& extra = "", int node_nm = 0) {
     uint64_t h = 1469598103934665603ULL;
     auto mix = [&h](const std::string& s) {
         for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
         h ^= static_cast<unsigned char>('\n'); h *= 1099511628211ULL;
     };
     mix(std::string("rev ") + kNvsimCalibrationRev);
-    {   /* 1.14 (WS1 S3): the device tables and FinFET fin pitch the run reads (simulation.device_tables,
+    {   /* 1.14.9: the device tables and FinFET fin pitch the run reads (simulation.device_tables,
          * simulation.fin_pitch). Keeping "tables ptm" alone for fin_pitch=ptm preserves rev-2 entries written
          * before fin_pitch was split out (those entries used the card's fin pitch), while drawn hashes
          * separately so drawn and ptm never share an entry. */
@@ -1029,6 +1054,9 @@ static std::string nvsimCellHash(const std::string& path, const std::string& ext
         const bool itrs = t && !strcmp(t, "itrs");
         mix(std::string("tables ") + (itrs ? "itrs" : "ptm"));
         if (!itrs && !pimidFinPitchPtm()) mix("fin_pitch drawn");
+        /* 1.14.13: below 22 nm the default tables draw the wire from the node's own row, not the 22 nm
+         * geometry; those entries get their own key. Every other key is unchanged. */
+        if (!itrs && node_nm > 0 && node_nm < 22) mix("wire rows below 22 nm");
     }
     if (!extra.empty()) mix(extra);
     std::ifstream f(path);
@@ -1079,7 +1107,8 @@ void NVSimWrapper::runNVSim() {
                          getCellFileName(),
                          (nvsim_cell_ && nvsim_cell_->memCellType == MRAM && config_.process_node_nm >= 7 &&
                           config_.process_node_nm < 22) ? std::string("stt cell area on the published bitcell trend")
-                                                        : std::string()) };   // (1.12.265): the cell file's content; (1.12.299): its area
+                                                        : std::string(),
+                         config_.process_node_nm) };   // (1.12.265): the cell file's content; (1.12.299): its area; (1.14.13): the wire row
     // Reads (both the in-memory map and the on-disk XML) are skipped unless the
     // warehouse mode permits reading -- OFF/WO must truly recompute.
     if (pimid::cache::readEnabled()) {
@@ -1161,7 +1190,8 @@ void NVSimWrapper::runNVSim() {
          * the node's label. NVSim initialised nothing below 22 nm. No interpolation follows: there is no
          * second table. */
         int pn = nvsim_input_->processNode;
-        nvsim::pimid_tech_hook = pimidNvsimTechHook;   // 1.14 (WS1 S3)
+        nvsim::pimid_tech_hook = pimidNvsimTechHook;   // 1.14.9
+        nvsim::pimid_wire_hook = pimidWireHook;        // 1.14.13
         const char* dtab = std::getenv("PIMID_DEVICE_TABLES");
         const bool ptm_tables = !(dtab && !std::strcmp(dtab, "itrs")) && pn >= 7 && pn <= 90;
         const bool below_tables = !ptm_tables && (pn > 0 && pn < 22);
@@ -1649,7 +1679,7 @@ double NVSimWrapper::getCellWriteLatency() const {
 double NVSimWrapper::getCellArea() const {
     if (!valid_ || !nvsim_cell_) return 0.0;
     // cell->area is in units of F^2 (feature size squared)
-    double F = pimid_geo_nm(nvsim_cell_->processNode) * 1e-3;  // nm -> um; 1.14 (WS1 S2): the node's geometric scale
+    double F = pimid_geo_nm(nvsim_cell_->processNode) * 1e-3;  // nm -> um; 1.14.8: the node's geometric scale
     return nvsim_cell_->area * F * F;  // um^2
 }
 

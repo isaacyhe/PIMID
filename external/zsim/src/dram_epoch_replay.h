@@ -91,7 +91,7 @@ class DramEpochReplay {
      * curCycle a memory request carries. */
     uint32_t hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cycle, uint32_t srcId, bool isWrite,
                         bool adjustedClock = false);
-    /* (1.13.2) the coherence-flush fence (the user's ruling of 2026-11-30): a PE reads its DRAM banks directly, not
+    /* (1.13.2) the coherence-flush fence: a PE reads its DRAM banks directly, not
      * through the host controller's queues, so the PEs a flush precedes start once its writebacks are in their banks.
      * fenceTag(id): the writebacks recorded next on this thread belong to fence id (0: none). fenceSeal(id): the flush
      * has recorded all of them. fenceCore(id, core) holds that core's next accesses at the closed-loop gate until the

@@ -40,7 +40,7 @@
 #include <list>
 #include <iostream>
 #include "const.h"
-#include "pimid_node.h"   // PIMID 1.14 (WS1 S2): node label and geometric scale
+#include "pimid_node.h"   // PIMID 1.14.8: node label and geometric scale
 
 using namespace std;
 
@@ -200,7 +200,7 @@ class InputParameter
 
     double   F_sz_nm;          // feature size in nm (PIMID 1.14: the geometric scale F_geo of the node, pimid_node.h)
     double   F_sz_um;          // feature size in um (the same)
-    double   node_nm = 0;      // PIMID 1.14 (WS1 S2): the node's label N (0: not set, the label is F_sz_nm); it chooses
+    double   node_nm = 0;      // PIMID 1.14.8: the node's label N (0: not set, the label is F_sz_nm); it chooses
                                // the device tables and published node rows and is what is printed (pimid_set_node)
     // McPAT compatibility: voltage override fields (CACTI 6.5-P had these)
     bool     specific_hp_vdd;      // whether to have user defined vdd for HP
@@ -365,7 +365,7 @@ class InputParameter
 	
 };
 
-/* PIMID 1.14 (WS1 S2): set a parameter set's node: the label N, and the geometric scale F_geo(N) every geometry is
+/* PIMID 1.14.8: set a parameter set's node: the label N, and the geometric scale F_geo(N) every geometry is
  * drawn at (pimid_node.h). At and above 22 nm the two are the same number. */
 static inline void pimid_set_node(InputParameter* ip, double node_nm)
 {

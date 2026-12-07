@@ -47,6 +47,12 @@ using namespace std;
 
 
 namespace nvsim {
+/* PIMID 1.14.13: below 22 nm under the default device tables, the wire row to draw; returns false to keep
+ * the 22 nm geometry x F_geo/22. pitch in m, aspect ratio, ILD in m, barrier in m, fringe in F/m. */
+typedef bool (*PimidWireHook)(int nm, int wireType, double* pitch_m, double* aspect, double* ild_m,
+		double* barrier_m, double* fringe_f_per_m);
+extern PimidWireHook pimid_wire_hook;
+
 class Wire {
 public:
 	Wire();

@@ -1,4 +1,4 @@
-/* PIMID 1.14 (WS1 S2): the node label and the geometric scale.
+/* PIMID 1.14.8: the node label and the geometric scale.
  *
  * A process node's name N is a label; the size every geometry is drawn at (device widths, cells in F^2, wire
  * pitches) is the geometric scale F_geo(N), the feature size at which the published 6T SRAM bitcell area A(N)

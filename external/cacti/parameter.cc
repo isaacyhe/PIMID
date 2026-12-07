@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdlib>   // PIMID 1.14: getenv (PIMID_DEVICE_TABLES, PIMID_FIN_PITCH)
 #include <cstring>
+#include <set>
 
 #include "parameter.h"
 #include "area.h"
@@ -46,6 +47,8 @@
 #include <cassert>
 
 using namespace std;
+
+static bool pimid_itrs_tables();   /* PIMID 1.14.9: simulation.device_tables; defined below */
 
 
 InputParameter * g_ip;
@@ -525,12 +528,14 @@ void InterconnectType::assign(const string & in_file, int projection_type, int t
 		}
 	}
 	
-	/* PIMID (1.12.298): below the finest table (7-21 nm) the wire is drawn at F_sz (since 1.14 the node's geometric
-	 * scale F_geo, pimid_node.h; before, the node itself): its absolute thicknesses
-	 * (barrier, dishing, inter-layer dielectric) shrink with F as the pitch does just below, so the wire keeps
-	 * the 22 nm cross-section in proportion (capacitance per um held, resistance per um ~ 1/F^2). Unscaled,
-	 * the 3 nm barriers would take a growing share of a wire 1.25 F wide. */
-	if (g_ip->F_sz_nm > 0 && g_ip->F_sz_nm < 22.0)
+	/* PIMID (1.12.298): under simulation.device_tables itrs, below the finest ITRS table (7-21 nm) the wire is drawn
+	 * at F_sz (since 1.14 the node's geometric scale F_geo, pimid_node.h; before, the node itself): its absolute
+	 * thicknesses (barrier, dishing, inter-layer dielectric) shrink with F as the pitch does just below, so the wire
+	 * keeps the 22 nm cross-section in proportion (capacitance per um held, resistance per um ~ 1/F^2). Unscaled,
+	 * the 3 nm barriers would take a growing share of a wire 1.25 F wide. Under the default tables the table's wire
+	 * rows already carry the node's geometry (1.14.13: 7 nm from ASAP7, 10/14 nm interpolated between the 22 nm table
+	 * and that anchor) and are used as written. */
+	if (pimid_itrs_tables() && g_ip->F_sz_nm > 0 && g_ip->F_sz_nm < 22.0)
 	{
 		const double s = g_ip->F_sz_nm / 22.0;
 		barrier_thickness *= s;
@@ -780,7 +785,7 @@ bool ScalingFactor::isEqual(const ScalingFactor &  scal)
 	return true;
 }
 
-/* PIMID 1.14 (WS1 S3): two sets of device tables (simulation.device_tables, PIMID_DEVICE_TABLES; main.cpp checks the
+/* PIMID 1.14.9: two sets of device tables (simulation.device_tables, PIMID_DEVICE_TABLES; main.cpp checks the
  * value). ptm (default): tech_params/{7,10,14,22,32,45,65,90}nm.dat, built by tools/techgen from PTM's cards measured
  * in one way (bulk at 22-90 nm, multi-gate at 14, 10 and 7 nm; under simulation.fin_pitch=ptm / PIMID_FIN_PITCH=ptm
  * the three FinFET tables come from tech_params/ptm_fin/, sized at each card's own fin pitch instead of the drawn
@@ -790,6 +795,32 @@ static bool pimid_itrs_tables()
 {
 	const char* e = getenv("PIMID_DEVICE_TABLES");
 	return e && !strcmp(e, "itrs");
+}
+
+/* PIMID 1.14.13: once per run below 22 nm under the default tables, one [tech] line per wire class with
+ * CACTI's resistance and capacitance per um at the run's node (the table rows, read as CACTI reads them), and at
+ * 7 nm ASAP7's extracted setRC values beside them as a guard (not applied to CACTI). */
+static void pimid_wire_guard(double node_nm, double alpha, const string& lo, const string& hi)
+{
+	if (pimid_itrs_tables() || node_nm >= 22.0) return;
+	static set<int> said;
+	const int key = (int)(node_nm + 0.5);
+	if (!said.insert(key).second) return;
+	static const char* cls[3] = {"local", "semi-global", "global"};
+	static const double asap7_r[3] = {30.49985, 18.515, 8.671605};             /* ohm/um, mean of setRC's two layers */
+	static const double asap7_c[3] = {1.65248e-16, 1.713695e-16, 9.84033e-17};  /* F/um */
+	for (int t = 0; t < 3; t++)
+	{
+		InterconnectType lo_i, hi_i, w;
+		lo_i.assign(lo, g_ip->ic_proj_type, t);
+		hi_i.assign(hi, g_ip->ic_proj_type, t);
+		w.interpolate(alpha, lo_i, hi_i);
+		cout << "[tech] wires: " << cls[t] << " at " << key << " nm: CACTI " << w.R_per_um << " ohm/um, "
+		     << w.C_per_um * 1e15 << " fF/um";
+		if (key == 7)
+			cout << " (ASAP7 setRC " << asap7_r[t] << " ohm/um, " << asap7_c[t] * 1e15 << " fF/um)";
+		cout << endl;
+	}
 }
 
 static bool pimid_ptm_fin_pitch()
@@ -1032,7 +1063,7 @@ void TechnologyParameter::init(double technology, bool is_tag)
 
 
 	technology  = technology * 1000.0;  // in the unit of nm
-	/* PIMID 1.14 (WS1 S2): the tables are chosen by the node's label; the argument is the parameter set's own
+	/* PIMID 1.14.8: the tables are chosen by the node's label; the argument is the parameter set's own
 	 * feature size, the geometric scale (pimid_node.h), when the node was set with pimid_set_node */
 	if (g_ip && fabs(technology - g_ip->F_sz_nm) < 1e-9)
 		technology = pimid_node_label(g_ip);
@@ -1390,6 +1421,7 @@ void TechnologyParameter::init(double technology, bool is_tag)
 	assign_tsv(in_file_hi);
 		
 	fringe_cap = wire_local_hi.fringe_cap; // fringe_cap is similar for all wire types.
+	pimid_wire_guard(technology, alpha, in_file_lo, in_file_hi);   /* 1.14.13: the wire rows at the run's node */
 
 	double rd = tr_R_on(min_w_nmos_, NCH, 1);
 	double p_to_n_sizing_r = pmos_to_nmos_sz_ratio();

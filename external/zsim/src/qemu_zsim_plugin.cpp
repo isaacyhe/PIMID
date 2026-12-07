@@ -269,7 +269,7 @@ static std::map<int, int> g_cloneDom;   // child OS tid -> domain read at the pa
 /* (1.12.172): each thread's exit-clear word (CLONE_CHILD_CLEARTID at its clone, or its set_tid_address), by OS tid */
 static std::map<int, uint64_t> g_clearTidByHost;
 static uint64_t g_cloneClearPending[MAX_VCPU_SLOTS];
-/* (1.14.0) WS2c WP4: child stack pointer at clone, registered on the child's vCPU before its creator continues */
+/* (1.14): child stack pointer at clone, registered on the child's vCPU before its creator continues */
 struct CloneStackRec { uint64_t sp = 0; int32_t tid = -1; int32_t slot = -1; };
 static uint64_t g_cloneStackPending[MAX_VCPU_SLOTS];
 static std::map<int, CloneStackRec> g_cloneStack;
@@ -435,13 +435,13 @@ static std::atomic<uint64_t> g_ffBlocks{0}, g_ffInsns{0}, g_ffData{0}, g_ffBr{0}
 static void ffEnd();   // defined with the warming (system mode's, below)
 /* 1.12.18 (bug B3): coherence-flush writebacks issued before the thread-MPI
  * ROI baseline existed (see chargeCoherenceFlush), sent when it is taken.
- * (1.13.2, the user's ruling of 2026-12-01) With a cold start they are written back untimed, as the cold start writes
+ * (1.13.2) With a cold start they are written back untimed, as the cold start writes
  * the setup's dirty lines back everywhere else (OS mode, and SE mode's serial and OpenMP regions, whose flush comes
  * after the cold baseline and finds them clean): the flush cleaned them before the baseline, so they were the only
  * setup writebacks a cold region still held, and since the fence its ranks waited for their drain. Their fences are
  * sealed empty, so the PEs they precede start at once. Warm keeps them inside the ROI, as before. */
 static std::mutex g_heldFlushMutex;
-/* (1.13.2) the coherence-flush fence (the user's ruling of 2026-11-30): a PE reads its DRAM banks directly, not through
+/* (1.13.2) the coherence-flush fence: a PE reads its DRAM banks directly, not through
  * the host controller's queues, so the PEs a flush precedes start once its writebacks are in their banks. The writebacks
  * are tagged with the flush's fence while they are recorded; every replayed controller that received them holds those
  * PEs' accesses at its closed-loop gate until they are done, and each PE's wait goes into its balance (the
@@ -1560,7 +1560,7 @@ static void stackAtRoiBegin(uint32_t tid);   /* 1.12.17: defined with the stack 
 /* (1.13.2) the stack pointer a co-simulation's opener had at its roi_begin, which it reached on its host core: the PE
  * the thread then moves to claims the stack under it when the thread binds to that PE (setCid). 0: none pending. */
 static uint64_t g_stackClaimSp[MAX_THREADS];
-/* (1.14.0) WS2c WP4: registered stack slot + 1 of each thread (0: none), claimed for its PE when known or on setCid */
+/* (1.14): registered stack slot + 1 of each thread (0: none), claimed for its PE when known or on setCid */
 static std::atomic<uint32_t> g_threadStackSlot[MAX_THREADS];
 static PEMemoryInterface* mpiHomeMi(uint32_t cid);
 static int32_t stackAtRoiBeginReg(uint32_t tid);
@@ -1668,7 +1668,7 @@ static inline void setCid(uint32_t tid, uint32_t cid) {
     cids[tid] = cid;
     cores[tid] = zinfo->cores[cid];
     if (!g_sysMode && !(g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) &&
-        tid < MAX_THREADS) {   // (1.14.0) WS2c WP4
+        tid < MAX_THREADS) {   // (1.14)
         const uint32_t s1 = g_threadStackSlot[tid].load(std::memory_order_acquire);
         if (s1 > 0 && s1 - 1 < GlobSimInfo::kMaxStackRanges && zinfo->stackOwner[s1 - 1] == 0) {
             if (PEMemoryInterface* mi = mpiHomeMi(cid)) mi->claimStack(s1 - 1, "at bind");
@@ -3462,7 +3462,7 @@ static void dumpTerminationStats() {
              (unsigned long)(ep - bp), (unsigned long)(eh - bh), (unsigned long)bp, (unsigned long)bh,
              (unsigned long)(tp - ep), (unsigned long)(th - eh));
     }
-    PEMemoryInterface::addressMapReport();   // (1.14.0) WP4 phase 1, PIMID_MAP_COUNT=1 only
+    PEMemoryInterface::addressMapReport();   // (1.14), PIMID_MAP_COUNT=1 only
     zinfo->trigger = 20000;
     for (StatsBackend* backend : *(zinfo->statsBackends)) {
         if (zinfo->dramReplay) zinfo->dramReplay->finalize();   // 1.11.98: replay the tail, fold the controller totals
@@ -9802,7 +9802,7 @@ static const uint32_t kStackMaps = 256;            /* recent MAP_STACK mappings,
 static uint64_t g_stackMapLo[kStackMaps], g_stackMapHi[kStackMaps];
 static uint32_t g_stackMapNext = 0;
 
-/* (1.14.0) WS2c WP4: the single core schedMaskFor(tid) allows thread tid to run on, or ~0u when >1 core is allowed */
+/* (1.14): the single core schedMaskFor(tid) allows thread tid to run on, or ~0u when >1 core is allowed */
 static uint32_t pinnedPeCoreFor(uint32_t tid) {
     if (tid >= MAX_THREADS || tidToVcpu[tid] == UNINITIALIZED_CID) return ~0u;
     if (g_cosim_mode && (g_cosim_no_offload || thread_domain[tid].load() != DOMAIN_DEVICE)) return ~0u;
@@ -9816,7 +9816,7 @@ static uint32_t pinnedPeCoreFor(uint32_t tid) {
     return only;
 }
 
-/* (1.14.0) WS2c WP4: claim registered stack slot for the PE that runs thread tid; in an offloading co-simulation
+/* (1.14): claim registered stack slot for the PE that runs thread tid; in an offloading co-simulation
  * while tid is still in DOMAIN_HOST, setCid claims it when tid binds to its device PE. */
 static void stackClaimForThread(uint32_t tid, uint32_t slot) {
     if (g_sysMode || !zinfo || !zinfo->peMiN || tid >= MAX_THREADS || slot >= GlobSimInfo::kMaxStackRanges) return;
@@ -9828,7 +9828,7 @@ static void stackClaimForThread(uint32_t tid, uint32_t slot) {
     if (PEMemoryInterface* mi = mpiHomeMi(cid)) mi->claimStack(slot, how);
 }
 
-/* (1.14.0) WS2c WP4: after clone settles in syscall_ret_cb, claim a PE-domain stack whose thread had no single-core
+/* (1.14): after clone settles in syscall_ret_cb, claim a PE-domain stack whose thread had no single-core
  * mask (PIMID_NO_PE_PIN=1 or modulo collision) once the scheduler has assigned its core; if still queued, setCid
  * claims it when the thread binds. */
 static void stackFinishClone(uint32_t tid, uint32_t slot) {
@@ -9997,7 +9997,7 @@ static void imageArgArea(uint64_t lo, uint64_t hi, uint64_t sp) {
 static void stackAtRoiBegin(uint32_t tid) {
     imageRangesLoad();   // (1.12.281)
     const int32_t slot = stackAtRoiBeginReg(tid);
-    if (slot >= 0) stackClaimForThread(tid, (uint32_t)slot);   // (1.14.0) WS2c WP4
+    if (slot >= 0) stackClaimForThread(tid, (uint32_t)slot);   // (1.14)
     uint64_t sp = 0;
     if (zinfo && tid < MAX_THREADS && cores[tid] &&
         readGuestReg(rsp_handle.load(std::memory_order_acquire), &sp) && sp) {
@@ -10158,7 +10158,7 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
     }
     if (num == 56 && ret <= 0 && vcpu_index < MAX_VCPUS) g_cloneStackPending[vcpu_index] = 0;
     if (num == 56 && ret > 0 && vcpu_index < MAX_VCPUS && !vcpu_is_internal[vcpu_index]) {   // (1.12.76): hand the domain to the child
-        const uint64_t sp = g_cloneStackPending[vcpu_index];   // (1.14.0) WS2c WP4
+        const uint64_t sp = g_cloneStackPending[vcpu_index];   // (1.14)
         g_cloneStackPending[vcpu_index] = 0;
         int hostTid = 0;
         int32_t lateTid = -1;
@@ -10187,7 +10187,7 @@ static void syscall_ret_cb(unsigned int vcpu_index, int64_t num, int64_t ret, vo
         /* (1.12.123) fixed thread order: the new thread joins before its creator goes
          * on, so new threads take their cores in the order they were created */
         if (g_detOrder && detActive()) detSettle();
-        if (sp) {   // (1.14.0) WS2c WP4: child stack registered and owned before the creator's next block simulates __clone stores
+        if (sp) {   // (1.14): child stack registered and owned before the creator's next block simulates __clone stores
             int32_t childTid = lateTid, slot = -1;
             bool timedOut = false;
             if (childTid >= 0) {
@@ -10258,7 +10258,7 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
         /* Inherit DEVICE domain if spawned inside an active offload region,
          * so device-worker threads map to device PEs, not host cores. */
         int dom = g_in_device_region.load() ? DOMAIN_DEVICE : DOMAIN_HOST;
-        uint64_t cloneSp = 0;   // (1.14.0) WS2c WP4
+        uint64_t cloneSp = 0;   // (1.14)
         bool haveCloneSp = false;
         bool domTimedOut = false;
         int me = 0;
@@ -10312,7 +10312,7 @@ static void vcpu_init_cb(unsigned int vcpu_index, void *userdata) {
                 g_cloneStack[me] = CloneStackRec{0, (int32_t)tid, -1};
             }
         }
-        if (haveCloneSp) {   // (1.14.0) WS2c WP4: register and claim on the child's vCPU once its tid and domain are set
+        if (haveCloneSp) {   // (1.14): register and claim on the child's vCPU once its tid and domain are set
             const int32_t slot = stackOnClone(cloneSp, tid);
             std::lock_guard<std::mutex> g(g_cloneMu);
             auto st = g_cloneStack.find(me);
@@ -10332,7 +10332,7 @@ static void vcpu_exit_cb(unsigned int vcpu_index, void *userdata) {
     if (vcpu_index < MAX_VCPUS) {
         uint32_t tid = vcpuToTid[vcpu_index];
         if (tid != UNINITIALIZED_CID && tid < MAX_THREADS) {
-            g_threadStackSlot[tid].store(0, std::memory_order_release);   // (1.14.0) WS2c WP4
+            g_threadStackSlot[tid].store(0, std::memory_order_release);   // (1.14)
             if (!thread_initialized[tid]) return;  // never started
             if (pimidPostRoiFree()) return;   // (1.12.121): after the ROI a thread ends unsimulated (see syscall_cb)
             /* Leave scheduler if still scheduled */
@@ -11109,7 +11109,7 @@ static void syscall_cb(unsigned int vcpu_index,
     /* Guard: skip if we're already inside ZSim code (e.g., reentrant
      * callback from barrier/scheduler futex operations). */
     if (in_zsim[vcpu_index]) return;
-    /* 1.12.17 / (1.14.0) WS2c WP4: guest thread stacks (MAP_STACK = 0x20000, CLONE_THREAD = 0x10000) */
+    /* 1.12.17 / (1.14): guest thread stacks (MAP_STACK = 0x20000, CLONE_THREAD = 0x10000) */
     if (num == 9 && (a4 & 0x20000)) g_stackMapLen[vcpu_index] = a2;
     if (num == 56) g_cloneStackPending[vcpu_index] = ((a1 & 0x10000) && a2 && zinfo) ? a2 : 0;
     if (g_detOrder && num == 202 && vcpu_index < MAX_VCPUS) { g_detFutexOp[vcpu_index] = (uint32_t)(a2 & 0x7f); g_detFutexNr[vcpu_index] = a3; }

@@ -126,7 +126,7 @@ Processor::Processor(ParseXML *XML_interface)
   logic_die_override = false;
   if (XML->sys.pimid_logic_die_node > 0 && XML->sys.pimid_logic_die_node != (int)pimid_node_label(&interface_ip))
   {
-	  pimid_set_node(&ip_logic_die, XML->sys.pimid_logic_die_node);   /* 1.14 (WS1 S2): label + geometric scale */
+	  pimid_set_node(&ip_logic_die, XML->sys.pimid_logic_die_node);   /* 1.14.8: label + geometric scale */
 	  logic_die_override = true;
   }
   if (XML->sys.pimid_logic_die_device_type >= 0 && XML->sys.pimid_logic_die_device_type != XML->sys.device_type)
@@ -1645,7 +1645,7 @@ void Processor::set_proc_param()
 	interface_ip.int_prefetch_w = 1;
 	interface_ip.page_sz_bits   = 0;
 	interface_ip.temp = debug?360: XML->sys.temperature;
-	pimid_set_node(&interface_ip, debug?90:XML->sys.core_tech_node);   /* 1.14 (WS1 S2): label + geometric scale */
+	pimid_set_node(&interface_ip, debug?90:XML->sys.core_tech_node);   /* 1.14.8: label + geometric scale */
 
 	//***********This section of code does not have real meaning, they are just to ensure all data will have initial value to prevent errors.
 	//They will be overridden  during each components initialization

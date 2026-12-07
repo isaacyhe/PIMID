@@ -1,4 +1,4 @@
-// PIMID 1.14 WS1 S3: CACTI FO4 of a table (read as tech_params/22nm.dat in the cwd, drawn at the node given)
+// PIMID 1.14.9: CACTI FO4 of a table (read as tech_params/22nm.dat in the cwd, drawn at the node given)
 // build: g++ -std=c++17 -O1 -I../../external/cacti -o fo4h fo4h.cpp ../../build/external/cacti/libcacti7.a -lpthread
 #include "cacti_interface.h"
 #include "parameter.h"

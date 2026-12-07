@@ -325,9 +325,33 @@ except the leaf nets). Above 32 nm (to 90 nm; since (1.12.297)) no silicon value
 published either: the nets take the 32 nm value x CACTI's local-wire
 capacitance ratio C(N) / C(32 nm), CACTI's node trend with its Miller
 factor cancelling (45 nm x 1.050, 65 nm x 1.115, 90 nm x 1.190), and the run
-prints the factor (extrapolated). Below 22 nm (since (1.12.298)) the nets hold
-the 22 nm value, as every wire there holds the 22 nm table's per-micrometre
+prints the factor (extrapolated). Below 22 nm (since (1.14.13)) the nets take
+the 22 nm silicon value x CACTI's local-wire capacitance ratio C(N) / C(22 nm),
+and the run prints the factor with ASAP7's extracted clock-wire capacitance
+(0.145 fF/um, setRC -clock) beside it as a guard (not applied): the wire rows
+there now come from ASAP7's published stack at 7 nm and an interpolation between
+the 22 nm table and that anchor at 10 and 14 nm (below). Under
+`simulation.device_tables: itrs` the nets still hold the 22 nm value (since
+(1.12.298)), as every wire on that path holds the 22 nm table's per-micrometre
 capacitance, and the run says so (held).
+
+**Wires below 22 nm (1.14.13).** Under the default device tables the CACTI and
+NVSim wire at 7, 10 and 14 nm is drawn from the node's own table rows, not the
+1.12.298 rule that shrank the 22 nm row's barrier, dishing and inter-layer
+dielectric by F_geo / 22. The 7 nm rows are an effective-conductor fit to
+ASAP7's published stack (BSD-3, OpenROAD-flow-scripts `platforms/asap7`: the
+tech LEF's M1-M9 pitch and minimum width, and `setRC.tcl`'s extracted resistance
+and capacitance per layer; class targets are the mean of M2/M3 for local, M4/M5
+for semi-global and M8/M9 for global): pitch from the layer pitch, barrier and
+dishing 0 because the extracted resistance already holds the barrier, aspect
+ratio from that resistance, ILD = the 22 nm row x F_geo(7) / 22, and the fringe
+capacitance from the extracted capacitance minus CACTI's vertical and sidewall
+terms at Miller 1 (the extraction's quiet neighbours; the table keeps its own
+Miller value for runs). Resistivity, alpha scatter, the dielectric constants and
+the Miller value stay at the 22 nm row's. The 10 and 14 nm rows interpolate each
+of those quantities between the 22 nm table and the 7 nm anchor, log-linear in
+F_geo; the DRAM columns stay at 22 nm. `simulation.device_tables: itrs`
+keeps the 1.12.298 rule exactly, as the reproduction path for older results.
 
 Since 1.12.77, with the internal diagnostic switch on
 (PIMID_DEBUG_CHECKS=1), a core with DMA registers also prints its tree

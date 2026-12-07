@@ -101,7 +101,7 @@ router_accesses(0)
 	 * reads -- wire RC, repeaters, TSV geometry, device leakage -- follows. */
 	if (XML->sys.NoC[ithNoC].tech_node > 0)
 	{
-		pimid_set_node(&interface_ip, XML->sys.NoC[ithNoC].tech_node);   /* 1.14 (WS1 S2): label + geometric scale */
+		pimid_set_node(&interface_ip, XML->sys.NoC[ithNoC].tech_node);   /* 1.14.8: label + geometric scale */
 	}
 	local_result=init_interface(&interface_ip);
 	scktRatio = g_tp.sckt_co_eff;
