@@ -18,6 +18,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <cstdint>
 
 namespace pimid {
 namespace params {
@@ -353,6 +354,35 @@ bool loadCoreRecord(CoreRecord& out, std::string& error);
  * disagrees with the timing core; the template is the authority. */
 constexpr int kOooRobRetireWidth = 4;
 std::string describeCoreRecord(const CoreRecord& rec);
+
+/* (1.14.16) Per-ISA micro-op profiles (params/isa/<isa>.yaml): for every
+ * instruction class the latency, the execution ports it may issue on and the
+ * occupancy of a non-pipelined unit, for the in-order and the out-of-order
+ * core model, plus the accumulate-forwarding latency of the FMA classes.
+ * A class a model does not list takes that model's GENERIC entry. */
+struct IsaClassRecord {
+    int latency = -1;      // cycles
+    uint32_t ports = 0;    // bit mask, p0 = bit 0 .. p31 = bit 31 (zero until set)
+    int occupancy = -1;    // cycles a non-pipelined unit stays busy
+    int acc_latency = -1;  // FMA accumulate forwarding latency (0: none)
+};
+struct IsaModelRecord {
+    std::map<std::string, IsaClassRecord> classes;
+};
+struct IsaProfileRecord {
+    std::string file, isa;
+    IsaModelRecord in_order, ooo;
+};
+/* The profile class names, in the order the emitter uses (the zsim parser
+ * accepts them by name; this order is documentation and table order). */
+const std::vector<std::string>& isaProfileClassNames();
+/* Loads params/isa/<isa>.yaml (or `file`, a name under params/isa/) and
+ * validates every entry against the class and port names. */
+bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileRecord& out, std::string& error);
+/* The wire form PIMID emits to zsim: NAME:latency:ports:occupancy:acc for
+ * every class the profile lists; a class it omits takes the model's GENERIC
+ * entry. */
+std::string renderIsaProfile(const IsaProfileRecord& rec, bool in_order);
 
 /* The host-device link's load/store record (params/link/load_store.yaml): for every link class, the latency a host
  * load or store of one line in the device's memory adds over the same access to the host's own memory -- the link's

@@ -1092,6 +1092,183 @@ std::string describeCoreRecord(const CoreRecord& rec) {
     return o.str();
 }
 
+/* ---- (1.14.16) per-ISA micro-op profiles ------------------------------- */
+namespace {
+
+/* The emitter's class order (external/zsim/src/isa_profile.h, namespace
+ * isaprofile). The order is documentation and table order; a profile is
+ * matched by name. */
+const char* const kIsaClassNames[] = {
+    nullptr, "ALU", "MOV", "LEA", "IMUL", "IDIV", "FADD", "FMUL", "FDIV", "FMA",
+    "VECMOV", "VECALU", "BRANCH", "NOP", "FENCE", "GENERIC", "IMULH",
+    "FADDS", "FADDD", "FMULS", "FMULD", "FMAS", "FMAD", "FDIVS", "FDIVD",
+    "FSQRTS", "FSQRTSD", "CONVERT", "FCMP", "LOAD", "STORE", "STORE_DATA",
+    "MAC"
+};
+const int kIsaClassCount = (int)(sizeof(kIsaClassNames) / sizeof(kIsaClassNames[0]));
+
+bool isaClassId(const std::string& name, int& id) {
+    for (int i = 1; i < kIsaClassCount; i++)
+        if (name == kIsaClassNames[i]) { id = i; return true; }
+    return false;
+}
+
+/* "p0,p1" or [p0, p1] -> a bit mask (p0..p31). */
+bool isaPorts(const YAML::Node& n, uint32_t& mask, const std::string& file, const std::string& cls, std::string& error) {
+    mask = 0;
+    auto add = [&](const YAML::Node& p) -> bool {
+        std::string w = p.IsScalar() ? p.Scalar() : std::string();
+        if (w.size() < 2 || w.size() > 3 || w[0] != 'p' ||
+            w[1] < '0' || w[1] > '9' || (w.size() == 3 && (w[2] < '0' || w[2] > '9'))) {
+            error = "core record " + file + ": isa class " + cls + " has port '" + w + "' (p0..p31)";
+            return false;
+        }
+        const int port = (w.size() == 2) ? (w[1] - '0') : ((w[1] - '0') * 10 + (w[2] - '0'));
+        if (port > 31) {
+            error = "core record " + file + ": isa class " + cls + " has port '" + w + "' (p0..p31)";
+            return false;
+        }
+        mask |= 1u << port;
+        return true;
+    };
+    if (n.IsSequence()) {
+        for (const auto& p : n) if (!add(p)) return false;
+    } else if (n.IsScalar()) {
+        std::string s = n.Scalar();
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find(',', pos);
+            const std::string w = s.substr(pos, (c == std::string::npos ? s.size() : c) - pos);
+            if (w.empty()) continue;
+            if (w.size() < 2 || w.size() > 3 || w[0] != 'p' ||
+                w[1] < '0' || w[1] > '9' || (w.size() == 3 && (w[2] < '0' || w[2] > '9'))) {
+                error = "core record " + file + ": isa class " + cls + " has port '" + w + "' (p0..p31)";
+                return false;
+            }
+            const int port = (w.size() == 2) ? (w[1] - '0') : ((w[1] - '0') * 10 + (w[2] - '0'));
+            if (port > 31) {
+                error = "core record " + file + ": isa class " + cls + " has port '" + w + "' (p0..p31)";
+                return false;
+            }
+            mask |= 1u << port;
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    } else {
+        error = "core record " + file + ": isa class " + cls + " has no port list";
+        return false;
+    }
+    if (mask == 0) { error = "core record " + file + ": isa class " + cls + " has an empty port list"; return false; }
+    return true;
+}
+
+bool loadIsaModel(const YAML::Node& n, IsaModelRecord& out, const std::string& file,
+                  const std::string& model, std::string& error) {
+    if (!n || !n.IsMap()) { error = "isa profile " + file + " lacks '" + model + "'"; return false; }
+    for (const auto& kv : n) {
+        const std::string cls = kv.first.as<std::string>();
+        int id = 0;
+        if (!isaClassId(cls, id)) { error = "isa profile " + file + ": unknown class '" + cls + "' in " + model; return false; }
+        const YAML::Node e = kv.second;
+        if (!e.IsMap()) { error = "isa profile " + file + ": " + model + "." + cls + " is not a map"; return false; }
+        IsaClassRecord r;
+        if (!e["latency"] || !e["ports"]) {
+            error = "isa profile " + file + ": " + model + "." + cls + " needs 'latency' and 'ports'";
+            return false;
+        }
+        try { r.latency = e["latency"].as<int>(); } catch (...) {
+            error = "isa profile " + file + ": " + model + "." + cls + ".latency is not an integer"; return false;
+        }
+        if (r.latency < 0 || r.latency > 255) {
+            error = "isa profile " + file + ": " + model + "." + cls + ".latency " + std::to_string(r.latency) + " outside 0..255";
+            return false;
+        }
+        if (!isaPorts(e["ports"], r.ports, file, model + "." + cls, error)) return false;
+        r.occupancy = 0;
+        r.acc_latency = 0;
+        if (e["occupancy"]) {
+            try { r.occupancy = e["occupancy"].as<int>(); } catch (...) {
+                error = "isa profile " + file + ": " + model + "." + cls + ".occupancy is not an integer"; return false;
+            }
+            if (r.occupancy < 0 || r.occupancy > 255) {
+                error = "isa profile " + file + ": " + model + "." + cls + ".occupancy outside 0..255"; return false;
+            }
+        }
+        if (e["acc"]) {
+            try { r.acc_latency = e["acc"].as<int>(); } catch (...) {
+                error = "isa profile " + file + ": " + model + "." + cls + ".acc is not an integer"; return false;
+            }
+            if (r.acc_latency < 0 || r.acc_latency > 255) {
+                error = "isa profile " + file + ": " + model + "." + cls + ".acc outside 0..255"; return false;
+            }
+            if (r.acc_latency > r.latency) {
+                error = "isa profile " + file + ": " + model + "." + cls + ".acc " + std::to_string(r.acc_latency) +
+                        " exceeds its latency " + std::to_string(r.latency);
+                return false;
+            }
+        }
+        out.classes[cls] = r;
+        (void)id;
+    }
+    if (!out.classes.count("GENERIC")) { error = "isa profile " + file + ": " + model + " lacks GENERIC (the fallback entry)"; return false; }
+    return true;
+}
+
+}  // namespace
+
+const std::vector<std::string>& isaProfileClassNames() {
+    static std::vector<std::string> v;
+    if (v.empty()) for (int i = 1; i < kIsaClassCount; i++) v.push_back(kIsaClassNames[i]);
+    return v;
+}
+
+bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileRecord& out, std::string& error) {
+    out = IsaProfileRecord();
+    out.isa = isa;
+    out.file = file.empty() ? (paramsDir() + "/isa/" + isa + ".yaml") : (paramsDir() + "/isa/" + file);
+    if (out.file.size() < 5 || out.file.substr(out.file.size() - 5) != ".yaml") out.file += ".yaml";
+    std::ifstream probe(out.file);
+    if (!probe.good()) {
+        error = "isa profile " + out.file + " is missing. The simulator ships one record per PE ISA under params/isa/; "
+                "set PIMID_PARAMS to the directory that holds them, or run from the tree that built this binary.";
+        return false;
+    }
+    YAML::Node n;
+    try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
+        error = "isa profile " + out.file + ": " + e.what(); return false;
+    }
+    std::string fisa;
+    if (!n["isa"] || !n["in_order"] || !n["ooo"]) {
+        error = "isa profile " + out.file + " lacks 'isa', 'in_order' or 'ooo'"; return false;
+    }
+    try { fisa = n["isa"].as<std::string>(); } catch (...) {
+        error = "isa profile " + out.file + ": 'isa' is not a string"; return false;
+    }
+    if (fisa != isa) {
+        error = "isa profile " + out.file + " is for '" + fisa + "', not the run's '" + isa + "'"; return false;
+    }
+    if (!loadIsaModel(n["in_order"], out.in_order, out.file, "in_order", error) ||
+        !loadIsaModel(n["ooo"], out.ooo, out.file, "ooo", error))
+        return false;
+    return true;
+}
+
+std::string renderIsaProfile(const IsaProfileRecord& rec, bool in_order) {
+    const IsaModelRecord& m = in_order ? rec.in_order : rec.ooo;
+    std::ostringstream o;
+    bool first = true;
+    for (int i = 1; i < kIsaClassCount; i++) {
+        auto it = m.classes.find(kIsaClassNames[i]);
+        if (it == m.classes.end()) continue;
+        const IsaClassRecord& e = it->second;
+        if (!first) o << ',';
+        first = false;
+        o << kIsaClassNames[i] << ':' << e.latency << ':' << e.ports << ':'
+          << e.occupancy << ':' << e.acc_latency;
+    }
+    return o.str();
+}
+
 }}  // namespace pimid::params
 
 

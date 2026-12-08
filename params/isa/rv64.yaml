@@ -1,0 +1,133 @@
+# (1.14.16) RV64 micro-op profile.
+#
+# A profile gives a reference core's instruction timings only: the latency,
+# execution pipelines and occupancy of each instruction class, the micro-op
+# rules and the accumulator forwarding. Core size (issue width, ROB, queues,
+# predictor, caches) is the run's configuration, not the profile's.
+#
+# In-order core: SpacemiT X60 (the core in the SpacemiT K1).
+#   Sources: SpacemiT's X60 core page (spacemit.com, "X60 Core") states an
+#   8-stage, in-order dual-issue pipeline. The instruction values are the
+#   upstream LLVM model, llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td at
+#   commit 3516ad05dfd674d731487cb67bbfe48f7e1fda9c, whose header says it is
+#   "based on documentation of the C908 and experiments on real hardware
+#   (bpi-f3)". The load, store and atomic latencies in that file were
+#   measured on a BPI-F3 board (PR #144730: load 5 -> 3 cycles, memory
+#   operations 4, atomic loads/stores 8, atomic read-modify-write 12). The
+#   arithmetic and FP values come from the C908 documentation as modelled in
+#   the same file and were checked with llvm-exegesis (PR #137343); the X60
+#   is reported to share the C908's pipeline, which is a report, not a
+#   verified fact. Integer divide/remainder stayed at the C908 worst case
+#   (12 cycles W-form, 20 cycles X-form) after the hardware probe measured
+#   3-4 cycles (PR #137343 discussion), so the table takes 20.
+#   The C908 model gives the multiply latency as 5 cycles for MUL and 6 for
+#   MULH/MULHSU/MULHU; the class split carries both. The FP values are
+#   4 cycles (FADD/FMUL S), 5 (FADD/FMUL D, FMA S), 6 (FMA D), 15 (FDIV and
+#   FSQRT S), 22 (FDIV and FSQRT D). No X60 or C908 source states an
+#   accumulator-forwarding path; acc is 0 and an FMA chain waits its full
+#   latency.
+#
+# Out-of-order core: SiFive P550 (the core in the ESWIN EIC7700X).
+#   Sources: SiFive's P550 product page and P550 8MC data sheet (thirteen-
+#   stage, triple-issue out-of-order pipeline, no vector unit); Chips and
+#   Cheese, "Inside SiFive's P550 Microarchitecture", 26 January 2025
+#   (measured on an EIC7700X: FP add, multiply and FMA 4 cycles on two FP
+#   pipes, 32 KB L1D at 3 cycles, one load AGU and one store AGU); and the
+#   upstream LLVM model that `sifive-p550` uses, llvm/lib/Target/RISCV/
+#   RISCVSchedSiFiveP500.td at commit b76d08a8fc46684c43728eb3c097718d0b6c00b7,
+#   plus its base RISCVSchedSiFive8.td. That model names 7 pipelines (three
+#   integer, two FP, one load and one store), MUL 3 cycles, DIV 35 cycles,
+#   FADD/FMUL/FMA 4, FDIV 19 (S) / 33 (D), FSQRT 18 (S) / 33 (D), loads 4,
+#   and the divide release intervals used for occupancy. The PR that added
+#   the P550 model (#124639) attributes only the ROB size to the Chips and
+#   Cheese measurement; the other values are the model's, not stated as
+#   SiFive numbers. The P550 Core Complex Manual page on sifive.com
+#   (document-file/p550-8mc-core-complex-manual-21g3) returns 404; no value
+#   below is taken from that manual. No P550 source states an accumulator
+#   forwarding path; acc is 0.
+#
+# Where a document gives a range or a data-dependent count, the entry is the
+# documented maximum (X60 IDIV W-form 12 / X-form 20 -> 20; P550 IDIV
+# 35; P550 FDIV S 19, D 33; P550 FSQRT S 18, D 33). The occupancy is the
+# cycles a non-pipelined unit stays busy after issue: the divisor release
+# interval minus one (X60 IDIV 19, FDIV/FSQRT S 14, D 21; P550 IDIV 34,
+# FDIV S 18, D 32, FSQRT S 17, D 32).
+#
+# Ports. X60 (in-order): p0/p1 the two integer execution pipes (IEUA/IEUB,
+# p0 also the branch and integer-divide pipe), p2/p3 the two load/store
+# pipes (scalar loads and stores dual-issue), p4 the FP pipe. P550
+# (out-of-order): p0-p2 the three integer pipes (p0 also the branch pipe,
+# p2 the multiply/divide pipe), p3/p4 the two FP pipes (p4 also the FP
+# divide/square-root pipe), p5 the load pipe, p6 the store pipe -- the seven
+# pipelines of the LLVM P500 model.
+#
+# Micro-op rules. A load and a store are one micro-op each and one QEMU
+# memory callback each on both cores; the X60 LSU dual-issues scalar loads
+# and stores, and the P550 has one load AGU and one store AGU. Neither
+# public source gives a store address/data split, an AMO split or an LR/SC
+# split, so PIMID keeps one UOP_STORE and the load+compute+store AMO form,
+# which also keeps the memory accesses equal to QEMU's. RISC-V addresses are
+# base + immediate; there is no register-offset form to charge.
+isa: rv64
+in_order:
+  ALU:       {latency: 1,  ports: [p0, p1]}
+  MOV:       {latency: 1,  ports: [p0, p1]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  IMUL:      {latency: 5,  ports: [p0, p1]}
+  IMULH:     {latency: 6,  ports: [p0, p1]}
+  IDIV:      {latency: 20, ports: [p0], occupancy: 19}
+  FADD:      {latency: 4,  ports: [p4]}
+  FMUL:      {latency: 4,  ports: [p4]}
+  FDIV:      {latency: 15, ports: [p4], occupancy: 14}
+  FMA:       {latency: 5,  ports: [p4]}
+  VECMOV:    {latency: 6,  ports: [p0, p1, p4]}
+  VECALU:    {latency: 4,  ports: [p4]}
+  BRANCH:    {latency: 1,  ports: [p0]}
+  NOP:       {latency: 1,  ports: [p0, p1]}
+  FENCE:     {latency: 1,  ports: [p0, p1]}
+  GENERIC:   {latency: 1,  ports: [p0, p1]}
+  FADDS:     {latency: 4,  ports: [p4]}
+  FADDD:     {latency: 5,  ports: [p4]}
+  FMULS:     {latency: 4,  ports: [p4]}
+  FMULD:     {latency: 5,  ports: [p4]}
+  FMAS:      {latency: 5,  ports: [p4]}
+  FMAD:      {latency: 6,  ports: [p4]}
+  FDIVS:     {latency: 15, ports: [p4], occupancy: 14}
+  FDIVD:     {latency: 22, ports: [p4], occupancy: 21}
+  FSQRTS:    {latency: 15, ports: [p4], occupancy: 14}
+  FSQRTSD:   {latency: 22, ports: [p4], occupancy: 21}
+  CONVERT:   {latency: 6,  ports: [p0, p1, p4]}
+  FCMP:      {latency: 6,  ports: [p4]}
+  LOAD:      {latency: 1,  ports: [p2, p3]}
+  STORE:     {latency: 1,  ports: [p2, p3]}
+ooo:
+  ALU:       {latency: 1,  ports: [p0, p1, p2]}
+  MOV:       {latency: 1,  ports: [p0, p1, p2]}
+  LEA:       {latency: 1,  ports: [p0, p1, p2]}
+  IMUL:      {latency: 3,  ports: [p2]}
+  IMULH:     {latency: 3,  ports: [p2]}
+  IDIV:      {latency: 35, ports: [p2], occupancy: 34}
+  FADD:      {latency: 4,  ports: [p3, p4]}
+  FMUL:      {latency: 4,  ports: [p3, p4]}
+  FDIV:      {latency: 19, ports: [p4], occupancy: 18}
+  FMA:       {latency: 4,  ports: [p3, p4]}
+  VECMOV:    {latency: 2,  ports: [p2, p3, p4]}
+  VECALU:    {latency: 2,  ports: [p3, p4]}
+  BRANCH:    {latency: 1,  ports: [p0]}
+  NOP:       {latency: 1,  ports: [p0, p1, p2]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p2]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p2]}
+  FADDS:     {latency: 4,  ports: [p3, p4]}
+  FADDD:     {latency: 4,  ports: [p3, p4]}
+  FMULS:     {latency: 4,  ports: [p3, p4]}
+  FMULD:     {latency: 4,  ports: [p3, p4]}
+  FMAS:      {latency: 4,  ports: [p3, p4]}
+  FMAD:      {latency: 4,  ports: [p3, p4]}
+  FDIVS:     {latency: 19, ports: [p4], occupancy: 18}
+  FDIVD:     {latency: 33, ports: [p4], occupancy: 32}
+  FSQRTS:    {latency: 18, ports: [p4], occupancy: 17}
+  FSQRTSD:   {latency: 33, ports: [p4], occupancy: 32}
+  CONVERT:   {latency: 2,  ports: [p2, p3, p4]}
+  FCMP:      {latency: 2,  ports: [p3]}
+  LOAD:      {latency: 1,  ports: [p5]}
+  STORE:     {latency: 1,  ports: [p6]}

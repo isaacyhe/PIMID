@@ -21,12 +21,15 @@
  *   f0..f31 -> 96..127
  * The numbers are consistent and injective; the core models only need that.
  *
- * Latency/port classes are those of the core model (see ooo_core's
- * WindowStructure), not of a particular RISC-V implementation: integer ALU 1
- * cycle on the ALU ports, multiply 3 on P0, divide 20 with 9 extra slots,
- * FP add 3, FP multiply/FMA 5, FP divide/sqrt 20 with 9 extra slots, loads
- * on P2, stores on P4, branches on P5. Atomics are a load followed by a
- * store; a fence is UOP_FENCE.
+ * (1.14.16) The decoder assigns each instruction a profile class
+ * (isa_profile.h) and tags its micro-op with it; the executing core replaces
+ * the micro-op's latency, ports and occupancy with the entry of its own
+ * profile (params/isa/rv64.yaml; the in-order core reads the SpacemiT X60
+ * table, the out-of-order core the SiFive P550 table). A profile gives the
+ * reference core's instruction timings only; core size is the run's
+ * configuration. Loads and
+ * stores keep UOP_LOAD/UOP_STORE and are timed by the cache model; an
+ * atomic is a load followed by a store, a fence is UOP_FENCE.
  *
  * This header is included only by qemu_zsim_plugin.cpp (static linkage), so
  * there are no ODR or build-system concerns.
@@ -46,6 +49,7 @@
 #include "core.h"
 #include "decoder_simple.h"
 #include "galloc.h"
+#include "isa_profile.h"
 
 namespace riscvdec {
 
@@ -82,27 +86,11 @@ enum OpClass {
     C_BRANCH, C_NOP, C_FENCE, C_GENERIC
 };
 
-struct ClassInfo { uint8_t lat; uint8_t port; uint8_t extraSlots; };
-
-static inline ClassInfo classInfo(OpClass c) {
-    switch (c) {
-        case C_ALU:    return {1,  PORTS_ALU,   0};
-        case C_MOV:    return {1,  PORTS_ALU,   0};
-        case C_LEA:    return {1,  P0 | P1,     0};
-        case C_IMUL:   return {3,  PORTS_IMUL,  0};
-        case C_IDIV:   return {20, PORTS_IMUL,  9};
-        case C_FADD:   return {3,  PORTS_FADD,  0};
-        case C_FMUL:   return {5,  PORTS_FMUL,  0};
-        case C_FDIV:   return {20, PORTS_FDIV,  9};
-        case C_FMA:    return {5,  PORTS_FMA,   0};
-        case C_VECMOV: return {1,  PORTS_ALU,   0};
-        case C_VECALU: return {3,  PORTS_FADD,  0};
-        case C_BRANCH: return {1,  PORTS_BR,    0};
-        case C_FENCE:  return {1,  PORTS_ALU,   0};
-        case C_NOP:    return {1,  PORTS_ALU,   0};
-        default:       return {1,  PORTS_ALU,   0};
-    }
-}
+/* (1.14.16) A class the reference core distinguishes but the shared class set
+ * cannot: the decoder records the sub-form here and profileClass() maps it.
+ * All latency/port/occupancy values live in the core's profile. */
+struct Decoded;
+static inline uint8_t profileClass(const Decoded& d);
 
 enum MemRole { MEM_NONE, MEM_LOAD, MEM_STORE, MEM_RMW };
 
@@ -119,6 +107,10 @@ struct Decoded {
     bool     approx;
     bool     fence;
     bool     amo;
+    bool     mulHigh;     /* (1.14.16) MULH/MULHSU/MULHU */
+    bool     sqrt;        /* (1.14.16) FSQRT, not FDIV */
+    bool     convert;     /* (1.14.16) FCVT between formats or to/from an integer */
+    bool     fcmp;        /* (1.14.16) FP compare or FCLASS */
     uint8_t  fpCat1;      /* FpOpCensus category + 1, 0 = not a counted FP op */
     uint8_t  fpLanes;     /* scalar operations the instruction performs (1) */
     uint8_t  intW;        /* operand width in bits (census) */
@@ -518,6 +510,7 @@ static inline void decodeWord(uint32_t w, Decoded& d) {
         case 0x33:   /* OP */
             if (f7 == 0x01) {   /* RV64M */
                 d.cls = (f3 == 4 || f3 == 5 || f3 == 6 || f3 == 7) ? C_IDIV : C_IMUL;
+                d.mulHigh = (f3 == 1 || f3 == 2 || f3 == 3);
                 d.rs1IsSrc = true; d.rs2IsSrc = true; d.rdIsDst = true;
                 return;
             }
@@ -533,6 +526,7 @@ static inline void decodeWord(uint32_t w, Decoded& d) {
             d.intW = 32;
             if (f7 == 0x01) {
                 d.cls = (f3 == 4 || f3 == 5 || f3 == 6 || f3 == 7) ? C_IDIV : C_IMUL;
+                d.mulHigh = (f3 == 1 || f3 == 2 || f3 == 3);
                 d.rs1IsSrc = true; d.rs2IsSrc = true; d.rdIsDst = true;
                 return;
             }
@@ -623,7 +617,7 @@ static inline void decodeWord(uint32_t w, Decoded& d) {
                     break;
                 case 0x2C: case 0x2D:   /* FSQRT */
                     if (rs2 != 0) { d.cls = C_GENERIC; d.approx = true; return; }
-                    d.cls = C_FDIV; d.fpCat1 = (uint8_t)((dbl ? 7 : 6) + 1);
+                    d.cls = C_FDIV; d.sqrt = true; d.fpCat1 = (uint8_t)((dbl ? 7 : 6) + 1);
                     d.rs1IsSrc = true; d.rs1IsFloat = true;
                     d.rdIsDst = true; d.rdIsFloat = true;
                     d.fpLanes = 1;
@@ -635,13 +629,13 @@ static inline void decodeWord(uint32_t w, Decoded& d) {
                     d.cls = C_VECALU;
                     break;
                 case 0x20: case 0x21:   /* FCVT.S.D / FCVT.D.S */
-                    d.cls = C_VECALU;
+                    d.cls = C_VECALU; d.convert = true;
                     d.rs1IsSrc = true; d.rs1IsFloat = true;
                     d.rdIsDst = true; d.rdIsFloat = true;
                     return;
                 case 0x50: case 0x51:   /* FEQ/FLT/FLE: an integer result */
                     if (f3 > 2) { d.cls = C_GENERIC; d.approx = true; return; }
-                    d.cls = C_VECALU;
+                    d.cls = C_VECALU; d.fcmp = true;
                     d.rs1IsSrc = true; d.rs1IsFloat = true;
                     d.rs2IsSrc = true; d.rs2IsFloat = true;
                     d.rdIsDst = true;
@@ -652,19 +646,19 @@ static inline void decodeWord(uint32_t w, Decoded& d) {
                         d.cls = C_GENERIC; d.approx = true; return;
                     }
                     (void)r2;
-                    d.cls = C_VECALU;
+                    d.cls = C_VECALU; d.convert = true;
                     d.rs1IsSrc = true; d.rs1IsFloat = true;
                     d.rdIsDst = true;
                     return;
                 }
                 case 0x68: case 0x69:   /* FCVT.S/D.W[U]/L[U] */
-                    d.cls = C_VECALU;
+                    d.cls = C_VECALU; d.convert = true;
                     d.rs1IsSrc = true;
                     d.rdIsDst = true; d.rdIsFloat = true;
                     return;
                 case 0x70: case 0x71:   /* FMV.X.W/D or FCLASS */
                     if (f3 == 0) { d.cls = C_VECMOV; d.isPureMove = true; d.rs1IsSrc = true; d.rs1IsFloat = true; d.rdIsDst = true; return; }
-                    if (f3 == 1) { d.cls = C_VECALU; d.rs1IsSrc = true; d.rs1IsFloat = true; d.rdIsDst = true; return; }
+                    if (f3 == 1) { d.cls = C_VECALU; d.fcmp = true; d.rs1IsSrc = true; d.rs1IsFloat = true; d.rdIsDst = true; return; }
                     d.cls = C_GENERIC; d.approx = true;
                     return;
                 case 0x78: case 0x79:   /* FMV.W/D.X */
@@ -721,11 +715,36 @@ static inline void decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
     decodedInsns()++;
 }
 
+/* (1.14.16) Map the decoder class and its sub-form to the profile class. */
+static inline uint8_t profileClass(const Decoded& d) {
+    switch (d.cls) {
+        case C_ALU:    return isaprofile::ALU;
+        case C_MOV:    return isaprofile::MOV;
+        case C_LEA:    return isaprofile::LEA;
+        case C_IMUL:   return d.mulHigh ? isaprofile::IMULH : isaprofile::IMUL;
+        case C_IDIV:   return isaprofile::IDIV;
+        case C_FADD:   return (d.fpCat1 == 3) ? isaprofile::FADDD : isaprofile::FADDS;
+        case C_FMUL:   return (d.fpCat1 == 4) ? isaprofile::FMULD : isaprofile::FMULS;
+        case C_FDIV:
+            if (d.sqrt) return (d.fpCat1 == 8) ? isaprofile::FSQRTSD : isaprofile::FSQRTS;
+            return (d.fpCat1 == 8) ? isaprofile::FDIVD : isaprofile::FDIVS;
+        case C_FMA:    return (d.fpCat1 == 6) ? isaprofile::FMAD : isaprofile::FMAS;
+        case C_VECMOV: return isaprofile::VECMOV;
+        case C_VECALU:
+            if (d.fcmp) return isaprofile::FCMP;
+            return d.convert ? isaprofile::CONVERT : isaprofile::VECALU;
+        case C_BRANCH: return isaprofile::BRANCH;
+        case C_NOP:    return isaprofile::NOP;
+        case C_FENCE:  return isaprofile::FENCE;
+        default:       return isaprofile::GENERIC;
+    }
+}
+
 /* ---- Emit uops for one decoded instruction ---- */
 static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
                            uint16_t rs1, uint16_t rs2, uint16_t rd0, uint16_t rd1,
                            uint16_t lat, uint8_t port, uint8_t extraSlots,
-                           uint32_t decCycle) {
+                           uint32_t decCycle, uint8_t profCls = 0, bool profAcc = false) {
     DynUop u; u.clear();
     u.rs[0] = rs0; u.rs[1] = rs1; u.rs[2] = rs2;
     u.rd[0] = rd0; u.rd[1] = rd1;
@@ -734,20 +753,26 @@ static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
     u.portMask = port ? port : PORTS_ALU;
     u.extraSlots = extraSlots;
     u.decCycle = (uint16_t)decCycle;
+    /* (1.14.16) loads and stores take their port from the profile too; the
+     * cache model still times them (their UOP_LOAD/UOP_STORE type). */
+    if (!profCls && type == UOP_LOAD) profCls = isaprofile::LOAD;
+    if (!profCls && type == UOP_STORE) profCls = isaprofile::STORE;
+    u.pad = isaprofile::padOf(profCls, profAcc);
     v.push_back(u);
 }
 
 static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                             uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
-    const ClassInfo ci = classInfo(d.cls);
+    const uint8_t pc = profileClass(d);
     const uint16_t LT = REG_LOAD_TEMP;
     const uint16_t r1 = d.rs1IsFloat ? fprId(d.rs1) : gprId(d.rs1);
     const uint16_t r2 = d.rs2IsFloat ? fprId(d.rs2) : gprId(d.rs2);
     const uint16_t r3 = d.rs3IsFloat ? fprId(d.rs3) : gprId(d.rs3);
     const uint16_t rd = d.rdIsFloat ? fprId(d.rd) : gprId(d.rd);
+    const bool acc = (d.cls == C_FMA) && (d.rs3IsSrc || d.rdIsSrc);
 
     if (d.cls == C_FENCE) {
-        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     if (d.mem == MEM_LOAD) {
@@ -771,11 +796,11 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         }
         if (!lr) {
             if (sc) pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, rd, SB_NONE, 1, PORTS_ALU, 0, decCycle);
-            else pushUop(v, UOP_GENERAL, LT, r2, SB_NONE, rd, SB_NONE, ci.lat, ci.port, ci.extraSlots, decCycle);
+            else pushUop(v, UOP_GENERAL, LT, r2, SB_NONE, rd, SB_NONE, 0, PORTS_ALU, 0, decCycle, pc);
             pushUop(v, UOP_STORE, sc ? r2 : rd, r1, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_STORE, 0, decCycle);
             stores++;
         }
-        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, isaprofile::FENCE);
         return;
     }
     if (d.term != TERM_NONE) {
@@ -783,11 +808,11 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         if (d.rs1IsSrc) s0 = r1;
         if (d.rs2IsSrc) s1 = r2;
         pushUop(v, UOP_GENERAL, s0, s1, SB_NONE, d.rdIsDst ? rd : SB_NONE, SB_NONE,
-                ci.lat, ci.port, ci.extraSlots, decCycle);
+                0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     if (d.cls == C_NOP) {
-        pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     uint16_t src[3] = {SB_NONE, SB_NONE, SB_NONE};
@@ -798,7 +823,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     if (d.rs3IsSrc) addS(r3);
     if (d.rdIsSrc) addS(rd);   /* a destination read as a source (no RV64GC form does) */
     pushUop(v, UOP_GENERAL, src[0], src[1], src[2], d.rdIsDst ? rd : SB_NONE, SB_NONE,
-            ci.lat, ci.port, ci.extraSlots, decCycle);
+            0, PORTS_ALU, 0, decCycle, pc, acc);
 }
 
 /* ---- Census ---- */

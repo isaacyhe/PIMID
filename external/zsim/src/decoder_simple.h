@@ -31,7 +31,9 @@ struct DynUop {
     uint16_t lat;
     uint16_t decCycle;
     UopType type;
-    uint8_t portMask;
+    /* (1.14.16) 32-bit port mask: the Cortex-X925 profile names 23 issue
+     * pipelines (p0..p22); the x86-64 decoder still uses bits 0..5. */
+    uint32_t portMask;
     uint8_t extraSlots;
     uint8_t pad;
 

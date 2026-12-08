@@ -28,14 +28,20 @@
  *   v0..v31 -> 96..127           (scalar and vector views share one index)
  * The numbers are consistent and injective; the core models only need that.
  *
- * Latency/port classes are those of the core model (see ooo_core's
- * WindowStructure), the same table riscv_decoder.h uses: integer ALU 1 cycle
- * on the ALU ports, multiply 3 on P0, divide 20 with 9 extra slots, FP add 3,
- * FP multiply/FMA 5, FP divide/sqrt 20 with 9 extra slots, loads on P2,
- * stores on P4, branches on P5. An atomic or exclusive operation is a load
- * and a store; a fence is UOP_FENCE. An FMA reads all three source operands
- * (Rn, Rm, Ra; FMLA/FMLS also read their destination); a pair load/store
- * performs two accesses and an index writeback adds one ALU uop.
+ * (1.14.16) The decoder assigns each instruction a profile class
+ * (isa_profile.h) and tags its micro-op with it; the executing core replaces
+ * the micro-op's latency, ports and occupancy with the entry of its own
+ * profile (params/isa/aarch64.yaml; the in-order core reads the Arm
+ * Cortex-A520 table, the out-of-order core the Cortex-X925 table). A
+ * profile gives a reference core's instruction timings only; core size is
+ * the run's configuration. Loads and
+ * stores keep UOP_LOAD/UOP_STORE and are timed by the cache model; an atomic
+ * or exclusive operation is a load and a store, a fence is UOP_FENCE. An FMA
+ * reads all three source operands (Rn, Rm, Ra; FMLA/FMLS also read their
+ * destination); a pair load/store performs two accesses, an index
+ * writeback adds one ALU uop, and a register-offset address is a second
+ * address source of the same access micro-op (one memory access, no extra
+ * uop).
  *
  * This header is included only by qemu_zsim_plugin.cpp (static linkage), so
  * there are no ODR or build-system concerns.
@@ -60,6 +66,7 @@
 #include "core.h"
 #include "decoder_simple.h"
 #include "galloc.h"
+#include "isa_profile.h"
 
 namespace a64dec {
 
@@ -92,27 +99,10 @@ enum OpClass {
     C_BRANCH, C_NOP, C_FENCE, C_GENERIC
 };
 
-struct ClassInfo { uint8_t lat; uint8_t port; uint8_t extraSlots; };
-
-static inline ClassInfo classInfo(OpClass c) {
-    switch (c) {
-        case C_ALU:    return {1,  PORTS_ALU,   0};
-        case C_MOV:    return {1,  PORTS_ALU,   0};
-        case C_LEA:    return {1,  P0 | P1,     0};
-        case C_IMUL:   return {3,  PORTS_IMUL,  0};
-        case C_IDIV:   return {20, PORTS_IMUL,  9};
-        case C_FADD:   return {3,  PORTS_FADD,  0};
-        case C_FMUL:   return {5,  PORTS_FMUL,  0};
-        case C_FDIV:   return {20, PORTS_FDIV,  9};
-        case C_FMA:    return {5,  PORTS_FMA,   0};
-        case C_VECMOV: return {1,  PORTS_ALU,   0};
-        case C_VECALU: return {3,  PORTS_FADD,  0};
-        case C_BRANCH: return {1,  PORTS_BR,    0};
-        case C_FENCE:  return {1,  PORTS_ALU,   0};
-        case C_NOP:    return {1,  PORTS_ALU,   0};
-        default:       return {1,  PORTS_ALU,   0};
-    }
-}
+/* (1.14.16) Sub-forms the reference cores distinguish; profileClass() maps
+ * them. All latency/port/occupancy values live in the core's profile. */
+struct Decoded;
+static inline uint8_t profileClass(const Decoded& d);
 
 enum MemRole { MEM_NONE, MEM_LOAD, MEM_STORE, MEM_RMW };
 
@@ -131,6 +121,11 @@ struct Decoded {
     bool     approx;
     bool     fence;
     bool     amo;
+    bool     mulHigh;    /* (1.14.16) SMULH/UMULH */
+    bool     mac;        /* (1.14.16) MADD/MSUB/SMADDL/UMADDL with an addend */
+    bool     sqrt;       /* (1.14.16) FSQRT, not FDIV */
+    bool     convert;    /* (1.14.16) FCVT/SCVTF/UCVTF between files or formats */
+    bool     fcmp;       /* (1.14.16) FCMP/FCMPE */
     bool     wb;         /* base-register writeback */
     bool     wbPre;      /* the writeback happens before the transfer (pre-index) */
     bool     xrdIsDst;   /* an extra status destination (STXR) */
@@ -459,12 +454,14 @@ static inline void dpReg(uint32_t w, Decoded& d) {
         const uint32_t op = bits(w, 23, 21);
         const uint32_t ra = bits(w, 14, 10);
         d.cls = C_IMUL;
+        d.mulHigh = (op == 4 || op == 7);   /* SMULH / UMULH */
         d.intW = (uint8_t)(sf ? 64 : 32);
         d.rd = rd; d.rdIsDst = (rd != 31);
         d.rs1 = rn; d.rs1IsSrc = (rn != 31);
         d.rs2 = rm; d.rs2IsSrc = (rm != 31);
         if (op == 0 || op == 1 || op == 5) {   /* the addend forms read Ra */
             d.rs3 = ra; d.rs3IsSrc = (ra != 31);
+            d.mac = (ra != 31);
         }
         return;
     }
@@ -746,7 +743,7 @@ static inline void ldst(uint32_t w, Decoded& d) {
         if (mode == 1) {   /* unsigned immediate */
             d.imm = (int64_t)bits(w, 21, 10) << size;
         } else if (mode == 0 && bits(w, 21, 21)) {   /* register offset */
-            d.rs2 = bits(w, 20, 16); d.rs2IsSrc = true;
+            d.rs2 = (uint8_t)bits(w, 20, 16); d.rs2IsSrc = (d.rs2 != 31);
             d.imm = 0;
         } else {
             d.imm = (int64_t)sext32(bits(w, 20, 12), 9);
@@ -798,6 +795,7 @@ static inline void scalarFp(uint32_t w, Decoded& d) {
         const bool sqrtD = ((w & 0xfffffc00u) == 0x1e61c000u);
         const bool mov = (bits(w, 20, 15) == 0);
         d.cls = (sqrtS || sqrtD) ? C_FDIV : (mov ? C_VECMOV : C_VECALU);
+        d.sqrt = (sqrtS || sqrtD);
         d.isPureMove = mov;
         d.intW = prec;
         d.rd = rd; d.rdIsDst = true; d.rdIsFloat = true;
@@ -828,7 +826,7 @@ static inline void scalarFp(uint32_t w, Decoded& d) {
             return;
         }
         const bool toFp = (gop == 0x22 || gop == 0x23);   /* SCVTF / UCVTF */
-        d.cls = C_VECALU; d.intW = prec;
+        d.cls = C_VECALU; d.convert = true; d.intW = prec;
         d.rd = rd; d.rdIsDst = true;
         d.rs1 = rn; d.rs1IsSrc = true;
         if (toFp) { d.rdIsFloat = true; }
@@ -841,7 +839,7 @@ static inline void scalarFp(uint32_t w, Decoded& d) {
         case 0x06: d.cls = C_FDIV; if (type == 0) d.fpCat1 = 7; else if (type == 1) d.fpCat1 = 8; break;   /* DivS/DivD */
         case 0x0a: case 0x0e: d.cls = C_FADD; if (type == 0) d.fpCat1 = 1; else if (type == 1) d.fpCat1 = 3; break;   /* AddS/AddD */
         case 0x08:   /* FCMP / FCMPE */
-            d.cls = C_VECALU; d.intW = prec;
+            d.cls = C_VECALU; d.fcmp = true; d.intW = prec;
             d.rs1 = rn; d.rs1IsSrc = true; d.rs1IsFloat = true;
             d.rs2 = rm; d.rs2IsSrc = true; d.rs2IsFloat = true;
             d.writesFlags = true;
@@ -1013,11 +1011,36 @@ static inline void decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
     decodedInsns()++;
 }
 
+/* (1.14.16) Map the decoder class and its sub-form to the profile class. */
+static inline uint8_t profileClass(const Decoded& d) {
+    switch (d.cls) {
+        case C_ALU:    return isaprofile::ALU;
+        case C_MOV:    return isaprofile::MOV;
+        case C_LEA:    return isaprofile::LEA;
+        case C_IMUL:   return d.mac ? isaprofile::MAC : (d.mulHigh ? isaprofile::IMULH : isaprofile::IMUL);
+        case C_IDIV:   return isaprofile::IDIV;
+        case C_FADD:   return (d.intW == 64) ? isaprofile::FADDD : isaprofile::FADDS;
+        case C_FMUL:   return (d.intW == 64) ? isaprofile::FMULD : isaprofile::FMULS;
+        case C_FDIV:
+            if (d.sqrt) return (d.intW == 64) ? isaprofile::FSQRTSD : isaprofile::FSQRTS;
+            return (d.intW == 64) ? isaprofile::FDIVD : isaprofile::FDIVS;
+        case C_FMA:    return (d.intW == 64) ? isaprofile::FMAD : isaprofile::FMAS;
+        case C_VECMOV: return isaprofile::VECMOV;
+        case C_VECALU:
+            if (d.fcmp) return isaprofile::FCMP;
+            return d.convert ? isaprofile::CONVERT : isaprofile::VECALU;
+        case C_BRANCH: return isaprofile::BRANCH;
+        case C_NOP:    return isaprofile::NOP;
+        case C_FENCE:  return isaprofile::FENCE;
+        default:       return isaprofile::GENERIC;
+    }
+}
+
 /* ---- Emit uops for one decoded instruction ---- */
 static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
                            uint16_t rs1, uint16_t rs2, uint16_t rd0, uint16_t rd1,
                            uint16_t lat, uint8_t port, uint8_t extraSlots,
-                           uint32_t decCycle) {
+                           uint32_t decCycle, uint8_t profCls = 0, bool profAcc = false) {
     DynUop u; u.clear();
     u.rs[0] = rs0; u.rs[1] = rs1; u.rs[2] = rs2;
     u.rd[0] = rd0; u.rd[1] = rd1;
@@ -1026,18 +1049,25 @@ static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
     u.portMask = port ? port : PORTS_ALU;
     u.extraSlots = extraSlots;
     u.decCycle = (uint16_t)decCycle;
+    /* (1.14.16) loads and stores take their port from the profile too; the
+     * cache model still times them (their UOP_LOAD/UOP_STORE type). */
+    if (!profCls && type == UOP_LOAD) profCls = isaprofile::LOAD;
+    if (!profCls && type == UOP_STORE) profCls = isaprofile::STORE;
+    u.pad = isaprofile::padOf(profCls, profAcc);
     v.push_back(u);
 }
 
 static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                             uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
-    const ClassInfo ci = classInfo(d.cls);
+    const uint8_t pc = profileClass(d);
     const uint16_t LT = REG_LOAD_TEMP;
     const uint16_t r1 = d.rs1IsFloat ? fprId(d.rs1) : (d.rs1IsSp ? SB_SP : gprId(d.rs1));
     const uint16_t r2 = d.rs2IsFloat ? fprId(d.rs2) : (d.rs2IsSp ? SB_SP : gprId(d.rs2));
     const uint16_t r3 = d.rs3IsFloat ? fprId(d.rs3) : (d.rs3IsSp ? SB_SP : gprId(d.rs3));
     const uint16_t rd = d.rdIsFloat ? fprId(d.rd) : (d.rdIsSp ? SB_SP : gprId(d.rd));
     const uint16_t rx = d.xrdIsDst ? gprId(d.xrd) : SB_NONE;
+    const bool acc = ((d.cls == C_FMA) || (d.cls == C_IMUL && d.mac)) &&
+                     (d.rs3IsSrc || d.rdIsSrc);
     auto accReg = [](const Decoded::MemAcc& a, bool second) -> uint16_t {
         const uint8_t r = second ? a.r1 : a.r0;
         const bool f = second ? a.f1 : a.f0;
@@ -1045,7 +1075,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     };
 
     if (d.cls == C_FENCE) {
-        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     if (d.amo) {
@@ -1053,13 +1083,18 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         pushUop(v, UOP_LOAD, r1, SB_NONE, SB_NONE, LT, SB_NONE, 0, PORTS_LOAD, 0, decCycle);
         pushUop(v, UOP_GENERAL, LT, d.rs3IsSrc ? r3 : r2, d.rs3IsSrc ? r2 : SB_NONE,
                 rd, d.rd2IsDst ? gprId(d.rd2) : SB_NONE,
-                ci.lat, ci.port, ci.extraSlots, decCycle);
+                0, PORTS_ALU, 0, decCycle, pc);
         pushUop(v, UOP_STORE, d.rd2IsDst ? gprId(d.rd2) : rd, r1, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_STORE, 0, decCycle);
-        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, isaprofile::FENCE);
         loads++; stores++;
         return;
     }
     if (d.nLoad || d.nStore) {
+        /* (1.14.16) A register-offset load/store carries its index register as
+         * a second address source of the same micro-op: the access count (and
+         * QEMU's callbacks) stays one, while the core waits for both address
+         * registers. No extra micro-op is emitted. */
+        const uint16_t idx = d.rs2IsSrc ? r2 : SB_NONE;
         if (d.wb && d.wbPre) {   /* pre-index form: the base is written before the access */
             pushUop(v, UOP_GENERAL, r1, SB_NONE, SB_NONE, r1, SB_NONE, 1, PORTS_ALU, 0, decCycle);
         }
@@ -1072,21 +1107,24 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                 dst0 = accReg(a, false);
                 dst1 = a.two ? accReg(a, true) : SB_NONE;
             }
-            pushUop(v, UOP_LOAD, r1, SB_NONE, SB_NONE, dst0, dst1, 0, PORTS_LOAD, 0, decCycle);
+            pushUop(v, UOP_LOAD, r1, idx, SB_NONE, dst0, dst1, 0, PORTS_LOAD, 0, decCycle);
             loads++;
         }
         for (uint32_t i = 0; i < d.nStore; i++) {
             const Decoded::MemAcc& a = d.stAcc[i];
             const uint16_t src0 = accReg(a, false);
             const uint16_t src1 = a.two ? accReg(a, true) : SB_NONE;
-            pushUop(v, UOP_STORE, src0, src1, r1, SB_NONE, SB_NONE, 0, PORTS_STORE, 0, decCycle);
+            /* rs[0]/rs[1] are the store data; a register-offset store's index
+             * takes the free second slot (a single register), and a pair store
+             * has no register-offset form. */
+            pushUop(v, UOP_STORE, src0, d.rs2IsSrc ? idx : src1, r1, SB_NONE, SB_NONE, 0, PORTS_STORE, 0, decCycle);
             stores++;
         }
         if (d.wb && !d.wbPre) {   /* post-index form: the base is written after the access */
             pushUop(v, UOP_GENERAL, r1, SB_NONE, SB_NONE, r1, SB_NONE, 1, PORTS_ALU, 0, decCycle);
         }
         if (d.fence) {
-            pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+            pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, isaprofile::FENCE);
         }
         if (rx != SB_NONE) {   /* STXR's status register */
             pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, rx, SB_NONE, 1, PORTS_ALU, 0, decCycle);
@@ -1099,11 +1137,11 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         if (d.rs2IsSrc) s1 = r2;
         if (d.readsFlags) s2 = SB_NZCV;   /* B.cond and friends read the flags */
         pushUop(v, UOP_GENERAL, s0, s1, s2, d.rdIsDst ? rd : SB_NONE, SB_NONE,
-                ci.lat, ci.port, ci.extraSlots, decCycle);
+                0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     if (d.cls == C_NOP) {
-        pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 1, PORTS_ALU, 0, decCycle);
+        pushUop(v, UOP_GENERAL, SB_NONE, SB_NONE, SB_NONE, SB_NONE, SB_NONE, 0, PORTS_ALU, 0, decCycle, pc);
         return;
     }
     uint16_t src[3] = {SB_NONE, SB_NONE, SB_NONE};
@@ -1118,7 +1156,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     uint16_t dest1 = d.writesFlags ? SB_NZCV : (d.rd2IsDst ? gprId(d.rd2) : SB_NONE);
     if (d.xrdIsDst && dest0 == SB_NONE) { dest0 = rx; }
     pushUop(v, UOP_GENERAL, src[0], src[1], src[2], dest0, dest1,
-            ci.lat, ci.port, ci.extraSlots, decCycle);
+            0, PORTS_ALU, 0, decCycle, pc, acc);
 }
 
 /* ---- Census ---- */

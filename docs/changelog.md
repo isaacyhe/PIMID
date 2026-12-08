@@ -6,6 +6,46 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.16 -- Per-ISA instruction timings for the core models (`params/isa/`, `pim.pe.isa_profile`)
+
+The in-order and out-of-order core models take each micro-op's timing from a profile of the PE's ISA: per operation
+class, the latency, the execution pipelines it may issue on, the cycles a non-pipelined unit stays busy, and the
+accumulator forwarding of multiply-accumulate chains. The profiles are params files (`params/isa/x86_64.yaml`,
+`rv64.yaml`, `aarch64.yaml`); `pim.pe.isa_profile` overrides one for a run, whole or class by class. A profile gives a
+reference core's instruction timings only: issue width, ROB and queue sizes, fetch width, the branch predictor and the
+caches stay the run's configuration on every ISA, so a PE with a profile is not a model of the reference core.
+- rv64 and AArch64 no longer use the x86-64 class table:
+  - AArch64 out-of-order: Arm Cortex-X925, from Arm's *Cortex-X925 Core Software Optimization Guide* (Issue 5.0).
+  - AArch64 in-order: Arm Cortex-A520, from Arm's *Cortex-A520 Core Software Optimization Guide* (Issue 1.2).
+  - rv64 out-of-order: SiFive P550, from upstream LLVM's scheduling model for it and Chips and Cheese's measurements
+    of the core (FP add, multiply and FMA latency).
+  - rv64 in-order: SpacemiT X60, from upstream LLVM's scheduling model for it, whose load, store and atomic latencies
+    were measured on a SpacemiT K1 board and whose other values follow the XuanTie C908 documentation.
+  - x86-64: `params/isa/x86_64.yaml` restates the existing table; every x86-64 result is unchanged.
+- The out-of-order core's issue-port masks are 32 bits wide (the X925 names 23 pipelines); the in-order core keeps
+  eight ports.
+- Where a guide documents accumulator forwarding (Cortex-X925 FMA and `MADD`, Cortex-A520 `MADD`), a chain of
+  multiply-accumulates issues one per accumulate latency: the accumulator may arrive that much later than the other
+  sources, but only from a micro-op of the same kind (`FMA`, or the new integer `MAC` class for `MADD`-type
+  instructions); an addend from a load or an FP add waits for its full latency.
+- On the X925 a store issues its data on the store-data pipes, apart from the address.
+- Fix: an AArch64 register-offset load or store (`LDR x0, [x1, x2]`) now waits for its index register as well as its
+  base; 1.14.15 let the out-of-order core issue it once the base was ready.
+- [cores.md](cores.md) has the per-ISA tables with the source of every value, the port layouts, the micro-op rules and
+  what the core models cannot express; [sources.md](sources.md) lists the documents.
+- **Data impact.** None for `x86_64`, with or without FMA: the node sweep, the 15 small SE cells, the 9 cells sampled
+  from the 1.12.300 design-space runs and the x86-64 PE cells do not change. Neither do the ALU-core cells of any ISA,
+  because the ALU core does not read the profile. With `rv64` and `aarch64` (8 PEs over DDR5; `stream_triad` serial,
+  `gemv` under OpenMP and under MPI), checksums, instruction counts and the decoded accesses are unchanged. Run time
+  against 1.14.15:
+  - rv64 in-order: 0.0 to +0.8 %. The X60's 5-cycle integer multiply costs more than its second load/store pipe saves.
+  - rv64 out-of-order: -2.6 to -4.4 %. The P550's FP multiply and FMA take 4 cycles (5 before); its FP add takes 4
+    (3 before).
+  - AArch64 in-order: -3.5 to -8.3 %. The A520 has two load pipes, and its FP multiply and FMA take 4 cycles.
+  - AArch64 out-of-order: -0.7 to -2.9 %. The X925 has faster FP and integer units on more pipes; register-offset
+    accesses that now wait for their index offset part of the gain.
+  Total power moves by at most 1.1 %.
+
 ## 1.14.15 -- AArch64 PEs (`pim.pe.isa: aarch64`)
 
 `pim.pe.isa: aarch64` runs the guest program as ARMv8-A A64 under `qemu-aarch64`, in SE mode like `rv64`; a guest

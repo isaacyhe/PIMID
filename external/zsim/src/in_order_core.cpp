@@ -35,7 +35,7 @@
 
 InOrderCore::InOrderCore(FilterCache* _l1i, FilterCache* _l1d, uint32_t _domain, g_string& _name,
                          uint32_t _issueWidth, uint32_t _mispredPenalty, uint32_t _resteerPenalty,
-                         bool _staticNotTaken)
+                         bool _staticNotTaken, const char* _isaProfile)
     : Core(_name), l1i(_l1i), l1d(_l1d), instrs(0), uops(0), bbls(0),
       curCycle(0), cRec(_domain, _name) {
     /* 1.11.44: the legacy IPC=1 NODECODE path is DELETED. Its
@@ -54,9 +54,20 @@ InOrderCore::InOrderCore(FilterCache* _l1i, FilterCache* _l1d, uint32_t _domain,
         if (v >= 1 && v <= (int)NUM_PORTS) issueWidth = (uint32_t)v;
     }
 
+    /* (1.14.16) the micro-op profile this core model executes: emitted by
+     * PIMID from params/isa/<isa>.yaml. An empty key keeps the x86-64 table
+     * (a zsim configuration built outside PIMID); the x86-64 decoder carries
+     * its values inline and does not read the profile. The table is one per
+     * core model and run, held outside the core object (isa_profile.h). */
+    if (_isaProfile && _isaProfile[0]) {
+        char perr[256];
+        if (!isaprofile::inOrderModel().parse(_isaProfile, perr, sizeof(perr)))
+            panic("isaProfile: %s (in-order core %s)", perr, _name.c_str());
+    }
+
     prevBbl = nullptr;
     loads = stores = 0;
-    for (uint32_t i = 0; i < MAX_REGISTERS; i++) regScoreboard[i] = 0;
+    for (uint32_t i = 0; i < MAX_REGISTERS; i++) { regScoreboard[i] = 0; regProducerClass[i] = 0; }
     for (uint32_t i = 0; i < NUM_PORTS; i++) portFreeCycle[i] = 0;
     memRespCycle = 0;
     slotsUsed = 0;
@@ -362,6 +373,7 @@ inline void InOrderCore::simulateSyntheticBbl(BblInfo* bblInfo) {
 
 inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     DynBbl* db = &(bblInfo->oooBbl[0]);
+    const isaprofile::Model& prof = isaprofile::inOrderModel();
     uint32_t nUops = db->uops;
     uint32_t loadIdx = 0, storeIdx = 0;
     uint64_t lastDone = curCycle;
@@ -371,10 +383,32 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     for (uint32_t i = 0; i < nUops; i++) {
         DynUop* uop = &(db->uop[i]);
 
+        // (1.14.16) A profile micro-op takes its latency, ports and occupancy
+        // from this core model's profile. A micro-op with pad 0 keeps its
+        // inline values (the x86-64 decoder's unchanged table).
+        const uint8_t pc = isaprofile::padClass(uop->pad);
+        const bool profUop = (pc != 0);
+        uint32_t mask = uop->portMask ? uop->portMask : 0x01u;
+        uint16_t lat = uop->lat;
+        uint8_t slots = 0;
+        if (profUop) {
+            mask = prof.ports[pc];
+            lat = prof.lat[pc];
+            slots = prof.slots[pc];
+        }
+
         // --- RAW hazard: sources must be ready before issue (in-order stall) ---
-        // (1.14.14) all three source slots; slot 2 is SB_NONE (0), always ready, when unused
+        // (1.14.14) all three source slots; slot 2 is SB_NONE (0), always ready, when unused.
+        // (1.14.16) An FMA's accumulator (source slot 2) may be forwarded
+        // earlier than the full result latency; only that slot is adjusted.
+        uint64_t r2Ready = regScoreboard[uop->rs[2]];
+        if (profUop && isaprofile::padAcc(uop->pad)) {
+            const uint8_t prodCls = regProducerClass[uop->rs[2]];
+            if (prodCls && prof.acc[prodCls] > 0)
+                r2Ready = isaprofile::accReady(r2Ready, (uint8_t)lat, prof.acc[pc]);
+        }
         uint64_t srcReady = MAX(regScoreboard[uop->rs[0]],
-                                MAX(regScoreboard[uop->rs[1]], regScoreboard[uop->rs[2]]));
+                                MAX(regScoreboard[uop->rs[1]], r2Ready));
         uint64_t iss = curCycle;
         if (srcReady > iss) { depStalls += (srcReady - iss); iss = srcReady; }
 
@@ -384,7 +418,6 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
         if (iss == slotCycle && slotsUsed >= issueWidth) { iss++; issueStalls++; }
 
         // --- Functional-unit port contention (in-order: whole front-end waits) ---
-        uint8_t mask = uop->portMask ? uop->portMask : 0x01;
         uint64_t bestFree = (uint64_t)-1L; int bestPort = -1;
         for (uint32_t p = 0; p < NUM_PORTS; p++) {
             if (mask & (1u << p)) {
@@ -396,7 +429,9 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
 
         // Commit the issue at cycle `iss`.
         if (iss != slotCycle) { slotCycle = iss; slotsUsed = 0; }
-        portFreeCycle[bestPort] = iss + 1;  // 1 uop/cycle throughput on this port
+        // 1 uop/cycle throughput on this port; a profiled non-pipelined unit
+        // (integer or FP divide, square root) keeps its port for its occupancy.
+        portFreeCycle[bestPort] = iss + 1 + (profUop ? slots : 0);
         slotsUsed++;
         curCycle = iss;  // in-order issue cursor advances monotonically
 
@@ -433,13 +468,14 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
                 done = iss;
             }
         } else {
-            // UOP_GENERAL / UOP_STORE_ADDR / UOP_FENCE: fixed FU latency.
-            done = iss + uop->lat;
+            // UOP_GENERAL / UOP_STORE_ADDR / UOP_FENCE: fixed FU latency
+            // (the profile's for a profiled micro-op).
+            done = iss + lat;
         }
 
         // --- Scoreboard: destination registers become ready at `done` ---
-        if (uop->rd[0]) regScoreboard[uop->rd[0]] = done;
-        if (uop->rd[1]) regScoreboard[uop->rd[1]] = done;
+        if (uop->rd[0]) { regScoreboard[uop->rd[0]] = done; if (profUop) regProducerClass[uop->rd[0]] = pc; }
+        if (uop->rd[1]) { regScoreboard[uop->rd[1]] = done; if (profUop) regProducerClass[uop->rd[1]] = pc; }
         if (done > lastDone) lastDone = done;
         if (done > maxOutstanding) maxOutstanding = done;
     }

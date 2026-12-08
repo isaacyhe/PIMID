@@ -90,11 +90,21 @@ bool (*OOOCore::wrongPathXlate)(Address vaddr, Address* paddr) = nullptr;
 #define RF_READS_PER_CYCLE 3
 
 OOOCore::OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
-                 uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes) : Core(_name), l1i(_l1i), l1d(_l1d), cRec(0, _name) {
+                 uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes,
+                 const char* _isaProfile) : Core(_name), l1i(_l1i), l1d(_l1d), cRec(0, _name) {
     if (sizes.rob < 4 || sizes.rob > 512 || sizes.lq < 1 || sizes.lq > 256 || sizes.sq < 1 || sizes.sq > 256 ||
         sizes.window < 1 || sizes.window > 255 || sizes.fillBuffers > 64)
         panic("%s: out-of-order window sizes outside the model's ranges (ROB 4..512, load queue 1..256, store queue 1..256, "
               "scheduler 1..255, fill buffers 0..64): %u / %u / %u / %u / %u", _name.c_str(), sizes.rob, sizes.lq, sizes.sq, sizes.window, sizes.fillBuffers);
+    /* (1.14.16) the micro-op profile this core model executes: emitted by
+     * PIMID from params/isa/<isa>.yaml. An empty key keeps the x86-64 table
+     * (a zsim configuration built outside PIMID). The table is one per core
+     * model and run, held outside the core object (isa_profile.h). */
+    if (_isaProfile && _isaProfile[0]) {
+        char perr[256];
+        if (!isaprofile::oooModel().parse(_isaProfile, perr, sizeof(perr)))
+            panic("%s: isaProfile: %s", _name.c_str(), perr);
+    }
     rob.setSize(sizes.rob); loadQueue.setSize(sizes.lq); storeQueue.setSize(sizes.sq); insWindow.setSize(sizes.window);
     fillBuffers.setSize(sizes.fillBuffers ? sizes.fillBuffers : 1); fillBufferN = sizes.fillBuffers; storesDrainAfterRetire = sizes.storeBuffer;
     lqEntries_ = sizes.lq; sqEntries_ = sizes.sq;   // (1.12.189)
@@ -123,6 +133,7 @@ OOOCore::OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
 
     for (uint32_t i = 0; i < MAX_REGISTERS; i++) {
         regScoreboard[i] = 0;
+        regProducerClass[i] = 0;
     }
     prevBbl = nullptr;
 
@@ -348,6 +359,7 @@ void OOOCore::branch(Address pc, bool taken, Address takenNpc, Address notTakenN
 }
 
 inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
+    const isaprofile::Model& prof = isaprofile::oooModel();
     if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase (core.h): g_ffCpi cycles per instruction, nothing simulated
         const uint32_t n = bblInfo->instrs;
         instrs += n; bbls++;
@@ -403,6 +415,20 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         for (uint32_t i = 0; i < bbl->uops; i++) {
             DynUop* uop = &(bbl->uop[i]);
 
+            // (1.14.16) A profile micro-op takes its latency, ports and
+            // occupancy from this core model's profile. A micro-op with pad 0
+            // keeps its inline values (the x86-64 decoder's unchanged table).
+            const uint8_t pc = isaprofile::padClass(uop->pad);
+            const bool profUop = (pc != 0);
+            uint32_t portMask = uop->portMask;
+            uint16_t uopLat = uop->lat;
+            uint8_t uopSlots = uop->extraSlots;
+            if (profUop) {
+                portMask = prof.ports[pc];
+                uopLat = prof.lat[pc];
+                uopSlots = prof.slots[pc];
+            }
+
             // Decode stalls
             uint32_t decDiff = uop->decCycle - prevDecCycle;
             decodeCycle = MAX(decodeCycle + decDiff, uopQueue.minAllocCycle());
@@ -434,6 +460,18 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             uint64_t c0 = regScoreboard[uop->rs[0]];
             uint64_t c1 = regScoreboard[uop->rs[1]];
             uint64_t cs2 = regScoreboard[uop->rs[2]];   /* (1.14.14) the third source slot; 0 when unused */
+            /* (1.14.16) An FMA's accumulator (source slot 2) may be forwarded
+             * earlier than the full result latency; only that slot's issue
+             * dependence is adjusted, not its register-file read. */
+            uint64_t cs2Issue = cs2;
+            if (profUop && isaprofile::padAcc(uop->pad)) {
+                /* Only a producer of a class with a documented accumulate
+                 * latency opens the late-forwarding path; a load or an FADD
+                 * as the accumulator source pays the full dependence. */
+                const uint8_t prodCls = regProducerClass[uop->rs[2]];
+                if (prodCls && prof.acc[prodCls] > 0)
+                    cs2Issue = isaprofile::accReady(cs2, (uint8_t)uopLat, prof.acc[pc]);
+            }
 
             curCycleRFReads += ((c0 < curCycle)? 1 : 0) + ((c1 < curCycle)? 1 : 0) +
                                ((cs2 < curCycle)? 1 : 0);
@@ -446,10 +484,24 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             uint64_t c2 = rob.minAllocCycle();
             uint64_t c3 = curCycle;
 
-            uint64_t cOps = MAX(c0, MAX(c1, cs2));
+            uint64_t cOps = MAX(c0, MAX(c1, cs2Issue));
             uint64_t dispatchCycle = MAX(cOps, MAX(c2, c3) + (DISPATCH_STAGE - ISSUE_STAGE));
 
-            insWindow.schedule(curCycle, dispatchCycle, uop->portMask, uop->extraSlots);
+            insWindow.schedule(curCycle, dispatchCycle, portMask, uopSlots);
+            if (profUop && uop->type == UOP_STORE && prof.present[isaprofile::STORE_DATA]) {
+                /* (1.14.16) A Cortex-X925 store MOP is split into a store
+                 * address and a store data micro-op (guide 3.9, p. 20); the
+                 * decoded memory access stays one UOP_STORE, and this second
+                 * issue occupies a store-data pipeline. A model that does not
+                 * name STORE_DATA keeps one store micro-op. */
+                const uint32_t dmask = prof.ports[isaprofile::STORE_DATA];
+                if (dmask) {
+                    uint64_t dataCycle = dispatchCycle;
+                    insWindow.schedule(curCycle, dataCycle, dmask, 0);
+                    if (dataCycle > dispatchCycle) dispatchCycle = dataCycle;
+                    curCycleIssuedUops++;
+                }
+            }
 
             if (curCycle > c3) {
                 curCycleIssuedUops = 0;
@@ -460,7 +512,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 
             switch (uop->type) {
                 case UOP_GENERAL:
-                    commitCycle = dispatchCycle + uop->lat;
+                    commitCycle = dispatchCycle + uopLat;
                     break;
 
                 case UOP_LOAD:
@@ -551,19 +603,21 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                     break;
 
                 case UOP_STORE_ADDR:
-                    commitCycle = dispatchCycle + uop->lat;
+                    commitCycle = dispatchCycle + uopLat;
                     lastStoreAddrCommitCycle = MAX(lastStoreAddrCommitCycle, commitCycle);
                     break;
 
                 default:
                     assert((UopType) uop->type == UOP_FENCE);
-                    commitCycle = dispatchCycle + uop->lat;
-                    lastStoreAddrCommitCycle = MAX(commitCycle, MAX(lastStoreAddrCommitCycle, lastStoreCommitCycle + uop->lat));
+                    commitCycle = dispatchCycle + uopLat;
+                    lastStoreAddrCommitCycle = MAX(commitCycle, MAX(lastStoreAddrCommitCycle, lastStoreCommitCycle + uopLat));
             }
 
             rob.markRetire(commitCycle);
             regScoreboard[uop->rd[0]] = commitCycle;
             regScoreboard[uop->rd[1]] = commitCycle;
+            if (profUop && uop->rd[0]) regProducerClass[uop->rd[0]] = pc;
+            if (profUop && uop->rd[1]) regProducerClass[uop->rd[1]] = pc;
             lastCommitCycle = commitCycle;
         }
 

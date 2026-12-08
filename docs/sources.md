@@ -159,6 +159,19 @@ comments and in the changelog.
 | STT_MRAM write-verify rounds (`memory.nvm_write_verify.stt_retries`) | 2.69 rounds, 1.047 pulses per bit (independent); 2.046, 1.045 (cumulative) | Dong et al., ISSCC 2018, Fig. 30.2.5a (write error probability 0.045 at 10 ns); write-verify-write in Wei et al., ISSCC 2019 and Chih et al., ISSCC 2020 | `external/nvsim/sample_STTRAM.cell` |
 | RERAM and STT_MRAM write-supply pump efficiency (default of `memory.nvm_write_pump.efficiency`) | 0.5 (2.0 V and 1.3 V supplies) | Huang, Zhang, Yoshihara, IEICE Trans. Fundamentals E95-A, 2012 (52.3 % and 63.7 %); Jiang et al., ISCA 2014 (21.6 %); supplies: Jain et al., ISSCC 2019 and US9875783B2 | `external/nvsim/RRAM_1T1R.cell`, `external/nvsim/sample_STTRAM.cell` |
 
+## PE core instruction timings per ISA (1.14.16)
+
+A profile gives a reference core's instruction timings (latency, issue pipelines, occupancy of non-pipelined units,
+accumulator forwarding); the core's size is the run's configuration. Every class's value and source is in the params
+file's comments and in [cores.md](cores.md#per-isa-micro-op-profiles).
+
+| Quantity | Value in use | Source | Consumed at |
+|---|---|---|---|
+| AArch64 out-of-order instruction timings (1.14.16) | 23 issue pipelines; FADD 2, FMUL 3, FMA 4 (accumulator 2), IMUL 2, MADD 3 (accumulator 1), integer divide 20 (one per 20 cycles), FDIV 8 (S) / 12 (D) | Arm Cortex-X925 Core Software Optimization Guide, 109842, Issue 5.0 (22 May 2025), Section 2.1 (pp. 11-12), Tables 3-2 to 3-12 and notes (pp. 15-23) | `params/isa/aarch64.yaml` `ooo` |
+| AArch64 in-order instruction timings (1.14.16) | 8 ports; FADD, FMUL, FMA 4, IMUL 4, MADD 4 (accumulator 2), integer divide 20 (one per 20 cycles), FDIV 13 (S) / 22 (D) | Arm Cortex-A520 Core Software Optimization Guide, PJDOC-1505342170-671342, Issue 1.2 (29 May 2023), Sections 2.1 and 3.2-3.13 (pp. 10-25) | `params/isa/aarch64.yaml` `in_order` |
+| rv64 out-of-order instruction timings (1.14.16) | 7 issue pipelines; FADD, FMUL, FMA 4, IMUL 3, integer divide 35, FDIV 19 (S) / 33 (D) | LLVM `RISCVSchedSiFiveP500.td` and `RISCVSchedSiFive8.td` at commit b76d08a8fc46 (the model LLVM uses for `sifive-p550`); Chips and Cheese, "Inside SiFive's P550 Microarchitecture" (26 January 2025), measured FP add, multiply and FMA latency 4 | `params/isa/rv64.yaml` `ooo` |
+| rv64 in-order instruction timings (1.14.16) | 5 issue pipelines; IMUL 5, FADD 4 (S) / 5 (D), FMA 5 (S) / 6 (D), integer divide 20, FDIV 15 (S) / 22 (D) | LLVM `RISCVSchedSpacemitX60.td` at commit 3516ad05dfd6: load, store and atomic latencies measured on a SpacemiT K1 board (LLVM PR #144730), the other values from the XuanTie C908 documentation (PR #137343) | `params/isa/rv64.yaml` `in_order` |
+
 ## Tools' own models (integrated components)
 
 See the README component table: the seven vendored tools plus three

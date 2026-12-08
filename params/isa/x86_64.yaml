@@ -1,0 +1,45 @@
+# (1.14.16) x86-64 micro-op profile. The numbers are the x86-64 decoder's
+# unchanged table (external/zsim/src/x86_decoder.h classInfo, shipped since
+# 1.12): every x86-64 run keeps its result. They are reproduced here so the
+# per-ISA files have one form and a run can override an entry; the x86-64
+# decoder's micro-ops carry these values inline and read no profile.
+#
+# Ports p0/p1/p5 are the three integer ALU ports, p2 the load port, p4 the
+# store port; p3 is unused by the x86-64 decoder.
+isa: x86_64
+in_order:
+  ALU:       {latency: 1,  ports: [p0, p1, p5]}
+  MOV:       {latency: 1,  ports: [p0, p1, p5]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  IMUL:      {latency: 3,  ports: [p0]}
+  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FADD:      {latency: 3,  ports: [p1]}
+  FMUL:      {latency: 5,  ports: [p0]}
+  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FMA:       {latency: 5,  ports: [p0, p1]}
+  VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
+  VECALU:    {latency: 3,  ports: [p1]}
+  BRANCH:    {latency: 1,  ports: [p5]}
+  NOP:       {latency: 1,  ports: [p0, p1, p5]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
+  LOAD:      {latency: 1,  ports: [p2]}
+  STORE:     {latency: 1,  ports: [p4]}
+ooo:
+  ALU:       {latency: 1,  ports: [p0, p1, p5]}
+  MOV:       {latency: 1,  ports: [p0, p1, p5]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  IMUL:      {latency: 3,  ports: [p0]}
+  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FADD:      {latency: 3,  ports: [p1]}
+  FMUL:      {latency: 5,  ports: [p0]}
+  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FMA:       {latency: 5,  ports: [p0, p1]}
+  VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
+  VECALU:    {latency: 3,  ports: [p1]}
+  BRANCH:    {latency: 1,  ports: [p5]}
+  NOP:       {latency: 1,  ports: [p0, p1, p5]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
+  LOAD:      {latency: 1,  ports: [p2]}
+  STORE:     {latency: 1,  ports: [p4]}

@@ -1,0 +1,154 @@
+# (1.14.16) AArch64 micro-op profile.
+#
+# A profile gives a reference core's instruction timings only: the latency,
+# execution pipelines and occupancy of each instruction class, the micro-op
+# rules and the accumulator forwarding. Core size (issue width, ROB, queues,
+# fetch width, predictor, caches) is the run's configuration, not the
+# profile's.
+#
+# In-order core: Arm Cortex-A520 (r0p1).
+#   Source: Arm Cortex-A520 Core Software Optimization Guide,
+#   PJDOC-1505342170-671342, Issue 1.2, 29 May 2023. Section 2.1 "Pipeline
+#   overview" (printed p. 10-11: ALU0, ALU1, Branch, DIV, Load/Store, Load,
+#   MAC, PAC, VALU0, VMAC0, VMC), Section 3.2 "Branch Instructions" (p. 12),
+#   Section 3.3 "Arithmetic and logical instructions" (p. 13-14),
+#   Section 3.4 "Divide and multiply instructions", Table 3-3 and its note 1
+#   (p. 15), Section 3.7 "Load instructions" (p. 18-20: two-cycle L1 load,
+#   base updates in parallel), Section 3.8 "Store instructions" (p. 20-21),
+#   Section 3.12 "FP scalar data processing instructions", Table 3-11
+#   (p. 24-25), Section 3.13 "FP scalar miscellaneous instructions" (p. 25),
+#   Section 4.1 "Issue constraints" (p. 72), Section 4.7 "SIMD MAC
+#   forwarding" (p. 74), Section 4.11 "Cache access latencies" Table 4-1
+#   (p. 77), Section 4.12 "Shared VPU" (p. 77).
+#
+# Out-of-order core: Arm Cortex-X925 (r0p2).
+#   Source: Arm Cortex-X925 Core Software Optimization Guide, 109842,
+#   Issue 5.0, 22 May 2025 (title page r0p2). Section 2.1 "Pipeline overview"
+#   and Figure 2-1 (p. 11-12: 23 issue pipelines), Table 2-1 (p. 13),
+#   Section 3.2 "Legend for reading the utilized pipelines", Table 3-1
+#   (p. 14), Section 3.3 "Branch instructions" Table 3-2 (p. 15),
+#   Section 3.4 "Arithmetic and logical instructions" Table 3-3 (p. 15-16),
+#   Section 3.5 "Divide and multiply instructions" Table 3-4 and notes
+#   (p. 16), Section 3.8 "Load instructions" Table 3-7 (p. 18-19),
+#   Section 3.9 "Store instructions" Table 3-8 (p. 20: store MOPs are split
+#   into address and data micro-ops), Section 3.12 "FP data processing
+#   instructions" Table 3-11 and notes (p. 21-22), Section 3.13 "FP
+#   miscellaneous instructions" Table 3-12 (p. 22-23), Section 3.14 "FP load
+#   instructions" (p. 23), Section 3.16 "ASIMD integer instructions"
+#   (p. 26-28), Section 4.1 "Dispatch constraints" (p. 54),
+#   Section 4.6 "Region based fast forwarding" (p. 56-57),
+#   Section 4.11 "Zero Latency MOVs" (p. 60-61).
+#
+# The out-of-order table is the X925 guide's and the in-order table the A520
+# guide's.
+#
+# The model carries one fixed latency per class. Where a table gives a range,
+# the entry is the upper bound (A520 IDIV X-form 20; A520 FDIV.S 13,
+# FDIV.D 22, FSQRT.S 14, FSQRT.D 25; X925 IDIV X-form 5..20 -> 20). The
+# occupancy is the cycles a non-pipelined unit stays busy after issue, from
+# the table's execution throughput: A520 divide 1/20 (X-form) -> 19, FDIV.S
+# 2/10 -> one per 5 cycles -> 4, FDIV.D 2/19 -> 9, FSQRT.S 2/9 -> 4,
+# FSQRT.D 2/19 -> 9; X925 integer divide 1/20 -> 19. X925's FP divide and
+# square root table gives throughput 1 instruction/cycle, so their occupancy
+# is 0; the same check gives 0 for the pipelined rows (FP add/multiply/FMA,
+# FP convert and compare, load/store) and 19 for the X-form integer divide.
+# Entries whose guide throughput is below one instruction per pipe and that
+# the class set cannot separate (the ASIMD divides at 1/2 to 1/8 and the
+# structure stores) stay folded into VECALU/STORE, whose other members are
+# pipelined, so those rows keep occupancy 0.
+#
+# Accumulator forwarding. The X925 FP multiply-accumulate note (Table 3-11
+# note 2, p. 22) says: "FP multiply-accumulate pipelines support
+# late-forwarding of accumulate operands from similar uOPs, allowing a
+# typical sequence of multiply-accumulate uOPs to issue one every N cycles
+# (accumulate latency N shown in parentheses)"; the table shows 4(2), so acc
+# is 2. The X925 integer note (Table 3-4 note 2, p. 16) gives integer MAC
+# accumulate latency 1, carried by the separate MAC class (MADD/MSUB/
+# SMADDL/UMADDL with an addend); a plain MUL stays IMUL with no acc, so a
+# MUL result feeding a MAC pays the full latency. The A520 guide states
+# integer MAC forwarding only (Table 3-3 note 1, p. 15): "There is a
+# dedicated forwarding path in the accumulate portion of the unit that allows
+# the result of one MAC operation to be used as the accumulate operand of a
+# following MAC operation with no interlock", with a two-cycle issue interval
+# (acc 2). No FP accumulate-forwarding statement exists for the A520, so its
+# FP FMA classes have acc 0. The core applies
+# acc only when the accumulator register's last producer is itself a class
+# with acc > 0.
+#
+# Ports. Cortex-A520 (in-order): p0/p1 the two integer ALU pipes, p2 the MAC
+# pipe (also the single VMAC0 pipe), p3 the DIV and VMC (iterative multiply,
+# divide and square root) pipe, p4 the Load/Store pipe (stores and one load
+# per cycle), p5 the Load pipe, p6 the VALU0 pipe, p7 the Branch and PAC
+# pipe. The A520 names more pipes than eight in a two-core complex (VALU1,
+# VMAC1, Crypto0/1); the single-core model uses the eight above.
+# Cortex-X925 (out-of-order): p0-p2 Branch 0/1/2, p3-p8 Integer Single-Cycle
+# 0..5, p9 Integer Single/Multi-Cycle 0, p10 Integer Single/Multi-Cycle 1,
+# p11-p12 Load/Store 0/1 (store address generation), p13-p14 Load 2/3,
+# p15-p16 Store data 0/1, p17-p22 FP/ASIMD 0..5 -- the 23 issue pipelines of
+# Figure 2-1 and Table 2-1.
+isa: aarch64
+in_order:
+  ALU:       {latency: 1,  ports: [p0, p1]}
+  MOV:       {latency: 1,  ports: [p0, p1]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  IMUL:      {latency: 4,  ports: [p2], occupancy: 1}
+  IMULH:     {latency: 6,  ports: [p2], occupancy: 3}
+  MAC:       {latency: 4,  ports: [p2], occupancy: 1, acc: 2}
+  IDIV:      {latency: 20, ports: [p3], occupancy: 19}
+  FADD:      {latency: 4,  ports: [p6]}
+  FMUL:      {latency: 4,  ports: [p2]}
+  FDIV:      {latency: 13, ports: [p3], occupancy: 4}
+  FMA:       {latency: 4,  ports: [p2]}
+  VECMOV:    {latency: 3,  ports: [p6]}
+  VECALU:    {latency: 4,  ports: [p6]}
+  BRANCH:    {latency: 1,  ports: [p7]}
+  NOP:       {latency: 1,  ports: [p0, p1]}
+  FENCE:     {latency: 1,  ports: [p0, p1]}
+  GENERIC:   {latency: 1,  ports: [p0, p1]}
+  FADDS:     {latency: 4,  ports: [p6]}
+  FADDD:     {latency: 4,  ports: [p6]}
+  FMULS:     {latency: 4,  ports: [p2]}
+  FMULD:     {latency: 4,  ports: [p2]}
+  FMAS:      {latency: 4,  ports: [p2]}
+  FMAD:      {latency: 4,  ports: [p2]}
+  FDIVS:     {latency: 13, ports: [p3], occupancy: 4}
+  FDIVD:     {latency: 22, ports: [p3], occupancy: 9}
+  FSQRTS:    {latency: 14, ports: [p3], occupancy: 4}
+  FSQRTSD:   {latency: 25, ports: [p3], occupancy: 9}
+  CONVERT:   {latency: 4,  ports: [p6]}
+  FCMP:      {latency: 1,  ports: [p6]}
+  LOAD:      {latency: 1,  ports: [p4, p5]}
+  STORE:     {latency: 1,  ports: [p4]}
+ooo:
+  ALU:       {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  MOV:       {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  LEA:       {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  IMUL:      {latency: 2,  ports: [p3, p5, p7, p9]}
+  IMULH:     {latency: 3,  ports: [p3, p5, p7, p9]}
+  MAC:       {latency: 3,  ports: [p3, p5, p7, p9], acc: 1}
+  IDIV:      {latency: 20, ports: [p9], occupancy: 19}
+  FADD:      {latency: 2,  ports: [p17, p18, p19, p20, p21, p22]}
+  FMUL:      {latency: 3,  ports: [p17, p18, p19, p20, p21, p22]}
+  FDIV:      {latency: 8,  ports: [p18]}
+  FMA:       {latency: 4,  ports: [p17, p18, p19, p20, p21, p22], acc: 2}
+  VECMOV:    {latency: 2,  ports: [p17, p18, p19, p20, p21, p22]}
+  VECALU:    {latency: 2,  ports: [p17, p18, p19, p20, p21, p22]}
+  BRANCH:    {latency: 2,  ports: [p0, p1, p2]}
+  NOP:       {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  FENCE:     {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  GENERIC:   {latency: 1,  ports: [p3, p4, p5, p6, p7, p8, p9, p10]}
+  FADDS:     {latency: 2,  ports: [p17, p18, p19, p20, p21, p22]}
+  FADDD:     {latency: 2,  ports: [p17, p18, p19, p20, p21, p22]}
+  FMULS:     {latency: 3,  ports: [p17, p18, p19, p20, p21, p22]}
+  FMULD:     {latency: 3,  ports: [p17, p18, p19, p20, p21, p22]}
+  FMAS:      {latency: 4,  ports: [p17, p18, p19, p20, p21, p22], acc: 2}
+  FMAD:      {latency: 4,  ports: [p17, p18, p19, p20, p21, p22], acc: 2}
+  FDIVS:     {latency: 8,  ports: [p18]}
+  FDIVD:     {latency: 12, ports: [p18]}
+  FSQRTS:    {latency: 8,  ports: [p18]}
+  FSQRTSD:   {latency: 12, ports: [p18]}
+  CONVERT:   {latency: 3,  ports: [p17, p18, p19, p20, p21, p22]}
+  FCMP:      {latency: 2,  ports: [p17, p18]}
+  LOAD:      {latency: 1,  ports: [p11, p12, p13, p14]}
+  STORE:     {latency: 1,  ports: [p11, p12]}
+  STORE_DATA: {latency: 1, ports: [p15, p16]}

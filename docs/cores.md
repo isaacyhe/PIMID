@@ -72,12 +72,12 @@ RV64 means RV64GC: I, M, A, F, D, C (compressed forms are expanded), Zicsr and
 Zifencei. The decoder (`external/zsim/src/riscv_decoder.h`) emits the same
 DynUop form as the x86-64 one (`x86_decoder.h`), with `x1`..`x31` and
 `f0`..`f31` on scoreboard indices 1..31 and 96..127; `x0` is never a
-dependency. Latency and port classes are the core models' own: integer ALU 1
-cycle on the ALU ports, multiply 3 on P0, divide 20 with 9 extra slots, FP
-add/sub 3, FP multiply and FMA 5, FP divide/sqrt 20 with 9 extra slots, loads
-P2, stores P4, branches P5; an FMA's micro-op, x86-64 or RISC-V, depends on
-all three source operands; an atomic is a load and a store, a
-fence is a serializing uop. The instruction-class census the power model reads is filled
+dependency. (1.14.16) Each core model applies its own micro-op profile
+(`params/isa/rv64.yaml`): the in-order core the SpacemiT X60 table, the
+out-of-order core the SiFive P550 table; see
+[Per-ISA micro-op profiles](#per-isa-micro-op-profiles). An FMA's micro-op,
+x86-64 or RISC-V, depends on all three source operands; an atomic is a load
+and a store, a fence is a serializing uop. The instruction-class census the power model reads is filled
 the same way (int ALU/multiply/divide by operand width, FP operations by
 precision, vector moves by form). An encoding the decoder does not know is
 counted, printed once per opcode when the run ends (`[pe] decoder: ...`) and
@@ -86,7 +86,10 @@ decoder.
 
 AArch64 means the A64 base instruction set (ARMv8-A, the compiler's default
 `-march`). The decoder (`external/zsim/src/aarch64_decoder.h`, 1.14.15)
-emits the same DynUop form and the same latency/port table, with `x0`..`x30`
+emits the same DynUop form; (1.14.16) each core model applies its own
+micro-op profile (`params/isa/aarch64.yaml`, the Arm Cortex-A520 in-order
+table and the Cortex-X925 out-of-order table; see
+[Per-ISA micro-op profiles](#per-isa-micro-op-profiles)), with `x0`..`x30`
 on scoreboard indices 1..31, `sp` 32, NZCV one flags register 33 and
 `v0`..`v31` 96..127. Loads and stores follow QEMU's per-instruction plugin
 callbacks one for one (1.14.15): an integer `LDP`/`STP` is one memory
@@ -140,6 +143,368 @@ cross g++ 13.3.0 against the same package versions
 same `gemv_omp` cell for that ISA, and the run prints one
 `[pe] isa: aarch64 ...` line. Both cross targets use the same source-level
 flags as the native x86-64 kernels (`-O2`, the default `-march`).
+
+## Per-ISA micro-op profiles
+
+(1.14.16) A decoder assigns each instruction a profile class and tags its
+micro-op with the class; the core model that executes the micro-op replaces
+the micro-op's latency, port mask and occupancy with the entry of its own
+profile. The in-order and the out-of-order core share one decoded block, so
+they carry separate tables: `params/isa/rv64.yaml` and
+`params/isa/aarch64.yaml` hold an `in_order` and an `ooo` table, and
+`params/isa/x86_64.yaml` reproduces the unchanged x86-64 table. A run
+replaces the file or single entries with `pim.pe.isa_profile`
+([yaml_reference.md](yaml_reference.md#pimpeisa_profile)). A class a profile
+does not list takes its `GENERIC` entry. The port mask is 32 bits, so the
+X925's 23 issue pipelines (p0..p22) fit; the x86-64 decoder's six ports are
+unchanged. A `MAC` class separates an integer multiply-accumulate with an
+addend (`MADD`, `MSUB`, `SMADDL`, `UMADDL`) from a plain multiply
+(`IMUL`): the two guides document a faster accumulate path for the former,
+and a `MUL` result feeding a `MAC` must not take it. The tables' `acc` column is the accumulate-forwarding latency of the FMA and MAC classes: the accumulator (third source) is forwarded
+that many cycles after the producer issues, while the full result takes the
+class latency. The early path opens only when the accumulator register's
+last producer is itself a class with `acc > 0`: an FMA whose addend comes
+from a load or an FADD waits for the full producer latency.
+
+The reference cores are public cores of each ISA. A profile gives a
+reference core's instruction timings only -- latency, execution pipelines,
+occupancy, micro-op rules and accumulator forwarding. It does not set core
+size: issue width, ROB and queue sizes, fetch width, the branch predictor and
+the caches are the run's configuration on every ISA, so a PE with a profile
+is not a model of the reference core. The AArch64 out-of-order timings are
+the Cortex-X925 guide's, the AArch64 in-order timings the Cortex-A520
+guide's, and the rv64 timings those of the P550 and X60 sources and
+published measurements named below; the x86-64 table is unchanged.
+Dependent-chain and throughput microbenchmarks run under the simulator
+reproduce each entry; they check per-instruction timings, not whole-kernel
+run time against a chip.
+
+- RV64 in-order: SpacemiT X60 (the core in the SpacemiT K1). SpacemiT's X60
+  core page gives an 8-stage, in-order dual-issue pipeline. The instruction
+  values are the upstream LLVM model
+  `llvm/lib/Target/RISCV/RISCVSchedSpacemitX60.td` at commit
+  `3516ad05dfd674d731487cb67bbfe48f7e1fda9c`, whose header states it is
+  "based on documentation of the C908 and experiments on real hardware
+  (bpi-f3)". PR #144730 measured the load, store and atomic values on a
+  BPI-F3 board; the arithmetic and FP values come from the C908
+  documentation as modelled in that file and were checked with
+  llvm-exegesis (PR #137343). The X60 is reported to share the C908's
+  pipeline; that is a report, not a verified fact.
+- RV64 out-of-order: SiFive P550 (the core in the ESWIN EIC7700X). SiFive's
+  P550 product page and P550 8MC data sheet give a thirteen-stage,
+  triple-issue out-of-order pipeline. Chips and Cheese, "Inside SiFive's
+  P550 Microarchitecture" (26 January 2025), measured FP add, multiply and
+  FMA at 4 cycles on two FP pipes, a 32 KB L1D at 3 cycles, and one load
+  plus one store AGU. The integer, divide and FP-divide timings and the
+  seven-pipeline layout are the upstream LLVM model that `sifive-p550` uses,
+  `llvm/lib/Target/RISCV/RISCVSchedSiFiveP500.td` at commit
+  `b76d08a8fc46684c43728eb3c097718d0b6c00b7` and its base
+  `RISCVSchedSiFive8.td`; the PR that added the P550 model (#124639)
+  attributes only the ROB size to the Chips and Cheese measurement. The
+  P550 Core Complex Manual page on sifive.com
+  (`document-file/p550-8mc-core-complex-manual-21g3`) returns 404, so no
+  value below is taken from that manual.
+- AArch64 in-order: Arm Cortex-A520 r0p1, *Arm Cortex-A520 Core Software
+  Optimization Guide*, PJDOC-1505342170-671342, Issue 1.2, 29 May 2023:
+  Section 2.1 (pipeline, printed p. 10-11), Sections 3.2-3.8 (branch, ALU,
+  multiply/divide, loads, stores; p. 12-21), Sections 3.12-3.15 (FP scalar,
+  p. 24-28), Section 4.1 (issue constraints, p. 72), Section 4.7 (SIMD MAC
+  forwarding, p. 74) and Section 4.11 (cache access latencies, p. 77).
+- AArch64 out-of-order: Arm Cortex-X925, *Arm Cortex-X925 Core Software
+  Optimization Guide*, 109842, Issue 5.0, 22 May 2025 (r0p2): Section 2.1
+  and Figure 2-1 (23 issue pipelines, p. 11-12),
+  Table 2-1 (p. 13), Table 3-1 (pipeline symbols, p. 14), Tables 3-2 to 3-8
+  (branch, ALU, multiply/divide, loads, stores; p. 15-20), Tables 3-11 to
+  3-14 (FP, p. 21-24), Sections 3.16-3.17 (ASIMD, p. 25-31), Section 4.1
+  (dispatch constraints, p. 54), Section 4.6 (forwarding regions, p. 56-57)
+  and Section 4.11 (zero-latency MOVs, p. 60-61).
+
+The x86-64 decoder keeps its own table and its micro-ops carry the values
+inline, so every x86-64 result is unchanged; `params/isa/x86_64.yaml`
+restates that table for the record form, and a class it does not list takes
+its `GENERIC` row.
+
+### RV64: SpacemiT X60 (in-order)
+
+Ports: p0/p1 the two integer execution pipes (IEUA and IEUB; p0 also takes
+the branch and integer-divide operations), p2/p3 the two load/store pipes
+(scalar loads and stores dual-issue), p4 the FP pipe. That is the five
+pipelines the LLVM X60 model names; they fit in the in-order core's eight
+port slots.
+
+| class | latency | ports | occupancy | acc |
+|---|---|---|---|---|
+| ALU | 1 | p0,p1 | 0 | 0 |
+| MOV | 1 | p0,p1 | 0 | 0 |
+| LEA | 1 | p0,p1 | 0 | 0 |
+| IMUL | 5 | p0,p1 | 0 | 0 |
+| IMULH | 6 | p0,p1 | 0 | 0 |
+| IDIV | 20 | p0 | 19 | 0 |
+| FADD | 4 | p4 | 0 | 0 |
+| FMUL | 4 | p4 | 0 | 0 |
+| FDIV | 15 | p4 | 14 | 0 |
+| FMA | 5 | p4 | 0 | 0 |
+| VECMOV | 6 | p0,p1,p4 | 0 | 0 |
+| VECALU | 4 | p4 | 0 | 0 |
+| BRANCH | 1 | p0 | 0 | 0 |
+| NOP | 1 | p0,p1 | 0 | 0 |
+| FENCE | 1 | p0,p1 | 0 | 0 |
+| GENERIC | 1 | p0,p1 | 0 | 0 |
+| FADDS | 4 | p4 | 0 | 0 |
+| FADDD | 5 | p4 | 0 | 0 |
+| FMULS | 4 | p4 | 0 | 0 |
+| FMULD | 5 | p4 | 0 | 0 |
+| FMAS | 5 | p4 | 0 | 0 |
+| FMAD | 6 | p4 | 0 | 0 |
+| FDIVS | 15 | p4 | 14 | 0 |
+| FDIVD | 22 | p4 | 21 | 0 |
+| FSQRTS | 15 | p4 | 14 | 0 |
+| FSQRTSD | 22 | p4 | 21 | 0 |
+| CONVERT | 6 | p0,p1,p4 | 0 | 0 |
+| FCMP | 6 | p4 | 0 | 0 |
+| LOAD | 1 | p2,p3 | 0 | 0 |
+| STORE | 1 | p2,p3 | 0 | 0 |
+
+Sources: the LLVM X60 model (commit `3516ad05`) for every row; its header
+names the C908 documentation and experiments on a BPI-F3 board. PR #144730
+measured the load, store and atomic rows on that board; the arithmetic and
+FP rows rest on the C908 documentation and llvm-exegesis (PR #137343). The
+integer divide row keeps the C908 worst case (X-form 20, W-form 12) because
+the hardware probe measured 3-4 cycles (PR #137343 discussion). `IMUL` is
+the 5-cycle MUL; `IMULH` is the 6-cycle MULH/MULHSU/MULHU. `VECMOV` and
+`CONVERT` take the larger of the two directions (FP-to-integer 6 cycles,
+integer-to-FP 4). No row carries `acc`: neither source states an
+accumulator-forwarding path.
+
+### RV64: SiFive P550 (out-of-order)
+
+Ports: p0-p2 the three integer pipes (IEXQ0/1/2; p0 also takes branches,
+p2 the multiply and divide operations), p3/p4 the two FP pipes (FEXQ0/1;
+p4 also takes FP divide and square root), p5 the load pipe and p6 the store
+pipe. That is the seven pipelines the LLVM P500 model names.
+
+| class | latency | ports | occupancy | acc |
+|---|---|---|---|---|
+| ALU | 1 | p0,p1,p2 | 0 | 0 |
+| MOV | 1 | p0,p1,p2 | 0 | 0 |
+| LEA | 1 | p0,p1,p2 | 0 | 0 |
+| IMUL | 3 | p2 | 0 | 0 |
+| IMULH | 3 | p2 | 0 | 0 |
+| IDIV | 35 | p2 | 34 | 0 |
+| FADD | 4 | p3,p4 | 0 | 0 |
+| FMUL | 4 | p3,p4 | 0 | 0 |
+| FDIV | 19 | p4 | 18 | 0 |
+| FMA | 4 | p3,p4 | 0 | 0 |
+| VECMOV | 2 | p2,p3,p4 | 0 | 0 |
+| VECALU | 2 | p3,p4 | 0 | 0 |
+| BRANCH | 1 | p0 | 0 | 0 |
+| NOP | 1 | p0,p1,p2 | 0 | 0 |
+| FENCE | 1 | p0,p1,p2 | 0 | 0 |
+| GENERIC | 1 | p0,p1,p2 | 0 | 0 |
+| FADDS | 4 | p3,p4 | 0 | 0 |
+| FADDD | 4 | p3,p4 | 0 | 0 |
+| FMULS | 4 | p3,p4 | 0 | 0 |
+| FMULD | 4 | p3,p4 | 0 | 0 |
+| FMAS | 4 | p3,p4 | 0 | 0 |
+| FMAD | 4 | p3,p4 | 0 | 0 |
+| FDIVS | 19 | p4 | 18 | 0 |
+| FDIVD | 33 | p4 | 32 | 0 |
+| FSQRTS | 18 | p4 | 17 | 0 |
+| FSQRTSD | 33 | p4 | 32 | 0 |
+| CONVERT | 2 | p2,p3,p4 | 0 | 0 |
+| FCMP | 2 | p3 | 0 | 0 |
+| LOAD | 1 | p5 | 0 | 0 |
+| STORE | 1 | p6 | 0 | 0 |
+
+Sources: the LLVM P500 model (`RISCVSchedSiFiveP500.td` commit `b76d08a8`
+and its base `RISCVSchedSiFive8.td`) for every row; Chips and Cheese's
+measurement for FP add/multiply/FMA 4 cycles and the L1D; SiFive's product
+page and 8MC data sheet for the thirteen-stage, triple-issue pipeline. The
+occupancy is the model's release interval minus one (IDIV 34, FDIVS 18,
+FDIVD 32, FSQRTS 17, FSQRTSD 32). No row carries `acc`: no P550 source
+states an accumulator-forwarding path.
+
+### AArch64: Arm Cortex-A520 (in-order)
+
+Ports: p0/p1 the two integer ALU pipes, p2 the MAC pipe (also the single
+VMAC0 pipe), p3 the DIV and VMC pipe (integer divide and FP divide/square
+root), p4 the Load/Store pipe (stores and one load per cycle), p5 the Load
+pipe, p6 the VALU0 pipe, p7 the Branch and PAC pipe. The A520 shares a VPU
+between the cores of a complex; the table is the single-core figure.
+
+| class | latency | ports | occupancy | acc |
+|---|---|---|---|---|
+| ALU | 1 | p0,p1 | 0 | 0 |
+| MOV | 1 | p0,p1 | 0 | 0 |
+| LEA | 1 | p0,p1 | 0 | 0 |
+| IMUL | 4 | p2 | 1 | 0 |
+| IMULH | 6 | p2 | 3 | 0 |
+| MAC | 4 | p2 | 1 | 2 |
+| IDIV | 20 | p3 | 19 | 0 |
+| FADD | 4 | p6 | 0 | 0 |
+| FMUL | 4 | p2 | 0 | 0 |
+| FDIV | 13 | p3 | 4 | 0 |
+| FMA | 4 | p2 | 0 | 0 |
+| VECMOV | 3 | p6 | 0 | 0 |
+| VECALU | 4 | p6 | 0 | 0 |
+| BRANCH | 1 | p7 | 0 | 0 |
+| NOP | 1 | p0,p1 | 0 | 0 |
+| FENCE | 1 | p0,p1 | 0 | 0 |
+| GENERIC | 1 | p0,p1 | 0 | 0 |
+| FADDS | 4 | p6 | 0 | 0 |
+| FADDD | 4 | p6 | 0 | 0 |
+| FMULS | 4 | p2 | 0 | 0 |
+| FMULD | 4 | p2 | 0 | 0 |
+| FMAS | 4 | p2 | 0 | 0 |
+| FMAD | 4 | p2 | 0 | 0 |
+| FDIVS | 13 | p3 | 4 | 0 |
+| FDIVD | 22 | p3 | 9 | 0 |
+| FSQRTS | 14 | p3 | 4 | 0 |
+| FSQRTSD | 25 | p3 | 9 | 0 |
+| CONVERT | 4 | p6 | 0 | 0 |
+| FCMP | 1 | p6 | 0 | 0 |
+| LOAD | 1 | p4,p5 | 0 | 0 |
+| STORE | 1 | p4 | 0 | 0 |
+
+Sources: Table 3-3 note 1 (integer MAC accumulator forwarding, p. 15);
+Table 3-11 (p. 24-25); Table 3-12 (p. 25); Table 3-6/3-7 (p. 18-21);
+Table 4-1 (cache latencies, p. 77). The A520's FP classes carry no `acc`:
+the guide states accumulate forwarding only for integer MAC operations.
+
+### AArch64: Arm Cortex-X925 (out-of-order)
+
+Ports: p0-p2 Branch 0/1/2, p3-p8 Integer Single-Cycle 0..5, p9 Integer
+Single/Multi-Cycle 0, p10 Integer Single/Multi-Cycle 1, p11-p12 Load/Store
+0/1 (store address generation), p13-p14 Load 2/3, p15-p16 Store data 0/1,
+p17-p22 FP/ASIMD 0..5. That is all 23 issue pipelines of Figure 2-1 and
+Table 2-1. PIMID's out-of-order PE size is still the run's YAML (issue
+width, ROB, queues); the profile sets only the execution pipes.
+
+| class | latency | ports | occupancy | acc |
+|---|---|---|---|---|
+| ALU | 1 | p3-p10 | 0 | 0 |
+| MOV | 1 | p3-p10 | 0 | 0 |
+| LEA | 1 | p3-p10 | 0 | 0 |
+| IMUL | 2 | p3,p5,p7,p9 | 0 | 0 |
+| IMULH | 3 | p3,p5,p7,p9 | 0 | 0 |
+| MAC | 3 | p3,p5,p7,p9 | 0 | 1 |
+| IDIV | 20 | p9 | 19 | 0 |
+| FADD | 2 | p17-p22 | 0 | 0 |
+| FMUL | 3 | p17-p22 | 0 | 0 |
+| FDIV | 8 | p18 | 0 | 0 |
+| FMA | 4 | p17-p22 | 0 | 2 |
+| VECMOV | 2 | p17-p22 | 0 | 0 |
+| VECALU | 2 | p17-p22 | 0 | 0 |
+| BRANCH | 2 | p0-p2 | 0 | 0 |
+| NOP | 1 | p3-p10 | 0 | 0 |
+| FENCE | 1 | p3-p10 | 0 | 0 |
+| GENERIC | 1 | p3-p10 | 0 | 0 |
+| FADDS | 2 | p17-p22 | 0 | 0 |
+| FADDD | 2 | p17-p22 | 0 | 0 |
+| FMULS | 3 | p17-p22 | 0 | 0 |
+| FMULD | 3 | p17-p22 | 0 | 0 |
+| FMAS | 4 | p17-p22 | 0 | 2 |
+| FMAD | 4 | p17-p22 | 0 | 2 |
+| FDIVS | 8 | p18 | 0 | 0 |
+| FDIVD | 12 | p18 | 0 | 0 |
+| FSQRTS | 8 | p18 | 0 | 0 |
+| FSQRTSD | 12 | p18 | 0 | 0 |
+| CONVERT | 3 | p17-p22 | 0 | 0 |
+| FCMP | 2 | p17,p18 | 0 | 0 |
+| LOAD | 1 | p11-p14 | 0 | 0 |
+| STORE | 1 | p11,p12 | 0 | 0 |
+| STORE_DATA | 1 | p15,p16 | 0 | 0 |
+
+Sources: Table 3-3 (ALU, p. 15-16); Table 3-4 and note 2 (multiply,
+multiply-accumulate and divide, p. 16); Table 3-7 (loads, p. 18-19);
+Table 3-8 (stores and the address/data split, p. 20); Table 3-11 and note 2
+(FP arithmetic, multiply, FMA 4(2), divide and square root, p. 21-22);
+Table 3-12 (FP convert and compare, p. 22-23); Table 3-16 (ASIMD,
+p. 26-28). FP divide and square root take one instruction per cycle in the
+guide's throughput column, so their occupancy is 0. The guide's accumulator
+sentences are quoted in `params/isa/aarch64.yaml`.
+
+### Micro-op rules and what the model cannot express
+
+The decoders turn the reference cores' micro-op rules into micro-ops where
+the DynUop form can carry them: an integer `LDP`/`STP` is one memory
+operation and a SIMD&FP pair two (aarch64_decoder.h); a load or store with
+writeback emits the access plus an ALU uop for the base; a register-offset
+address is a second address source of the same load/store micro-op (one
+memory access, no extra uop); an FMA
+reads three sources (the aarch64 decoder also reads the destination of
+`FMLA`/`FMLS`); an atomic is a load, the compute and a store; a fence is a
+serializing fence uop; and a load's result is timed by the cache model, not
+by a per-class latency. On rv64 a load or store is one micro-op and one
+QEMU memory callback; neither the X60 nor the P550 source gives a store
+address/data split, an AMO split or an LR/SC split, so an AMO keeps the
+load+compute+store form that keeps QEMU's memory accesses equal. The X60
+LSU dual-issues scalar loads and stores; the P550 has one load AGU and one
+store AGU. A RISC-V address is base + immediate, so there is no
+register-offset form to charge as an extra uop.
+
+What the profiles do not express:
+
+- Dual-issue pairing rules that are not port exclusions: the A520's issue
+  queue (three entries, at most two ALU, two load, one store and two VPU
+  operations co-issued per cycle; Section 4.1, p. 72), the X925's dispatch
+  limits (10 MOPs and 20 uOPs per cycle, at most 9 S/B, 3 M, 9 V and 8 L
+  uOPs; Section 4.1, p. 54), the X60's two-in-order-issue pairing beyond
+  its single ports, and the P550's three integer and two FP pipes as one
+  issue per port per cycle. PIMID models a port as
+  one uop per cycle and the core's issue width; the pairing and dispatch
+  group rules are coarser.
+- The A520's second VPU issue slot: the guide's two-core complex has VALU0
+  and VMAC0 (and VALU1/VMAC1 in the 2x128-bit configuration); the
+  single-core model gives the VALU pipe p6 and the MAC/VMAC pipe p2, so one
+  FP arithmetic operation and one MAC can co-issue, but two VALU-class
+  operations cannot. Eight ports also merge the A520's integer MAC with
+  VMAC0 (p2) and its integer DIV with VMC (p3); the guide lists them as
+  separate pipelines.
+- The A520 merged core: two A520 cores can share the vector/FP datapath
+  (and the L2 TLB). The profile is the single-core figure; a merged pair's
+  VPU contention between cores is not modelled.
+- AArch64 shift/extend ALU forms: the reference tables give 1-2 cycles for
+  extended and shifted ALU forms; the shared `ALU` class uses the basic ALU
+  latency. The A520/X925 W-form and X-form integer multiply/MAC also share
+  one class, which takes the X-form latency.
+- Variable-latency units: integer divide on every reference core and FP
+  divide/square root on the X60 and the P550 are data-dependent. The table
+  entry is the documented maximum, and the occupancy is the corresponding
+  maximum repeat interval. A dependent chain of short divisions runs faster
+  than the table.
+- The load-to-use path: PIMID times a load as issue + L1 hit latency (the
+  cache model's `getHitLatency`) and the profile's LOAD port; A520 publishes
+  a 2-cycle L1 load (2 best case, 4 normal; Table 4-1), X925 4 cycles
+  (5 for a literal load), the X60 model 3 cycles and the P550 measurement
+  3 cycles. The profile's LOAD latency is not a load-to-use field; PIMID
+  does not model the pointer-chasing forwarding path or the A520/X925
+  alignment penalties, and does not change its cache model.
+- Register-file forwarding details (A520's VALU/MAC forwarding, X925's
+  forwarding regions of Section 4.6, the X60's and P550's bypass networks)
+  beyond the FMA and MAC accumulator fields; the X925's zero-latency MOV
+  subset (Section 4.11) is folded into the MOV class. The A520's SIMD MAC
+  forwarding (Section 4.7) and the X925's ASIMD MAC notes are vector integer
+  MLA/MUL behavior; the decoder's `VECALU` class does not separate those
+  forms, so they carry no acc.
+- Store micro-op split: the X925 splits a store MOP into store address and
+  store data uOPs. The decoder still emits one UOP_STORE (so QEMU's memory
+  callbacks and `memMismatch` stay one for one); the out-of-order core
+  charges the second issue on the `STORE_DATA` pipes for a profile that
+  names them. The A520, the X60 and the P550 keep one store micro-op: their
+  public sources give no address/data split.
+- Units with a throughput below one instruction per pipe that the class set
+  does not separate: the X925's ASIMD FP divide (1/2 to 1/8) and structure
+  stores, and the A520's ASIMD divides, load/store multiple and crypto
+  units, are carried by `VECALU`, `STORE` or `VECMOV` rows whose other
+  members are pipelined, so those rows keep occupancy 0. The scalar divide
+  and square-root rows above carry the table's own throughput.
+- The A520 and X925 instruction fusion pairs (AES, CMP+B.cond, MOVPRFX,
+  NOP+instruction) are not modelled; the decoder emits the instructions
+  separately.
+- The exact ROB/queue sizes of the reference cores: core size stays the
+  run's configuration for every ISA. The X925 is 10 MOPs wide; PIMID's
+  out-of-order PE width is read from its YAML.
 
 The OpenMP runtime's entry points are read the same way on every ISA: the
 team size of `GOMP_parallel` is the third integer argument (`%rdx` on x86-64,

@@ -2142,9 +2142,12 @@ static void InitSystem(Config& config) {
                          * the granule the instruction-cache reads are counted at. REQUIRED. */
                         uint32_t inoFetchBytes = config.get<uint32_t>(prefix + "fetchBytesPerCycle");
                         if (inoFetchBytes == 0) panic("%s: fetchBytesPerCycle must be >= 1 (core record in_order.fetch_width_bytes)", group);
+                        /* (1.14.16) the micro-op profile for this core model, emitted by PIMID from
+                         * params/isa/<isa>.yaml. An absent key keeps the x86-64 table. */
+                        const char* isaProfile = config.get<const char*>(prefix + "isaProfile", "");
                         InOrderCore* tcore = new (&inOrderCores[j]) InOrderCore(ic, dc, domain, name, issueWidth,
                                                                                 mispredPenalty, resteerPenalty,
-                                                                                staticNotTaken);
+                                                                                staticNotTaken, isaProfile);
                         tcore->setFetchChunkBytes(inoFetchBytes);
                         tcore->setFpuCapability(grpHasFpu, grpFpEmul);   // 1.11.43 (E23)
                         zinfo->eventRecorders[coreIdx] = tcore->getEventRecorder();
@@ -2167,7 +2170,8 @@ static void InitSystem(Config& config) {
                         oooSizes.window = config.get<uint32_t>(prefix + "windowEntries", oooSizes.window);
                         oooSizes.fillBuffers = config.get<uint32_t>(prefix + "fillBuffers", oooSizes.fillBuffers);
                         oooSizes.storeBuffer = config.get<bool>(prefix + "storeBuffer", oooSizes.storeBuffer);
-                        OOOCore* ocore = new (&oooCores[j]) OOOCore(ic, dc, name, oooMispredPenalty, oooFetchBytes, oooSizes);
+                        const char* oooIsaProfile = config.get<const char*>(prefix + "isaProfile", "");
+                        OOOCore* ocore = new (&oooCores[j]) OOOCore(ic, dc, name, oooMispredPenalty, oooFetchBytes, oooSizes, oooIsaProfile);
                         ocore->setFpuCapability(grpHasFpu, grpFpEmul);   // 1.11.47 (L203)
                         zinfo->eventRecorders[coreIdx] = ocore->getEventRecorder();
                         zinfo->eventRecorders[coreIdx]->setSourceId(coreIdx);

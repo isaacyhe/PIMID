@@ -235,6 +235,7 @@ pim:
 | `pim.pe.type` | string | `"in_order_core"` | PE core type. See [PE Types](#pe-types). |
 | `pim.pe.core_type` | string | - | Alias for `pim.pe.type`; giving both is refused (1.11.106). |
 | `pim.pe.isa` | string | `"x86_64"` | The run's PE instruction set (1.14.14): `x86_64`, `rv64` or `aarch64`. One guest process runs in SE mode, so its host threads and its PE threads share the ISA; a device node may give the key, but every node and the top level must agree. (1.14.15) All three values are accepted in SE mode; a guest kernel (`os: linux`) runs `x86_64` only and refuses a non-x86 value, naming this key. `rv64` needs the cross-built guest (`scripts/build_guest_isa.sh rv64`) and `qemu-riscv64`; `aarch64` needs `scripts/build_guest_isa.sh aarch64` and `qemu-aarch64`. Env `PIMID_PE_ISA` overrides the YAML value. See [cores.md](cores.md#pe-instruction-set-pimpeisa). |
+| `pim.pe.isa_profile` | string or map | the ISA's file | (1.14.16) Replaces the run's micro-op profile: a scalar names a file under `params/isa/` (with or without `.yaml`); a map may give `file:` and/or `in_order:` and `ooo:` entries. An entry is a class name (`ALU`, `FADDD`, `FDIVS`, `LOAD`, ...) with any of `latency`, `ports` (`[p0, p1]` or `p0,p1`), `occupancy`, `acc`; fields not given keep the base entry. The profile is one for the run: the key may be given at the top level (device scope) or on a node (system scope), and every node shares the resolution. See [cores.md](cores.md#per-isa-micro-op-profiles) and [below](#pimpeisa_profile). |
 | `pim.pe.count` | int | `4` | Number of processing elements. |
 | `pim.pe.frequency_mhz` | int | `2000` | PE clock frequency in MHz. Overrides `system.frequency_mhz`. `noc.clock_mhz`, when given, overrides both. |
 | `pim.pe.pg` | bool | `false` | Power-gate the PE cores and their private caches over their measured idle residency. The shared L2/L3 gate with them unless `cache.pg: false`. |
@@ -242,6 +243,44 @@ pim:
 | `pim.pe.arch_int_regs` | int | `16` | Architectural integer registers the power model prices (McPAT's register file). Default 16, the simulated x86-64 guest's count (since 1.11.97; it was 32). The timing model executes x86-64 whatever the value; a set value is printed as the user's. Must be >= 1. In a co-simulation it prices every host -- the host node on the per-node path (since 1.11.94) and the host of the `trace` method's power path (since 1.12.2; McPAT's built-in 32 before) -- and it is the default of every device node, which may set its own (`system.devices[].pim.pe.arch_int_regs`, 1.11.107); the device's own value prices it on both power paths (the `trace` path since 1.12.2, with the node's `lanes`, `imem_bytes` and `operand_width`). |
 | `pim.pe.arch_fp_regs` | int | `16` | Architectural floating-point registers the power model prices; as `arch_int_regs`. |
 | `pim.pe.element_bits` | int | - | Withdrawn: refused (rc 1). The element's datapath width is `pim.pe.operand_width`, which the timing model reads; a second name let the two halves disagree. |
+
+### pim.pe.isa_profile
+
+(1.14.16) The run's micro-op profile: one table per ISA and core model in
+`params/isa/<isa>.yaml` (`in_order:` and `ooo:`). Each entry gives a class's
+`latency` (cycles), `ports` (a list of `p0`..`p31`, or a comma-separated
+string), `occupancy` (cycles a non-pipelined unit stays busy; default 0) and
+`acc` (FMA accumulate-forwarding latency; default 0). A class the table does
+not list takes its `GENERIC` entry. The 32-bit mask holds the Cortex-X925's
+23 issue pipelines (p0..p22); the x86-64 decoder's six ports are unchanged.
+
+A profile gives a reference core's instruction timings only. Core size --
+issue width, ROB and queue sizes, fetch width, branch predictor, caches --
+is the run's configuration on every ISA. The AArch64 out-of-order timings
+are the Cortex-X925 guide's; the AArch64 in-order
+timings the Cortex-A520 guide's; the rv64 timings the
+SiFive P550 and SpacemiT X60 sources named in
+[cores.md](cores.md#per-isa-micro-op-profiles); the x86-64 table is
+unchanged. The microbenchmarks verify per-instruction timings, not
+whole-kernel run time against a chip.
+
+The key replaces the whole file when
+given as a string, or single entries when given as a map:
+
+```yaml
+pim:
+  pe:
+    isa_profile:
+      file: my-aarch64.yaml          # optional: whole file under params/isa/
+      in_order:
+        FMAD: {latency: 9}           # one entry; other fields keep the base
+      ooo:
+        FADDD: {latency: 6, ports: [p6, p7]}
+```
+
+The key is run-wide; device scope gives it at the top level and system scope on a device/host node. The x86-64 decoder
+carries its values inline and its table is unchanged, so an x86-64 entry has
+no timing effect; the other two ISAs read their profile per micro-op class.
 
 **ALU Scaling Factors** (only meaningful for `alu_core`):
 

@@ -521,6 +521,7 @@ static int validateTechNodeNm(int node_nm, const char* what);  // 1.11.17: singl
 static pimid::params::CacheRecord g_cache_rec;      // 1.11.95: loaded by applyCacheRecord() right after config load
 static bool g_cache_rec_loaded = false;
 static pimid::params::CoreRecord g_core_rec;        // 1.11.97: loaded by applyCoreRecord() right after config load
+static pimid::params::IsaProfileRecord g_isa_rec;   // (1.14.16): loaded by applyIsaProfile() right after it
 /* 1.11.97: the in-order execute-depth penalty in force for the run (record,
  * else core.in_order.mispredict_penalty_cycles), set by applyCoreRecord().
  * The power side's in-order pipeline depth reads it; -1 until applied. */
@@ -3580,7 +3581,8 @@ static std::string yamlBranchPredictor(const YAML::Node& n, const std::string& p
  * eight hierarchy words, <name> one of the six bridge names, [] a list entry.
  * Free maps (anything beneath them is the user's): workload.env, the node
  * workload.env maps, power.mcpat_overrides (its names are checked separately),
- * pim.mapping.map, pim.mc.groups.
+ * pim.mapping.map, pim.mc.groups, pim.pe.isa_profile (class names and values
+ * are checked where it is read).
  * 1.12.1: + pim.pe.branch_predictor (so a node takes it too) and
  * system.hosts[].branch_predictor, read; + core.in_order.branch_predictor,
  * listed only so that its own refusal, which names the key that exists,
@@ -3622,7 +3624,8 @@ static const char* kSchemaPaths[] = {
     "pim.mapping.map", "pim.mapping.mem_orgs_per_pe", "pim.mapping.mode", "pim.mapping.pes_per_mem_org", "pim.mc.activation_window", "pim.mc.bandwidth_mbs", "pim.mc.bank_parallel.channel_is_device", "pim.mc.clock_gear", "pim.mc.epoch_replay",
     "pim.mc.groups", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
     "pim.pe.access_factor", "pim.pe.arch_fp_regs", "pim.pe.arch_int_regs", "pim.pe.bit_serial", "pim.pe.branch_predictor", "pim.pe.compute_factor", "pim.pe.core_type", "pim.pe.count", "pim.pe.element_bits",
-    "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.issue_width", "pim.pe.lanes",
+    "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.isa_profile", "pim.pe.isa_profile.file",
+    "pim.pe.isa_profile.in_order", "pim.pe.isa_profile.ooo", "pim.pe.issue_width", "pim.pe.lanes",
     "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
@@ -3716,7 +3719,7 @@ static const char* kSchemaPaths[] = {
     "technology.node_nm",
     "workload.args", "workload.binary", "workload.env", "workload.mpi_image_data", "workload.mpi_ranks", "workload.mpich_path", "workload.type",
 };
-static const char* kSchemaFreeMaps[] = { "workload.env", "power.mcpat_overrides", "pim.mapping.map", "pim.mc.groups",
+static const char* kSchemaFreeMaps[] = { "workload.env", "power.mcpat_overrides", "pim.mapping.map", "pim.mc.groups", "pim.pe.isa_profile",
                                          "simulation.pim_runtime.barrier_table", "simulation.pim_runtime.reduction_table",   // 1.12.18
                                          "system.hosts[].workload.env", "system.devices[].workload.env", "system.memories[].workload.env",
                                          "system.hosts[].os_config.event_cycles" };   // 1.13.2: its classes are checked where it is read
@@ -4192,6 +4195,11 @@ struct UnifiedConfig {
     int    core_ooo_mispredict_penalty     = -1;   // core.ooo.mispredict_penalty_cycles
     int    core_ooo_fetch_width_bytes      = -1;   // core.ooo.fetch_width_bytes
     int    core_inorder_fetch_width_bytes  = -1;   // core record in_order.fetch_width_bytes (record only; PIMID (1.12.71))
+    /* (1.14.16) pim.pe.isa_profile: the run's micro-op profile file (empty:
+     * params/isa/<isa>.yaml) and the per-entry overrides, already sorted by
+     * core model and class name. */
+    std::string isa_profile_file;
+    std::map<std::string, pimid::params::IsaClassRecord> isa_profile_in_order, isa_profile_ooo;
 
     // System configuration
     int frequency_mhz;
@@ -5970,6 +5978,70 @@ static int applyCoreRecord(UnifiedConfig& config) {
         for (const auto& n : config.system_nodes)
             if (n.core_type == "in_order_core")
                 bpLine(n.name + ": ", n.inorder_branch_predictor, n.inorder_branch_predictor_src);
+    }
+    return 0;
+}
+
+/* (1.14.16) Load params/isa/<isa>.yaml and apply the run's
+ * pim.pe.isa_profile entries. The resolved tables are emitted to zsim as one
+ * `isaProfile` key per InOrder/OOO core group; each core reads its own model's
+ * table. The x86-64 file reproduces the decoder's unchanged table. */
+static int applyIsaProfile(UnifiedConfig& config) {
+    std::string err;
+    if (!pimid::params::loadIsaProfile(config.pe_isa, config.isa_profile_file, g_isa_rec, err)) {
+        std::cerr << "[params] FATAL: " << err << std::endl;
+        return 1;
+    }
+    auto merge = [&](pimid::params::IsaModelRecord& base,
+                     const std::map<std::string, pimid::params::IsaClassRecord>& ov,
+                     const char* model) -> bool {
+        for (const auto& kv : ov) {
+            auto it = base.classes.find(kv.first);
+            pimid::params::IsaClassRecord r;
+            if (it != base.classes.end()) {
+                r = it->second;
+            } else {
+                auto g = base.classes.find("GENERIC");
+                if (g == base.classes.end()) {
+                    std::cerr << "[params] FATAL: isa profile " << g_isa_rec.file << ": " << model
+                              << " has no GENERIC entry to take '" << kv.first << "' from" << std::endl;
+                    return false;
+                }
+                r = g->second;
+            }
+            const pimid::params::IsaClassRecord& o = kv.second;
+            if (o.latency >= 0) r.latency = o.latency;
+            if (o.ports > 0) r.ports = o.ports;
+            if (o.occupancy >= 0) r.occupancy = o.occupancy;
+            if (o.acc_latency >= 0) r.acc_latency = o.acc_latency;
+            if (r.latency < 0 || r.ports <= 0 || r.occupancy < 0 || r.acc_latency < 0) {
+                std::cerr << "[params] FATAL: isa profile " << g_isa_rec.file << ": " << model << "." << kv.first
+                          << " needs latency, ports, occupancy and acc (the last two may be 0)" << std::endl;
+                return false;
+            }
+            if (r.acc_latency > r.latency) {
+                std::cerr << "[params] FATAL: isa profile " << g_isa_rec.file << ": " << model << "." << kv.first
+                          << ".acc " << r.acc_latency << " exceeds its latency " << r.latency << std::endl;
+                return false;
+            }
+            base.classes[kv.first] = r;
+        }
+        return true;
+    };
+    if (!merge(g_isa_rec.in_order, config.isa_profile_in_order, "in_order") ||
+        !merge(g_isa_rec.ooo, config.isa_profile_ooo, "ooo"))
+        return 1;
+    /* The x86-64 table is the decoder's unchanged one and its micro-ops carry
+     * it inline; print the record line only where a profile is actually read,
+     * so an x86-64 run's output keeps its lines. */
+    const bool overridden = !config.isa_profile_file.empty() || !config.isa_profile_in_order.empty() ||
+                            !config.isa_profile_ooo.empty();
+    if (config.pe_isa != "x86_64" || overridden) {
+        std::cout << "[params] isa profile " << g_isa_rec.file << " (" << g_isa_rec.isa << "): in_order "
+                  << g_isa_rec.in_order.classes.size() << " class entry(ies), ooo " << g_isa_rec.ooo.classes.size()
+                  << " class entry(ies)";
+        if (overridden) std::cout << "; pim.pe.isa_profile overrides applied";
+        std::cout << std::endl;
     }
     return 0;
 }
@@ -21566,6 +21638,12 @@ public:
         if (config_.enable_l2) l2_latency = std::max(1, l2_latency);
         if (config_.enable_l3) l3_latency = std::max(1, l3_latency);
 
+        // (1.14.16) the two micro-op profiles emitted for this run's ISA,
+        // one per decoded core model (params/isa/<isa>.yaml, resolved by
+        // applyIsaProfile()).
+        const std::string isaProfInOrder = pimid::params::renderIsaProfile(g_isa_rec, true);
+        const std::string isaProfOoo = pimid::params::renderIsaProfile(g_isa_rec, false);
+
         cfg << "// Auto-generated ZSim config by PIMID (QEMU mode)\n";
         cfg << "// Memory: " << config_.memory_tech << ", PEs: " << config_.num_pes << "\n";
         cfg << "// Frequency: " << config_.frequency_mhz << " MHz\n\n";
@@ -21627,12 +21705,14 @@ public:
                 cfg << "            fetchBytesPerCycle = " << config_.core_inorder_fetch_width_bytes << ";\n";
                 // 1.12.1: pag | none (pim.pe.branch_predictor, else the core record).
                 cfg << "            branchPredictor = \"" << inorderBpForZsim(config_.inorder_branch_predictor, "pim_pes") << "\";\n";
+                cfg << "            isaProfile = \"" << isaProfInOrder << "\";\n";   // (1.14.16)
             } else if (core_type == "OoO") {
                 // 1.11.97: wrong-path depth = penalty x fetch width (core record).
                 // 1.12.0 (#50 (b)): the penalty is also the TOTAL mispredict redirect cost.
                 cfg << "            mispredPenalty = " << config_.core_ooo_mispredict_penalty << ";\n";
                 cfg << "            fetchBytesPerCycle = " << config_.core_ooo_fetch_width_bytes << ";\n";
                 cfg << "            fillBuffers = " << g_core_rec.ooo.l1d_fill_buffers << ";\n";   // (1.12.189): the PE's L1D fill buffers (core record ooo)
+                cfg << "            isaProfile = \"" << isaProfOoo << "\";\n";   // (1.14.16)
             }
         }
         // Null cores: no per-core attributes beyond type + count
@@ -22615,6 +22695,10 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
     int total_cores = 0;
     for (const auto& n : config.system_nodes) total_cores += n.num_cores;
 
+    // (1.14.16) the run's two micro-op profiles, one per decoded core model.
+    const std::string isaProfInOrder = pimid::params::renderIsaProfile(g_isa_rec, true);
+    const std::string isaProfOoo = pimid::params::renderIsaProfile(g_isa_rec, false);
+
     cfg << "// Auto-generated ZSim config by PIMID (System multi-node mode)\n";
     cfg << "// Nodes: " << config.system_nodes.size() << ", Total cores: " << total_cores << "\n";
     cfg << "// Reference frequency: " << ref_freq << " MHz\n\n";
@@ -22717,6 +22801,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 cfg << "            fetchBytesPerCycle = " << config.core_inorder_fetch_width_bytes << ";\n";
                 // 1.12.1: the node's own predictor (host or device), pag | none.
                 cfg << "            branchPredictor = \"" << inorderBpForZsim(node.inorder_branch_predictor, group_name) << "\";\n";
+                cfg << "            isaProfile = \"" << isaProfInOrder << "\";\n";   // (1.14.16)
             } else if (core_type == "OoO") {
                 // 1.11.97: wrong-path depth = penalty x fetch width (core record).
                 // 1.12.0 (#50 (b)): the penalty is also the TOTAL mispredict redirect cost.
@@ -22733,6 +22818,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                     cfg << "            fillBuffers = " << oh.l1d_fill_buffers << ";\n";
                     cfg << "            storeBuffer = " << (oh.store_buffer ? "true" : "false") << ";\n";
                 }
+                cfg << "            isaProfile = \"" << isaProfOoo << "\";\n";   // (1.14.16)
             }
         }
 
@@ -23673,6 +23759,112 @@ struct DeviceParseScope {
     std::string* cache_dir = nullptr;    // the run's cache.dir (top level only)
 };
 
+/* (1.14.16) pim.pe.isa_profile: a whole profile file (a scalar, or the map's
+ * `file:`) and/or single class entries for the in-order and the out-of-order
+ * core model. Field values given here replace the base entry's; absent fields
+ * keep the base. Parsed before applyIsaProfile() loads the base and emits the
+ * resolved tables to zsim. */
+static int isaProfilePorts(const YAML::Node& n, uint32_t& mask, const std::string& where) {
+    mask = 0;
+    auto add = [&](const std::string& w) -> bool {
+        const bool two = (w.size() == 3 && w[1] >= '0' && w[1] <= '9' && w[2] >= '0' && w[2] <= '9');
+        if ((w.size() != 2 && !two) || w[0] != 'p' || w[1] < '0' || w[1] > '9') {
+            std::cerr << "Error: " << where << ": port '" << w << "' is not p0..p31" << std::endl;
+            return false;
+        }
+        const int port = two ? ((w[1] - '0') * 10 + (w[2] - '0')) : (w[1] - '0');
+        if (port > 31) {
+            std::cerr << "Error: " << where << ": port '" << w << "' is not p0..p31" << std::endl;
+            return false;
+        }
+        mask |= 1u << port;
+        return true;
+    };
+    if (n.IsSequence()) {
+        for (const auto& p : n) if (!p.IsScalar() || !add(p.Scalar())) return 1;
+    } else if (n.IsScalar()) {
+        std::string s = n.Scalar();
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find(',', pos);
+            const std::string w = s.substr(pos, (c == std::string::npos ? s.size() : c) - pos);
+            if (!w.empty() && !add(w)) return 1;
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    } else {
+        std::cerr << "Error: " << where << " is not a port list" << std::endl;
+        return 1;
+    }
+    if (!mask) { std::cerr << "Error: " << where << " is empty" << std::endl; return 1; }
+    return 0;
+}
+
+static int parseIsaProfileModel(const YAML::Node& n, const std::string& model,
+                                std::map<std::string, pimid::params::IsaClassRecord>& out,
+                                const std::string& pfx) {
+    if (!n || !n.IsMap()) {
+        std::cerr << "Error: " << pfx << " must be a map of class entries" << std::endl;
+        return 1;
+    }
+    const auto& names = pimid::params::isaProfileClassNames();
+    for (const auto& kv : n) {
+        const std::string cls = kv.first.as<std::string>();
+        if (std::find(names.begin(), names.end(), cls) == names.end()) {
+            std::cerr << "Error: " << pfx << "." << cls << " is not a profile class ("
+                      << "see docs/cores.md)" << std::endl;
+            return 1;
+        }
+        const YAML::Node e = kv.second;
+        if (!e.IsMap()) {
+            std::cerr << "Error: " << pfx << "." << cls << " is not a map" << std::endl;
+            return 1;
+        }
+        for (const auto& f : e) {
+            const std::string k = f.first.as<std::string>();
+            if (k != "latency" && k != "ports" && k != "occupancy" && k != "acc") {
+                std::cerr << "Error: " << pfx << "." << cls << "." << k
+                          << " is not a field (latency, ports, occupancy, acc)" << std::endl;
+                return 1;
+            }
+        }
+        pimid::params::IsaClassRecord r = out[cls];
+        r.latency     = yamlInt(e["latency"], r.latency, pfx + "." + cls + ".latency");
+        r.occupancy   = yamlInt(e["occupancy"], r.occupancy, pfx + "." + cls + ".occupancy");
+        r.acc_latency = yamlInt(e["acc"], r.acc_latency, pfx + "." + cls + ".acc");
+        if (e["ports"] && isaProfilePorts(e["ports"], r.ports, pfx + "." + cls + ".ports") != 0) return 1;
+        if (r.latency > 255 || r.occupancy > 255 || r.acc_latency > 255 ||
+            (r.ports == 0 && e["ports"])) {
+            std::cerr << "Error: " << pfx << "." << cls << " has a value outside 0..255" << std::endl;
+            return 1;
+        }
+        out[cls] = r;
+    }
+    return 0;
+}
+
+static int parseIsaProfileKey(const YAML::Node& n, UnifiedConfig& config, const std::string& pfx) {
+    if (n.IsScalar()) {
+        config.isa_profile_file = n.Scalar();
+        return 0;
+    }
+    if (!n.IsMap()) {
+        std::cerr << "Error: " << pfx << " must be a file name or a map with 'file', 'in_order' and 'ooo'" << std::endl;
+        return 1;
+    }
+    for (const auto& kv : n) {
+        const std::string k = kv.first.as<std::string>();
+        if (k != "file" && k != "in_order" && k != "ooo") {
+            std::cerr << "Error: " << pfx << "." << k << " is not a field (file, in_order, ooo)" << std::endl;
+            return 1;
+        }
+    }
+    if (n["file"]) config.isa_profile_file = n["file"].as<std::string>();
+    if (n["in_order"] && parseIsaProfileModel(n["in_order"], "in_order", config.isa_profile_in_order, pfx + ".in_order") != 0) return 1;
+    if (n["ooo"] && parseIsaProfileModel(n["ooo"], "ooo", config.isa_profile_ooo, pfx + ".ooo") != 0) return 1;
+    return 0;
+}
+
 static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const DeviceParseScope& sc) {
     if (root["pim"]) {
         if (root["pim"]["pe"]) {
@@ -23707,6 +23899,14 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
                                  "\"aarch64\" (got \"" << config.pe_isa << "\")." << std::endl;
                     return 1;
                 }
+            }
+            /* (1.14.16) the micro-op profile is one for the run (its ISA and
+             * both core models). Like pim.pe.isa it may be given at the top
+             * level (device scope) or on a node (system scope); every node
+             * shares the one resolution, and later entries merge over
+             * earlier ones. */
+            if (root["pim"]["pe"]["isa_profile"]) {
+                if (parseIsaProfileKey(root["pim"]["pe"]["isa_profile"], config, sc.pfx + "pim.pe.isa_profile") != 0) return 1;
             }
             // PE frequency (alternative to system.frequency_mhz)
             if (root["pim"]["pe"]["frequency_mhz"])
@@ -28654,6 +28854,7 @@ int main(int argc, char** argv) {
     if (checkDramPartRecords(config) != 0) return 1;   // 1.11.94: part records (step 1)
     if (applyCacheRecord(config) != 0) return 1;       // 1.11.95: the cache record (ways / line / banks)
     if (applyCoreRecord(config) != 0) return 1;        // 1.11.97: the core record (penalties / fetch / retire)
+    if (applyIsaProfile(config) != 0) return 1;        // (1.14.16): the per-ISA micro-op profile
     /* 1.11.97: the host-device
      * link's energy class follows the DECLARED attachment -- an internally
      * attached device (on-package) crosses an interposer class, not a PCIe

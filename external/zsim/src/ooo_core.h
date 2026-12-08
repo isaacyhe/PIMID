@@ -34,6 +34,7 @@
 #include "memory_hierarchy.h"
 #include "ooo_core_recorder.h"
 #include "pad.h"
+#include "isa_profile.h"
 
 // Uncomment to enable stall stats
 // #define OOO_STALL_STATS
@@ -201,9 +202,9 @@ class WindowStructure {
     private:
         // NOTE: Nehalem has POPCNT, but we want this to run reasonably fast on Core2's, so let's keep track of both count and mask.
         struct WinCycle {
-            uint8_t occUnits;
+            uint32_t occUnits;
             uint8_t count;
-            inline void set(uint8_t o, uint8_t c) {occUnits = o; count = c;}
+            inline void set(uint32_t o, uint8_t c) {occUnits = o; count = c;}
         };
 
         WinCycle* curWin;
@@ -215,7 +216,7 @@ class WindowStructure {
 
         uint32_t curPos;
 
-        uint8_t lastPort;
+        uint32_t lastPort;
         uint32_t wsz = WSZ;   // entries in use (<= WSZ)
 
     public:
@@ -228,13 +229,13 @@ class WindowStructure {
         }
 
 
-        void schedule(uint64_t& curCycle, uint64_t& schedCycle, uint8_t portMask, uint32_t extraSlots = 0) {
+        void schedule(uint64_t& curCycle, uint64_t& schedCycle, uint32_t portMask, uint32_t extraSlots = 0) {
             if (!extraSlots) {
                 scheduleInternal<true, false>(curCycle, schedCycle, portMask);
             } else {
                 scheduleInternal<true, true>(curCycle, schedCycle, portMask);
                 uint64_t extraSlotCycle = schedCycle+1;
-                uint8_t extraSlotPortMask = 1 << lastPort;
+                uint32_t extraSlotPortMask = 1u << lastPort;
                 // This is not entirely accurate, as an instruction may have been scheduled already
                 // on this port and we'll have a non-contiguous allocation. In practice, this is rare.
                 for (uint32_t i = 0; i < extraSlots; i++) {
@@ -291,7 +292,7 @@ class WindowStructure {
         }
 
         // Poisons a range of cycles; used by the LSU to apply backpressure to the IW
-        void poisonRange(uint64_t curCycle, uint64_t targetCycle, uint8_t portMask) {
+        void poisonRange(uint64_t curCycle, uint64_t targetCycle, uint32_t portMask) {
             uint64_t startCycle = curCycle;  // curCycle should not be modified...
             uint64_t poisonCycle = curCycle;
             while (poisonCycle < targetCycle) {
@@ -303,7 +304,7 @@ class WindowStructure {
 
     private:
         template <bool touchOccupancy, bool recordPort>
-        void scheduleInternal(uint64_t& curCycle, uint64_t& schedCycle, uint8_t portMask) {
+        void scheduleInternal(uint64_t& curCycle, uint64_t& schedCycle, uint32_t portMask) {
             // If the window is full, advance curPos until it's not
             while (touchOccupancy && occupancy >= wsz) {
                 advancePos(curCycle);
@@ -362,13 +363,13 @@ class WindowStructure {
         }
 
         template <bool touchOccupancy, bool recordPort>
-        inline uint8_t trySchedule(WinCycle& wc, uint8_t portMask) {
+        inline uint32_t trySchedule(WinCycle& wc, uint32_t portMask) {
             static_assert(!(recordPort && !touchOccupancy), "Can't have recordPort and !touchOccupancy");
             if (touchOccupancy) {
-                uint8_t availMask = (~wc.occUnits) & portMask;
+                uint32_t availMask = (~wc.occUnits) & portMask;
                 if (availMask) {
                     // info("PRE: occUnits=%x portMask=%x availMask=%x", wc.occUnits, portMask, availMask);
-                    uint8_t firstAvail = __builtin_ffs(availMask) - 1;
+                    uint32_t firstAvail = __builtin_ffs(availMask) - 1;
                     // NOTE: This is not fair across ports. I tried round-robin scheduling, and there is no measurable difference
                     // (in our case, fairness comes from following program order)
                     if (recordPort) lastPort = firstAvail;
@@ -379,7 +380,7 @@ class WindowStructure {
                 return availMask;
             } else {
                 // This is a shadow req, port has only 1 bit set
-                uint8_t availMask = (~wc.occUnits) & portMask;
+                uint32_t availMask = (~wc.occUnits) & portMask;
                 wc.occUnits |= portMask;  // or anyway, no conditionals
                 return availMask;
             }
@@ -483,6 +484,10 @@ class OOOCore : public Core {
 
         uint64_t curCycle; //this model is issue-centric; curCycle refers to the current issue cycle
         uint64_t regScoreboard[MAX_REGISTERS]; //contains timestamp of next issue cycles where each reg can be sourced
+        /* (1.14.16) Profile class of each register's last producer: the
+         * accumulator late-forwarding path applies only when that producer
+         * is a class with a documented accumulate latency (acc > 0). */
+        uint8_t regProducerClass[MAX_REGISTERS];
 
         BblInfo* prevBbl;
 
@@ -715,7 +720,8 @@ class OOOCore : public Core {
          * record (ooo_host). */
         struct Sizes { uint32_t rob = 128, lq = 32, sq = 32, window = 36, fillBuffers = 0; bool storeBuffer = false; };
         OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
-                uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes);
+                uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes,
+                const char* _isaProfile);
 
         void initStats(AggregateStat* parentStat);
 

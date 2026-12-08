@@ -32,6 +32,7 @@
 #include "memory_hierarchy.h"
 #include "ooo_core.h"  /* BranchPredictorPAg -- same predictor structure as OOOCore */
 #include "pad.h"
+#include "isa_profile.h"
 
 class FilterCache;
 
@@ -168,8 +169,15 @@ class InOrderCore : public Core {
 
         // Per-physical-register ready cycle (timestamp a reg's value is available)
         uint64_t regScoreboard[MAX_REGISTERS];
-        // Per functional-unit port: earliest cycle the port is free (1 uop/cyc)
-        static const uint32_t NUM_PORTS = 6;
+        /* (1.14.16) Profile class of each register's last producer; the
+         * accumulator late-forwarding path needs a producer with acc > 0. */
+        uint8_t regProducerClass[MAX_REGISTERS];
+        // Per functional-unit port: earliest cycle the port is free (1 uop/cyc;
+        // a profile micro-op also holds its port for its occupancy).
+        // (1.14.16) eight ports: the Cortex-A520 layout, the SpacemiT X60
+        // layout, and the x86-64 micro-ops' ports 0..5 each fit in eight;
+        // the x86-64 port use is unchanged.
+        static const uint32_t NUM_PORTS = 8;
         uint64_t portFreeCycle[NUM_PORTS];
         // Serialization cursor for the blocking L1 / cRec weave invariant: the
         // response cycle of the last memory access threaded through the cache.
@@ -270,7 +278,7 @@ class InOrderCore : public Core {
         // (required): no prediction structure, static not-taken.
         InOrderCore(FilterCache* _l1i, FilterCache* _l1d, uint32_t domain, g_string& _name,
                     uint32_t _issueWidth, uint32_t _mispredPenalty, uint32_t _resteerPenalty,
-                    bool _staticNotTaken);
+                    bool _staticNotTaken, const char* _isaProfile);
         void initStats(AggregateStat* parentStat);
         void setFetchChunkBytes(uint32_t b) { fetchChunkBytes = b; }   // PIMID (1.12.71)
 
