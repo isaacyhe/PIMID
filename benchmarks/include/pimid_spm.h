@@ -63,6 +63,12 @@ static inline void pimid__spm_op(uint64_t op, pimid_spm_msg_t* m) {
      * lose the value of the op register to a stale one. */
     __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
                          : : "r"((uint64_t)op), "r"((uint64_t)(uintptr_t)m) : "t0", "t1", "memory");
+#elif defined(__aarch64__)
+    /* (1.14.15) the op code in x9 and the message address in x10, as
+     * %rcx/%rdx on x86-64; the marker is HINT #126. Both registers are
+     * written by the asm itself. */
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)op), "r"((uint64_t)(uintptr_t)m) : "x9", "x10", "memory");
 #else
     (void)op; (void)m;
 #endif

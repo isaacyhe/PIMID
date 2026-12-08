@@ -276,7 +276,7 @@ scripts/build_guest_shim.sh --check   # rebuilds in a scratch directory and comp
 - `-DPIMID_BUILD_GUEST_SHIM=ON` compiles the shim from source instead (development; run with
   `PIMID_GUEST_SHIM=local`).
 
-## Cross-built PE ISA guests (rv64)
+## Cross-built PE ISA guests
 
 `pim.pe.isa: rv64` ([cores.md](cores.md#pe-instruction-set-pimpeisa)) runs the workload under
 `qemu-riscv64` with the same `libzsim_qemu.so` plugin. On Ubuntu 24.04 the cross compiler, the
@@ -288,10 +288,17 @@ scripts/build_qemu.sh user                  # qemu-x86_64 and external/qemu/buil
 scripts/build_guest_isa.sh rv64             # guest sysroot, MPI shim and kernels, where PIMID looks
 ```
 
+(1.14.15) `pim.pe.isa: aarch64` uses the same flow with Ubuntu 24.04's aarch64 cross compiler:
+
+```bash
+sudo apt install g++-13-aarch64-linux-gnu
+scripts/build_qemu.sh user                  # also builds external/qemu/build-isa/qemu-aarch64
+scripts/build_guest_isa.sh aarch64          # guest-sysroot/noble-arm64, guest-shim/aarch64 and the kernels
+```
+
 `build_qemu.sh user` builds `qemu-x86_64` and, in `external/qemu/build-isa/`, `qemu-riscv64`
-(the same configure also keeps the `aarch64` linux-user target linkable). PIMID
-looks for `qemu-riscv64` there, then in the system's directories (`/usr/bin`, `/usr/local/bin`),
-then in `PATH`.
+and `qemu-aarch64` from the same source and patch set. PIMID looks for the ISA's emulator
+there, then in the system's directories (`/usr/bin`, `/usr/local/bin`), then in `PATH`.
 
 `build_guest_isa.sh rv64` installs, by default, where PIMID reads:
 
@@ -306,13 +313,18 @@ then in `PATH`.
 - `benchmarks/pim_kernels/<kernel>/rv64/<kernel>`, `<kernel>_omp` and `<kernel>_mpi`: the
   kernels, with the flags of the native x86-64 build.
 
-The script holds the pinned package set and its sha256 values; a mismatch stops it. Without
-`DEBS` it downloads the seven `.deb` files; `DEBS=<dir>` takes them from a directory instead (for
-a machine without network) and checks them against the same values (there is no sums file to
-supply). `CXX` names another compiler (default `riscv64-linux-gnu-g++-13` from `PATH`); the
-script accepts only Ubuntu 24.04's `13.3.0-6ubuntu2~24.04.1`. `OUT=<dir>` writes the older
-layout, all under one directory and nothing in the tree: `<dir>/sysroot/`, `<dir>/lib/` and
-`<dir>/bench/<kernel>/`.
+The script holds the pinned package set and its sha256 values for each target; a mismatch stops
+it. Without `DEBS` it downloads the seven `.deb` files; `DEBS=<dir>` takes them from a directory
+instead (for a machine without network) and checks them against the same values (there is no
+sums file to supply). `CXX` names another compiler (default
+`riscv64-linux-gnu-g++-13` or `aarch64-linux-gnu-g++-13` from `PATH`); the script accepts only
+Ubuntu 24.04's `13.3.0-6ubuntu2~24.04.1`. `OUT=<dir>` writes the older layout, all under one
+directory and nothing in the tree: `<dir>/sysroot/`, `<dir>/lib/` and `<dir>/bench/<kernel>/`.
+
+(1.14.15) `build_guest_isa.sh aarch64` installs the same parts for the AArch64 guest:
+`guest-sysroot/noble-arm64/` (the same package versions and pinned sha256 values, for
+`arm64`), `guest-shim/aarch64/libpimid_mpi.so` and its `.sum`, and
+`benchmarks/pim_kernels/<kernel>/aarch64/<kernel>`, `<kernel>_omp` and `<kernel>_mpi`.
 
 ```bash
 scripts/build_guest_isa.sh rv64                          # install into the tree
@@ -326,13 +338,13 @@ md5, and exits 1 on a difference. `--shim-only` is for a version change, which c
 version stamp the shim embeds.
 
 The sysroot is not tracked by git, like the x86 one; the shim is, like the x86 one. At every
-launch PIMID checks the libraries the rv64 guest loads against sizes and hashes compiled into it,
-and the shim against its `.sum`; a mismatch stops the run with the command that rebuilds it. The
-run prints one `[pe] isa: rv64 ...` line naming the emulator, the guest sysroot and the guest MPI
-shim; an x86-64 run prints nothing new. `examples/pe_isa_rv64.yaml` is a small device-scope
-`gemv_omp` cell that uses these files. `aarch64` is refused: not available in this
-version (x86_64 and rv64 are); a guest kernel (`os: linux`) runs x86-64 only and is refused with
-the key named.
+launch PIMID checks the libraries the rv64 or aarch64 guest loads against sizes and hashes
+compiled into it, and the shim against its `.sum`; a mismatch stops the run with the command that
+rebuilds it. The run prints one `[pe] isa: rv64 ...` or `[pe] isa: aarch64 ...` line naming the
+emulator, the guest sysroot and the guest MPI shim; an x86-64 run prints nothing new.
+`examples/pe_isa_rv64.yaml` and `examples/pe_isa_aarch64.yaml` are small device-scope `gemv_omp`
+cells that use these files. A guest kernel (`os: linux`) runs x86-64 only and a non-x86
+`pim.pe.isa` there is refused with the key named.
 
 ## Build PIMID
 

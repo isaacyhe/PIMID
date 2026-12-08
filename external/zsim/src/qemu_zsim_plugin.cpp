@@ -80,6 +80,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "filter_cache.h"   // the region's start (simulation.roi_start): functional warming, the filter's settle
 #include "x86_decoder.h"  // minimal x86-64 decoder -> DynUops for the real OOO path
 #include "riscv_decoder.h"   // (1.14.14) rv64 decoder -> the same DynUops and class census
+#include "aarch64_decoder.h" // (1.14.15) AArch64 decoder -> the same DynUops and class census
 #include "pe_isa.h"          // (1.14.14) per-ISA register names and guest syscall numbers
 #include "sys_mode.h"     // system mode: a guest kernel runs under qemu-system
 #include "det_sched.h"    // system mode: the deterministic schedule of the untimed phase
@@ -211,10 +212,15 @@ static uint32_t vcpuToTid[MAX_VCPU_SLOTS];
 static bool g_sysMode = false;                // qemu_info_t.system_emulation, set at install
 /* (1.14.14) the guest instruction set, from the plugin install info's target
  * name. x86_64 is the default and keeps every path below exactly as it was;
- * rv64 adds a decoder, a magic-op marker and the asm-generic syscall table.
- * aarch64 is refused at install: it is not available in this version. */
+ * rv64 and aarch64 add a decoder, a magic-op marker and the asm-generic
+ * syscall table. (1.14.15) aarch64 is accepted in SE mode only. */
 static peisa::Isa g_peIsa = peisa::ISA_X86_64;
 static bool peIsX86() { return g_peIsa == peisa::ISA_X86_64; }
+/* (1.14.15) the aarch64 memory-access histogram: only PIMID_DEBUG_CHECKS=1 */
+static bool peIsA64MemDiag() {
+    static const bool on = (g_peIsa == peisa::ISA_AARCH64) && a64dec::diag::init();
+    return on;
+}
 /* (1.14.14) guest syscall number lookups (pe_isa.h; the x86 values are the
  * ones the plugin compared directly before). */
 static inline bool gsys(int64_t num, peisa::SysKind k) { return peisa::sysIs(num, k, g_peIsa); }
@@ -3608,7 +3614,8 @@ void SimEnd() {
         g_guest_exit_status = kExitRoiNeverOpened;
     }
 
-    if (!peIsX86()) riscvdec::report();   // (1.14.14) the rv64 decoder's coverage and unknown opcodes
+    if (g_peIsa == peisa::ISA_RV64) riscvdec::report();          // (1.14.14) rv64 coverage and unknowns
+    else if (g_peIsa == peisa::ISA_AARCH64) { a64dec::report(); a64dec::diag::report(); }    // (1.14.15) aarch64 coverage and unknowns
 
     /* Terminate the process.  Background threads (contention sim, scheduler
      * watchdog) won't exit on their own, same as the original ZSim behaviour.
@@ -3896,11 +3903,14 @@ static BblInfo* getOrCreateBblInfo(uint64_t tbAddr, uint32_t numInsns, uint32_t 
             lenBuf[k] = (uint8_t)sz;
             qemu_plugin_insn_data(insn, bytesBuf[k], 16);
         }
-        if (!peIsX86()) {
-            /* (1.14.14) rv64: the same DynUop stream and class census from the
-             * RISC-V decoder; the x86 opcode-profile dump is not decoded here
-             * (the decoder's own exit report lists rv64 unknowns). */
-            bbl = riscvdec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes);
+        if (g_peIsa == peisa::ISA_RV64 || g_peIsa == peisa::ISA_AARCH64) {
+            /* (1.14.14) rv64, (1.14.15) aarch64: the same DynUop stream and
+             * class census from the ISA's decoder; the x86 opcode-profile dump
+             * is not decoded here (the decoder's own exit report lists the
+             * unknowns). */
+            bbl = (g_peIsa == peisa::ISA_RV64)
+                      ? riscvdec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes)
+                      : a64dec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes);
         } else if (g_ooo_dump) {
             std::vector<uint16_t> keys;
             bbl = x86dec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes, &keys);
@@ -4525,6 +4535,15 @@ static inline bool rtDropNow(uint32_t tid) {
     if (!g_rt.enabled || !rtApplies(tid)) return false;
     const uint8_t s = g_rtState[tid];
     return g_rtShim[tid] || s == RTS_RUNTIME || (s == RTS_UNSET && tid != 0 && g_rtGompLoaded.load(std::memory_order_relaxed));
+}
+/* (1.14.15) the PIMID_DEBUG_CHECKS aarch64 histogram counts an instruction
+ * execution only when the block was fed to the core (runtime code dropped by
+ * rtOnTb is charged, not simulated) and only while the run records. */
+static void a64diagExecCb(unsigned int vcpu_index, void* userdata) {
+    if (!in_roi.load(std::memory_order_relaxed)) return;
+    const uint32_t tid = getOrAssignTid(vcpu_index);
+    if (g_rt.enabled && rtDropNow(tid)) return;
+    a64dec::diag::exec(static_cast<a64dec::diag::Rec*>(userdata));
 }
 static void rtRoiSnapshot() {
     memcpy(g_rtCntRoi, g_rtCnt, sizeof g_rtCnt); memcpy(g_rtCycRoi, g_rtCyc, sizeof g_rtCyc);
@@ -5979,6 +5998,10 @@ static void mem_cb(unsigned int vcpu_index,
 
     if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = true;
     if (g_sysMode && vcpu_index < MAX_VCPUS) sysWalkHandOff(vcpu_index, tid, info);   // the TLB miss of this access
+    /* (1.14.15) count this callback for the PIMID_DEBUG_CHECKS aarch64 histogram,
+     * at the same point the access reaches the core model. */
+    if (unlikely(peIsA64MemDiag()) && userdata)
+        a64dec::diag::mem(static_cast<a64dec::diag::Rec*>(userdata), qemu_plugin_mem_is_store(info));
     if (qemu_plugin_mem_is_store(info)) {
         fPtrs[tid].storePtr(tid, vaddr);
     } else {
@@ -8874,6 +8897,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysContFlushNote(vcpu_index, tid);   // a region begun on a PE: its flush
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
+        a64dec::diag::roiMark();   /* (1.14.15) the PIMID_DEBUG_CHECKS histogram's phase boundary */
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
         // OWN roi_begin (the process-mode contract, per-rank deterministic).
         // A first-rank-baselines-all sweep would capture the other 15 cores
@@ -9295,6 +9319,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && g_sysMode) sysContFlushNote(vcpu_index, tid);   // a region begun on a PE: its flush
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN && !g_sysMode) stackAtRoiBegin(tid);   // 1.12.17: the main thread's stack (a process's map: user mode)
     if (opcode == ZSIM_MAGIC_OP_ROI_BEGIN) {
+        a64dec::diag::roiMark();   /* (1.14.15) the PIMID_DEBUG_CHECKS histogram's phase boundary */
         // 1.6 thread-MPI: every rank-thread baselines ITS OWN core at ITS
         // OWN roi_begin (the process-mode contract, per-rank deterministic).
         // A first-rank-baselines-all sweep would capture the other 15 cores
@@ -9694,22 +9719,34 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
             }
         }
     } else if (g_decode_enabled && n_insns > 0) {
-        /* (1.14.14) rv64: the same control-flow feed from the RISC-V terminator
-         * (branch, jal, jalr; compressed forms are expanded). */
+        /* (1.14.14) rv64, (1.14.15) aarch64: the same control-flow feed from
+         * the ISA's terminator (branches, calls, jumps and returns). */
         struct qemu_plugin_insn* last = qemu_plugin_tb_get_insn(tb, n_insns - 1);
         const uint64_t lpc = qemu_plugin_insn_vaddr(last);
         const size_t lsz = qemu_plugin_insn_size(last);
         uint8_t lb[16];
         qemu_plugin_insn_data(last, lb, sizeof(lb));
-        const riscvdec::TermInfo ti = riscvdec::classify(lb, (uint32_t)lsz, lpc);
-        if (ti.valid) {
-            if (ti.conditional) {
+        uint8_t tk = 0;
+        bool cond = false, valid = false;
+        uint64_t target = 0, retAddr = 0;
+        if (g_peIsa == peisa::ISA_AARCH64) {
+            const a64dec::TermInfo ti = a64dec::classify(lb, (uint32_t)lsz, lpc);
+            tk = ti.kind; cond = ti.conditional; valid = ti.valid;
+            target = ti.target; retAddr = ti.retAddr;
+        } else {
+            const riscvdec::TermInfo ti = riscvdec::classify(lb, (uint32_t)lsz, lpc);
+            tk = ti.kind; cond = ti.conditional; valid = ti.valid;
+            target = ti.target; retAddr = ti.retAddr;
+        }
+        if (valid) {
+            if (cond) {
                 tud->endsInCondBranch = true;
                 tud->brPc = lpc;
                 tud->brFallthrough = lpc + lsz;
-                tud->brTakenTarget = ti.target;
+                tud->brTakenTarget = target;
             } else {
-                switch (ti.kind) {
+                /* the two decoders' TermKind values are the same */
+                switch (tk) {
                     case riscvdec::TERM_DIR_CALL: tud->termKind = CF_DIR_CALL; break;
                     case riscvdec::TERM_IND_CALL: tud->termKind = CF_IND_CALL; break;
                     case riscvdec::TERM_RET:      tud->termKind = CF_RET; break;
@@ -9718,7 +9755,7 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
                     default: break;
                 }
                 tud->termPc = lpc;
-                tud->termRetAddr = ti.retAddr;
+                tud->termRetAddr = retAddr;
             }
         }
     }
@@ -9762,11 +9799,15 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         if (g_sysDet && insn_sz == 2 && bytes[0] == 0xf3 && bytes[1] == 0x90)
             qemu_plugin_register_vcpu_insn_exec_cb(insn, sysPauseCb, QEMU_PLUGIN_CB_NO_REGS, NULL);
 
-        /* (1.14.14) rv64 magic-op marker: addi x0, t0, 0 (pe_isa.h). The op
-         * code is read from t0 at execution time, as %rcx is on x86-64, so
-         * runtime-built op values work the same way. */
+        /* (1.14.14) rv64 magic-op marker: addi x0, t0, 0; (1.14.15) aarch64:
+         * HINT #126 (pe_isa.h). The op code is read from t0/x9 at execution
+         * time, as %rcx is on x86-64, so runtime-built op values work the
+         * same way. */
         if (!peIsX86()) {
-            if (peisa::isRvMarker(bytes, insn_sz)) {
+            const bool marker = (g_peIsa == peisa::ISA_AARCH64)
+                                    ? peisa::isA64Marker(bytes, insn_sz)
+                                    : peisa::isRvMarker(bytes, insn_sz);
+            if (marker) {
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, magic_insn_exec_cb, QEMU_PLUGIN_CB_R_REGS, NULL);
                 prev_magic_op = 0;
@@ -9869,10 +9910,21 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         /* Register memory callback for every instruction (REP strings tagged for the guard above;
          * 1.12.18: atomic read-modify-writes tagged for the lock-word model, "model the lock word").
          * (1.14.14) the x86 byte patterns are not looked for under another ISA. */
+        void* memUd = (peIsX86() && isRepString(bytes, insn_sz)) ? (void *)&rep_string_tag
+                    : (peIsX86() && g_lockSync && isAtomicRmw(bytes, insn_sz)) ? (void *)&lock_rmw_tag : NULL;
+        /* (1.14.15) PIMID_DEBUG_CHECKS=1 under aarch64: pair each instruction's decoded load/store
+         * micro-ops with the accesses QEMU reports for it, for the memory-access histogram at exit.
+         * No callback is added and no record is kept otherwise. */
+        if (unlikely(peIsA64MemDiag())) {
+            a64dec::Decoded dd;
+            a64dec::decodeInstr(bytes, (uint32_t)insn_sz, dd);
+            a64dec::diag::Rec* dr = a64dec::diag::rec(dd, qemu_plugin_insn_vaddr(insn));
+            qemu_plugin_register_vcpu_insn_exec_cb(insn, a64diagExecCb, QEMU_PLUGIN_CB_NO_REGS, dr);
+            memUd = dr;
+        }
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS,
-            QEMU_PLUGIN_MEM_RW, (peIsX86() && isRepString(bytes, insn_sz)) ? (void *)&rep_string_tag
-                                : (peIsX86() && g_lockSync && isAtomicRmw(bytes, insn_sz)) ? (void *)&lock_rmw_tag : NULL);
+            QEMU_PLUGIN_MEM_RW, memUd);
     }
 
     /* If the TB ends with a mov $imm, %rcx that wasn't consumed by an xchg
@@ -10173,7 +10225,9 @@ static uint64_t statGuestIno(uint64_t dev, uint64_t ino) {
     return n;
 }
 /* (1.14.14) rv64's target struct stat (asm-generic LP64, glibc 2.39): the
- * x86_64 guest's layout is the host's and is read directly. */
+ * x86_64 guest's layout is the host's and is read directly. (1.14.15) the
+ * aarch64 guest uses the same asm-generic LP64 layout (its
+ * bits/struct_stat.h), so the same struct is read. */
 struct Rv64Stat {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -10241,8 +10295,9 @@ static void statCallReturn(unsigned int vcpu, int64_t ret) {
             memset(&t.st_atim, 0, sizeof(t.st_atim)); memset(&t.st_mtim, 0, sizeof(t.st_mtim)); memset(&t.st_ctim, 0, sizeof(t.st_ctim));
             memcpy(b->data, &t, sizeof(t));
         } else {
-            /* (1.14.14) rv64: the same fixed identity fields in the guest's
-             * target struct stat layout (asm-generic LP64). */
+            /* (1.14.14) rv64, (1.14.15) aarch64: the same fixed identity
+             * fields in the guest's target struct stat layout (asm-generic
+             * LP64). */
             Rv64Stat t; memcpy(&t, b->data, sizeof(t));
             const uint64_t ino = statGuestIno(t.st_dev, t.st_ino);
             t.st_dev = 1; t.st_ino = ino;
@@ -11250,7 +11305,8 @@ static void syscall_cb(unsigned int vcpu_index,
     if (sk == peisa::SYSC_CLONE) {   // (1.12.172): CLONE_CHILD_CLEARTID's word
         /* (1.14.14) the raw clone argument order differs: x86-64 (flags, newsp, parent_tid, child_tid, tls) and
          * riscv64 (flags, newsp, parent_tid, tls, child_tid), so the clear-tid word is a4 there and a5 here. Reading
-         * a4 on rv64 would clear the thread pointer and wake a futex nobody waits on. */
+         * a4 on rv64 would clear the thread pointer and wake a futex nobody waits on. (1.14.15) aarch64 is
+         * TARGET_CLONE_BACKWARDS too, so its child_tid is a5 as well. */
         const uint64_t childTid = peIsX86() ? a4 : a5;
         g_cloneClearPending[vcpu_index] = (a1 & 0x200000) ? childTid : 0;
     }
@@ -11587,7 +11643,8 @@ static void plugin_exit(void *userdata) {
                  (unsigned long)oc);
         qemu_plugin_outs(msg);
     }
-    if (!peIsX86()) riscvdec::report();   // (1.14.14) the rv64 decoder's coverage and unknown opcodes
+    if (g_peIsa == peisa::ISA_RV64) riscvdec::report();          // (1.14.14) rv64 coverage and unknowns
+    else if (g_peIsa == peisa::ISA_AARCH64) { a64dec::report(); a64dec::diag::report(); }    // (1.14.15) aarch64 coverage and unknowns
 }
 
 /* ---- Plugin Install ---- */
@@ -11599,17 +11656,18 @@ int qemu_plugin_install(qemu_plugin_id_t id,
     pluginId = id;
     /* (1.14.14) the guest ISA from QEMU's target name. x86_64 keeps every path
      * exactly as it was; rv64 gets the RISC-V decoder, marker and syscall
-     * table. aarch64 is refused: not available in this version. */
+     * table; (1.14.15) aarch64 gets the AArch64 ones. A target that is neither
+     * is refused. */
     {
         const char* tn = info ? info->target_name : nullptr;
         if (tn && strcmp(tn, "x86_64") == 0) g_peIsa = peisa::ISA_X86_64;
         else if (tn && strcmp(tn, "riscv64") == 0) g_peIsa = peisa::ISA_RV64;
         else if (tn && strcmp(tn, "aarch64") == 0) g_peIsa = peisa::ISA_AARCH64;
         else g_peIsa = peisa::ISA_UNKNOWN;
-        if (g_peIsa == peisa::ISA_AARCH64 || g_peIsa == peisa::ISA_UNKNOWN) {
+        if (g_peIsa == peisa::ISA_UNKNOWN) {
             char m[256];
             snprintf(m, sizeof(m), "ERROR: the PE ISA this guest needs is not available in this version"
-                     " (QEMU target '%s'; x86_64 and riscv64 are)\n", tn ? tn : "?");
+                     " (QEMU target '%s'; x86_64, riscv64 and aarch64 are)\n", tn ? tn : "?");
             qemu_plugin_outs(m);
             return -1;
         }

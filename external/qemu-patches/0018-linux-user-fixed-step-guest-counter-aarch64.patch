@@ -1,0 +1,61 @@
+PIMID: a fixed-step CNTVCT_EL0 counter for the AArch64 linux-user target (-tsc-step S)
+
+Linux-user QEMU answers a guest's CNTVCT_EL0 reads with the host's
+monotonic clock (cpu_get_clock() converted to the counter's frequency), as
+it answers RDTSC with the host's time stamp counter on x86-64. Patch 0004
+gives x86-64 a fixed-step counter with -tsc-step, and patch 0017 gives the
+RISC-V targets time/cycle/instret, so the guest's dynamic linker startup
+timings and glibc's adaptive-mutex backoff do not carry host time into the
+measured region. The AArch64 guest needs the same: glibc reads CNTVCT_EL0
+directly and through emulated paths.
+
+With -tsc-step S (or QEMU_TSC_STEP=S) the AArch64 guest's CNTVCT_EL0 and
+CNTVCTSS_EL0 reads return 0, S, 2S, ... one step per read of the reading
+thread; a new thread or process starts from its creator's count (the CPU
+state is copied at clone and fork). S = 0 (the default) leaves QEMU
+unchanged.
+
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -823,6 +823,13 @@
+     bool eabi;
+     /* Linux syscall tagged address support */
+     bool tagged_addr_enable;
++    /*
++     * PIMID patch 0018: the value of the guest's fixed-step CNTVCT_EL0
++     * counter (-tsc-step). It advances by the step on every read of the
++     * reading thread and is copied with the rest of the CPU state at clone;
++     * 0 in the step (the default) leaves every read the host clock's.
++     */
++    uint64_t pimid_tsc;
+ #endif /* CONFIG_USER_ONLY */
+ } CPUARMState;
+ 
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2325,6 +2325,14 @@
+  * however modern kernels (4.12+) allow access to cntvct_el0
+  */
+ 
++/*
++ * PIMID patch 0018: the same fixed-step guest counter RDTSC reads on
++ * x86-64 with -tsc-step (patch 0004). One value per thread in the CPU
++ * state, so a cloned thread starts from its creator's count; every read
++ * advances it by the step. CNTVCT_EL0 and CNTVCTSS_EL0 read it.
++ */
++extern uint64_t qemu_tsc_step;
++
+ static uint64_t gt_virt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
+ {
+     ARMCPU *cpu = env_archcpu(env);
+@@ -2334,6 +2342,10 @@
+      * can't call gt_get_countervalue(env), instead we directly
+      * call the lower level functions.
+      */
++    if (qemu_tsc_step) {
++        env->pimid_tsc += qemu_tsc_step;
++        return env->pimid_tsc;
++    }
+     return cpu_get_clock() / gt_cntfrq_period_ns(cpu);
+ }
+ 

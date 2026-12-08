@@ -53,6 +53,11 @@
 #define PIMID_CPU_RELAX() __asm__ __volatile__("pause")
 #elif defined(__riscv)
 #define PIMID_CPU_RELAX() __asm__ __volatile__(".4byte 0x0100000F")   /* pause */
+#elif defined(__aarch64__)
+/* (1.14.15) AArch64 uses YIELD, the ISA's own spin-wait hint. QEMU executes
+ * it as a no-op and the decoder classifies it as a NOP, as it classifies
+ * x86's PAUSE and RISC-V's Zihintpause PAUSE. */
+#define PIMID_CPU_RELAX() __asm__ __volatile__("yield")
 #else
 #define PIMID_CPU_RELAX() __asm__ __volatile__("" ::: "memory")
 #endif
@@ -135,6 +140,19 @@ static inline void zsim_magic_op(uint64_t op) {
                          : : "r"(op), "r"((uint64_t)(uintptr_t)&tl_mpi_params) : "t0", "t1", "memory");
 #else
     __asm__ __volatile__("mv t0, %0\n\taddi x0, t0, 0" : : "r"(op) : "t0", "memory");
+#endif
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    /* (1.14.15) the marker is HINT #126, with the op code in x9 (x10 carries
+     * the parameter block when the build passes one), as %rcx/%rdx on
+     * x86-64; see external/zsim/src/pe_isa.h. The asm writes both registers
+     * itself. */
+    COMPILER_BARRIER();
+#ifdef PIMID_FULL_SYSTEM
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"(op), "r"((uint64_t)(uintptr_t)&tl_mpi_params) : "x9", "x10", "memory");
+#else
+    __asm__ __volatile__("mov x9, %0\n\thint #126" : : "r"(op) : "x9", "memory");
 #endif
     COMPILER_BARRIER();
 #else
@@ -382,6 +400,12 @@ static inline void rt_op_rdx(uint64_t op, uint64_t v) {
     __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
                          : : "r"(op), "r"(v) : "t0", "t1", "memory");
     COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    COMPILER_BARRIER();
+    /* (1.14.15) the op code in x9, the value in x10; see zsim_magic_op. */
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"(op), "r"(v) : "x9", "x10", "memory");
+    COMPILER_BARRIER();
 #else
     (void)op; (void)v;
 #endif
@@ -615,6 +639,14 @@ static void register_mpi_params(void) {
     __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
                          : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)&tl_mpi_params)
                          : "t0", "t1", "memory");
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    /* (1.14.15) the op code in x9, the params address in x10 (pe_isa.h); the
+     * address first, the op second; see zsim_magic_op. */
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)&tl_mpi_params)
+                         : "x9", "x10", "memory");
     COMPILER_BARRIER();
 #endif
 }

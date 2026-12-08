@@ -60,6 +60,8 @@ workloads/hybrid_mpi_omp
 workloads/simple_vector_add
 # (1.14.14) cross-built PE ISA kernels: benchmarks/pim_kernels/<kernel>/rv64/
 benchmarks/pim_kernels/*/rv64/
+# (1.14.15) the same for aarch64
+benchmarks/pim_kernels/*/aarch64/
 
 # Archives
 *.tar.gz

@@ -59,7 +59,7 @@ A run has one instruction set. `pim.pe.isa` selects it; the default is
 |---|---|---|---|---|
 | `x86_64` | default | `qemu-x86_64` | `guest-sysroot/noble` | `guest-shim/libpimid_mpi.so` |
 | `rv64` | available (1.14.14) | `qemu-riscv64` | `guest-sysroot/noble-riscv64` | `guest-shim/rv64/libpimid_mpi.so` |
-| `aarch64` | not available | `qemu-aarch64` | | |
+| `aarch64` | available (1.14.15) | `qemu-aarch64` | `guest-sysroot/noble-arm64` | `guest-shim/aarch64/libpimid_mpi.so` |
 
 **SE mode only.** In SE mode the workload is one guest process under QEMU
 user mode, so its host threads and its PE threads are the same threads and
@@ -84,29 +84,79 @@ counted, printed once per opcode when the run ends (`[pe] decoder: ...`) and
 executed as one generic ALU uop -- never fatal, the same policy as the x86
 decoder.
 
+AArch64 means the A64 base instruction set (ARMv8-A, the compiler's default
+`-march`). The decoder (`external/zsim/src/aarch64_decoder.h`, 1.14.15)
+emits the same DynUop form and the same latency/port table, with `x0`..`x30`
+on scoreboard indices 1..31, `sp` 32, NZCV one flags register 33 and
+`v0`..`v31` 96..127. Loads and stores follow QEMU's per-instruction plugin
+callbacks one for one (1.14.15): an integer `LDP`/`STP` is one memory
+operation (8 bytes for a W pair or `LDPSW`, 16 for an X pair), a SIMD&FP
+pair is two operations, an `LD1`/`ST1` multiple structure is one 8-byte beat
+per register (two for Q), `LD2`..`LD4` are one operation per element and
+structure register, a single-lane `LD1`..`LD4`/`LD1R`.. is one per structure
+register, and an `STXR`/`STXP` is the monitor's load plus the conditional
+store. Pre/post-index writeback writes the base register with its own uop,
+and every destination of a pair (including the base under writeback) is
+written by some micro-op. Exclusives and the LSE atomics are a load and a
+store, and the acquire/release forms a fence. Scalar floating point and the
+Advanced SIMD forms cover the vectorised
+kernels: packed `FADD`/`FSUB`/`FMUL`/`FDIV` and `FMLA`/`FMLS` are counted
+with their lane count, and FMA-like instructions read three sources (`Rn`,
+`Rm`, `Ra`; `FMLA`/`FMLS` also read their destination). The AArch64 GCC
+contracts `a*b+c` into `FMADD`/`FMLA` at `-O2`, as the RISC-V GCC contracts it
+into the FMA forms, so the two ISAs report the fused operations the same way.
+DMB/DSB/ISB are fences; YIELD and every HINT are NOPs. (1.14.15) The run pins
+QEMU's guest CPU to `cortex-a53`, an ARMv8.0-A implementation. QEMU's
+linux-user default is `-cpu any`, which `arm_cpu_class_by_name()`
+(`target/arm/cpu.c`) maps to `max` (`linux-user/aarch64/elfload.c` returns
+`any`); `max` advertises SVE, LSE, MOPS and the later extensions. glibc
+2.39's IFUNC list (`__libc_ifunc_impl_list`) has the variants
+`__memcpy_sve`, `__memmove_sve`, `__memcpy_mops`, `__memset_mops` and
+`__memcpy_a64fx`, and on `max` it selects one of those for `memcpy`/`memmove`/
+`memset`; SVE is outside the modelled ARMv8.0-A element and the decoder, and
+a MOPS `cpymem`/`setmem` runs in a QEMU helper where the plugin sees no
+per-access callback. `cortex-a53` clears HWCAP_SVE, HWCAP_ATOMICS (LSE) and
+HWCAP_MOPS, so the guest selects the Advanced SIMD/generic routines
+(`__memcpy_generic`, `__memcpy_thunderx2`, `__strlen_asimd`,
+`__memset_zva64`) and its atomics stay the `ldaxr`/`stxr` sequences compiled
+for `-march=armv8-a`. The x86-64 and rv64 runs pass no `-cpu`: their
+linux-user defaults (`linux-user/x86_64/elfload.c` and
+`linux-user/riscv/elfload.c`) return `max`, so those guests see QEMU's `max`
+CPU model. An encoding outside the decoder's scope (SVE) is still counted and
+listed, never fatal.
+
 The rv64 workload binary is cross-built by `scripts/build_guest_isa.sh` with
 Ubuntu 24.04's riscv64 cross g++ 13.3.0 (the x86 build's compiler version),
 against the same pinned noble packages (glibc 2.39, GCC 14.2 runtime); see
-[build.md](build.md#cross-built-pe-isa-guests-rv64). `examples/pe_isa_rv64.yaml`
+[build.md](build.md#cross-built-pe-isa-guests). `examples/pe_isa_rv64.yaml`
 is a small device-scope `gemv_omp` cell that uses the files the script
 installs. The run prints one
 `[pe] isa: rv64 ...` line naming the emulator, the guest sysroot and the
 guest MPI shim; an x86-64 run prints nothing new.
 
-The OpenMP runtime's entry points are read the same way on both ISAs: the
+(1.14.15) The aarch64 guest is built the same way with Ubuntu 24.04's aarch64
+cross g++ 13.3.0 against the same package versions
+(`scripts/build_guest_isa.sh aarch64`); `examples/pe_isa_aarch64.yaml` is the
+same `gemv_omp` cell for that ISA, and the run prints one
+`[pe] isa: aarch64 ...` line. Both cross targets use the same source-level
+flags as the native x86-64 kernels (`-O2`, the default `-march`).
+
+The OpenMP runtime's entry points are read the same way on every ISA: the
 team size of `GOMP_parallel` is the third integer argument (`%rdx` on x86-64,
-`a2` on rv64), and the return address the implicit-barrier check reads is the
-word at the stack pointer on x86-64 and `ra` on rv64. The futex operation
-number is masked with `0x7f` on both, which drops `FUTEX_PRIVATE_FLAG` and
-`FUTEX_CLOCK_REALTIME` as the guest issues them. The raw clone argument order
-differs (x86-64 passes `child_tid` fourth and the thread pointer fifth; rv64
-passes the thread pointer fourth and `child_tid` fifth), so the clear-tid word
-of `CLONE_CHILD_CLEARTID` is taken from the ISA's own argument.
+`a2` on rv64, `x2` on aarch64), and the return address the implicit-barrier
+check reads is the word at the stack pointer on x86-64 and `ra` on rv64 or
+`x30` on aarch64. The futex operation number is masked with `0x7f` on all
+three, which drops `FUTEX_PRIVATE_FLAG` and `FUTEX_CLOCK_REALTIME` as the
+guest issues them. The raw clone argument order differs (x86-64 passes
+`child_tid` fourth and the thread pointer fifth; rv64 and aarch64 pass the
+thread pointer fourth and `child_tid` fifth), so the clear-tid word of
+`CLONE_CHILD_CLEARTID` is taken from the ISA's own argument.
 
 A RISC-V spin-wait uses Zihintpause's `pause` (`0x0100000F`), the ISA's
 spin-loop hint: QEMU executes it as a no-op and the decoder classifies it as a
-NOP, as the x86-64 decoder classifies `PAUSE` (`F3 90`). The marker below is a
-separate HINT and is not confused with it.
+NOP, as the x86-64 decoder classifies `PAUSE` (`F3 90`). (1.14.15) AArch64
+uses `YIELD`, decoded as a NOP the same way. The marker below is a separate
+HINT and is not confused with either.
 
 ### Magic-op marker and register map
 
@@ -115,27 +165,35 @@ scratchpad transfers and the runtime primitives -- are carried by one marker
 instruction the plugin recognizes at execution time. On x86-64 it is
 `xchg %rcx,%rcx`; on RISC-V it is the HINT `addi x0, t0, 0` (rd = x0: no
 architectural effect; the unprivileged ISA reserves the rd = x0 HINT encodings
-with rs1 != x0 for custom use). The op code travels in one fixed register,
-and the plugin reads the guest's registers by name:
+with rs1 != x0 for custom use); (1.14.15) on AArch64 it is `HINT #126`
+(`0xD5032FDF`), an imm7 value the Arm ARM leaves unallocated and QEMU executes
+as a NOP. The op code travels in one fixed register, and the plugin reads the
+guest's registers by name:
 
-| x86-64 | rv64 | use |
-|---|---|---|
-| `%rcx` | `t0` (x5) | the magic op code (read at the marker, so runtime-built values work) |
-| `%rdx` | `t1` (x6) | the marker's second argument: MPI parameter block, SPM message, runtime value |
-| `%rsp` | `sp` (x2) | the thread's stack pointer at `roi_begin` |
-| `%rdi` | `a0` (x10) | the first integer argument (`omp_set_num_threads`) |
-| `%rdx` | `a2` (x12) | the third integer argument (`GOMP_parallel`'s team size), a C argument, not the marker's |
-| `[%rsp]` | `ra` (x1) | the return address at a runtime entry point (x86-64 keeps it on the stack) |
+| x86-64 | rv64 | aarch64 | use |
+|---|---|---|---|
+| `%rcx` | `t0` (x5) | `x9` | the magic op code (read at the marker, so runtime-built values work) |
+| `%rdx` | `t1` (x6) | `x10` | the marker's second argument: MPI parameter block, SPM message, runtime value |
+| `%rsp` | `sp` (x2) | `sp` | the thread's stack pointer at `roi_begin` |
+| `%rdi` | `a0` (x10) | `x0` | the first integer argument (`omp_set_num_threads`) |
+| `%rdx` | `a2` (x12) | `x2` | the third integer argument (`GOMP_parallel`'s team size), a C argument, not the marker's |
+| `[%rsp]` | `ra` (x1) | `x30` | the return address at a runtime entry point (x86-64 keeps it on the stack) |
 
-The hooks write only `t0` and `t1`, and the inline assembly writes them
-explicitly (`mv t1, ...; mv t0, ...; addi x0, t0, 0`), so every inlined copy
-places the values before the marker; `sp`, `a0`, `a2` and `ra` are read by the
-plugin and left to the guest. Guest syscall numbers the plugin interprets come
-from a per-ISA table: the x86-64 values are unchanged, rv64 uses Linux's
-asm-generic table, and calls asm-generic does not define (`open`, `stat`,
-`lstat`, `fork`, `gettimeofday`, `time`, `timer_create`, ...) never match.
-`-tsc-step`'s fixed counter is carried into the RISC-V guest's `time`, `cycle`
-and `instret` reads (QEMU patch 0017).
+The hooks write only the op and argument registers, and the inline assembly
+writes them explicitly (`mv t1, ...; mv t0, ...; addi x0, t0, 0` on RISC-V,
+`mov x10, ...; mov x9, ...; hint #126` on AArch64), so every inlined copy
+places the values before the marker; `sp`, `a0`/`x0`, `a2`/`x2` and `ra`/`x30`
+are read by the plugin and left to the guest. The AArch64 registers are
+caller-saved and avoid x16/x17/x18 (the intra-procedure-call scratch
+registers), x29 (the frame pointer) and x30 (the link register). Guest
+syscall numbers the plugin interprets come from a per-ISA table, whose
+aarch64 column is the cross compiler's `sys/syscall.h`: the x86-64 values are
+unchanged, rv64 and aarch64 use Linux's asm-generic table, and calls
+asm-generic does not define (`open`, `stat`, `lstat`, `fork`, `gettimeofday`,
+`time`, `timer_create`, ...) never match. `-tsc-step`'s fixed counter is
+carried into the RISC-V guest's `time`, `cycle` and `instret` reads (QEMU
+patch 0017) and into the AArch64 guest's `CNTVCT_EL0`/`CNTVCTSS_EL0` reads
+(QEMU patch 0018), which glibc reads directly and through emulated paths.
 
 ## Compute unit scaling factors
 

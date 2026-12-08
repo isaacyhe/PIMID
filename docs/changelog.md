@@ -6,6 +6,37 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.15 -- AArch64 PEs (`pim.pe.isa: aarch64`)
+
+`pim.pe.isa: aarch64` runs the guest program as ARMv8-A A64 under `qemu-aarch64`, in SE mode like `rv64`; a guest
+kernel (`os: linux`) refuses it as it refuses `rv64`. The key's values are `x86_64` (the default), `rv64` and
+`aarch64`.
+- `scripts/build_guest_isa.sh aarch64` builds the pinned Ubuntu 24.04 arm64 sysroot (`guest-sysroot/noble-arm64`, the
+  x86-64 sysroot's package versions), the arm64 build of PIMID's guest MPI library (`guest-shim/aarch64/`) and the PIM
+  kernels (`benchmarks/pim_kernels/<kernel>/aarch64/`) with Ubuntu 24.04's aarch64 cross g++ 13.3, the x86-64 build's
+  compiler version. The guest CPU is QEMU's `cortex-a53` (ARMv8.0): glibc then picks its baseline routines, as it
+  does on the x86-64 guest's baseline CPU, rather than SVE ones. `examples/pe_isa_aarch64.yaml` is a small aarch64
+  cell.
+- An A64 decoder gives the core models the same micro-op form, class table and census as the x86-64 and RISC-V
+  decoders. Each load or store decodes into the accesses QEMU reports for it: a pair of integer registers is one
+  access, a pair of FP/SIMD registers two, a 128-bit multiple-structure register two 8-byte beats, an exclusive
+  store a monitor load and a store. An instruction that writes more registers than a micro-op holds (a load pair
+  with writeback) is split, and `FMADD`- and `MADD`-type instructions use three sources. With
+  `PIMID_DEBUG_CHECKS=1` a run prints, per encoding, the decoded against the reported accesses.
+- PIMID's in-guest markers are `HINT #126` with the operation in `x9` and the argument in `x10` ([cores.md](cores.md#magic-op-marker-and-register-map)
+  has the register table); `YIELD` is the spin-wait hint. QEMU patch 0018 makes the linux-user virtual counter
+  (`CNTVCT_EL0`) advance by the fixed step of the x86-64 time stamp counter (`-tsc-step`), as 0017 does for RISC-V;
+  it changes only the aarch64 target.
+- **Data impact.** None for `x86_64` and `rv64`: the node sweep, the 15 small SE cells, the 9 cells sampled from the
+  1.12.300 design-space runs and the x86-64 (baseline and with FMA) and rv64 PE cells do not change. With `aarch64`,
+  the same cells (8 PEs over DDR5; `stream_triad` serial, `gemv` under OpenMP and under MPI) with the shipped kernels
+  give the x86-64 cells' checksums, no unknown encodings, and decoded accesses equal to the ones QEMU reports. Run
+  time against x86-64: ALU core -1.3 % serial, -15 % OpenMP, -14 % MPI; in-order core -7.3 % serial, -21 % OpenMP,
+  -34 % MPI; out-of-order core -2.9 % serial, -16 % OpenMP, -20 % MPI. Total power is within 3.2 %. The three ISAs
+  share the core models' ports and class latencies, so these differences come from each compiler's code and its
+  micro-ops: A64 needs fewer instructions than RV64GC (scaled-index addressing), an x86-64 instruction that loads and
+  computes is two micro-ops, and an integer load or store pair is one memory access.
+
 ## 1.14.14 -- The PEs' instruction set is a key (`pim.pe.isa`): x86-64 (default) or RISC-V RV64GC
 
 `pim.pe.isa` selects the instruction set the run's guest program is built for and executes: `x86_64` (the default,

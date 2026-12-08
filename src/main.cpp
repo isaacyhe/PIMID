@@ -108,7 +108,7 @@ static const char* peIsaArch() {   // the cross-toolchain triplet / QEMU target
 }
 static const char* peIsaGuestDir() {   // the per-ISA sysroot directory suffix
     if (g_runPeIsa == "rv64") return "riscv64";
-    if (g_runPeIsa == "aarch64") return "aarch64";
+    if (g_runPeIsa == "aarch64") return "arm64";
     return "";
 }
 static const char* peIsaShimDir() {    // the per-ISA guest MPI shim directory
@@ -967,6 +967,16 @@ static const GuestLib kGuestSysrootLibsRv64[] = {
     {"libgcc_s.so.1", 117288, 0xaf66b3b8e5fcd832ULL},
     {"libgomp.so.1.0.0", 298792, 0x97fd4994e455c5d4ULL},
     {"libstdc++.so.6.0.33", 2369296, 0xf34d812465f7e03bULL}};
+/* (1.14.15) the aarch64 guest sysroot: the same Ubuntu 24.04 packages for
+ * arm64, built by scripts/build_guest_isa.sh; the values are that build's
+ * pinned copies, checked before every launch like the x86 ones. */
+static const GuestLib kGuestSysrootLibsAarch64[] = {
+    {"ld-linux-aarch64.so.1", 203968, 0x6eb8c33b8553f005ULL},
+    {"libc.so.6", 1722920, 0xe868c955d8d874d1ULL},
+    {"libm.so.6", 591800, 0x3d68095b4256133bULL},
+    {"libgcc_s.so.1", 133696, 0x383e02f44df8cb21ULL},
+    {"libgomp.so.1.0.0", 397088, 0x6ba92d7cce4ac1e8ULL},
+    {"libstdc++.so.6.0.33", 2633224, 0xd21c6442cffdcb0aULL}};
 static const char* const kGuestSysrootName = "Ubuntu 24.04 (glibc 2.39-0ubuntu8.9, GCC 14.2.0 runtime)";
 
 static unsigned long long fnv1a64File(const std::string& path, long long* size) {
@@ -1072,6 +1082,13 @@ static const GuestLib kGuestSysrootExtraRv64[] = {
     {"usr/lib/riscv64-linux-gnu/libz.so.1.3", 92320, 0x6c2c05a47a6cf687ULL},
     {"usr/lib/riscv64-linux-gnu/libexpat.so.1.9.1", 161856, 0xcfe381fb7eae25f7ULL},
     {"usr/lib/riscv64-linux-gnu/libffi.so.8.1.4", 31040, 0x97ceeb9f9b90e869ULL}};
+/* (1.14.15) the aarch64 sysroot's extra files; the pinned arm64 set carries
+ * no C.UTF-8 locale (libc-bin is not part of it), so the guest runs in the C
+ * locale, as the rv64 guest does. */
+static const GuestLib kGuestSysrootExtraAarch64[] = {
+    {"usr/lib/aarch64-linux-gnu/libz.so.1.3", 133272, 0x7ece2c58868ce57aULL},
+    {"usr/lib/aarch64-linux-gnu/libexpat.so.1.9.1", 198712, 0xfda25683bcdd9e99ULL},
+    {"usr/lib/aarch64-linux-gnu/libffi.so.8.1.4", 67944, 0xfaf0d8c312b026fbULL}};
 static bool guestLocaleAndDirs(const std::string& d) {
     for (const char* rel : kGuestEmptyDirs) {
         std::string cur = d;
@@ -1080,9 +1097,11 @@ static bool guestLocaleAndDirs(const std::string& d) {
         while (std::getline(parts, part, '/')) { cur += "/" + part; mkdir(cur.c_str(), 0755); }
     }
     const bool x86 = peIsaIsX86();
-    const GuestLib* extra = x86 ? kGuestSysrootExtra : kGuestSysrootExtraRv64;
+    const GuestLib* extra = x86 ? kGuestSysrootExtra
+                                : (peIsaIsRiscv() ? kGuestSysrootExtraRv64 : kGuestSysrootExtraAarch64);
     const size_t nextra = x86 ? sizeof(kGuestSysrootExtra) / sizeof(kGuestSysrootExtra[0])
-                              : sizeof(kGuestSysrootExtraRv64) / sizeof(kGuestSysrootExtraRv64[0]);
+                              : (peIsaIsRiscv() ? sizeof(kGuestSysrootExtraRv64) / sizeof(kGuestSysrootExtraRv64[0])
+                                                : sizeof(kGuestSysrootExtraAarch64) / sizeof(kGuestSysrootExtraAarch64[0]));
     for (size_t i = 0; i < nextra; i++) {
         const GuestLib& L = extra[i];
         long long sz;
@@ -1091,7 +1110,7 @@ static bool guestLocaleAndDirs(const std::string& d) {
         if (sz < 0) {
             std::cerr << "[guest] NOTE: this guest sysroot has no " << L.name << ": a program that asks for it reads this host's;"
                          " run " << (x86 ? "scripts/fetch_guest_sysroot.sh" : "scripts/build_guest_isa.sh")
-                      << (x86 ? "" : " rv64") << " to reinstall the sysroot [(1.12.285)]" << std::endl;
+                      << (x86 ? "" : " " + g_runPeIsa) << " to reinstall the sysroot [(1.12.285)]" << std::endl;
             continue;
         }
         if (sz != L.size || h != L.fnv) {
@@ -1140,9 +1159,11 @@ static std::string guestSysroot() {
                      " scripts/fetch_guest_sysroot.sh once to install PIMID's pinned copy." << std::endl;
         return dir;
     }
-    const GuestLib* libs = x86 ? kGuestSysrootLibs : kGuestSysrootLibsRv64;
+    const GuestLib* libs = x86 ? kGuestSysrootLibs
+                               : (peIsaIsRiscv() ? kGuestSysrootLibsRv64 : kGuestSysrootLibsAarch64);
     const size_t nlibs = x86 ? sizeof(kGuestSysrootLibs) / sizeof(kGuestSysrootLibs[0])
-                             : sizeof(kGuestSysrootLibsRv64) / sizeof(kGuestSysrootLibsRv64[0]);
+                             : (peIsaIsRiscv() ? sizeof(kGuestSysrootLibsRv64) / sizeof(kGuestSysrootLibsRv64[0])
+                                               : sizeof(kGuestSysrootLibsAarch64) / sizeof(kGuestSysrootLibsAarch64[0]));
     for (size_t i = 0; i < nlibs; i++) {
         const GuestLib& L = libs[i];
         long long sz;
@@ -1268,6 +1289,12 @@ static std::vector<std::string> guestLaunchOptions(const std::string& binary,
                                                    size_t* guestVars) {
     std::vector<std::string> o;
     if (!guestSysroot().empty()) { o.push_back("-L"); o.push_back(guestSysroot()); }   // (1.12.135): pinned guest libraries
+    /* (1.14.15) the AArch64 PE is an ARMv8-A (A64) element: pin QEMU's guest CPU
+     * to an ARMv8.0-A implementation. QEMU's default aarch64 CPU is "max", which
+     * advertises SVE, LSE and the extensions after ARMv8.0-A; glibc's ifunc then
+     * selects routines the modelled element does not have. x86-64 and rv64 pass
+     * no -cpu. */
+    if (g_runPeIsa == "aarch64") { o.push_back("-cpu"); o.push_back("cortex-a53"); }
     const std::vector<std::string> o0 = {"-B", "0", "-R", kGuestReservedVa, "-s", kGuestStackSize,
                                   "-seed", kGuestSeed, "-tid-base", kGuestTidBase,
                                   "-tsc-step", kGuestTscStep,   // (1.12.157): patch 0004
@@ -3955,8 +3982,8 @@ struct UnifiedConfig {
     std::string pe_type;
     /* (1.14.14) the PE instruction set: "x86_64" (default), "rv64" or
      * "aarch64". One guest process runs in SE mode, so its host threads and
-     * its PE threads share this ISA. aarch64 is not available in this
-     * version; OS mode runs x86-64 only. */
+     * its PE threads share this ISA. (1.14.15) all three are available in SE
+     * mode; OS mode runs x86-64 only. */
     std::string pe_isa = "x86_64";
     std::string placement_level;
     int num_pes;
@@ -10956,9 +10983,8 @@ static void requireCosimDeviceElementModel(const UnifiedConfig& config) {
  * or any device node's pim.pe block; the run has one ISA (one guest process
  * in SE mode runs its host threads and its PE threads on it), so two
  * different values are refused. PIMID_PE_ISA overrides both, as the tree's
- * other per-key environment overrides do. aarch64 is named but is not
- * available in this version; a guest kernel (os: linux) runs x86-64
- * only. */
+ * other per-key environment overrides do. (1.14.15) x86_64, rv64 and aarch64
+ * are accepted in SE mode; a guest kernel (os: linux) runs x86-64 only. */
 static std::string resolvePeIsa(UnifiedConfig& config) {
     std::string isa;
     bool have = false;
@@ -10987,11 +11013,6 @@ static std::string resolvePeIsa(UnifiedConfig& config) {
             for (auto& ch : isa) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             from = "PIMID_PE_ISA";
         }
-    }
-    if (isa == "aarch64") {
-        std::cerr << "[config] FATAL: " << from << ": " << isa << " is not available in this version"
-                     " (x86_64 and rv64 are)." << std::endl;
-        std::exit(2);
     }
     if (isa != "x86_64" && isa != "rv64" && isa != "aarch64") {
         std::cerr << "[config] FATAL: " << from << ": pim.pe.isa must be \"x86_64\", \"rv64\" or \"aarch64\""

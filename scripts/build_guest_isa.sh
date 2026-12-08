@@ -8,15 +8,17 @@
 #
 # (1.14.14) The default install is where PIMID looks for an rv64 guest:
 # guest-sysroot/noble-riscv64/, guest-shim/rv64/ and
-# benchmarks/pim_kernels/<kernel>/rv64/. OUT=<dir> writes the old layout
-# instead: <dir>/sysroot/, <dir>/lib/ and <dir>/bench/<kernel>/.
+# benchmarks/pim_kernels/<kernel>/rv64/. (1.14.15) aarch64 installs the same
+# way under noble-arm64/, guest-shim/aarch64/ and <kernel>/aarch64/.
+# OUT=<dir> writes the old layout instead: <dir>/sysroot/, <dir>/lib/ and
+# <dir>/bench/<kernel>/.
 #
-# Usage: scripts/build_guest_isa.sh [--check | --shim-only] [rv64]
+# Usage: scripts/build_guest_isa.sh [--check | --shim-only] [rv64|aarch64]
 #          (the default ISA is rv64)
 #        --check      rebuild the shim in a scratch directory and compare it
 #                     with the tree's copy (size, FNV-1a 64, md5)
 #        --shim-only  rebuild and install only the shim and its .sum
-# Env:   CXX  the target C++ compiler (default riscv64-linux-gnu-g++-13 from
+# Env:   CXX  the target C++ compiler (default <target>-linux-gnu-g++-13 from
 #            PATH: Ubuntu 24.04's cross g++ 13.3.0)
 #        OUT  another output directory (the layout above)
 #        DEBS a directory of the pinned .deb files (offline); without it they
@@ -35,17 +37,16 @@ case "${1:-}" in
   --shim-only) MODE=shim;  shift ;;
 esac
 ISA="${1:-rv64}"
-[ $# -le 1 ] || { echo "usage: build_guest_isa.sh [--check|--shim-only] [rv64]" >&2; exit 2; }
+[ $# -le 1 ] || { echo "usage: build_guest_isa.sh [--check|--shim-only] [rv64|aarch64]" >&2; exit 2; }
 case "$ISA" in
-  rv64)    ARCH=riscv64; REF="13.3.0-6ubuntu2~24.04.1" ;;
-  aarch64)
-           echo "build_guest_isa: $ISA is not available in this version (x86_64 and rv64 are)" >&2; exit 2 ;;
-  *)       echo "usage: build_guest_isa.sh [--check|--shim-only] [rv64]" >&2; exit 2 ;;
+  rv64)    ARCH=riscv64; DEBARCH=riscv64; SYSARCH=riscv64; REF="13.3.0-6ubuntu2~24.04.1" ;;
+  aarch64) ARCH=aarch64; DEBARCH=arm64;   SYSARCH=arm64;   REF="13.3.0-6ubuntu2~24.04.1" ;;
+  *)       echo "usage: build_guest_isa.sh [--check|--shim-only] [rv64|aarch64]" >&2; exit 2 ;;
 esac
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-CXX="${CXX:-riscv64-linux-gnu-g++-13}"
+CXX="${CXX:-$ARCH-linux-gnu-g++-13}"
 VER="$(sed -nE 's/^project\(PIMID VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")"
 [ -n "$VER" ] || { echo "build_guest_isa: no project VERSION in $ROOT/CMakeLists.txt" >&2; exit 2; }
 
@@ -58,7 +59,7 @@ if [ -n "${OUT:-}" ]; then
   KERNEL_SUBDIR=""
   MPI_INCLUDE="$OUT/include"
 else
-  DEST_SYSROOT="$ROOT/guest-sysroot/noble-$ARCH"
+  DEST_SYSROOT="$ROOT/guest-sysroot/noble-$SYSARCH"
   DEST_SHIM="$ROOT/guest-shim/$ISA"
   KERNEL_OUT="$ROOT/benchmarks/pim_kernels/"
   KERNEL_SUBDIR="$ISA"
@@ -70,16 +71,38 @@ trap 'rm -rf "$TMP"' EXIT
 
 # The pinned packages, the same set and versions as fetch_guest_sysroot.sh.
 # (1.14.14) The sha256 values are part of the script: DEBS=<dir> is checked
-# against them too, not against a sums file the user supplies.
+# against them too, not against a sums file the user supplies. (1.14.15) the
+# same package versions for aarch64, with that target's own sums.
 PKGS=(
-  "libc6_2.39-0ubuntu8.9_${ARCH}.deb 54d1bac0f6450c32492f0faac71b170f1c265efe8e143fa83421c2ef389036e2"
-  "libexpat1_2.6.1-2ubuntu0.6_${ARCH}.deb 1a75415cf4f88e72cf1f053442b934d81fff08feca199c46f7c7ecb8e7c6622e"
-  "libffi8_3.4.6-1build1_${ARCH}.deb 79fca5a3638c96be9a338d04f4d86eacf65b8edd589c0fb68f68a03c04f29fdd"
-  "libgcc-s1_14.2.0-4ubuntu2~24.04.1_${ARCH}.deb 5207ba1a3ee99efdff2dd97db4e4d77cab6ed0870ea394581c200d27ba2bae9f"
-  "libgomp1_14.2.0-4ubuntu2~24.04.1_${ARCH}.deb a0c18a7da07b7141177753b89952c59d1df1ed3084ef32c148a8bdb4fa106f0f"
-  "libstdc++6_14.2.0-4ubuntu2~24.04.1_${ARCH}.deb 3827722bb15d0776e431970de853735c219475e921b04eb83115c0ca3c762d03"
-  "zlib1g_1.3.dfsg-3.1ubuntu2.2_${ARCH}.deb 652e677877ccb9011ec9e0bf3e6c3d3a3731d8230f108401eeb131456f802dfe"
+  "libc6_2.39-0ubuntu8.9_${DEBARCH}.deb"
+  "libexpat1_2.6.1-2ubuntu0.6_${DEBARCH}.deb"
+  "libffi8_3.4.6-1build1_${DEBARCH}.deb"
+  "libgcc-s1_14.2.0-4ubuntu2~24.04.1_${DEBARCH}.deb"
+  "libgomp1_14.2.0-4ubuntu2~24.04.1_${DEBARCH}.deb"
+  "libstdc++6_14.2.0-4ubuntu2~24.04.1_${DEBARCH}.deb"
+  "zlib1g_1.3.dfsg-3.1ubuntu2.2_${DEBARCH}.deb"
 )
+if [ "$ISA" = aarch64 ]; then
+  SUMS=(
+    "ad109797c5f78a5eeb6d4c296bfbaae68b239111a0c9ac0eb97b8d430284ac45"
+    "9782206e359ccd50dd5686c2fd5182ed87c777a6d76b0269e38e89dbaac9f3b2"
+    "a4d4607144bc599328a913d7312761fd8f4a650d67c7d5058f1f3667d771d37c"
+    "5b191f79ad985a9a653dbba45214619f729f9178a9bdf92f7c68db06c50d070b"
+    "cd49d2e8834d41a6618f097b678980defeebc47271bc7c5aa8ea2c2f1a53b7a6"
+    "f84a05ac45a6884109b6527e911081a38263b89e042fc94a338cf975f61a330c"
+    "e55ab3b4fb7b6edc4a628e28ec13f8780b08abe427d33ae148f030d8586d0e9a"
+  )
+else
+  SUMS=(
+    "54d1bac0f6450c32492f0faac71b170f1c265efe8e143fa83421c2ef389036e2"
+    "1a75415cf4f88e72cf1f053442b934d81fff08feca199c46f7c7ecb8e7c6622e"
+    "79fca5a3638c96be9a338d04f4d86eacf65b8edd589c0fb68f68a03c04f29fdd"
+    "5207ba1a3ee99efdff2dd97db4e4d77cab6ed0870ea394581c200d27ba2bae9f"
+    "a0c18a7da07b7141177753b89952c59d1df1ed3084ef32c148a8bdb4fa106f0f"
+    "3827722bb15d0776e431970de853735c219475e921b04eb83115c0ca3c762d03"
+    "652e677877ccb9011ec9e0bf3e6c3d3a3731d8230f108401eeb131456f802dfe"
+  )
+fi
 URL="https://launchpad.net/ubuntu/+archive/primary/+files"
 
 die() { echo "build_guest_isa: $*" >&2; exit 1; }
@@ -88,7 +111,7 @@ die() { echo "build_guest_isa: $*" >&2; exit 1; }
 # check is the one build_guest_shim.sh makes for the native build.
 check_compiler() {
   command -v "$CXX" >/dev/null 2>&1 \
-    || { echo "build_guest_isa: $CXX not found; install g++-13-riscv64-linux-gnu (Ubuntu 24.04) or set CXX" >&2; exit 2; }
+    || { echo "build_guest_isa: $CXX not found; install g++-13-$ARCH-linux-gnu (Ubuntu 24.04) or set CXX" >&2; exit 2; }
   local ver_line
   ver_line="$("$CXX" --version | head -1)"
   case "$ver_line" in
@@ -125,10 +148,9 @@ unpack() {  # $1 = .deb
 # PIMID checks (the name-service files and the empty Python directories).
 prepare_sysroot() {
   mkdir -p "$TMP/root"
-  local p f want got
+  local p f want got i=0
   for p in "${PKGS[@]}"; do
-    set -- $p
-    f=$1; want=$2
+    f=$p; want=${SUMS[$i]}; i=$((i + 1))
     fetch "$f"
     got="$(sha256sum "$TMP/$f" | cut -d' ' -f1)"
     [ "$got" = "$want" ] || die "$f: sha256 $got, expected $want -- refusing"
@@ -285,7 +307,7 @@ case "$MODE" in
     done
     if [ -n "$KERNEL_SUBDIR" ]; then
       built=$(find "$ROOT/benchmarks/pim_kernels" -path "*/$KERNEL_SUBDIR/*" -type f -perm -u+x | wc -l)
-      echo "build_guest_isa: $ISA guest ready: guest-sysroot/noble-$ARCH, guest-shim/$ISA and benchmarks/pim_kernels/<kernel>/$ISA ($built kernel binaries)"
+      echo "build_guest_isa: $ISA guest ready: guest-sysroot/noble-$SYSARCH, guest-shim/$ISA and benchmarks/pim_kernels/<kernel>/$ISA ($built kernel binaries)"
     else
       built=$(find "$OUT/bench" -type f -perm -u+x | wc -l)
       echo "build_guest_isa: $ISA guest ready in $OUT ($built kernel binaries)"

@@ -16,19 +16,24 @@
  *   addi x0, t0, 0
  * with the op code in t0: rd=x0 makes it a HINT (no architectural effect);
  * the unprivileged ISA reserves the rd=x0 HINT encodings with rs1!=x0 for
- * custom use, which is what the marker is. The other x86 registers map to the
- * RISC-V ABI registers the guest code uses:
+ * custom use, which is what the marker is. On AArch64 it is HINT #126
+ * (0xD5032FDF), an imm7 value the Arm ARM leaves unallocated: the encoding
+ * matches QEMU's HINT pattern and QEMU executes it as a NOP. The other x86
+ * registers map to the guest ABI registers:
  *
- *   x86-64  rv64        use
- *   rcx     t0 (x5)     the magic op code
- *   rdx     t1 (x6)     the marker's second argument (MPI params, SPM message, ...)
- *   rsp     sp (x2)     the thread's stack pointer at roi_begin
- *   rdi     a0 (x10)    the first integer argument (omp_set_num_threads)
- *   rdx     a2 (x12)    the third integer argument (GOMP_parallel's num_threads)
- *   [rsp]   ra (x1)     the return address at a runtime entry point
+ *   x86-64  rv64        aarch64     use
+ *   rcx     t0 (x5)     x9          the magic op code
+ *   rdx     t1 (x6)     x10         the marker's second argument (MPI params, SPM message, ...)
+ *   rsp     sp (x2)     sp          the thread's stack pointer at roi_begin
+ *   rdi     a0 (x10)    x0          the first integer argument (omp_set_num_threads)
+ *   rdx     a2 (x12)    x2          the third integer argument (GOMP_parallel's num_threads)
+ *   [rsp]   ra (x1)     x30         the return address at a runtime entry point
  *
- * Only t0/t1 are written by the hooks; sp, a0, a2 and ra are only read by the
- * plugin, so the guest's own use of those registers is unaffected.
+ * The hooks write the op and argument registers themselves (t0/t1, x9/x10);
+ * sp, a0/x0, a2/x2 and ra are only read by the plugin, so the guest's own use
+ * of those registers is unaffected. The AArch64 registers are caller-saved
+ * and are not x16/x17/x18 (the intra-procedure-call scratch registers) or
+ * x29/x30 (the frame pointer and link register).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -142,16 +147,16 @@ inline SysKind sysKind(int64_t num, Isa i) {
 inline bool sysIs(int64_t num, SysKind k, Isa i) { return num == sysno(k, i); }
 
 /* Register names the marker path reads with qemu_plugin_get_registers(). x86:
- * %rcx/%rdx/%rsp/%rdi; RISC-V: t0/t1/sp/a0 (the ABI names QEMU's gdbstub
- * publishes).
+ * %rcx/%rdx/%rsp/%rdi; RISC-V: t0/t1/sp/a0; aarch64: x9/x10/sp/x0 (the ABI
+ * names QEMU's gdbstub publishes).
  *
  * arg2 is the third integer argument of the C function whose entry the
  * runtime callback sees (GOMP_parallel's num_threads): on x86-64 %rdx, on
- * RISC-V a2. It is NOT the marker's second argument: on RISC-V t1 is a scratch
- * register the hook itself writes, and carries the MPI parameter block or the
- * scratchpad message instead. ra is the return-address register of an ISA that
- * keeps it in a register (RISC-V x1); x86-64 keeps it on the stack and leaves
- * this empty. */
+ * RISC-V a2, on AArch64 x2. It is NOT the marker's second argument: on the
+ * register-marker ISAs t1/x10 are scratch registers the hook itself writes,
+ * and carry the MPI parameter block or the scratchpad message instead. ra is
+ * the return-address register of an ISA that keeps it in a register (RISC-V
+ * x1, AArch64 x30); x86-64 keeps it on the stack and leaves this empty. */
 struct RegMap {
     const char* op;
     const char* arg;
@@ -161,9 +166,9 @@ struct RegMap {
     const char* ra;
 };
 static const RegMap kRegMap[3] = {
-    {"rcx", "rdx", "rsp", "rdi", "rdx", ""},   /* x86_64 */
-    {"t0", "t1", "sp", "a0", "a2", "ra"},      /* rv64 */
-    {"x0", "x1", "sp", "x0", "x2", "x30"},     /* aarch64: not available */
+    {"rcx", "rdx", "rsp", "rdi", "rdx", ""},    /* x86_64 */
+    {"t0", "t1", "sp", "a0", "a2", "ra"},       /* rv64 */
+    {"x9", "x10", "sp", "x0", "x2", "x30"},     /* aarch64 */
 };
 inline const RegMap& regMap(Isa i) { return kRegMap[(int)i < 3 ? (int)i : 0]; }
 
@@ -175,6 +180,18 @@ static const uint8_t kRvMarker[4] = {0x13, 0x80, 0x02, 0x00};
 inline bool isRvMarker(const uint8_t* b, size_t len) {
     return len == 4 && b[0] == kRvMarker[0] && b[1] == kRvMarker[1] &&
            b[2] == kRvMarker[2] && b[3] == kRvMarker[3];
+}
+
+/* (1.14.15) The magic-op marker of an AArch64 guest: HINT #126 = 0xD5032FDF.
+ * imm7 126 (CRm:op2 = 0b1111:110) is unallocated in the Arm ARM HINT space;
+ * QEMU's A64 decoder matches the whole HINT group and executes the encoding
+ * as a NOP. The plugin reads x9 (the op code) and x10 (the argument) at the
+ * marker's execution callback. */
+static const uint8_t kA64Marker[4] = {0xdf, 0x2f, 0x03, 0xd5};
+
+inline bool isA64Marker(const uint8_t* b, size_t len) {
+    return len == 4 && b[0] == kA64Marker[0] && b[1] == kA64Marker[1] &&
+           b[2] == kA64Marker[2] && b[3] == kA64Marker[3];
 }
 
 }  // namespace peisa

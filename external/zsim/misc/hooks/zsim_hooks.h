@@ -51,6 +51,17 @@ static inline void zsim_magic_op(uint64_t op) {
     __asm__ __volatile__("mv t0, %0\n\taddi x0, t0, 0" : : "r"(op) : "t0", "memory");
     COMPILER_BARRIER();
 }
+#elif defined(__aarch64__)
+/* (1.14.15) AArch64: the marker is HINT #126 (0xD5032FDF), an imm7 value the
+ * Arm ARM leaves unallocated; QEMU executes it as a NOP. The op code travels
+ * in x9 and the asm writes it itself, so an inlined copy cannot read a stale
+ * value. See external/zsim/src/pe_isa.h for the register table. */
+#define HOOKS_STR  "HOOKS"
+static inline void zsim_magic_op(uint64_t op) {
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x9, %0\n\thint #126" : : "r"(op) : "x9", "memory");
+    COMPILER_BARRIER();
+}
 #else
 #define HOOKS_STR  "NOP-HOOKS"
 static inline void zsim_magic_op(uint64_t op) {
@@ -201,6 +212,15 @@ static inline void zsim_mpi_register(PimidMpiParams* params) {
     __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
                          : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)params)
                          : "t0", "t1", "memory");
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    /* (1.14.15) the op code in x9, the params address in x10 (pe_isa.h's
+     * register table). The asm moves the address first and the op second, so
+     * both are in place when HINT #126 executes. */
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_MPI_REGISTER), "r"((uint64_t)(uintptr_t)params)
+                         : "x9", "x10", "memory");
     COMPILER_BARRIER();
 #else
     (void)params;
