@@ -1103,7 +1103,7 @@ const char* const kIsaClassNames[] = {
     "VECMOV", "VECALU", "BRANCH", "NOP", "FENCE", "GENERIC", "IMULH",
     "FADDS", "FADDD", "FMULS", "FMULD", "FMAS", "FMAD", "FDIVS", "FDIVD",
     "FSQRTS", "FSQRTSD", "CONVERT", "FCMP", "LOAD", "STORE", "STORE_DATA",
-    "MAC"
+    "MAC", "SHIFT", "VECSHIFT", "VECMUL", "XGMOV", "CMOV"
 };
 const int kIsaClassCount = (int)(sizeof(kIsaClassNames) / sizeof(kIsaClassNames[0]));
 
@@ -1167,6 +1167,15 @@ bool loadIsaModel(const YAML::Node& n, IsaModelRecord& out, const std::string& f
     if (!n || !n.IsMap()) { error = "isa profile " + file + " lacks '" + model + "'"; return false; }
     for (const auto& kv : n) {
         const std::string cls = kv.first.as<std::string>();
+        if (cls == "micro_fusion" || cls == "macro_fusion") {
+            /* (1.14.17) A model-level micro-op rule, not a class entry. */
+            bool v = false;
+            try { v = kv.second.as<bool>(); } catch (...) {
+                error = "isa profile " + file + ": " + model + "." + cls + " is not true or false"; return false;
+            }
+            if (cls == "micro_fusion") out.micro_fusion = v; else out.macro_fusion = v;
+            continue;
+        }
         int id = 0;
         if (!isaClassId(cls, id)) { error = "isa profile " + file + ": unknown class '" + cls + "' in " + model; return false; }
         const YAML::Node e = kv.second;
@@ -1256,7 +1265,9 @@ bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileR
 std::string renderIsaProfile(const IsaProfileRecord& rec, bool in_order) {
     const IsaModelRecord& m = in_order ? rec.in_order : rec.ooo;
     std::ostringstream o;
-    bool first = true;
+    /* (1.14.17) The model's micro-op rules travel with the table. */
+    o << "FUSE:0:0:0:0:" << ((m.micro_fusion ? 1 : 0) | (m.macro_fusion ? 2 : 0));
+    bool first = false;
     for (int i = 1; i < kIsaClassCount; i++) {
         auto it = m.classes.find(kIsaClassNames[i]);
         if (it == m.classes.end()) continue;

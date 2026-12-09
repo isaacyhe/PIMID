@@ -6,6 +6,47 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.17 -- x86-64 instruction timings from Intel Golden Cove and Skymont; micro- and macro-fusion
+
+x86-64 micro-ops now take their timing from the ISA's profile, as rv64 and AArch64 do since 1.14.16
+(`params/isa/x86_64.yaml`). A profile gives a reference core's instruction timings only; issue width, ROB and queue
+sizes, the branch predictor and the caches stay the run's configuration.
+- **Out-of-order:** Intel Golden Cove, the Sapphire Rapids P-core. The values come from Intel's optimization manual
+  (248966-051), Intel's Golden Cove instruction throughput and latency documents, and uops.info's measurements.
+  Microbenchmarks on a Sapphire Rapids system agree with every value within one cycle.
+- **In-order:** Intel Skymont, from Intel's Skymont instruction throughput and latency workbook. No current x86-64 core
+  is in-order. Skymont, Intel's efficiency core, is itself out-of-order: only its instruction timings are used.
+- **Host cores:** they run x86-64, so they take the same out-of-order profile. Host baselines, co-simulations and runs
+  under a Linux guest move as well.
+- **New classes:** SHIFT, VECSHIFT, VECMUL, XGMOV (moves between integer and vector registers) and CMOV, for
+  operations these cores time apart.
+- **Micro-fusion (Golden Cove):** an instruction that loads and computes counts once against the core's front-end
+  width and its retired micro-ops, and executes as two micro-ops. A store issues its address and its data on their
+  own ports.
+- **Macro-fusion (Golden Cove):** a flag-setting CMP, TEST, AND, ADD, SUB, INC or DEC followed by a conditional jump it
+  can fuse with, per the manual's table, is one micro-op. Skymont's workbook states neither rule, so the in-order
+  profile has both off. The profile keys are `micro_fusion` and `macro_fusion`.
+- The in-order core's port array grows from 8 to 31 ports, for Skymont's pipelines.
+- `params/isa/x86_64_generic.yaml` keeps the 1.14.16 x86-64 table with both rules off.
+  `pim.pe.isa_profile: x86_64_generic.yaml` reproduces 1.14.16's x86-64 results exactly.
+- rv64 and AArch64 results do not change.
+- The Cortex-X925 timings (1.14.16) were checked on a Cortex-X925 r0p1 in a GB10 system: integer add 1, integer
+  multiply 2, FP add 2, FP multiply 3, FMA 4 with an accumulator chain at 2, and L1 load-to-use 4 cycles, all the
+  guide's values. No AArch64 value changes.
+- **Data impact.**
+  - x86-64 PE cells against 1.14.16:
+    - in-order: -11.0 to -12.3 % (FMA builds -4.2 to -7.3 %);
+    - out-of-order: -2.1 to +5.6 % (FMA builds -9.8 to +1.7 %).
+    Shorter FP latencies and wider ports outweigh the store-data micro-op and the narrower shifter, and macro-fusion
+    lowers the micro-op counts. Power moves by at most 2 %.
+  - Host cores:
+    - the 16-core HBM3 host baseline sampled from the 1.12.300 runs: -1.8 % (power +0.7 %);
+    - under a Linux guest: a host alone -0.3 %, a launch on the PE device -0.5 %, the two-node NUMA probe -7.3 %.
+  - The out-of-order BANK cell sampled from the 1.12.300 runs: -0.8 %.
+  - Unchanged: the node sweep, the 15 small SE cells, the ALU-core cells (the ALU core does not read the profile), the
+    other 7 sampled cells, the image's SE reproduction cells, and every rv64 and AArch64 cell.
+  - With `pim.pe.isa_profile: x86_64_generic.yaml`, all 15 x86-64 cells equal 1.14.16.
+
 ## 1.14.16 -- Per-ISA instruction timings for the core models (`params/isa/`, `pim.pe.isa_profile`)
 
 The in-order and out-of-order core models take each micro-op's timing from a profile of the PE's ISA: per operation

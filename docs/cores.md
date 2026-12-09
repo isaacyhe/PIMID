@@ -150,14 +150,18 @@ flags as the native x86-64 kernels (`-O2`, the default `-march`).
 micro-op with the class; the core model that executes the micro-op replaces
 the micro-op's latency, port mask and occupancy with the entry of its own
 profile. The in-order and the out-of-order core share one decoded block, so
-they carry separate tables: `params/isa/rv64.yaml` and
-`params/isa/aarch64.yaml` hold an `in_order` and an `ooo` table, and
-`params/isa/x86_64.yaml` reproduces the unchanged x86-64 table. A run
-replaces the file or single entries with `pim.pe.isa_profile`
+they carry separate tables: `params/isa/rv64.yaml`,
+`params/isa/aarch64.yaml` and `params/isa/x86_64.yaml` hold an `in_order`
+and an `ooo` table (1.14.17: the x86-64 tables are Golden Cove for
+out-of-order and Skymont for in-order). A run replaces the file or single
+entries with `pim.pe.isa_profile`
 ([yaml_reference.md](yaml_reference.md#pimpeisa_profile)). A class a profile
-does not list takes its `GENERIC` entry. The port mask is 32 bits, so the
-X925's 23 issue pipelines (p0..p22) fit; the x86-64 decoder's six ports are
-unchanged. A `MAC` class separates an integer multiply-accumulate with an
+does not list takes its `GENERIC` entry. The port mask is 32 bits: the
+X925's 23 issue pipelines (p0..p22), Golden Cove's 12 (p0..p11) and
+Skymont's 31 (p0..p30). (1.14.17) A model map may also state
+`micro_fusion` and `macro_fusion`; a core applies the decoder's fusion marks
+only when its own profile states the rule. A `MAC` class separates an
+integer multiply-accumulate with an
 addend (`MADD`, `MSUB`, `SMADDL`, `UMADDL`) from a plain multiply
 (`IMUL`): the two guides document a faster accumulate path for the former,
 and a `MUL` result feeding a `MAC` must not take it. The tables' `acc` column is the accumulate-forwarding latency of the FMA and MAC classes: the accumulator (third source) is forwarded
@@ -173,11 +177,11 @@ size: issue width, ROB and queue sizes, fetch width, the branch predictor and
 the caches are the run's configuration on every ISA, so a PE with a profile
 is not a model of the reference core. The AArch64 out-of-order timings are
 the Cortex-X925 guide's, the AArch64 in-order timings the Cortex-A520
-guide's, and the rv64 timings those of the P550 and X60 sources and
-published measurements named below; the x86-64 table is unchanged.
-Dependent-chain and throughput microbenchmarks run under the simulator
-reproduce each entry; they check per-instruction timings, not whole-kernel
-run time against a chip.
+guide's, the rv64 timings those of the P550 and X60 sources and published
+measurements named below, and the x86-64 timings Golden Cove's
+(out-of-order) and Skymont's (in-order). Dependent-chain and throughput
+microbenchmarks run under the simulator reproduce each entry; they check
+per-instruction timings, not whole-kernel run time against a chip.
 
 - RV64 in-order: SpacemiT X60 (the core in the SpacemiT K1). SpacemiT's X60
   core page gives an 8-stage, in-order dual-issue pipeline. The instruction
@@ -217,12 +221,211 @@ run time against a chip.
   (branch, ALU, multiply/divide, loads, stores; p. 15-20), Tables 3-11 to
   3-14 (FP, p. 21-24), Sections 3.16-3.17 (ASIMD, p. 25-31), Section 4.1
   (dispatch constraints, p. 54), Section 4.6 (forwarding regions, p. 56-57)
-  and Section 4.11 (zero-latency MOVs, p. 60-61).
+  and Section 4.11 (zero-latency MOVs, p. 60-61). (1.14.17) Checked on a
+  Cortex-X925 r0p1 in a GB10 system (one core, user-mode cycle counter):
+  integer add 1.0, integer multiply 2.0, FP add 2.0, FP multiply 3.0, FMA
+  4.0 with an accumulator chain at 2.0, and L1 load-to-use 4.0 cycles, the
+  guide's values. An FMA whose addend comes from an FP add measured 5.0, one
+  cycle under the two latencies' sum: the core passes an FP add's result to
+  an FMA's accumulator early, which the profile does not (it grants the
+  accumulate latency only from a multiply-accumulate).
+- x86-64 out-of-order: Intel Golden Cove, the P-core of Sapphire Rapids.
+  The ports are the *Intel 64 and IA-32 Architectures Optimization Reference
+  Manual*, order 248966-051 (Volume 1), Section 2.4.1 "Golden Cove
+  Microarchitecture Overview", Figure 2-2 and Table 2-3 (printed
+  p. 2-11..2-13). The instruction values are Intel, "Instruction Throughput
+  and Latency", Ref# 354207-001US, January 2023 (processors based on Golden
+  Cove, server), checked against Intel, "Intel Processors and Processor
+  Cores based on Golden Cove Microarchitecture: Instruction Throughput and
+  Latency", 350392-002US, revision 2.0, March 2022 (client), and against
+  uops.info's measured Alder Lake-P tables (a published measurement). A
+  1.14.17 microbenchmark run on a Sapphire Rapids system measured every
+  row the kernels use; the values below are the documents' because no
+  measured value differed by 1 cycle or more in latency or 10 % or more in
+  throughput.
+- x86-64 in-order: Intel Skymont, the E-core of the Core Ultra 200V series
+  and of Xeon 6 E-core parts. The instruction values are Intel, "Intel
+  Processors and Processor Cores based on Skymont Microarchitecture:
+  Instruction Throughput and Latency",
+  https://www.intel.com/content/www/us/en/content-details/837381/, workbook
+  `Xeon-6-e-core-Latency-Throughput.xlsx`, sheets "Skymont Microarch.
+  Compute" and "Skymont Microarch. Branch" (the page states no revision;
+  the workbook was last modified 2024-10-28). The workbook does not name
+  execution ports; the port layout is from Chips and Cheese, "Skymont:
+  Intel's E-Cores reach for the Sky", 3 October 2024 (four integer
+  schedulers with two ports each, integer multipliers and shifters not
+  scaled up, a quad-pipe FPU, three load and four store AGUs, two stores
+  per cycle). Skymont is itself an out-of-order core; only its instruction
+  timings are used, because no current x86 core is in-order. The model
+  executes them on PIMID's in-order core, so an x86-64 in-order run is not
+  a simulation of Skymont's out-of-order pipeline.
 
-The x86-64 decoder keeps its own table and its micro-ops carry the values
-inline, so every x86-64 result is unchanged; `params/isa/x86_64.yaml`
-restates that table for the record form, and a class it does not list takes
-its `GENERIC` row.
+Five classes were added because the documents distinguish the instruction
+form from the class that used to carry it: `SHIFT` (integer shift/rotate;
+two ports on Golden Cove, four on Skymont), `VECSHIFT` (vector shift),
+`VECMUL` (packed-integer multiply), `XGMOV` (`movd`/`movq` between a GPR
+and an XMM register) and `CMOV` (conditional move). The table entries they
+replace, and what the old class could not say, are in the x86-64 section
+below.
+
+### x86-64: Golden Cove (out-of-order) and Skymont (in-order)
+
+Ports. Golden Cove's twelve ports are the optimization manual's Table 2-3
+and Figure 2-2: p0/p1/p5/p6/p11 integer ALU and LEA, p0/p6 integer shift and
+the two branch ports (Jump1/Jump2), p1 integer multiply and divide, p0/p1
+FMA and FP multiply, p1/p5 the fast FP adders, p0 FP divide, p0/p1/p5
+vector ALU, p0/p1 vector shift, p2/p3/p10 load, p7/p8 store address and
+p4/p9 store data. Skymont's workbook names no ports; the layout is Chips
+and Cheese's: p0..p7 integer ALU, p8..p11 shift, p12/p13 integer multiply
+(p12 also divide), p14/p15 branch, p16..p19 FP add/FMA/vector ALU/multiply/
+shift, p16/p17 FP multiply/convert/compare/GPR<->XMM move, p16/p17/p18
+vector move, p22 and p30 FP divide, p23..p25 load, p26..p29 store address.
+The store row's occupancy 1 gives the documented two stores per cycle
+through four address ports.
+
+The abbreviations in the source column: **M** = *Intel 64 and IA-32
+Architectures Optimization Reference Manual*, order 248966-051, Section
+2.4.1, Figure 2-2 and Table 2-3 (p. 2-11..2-13); **D** = Intel,
+"Instruction Throughput and Latency", Ref# 354207-001US, January 2023
+(Golden Cove server), CSV; **C** = Intel, "Intel Processors and Processor
+Cores based on Golden Cove Microarchitecture: Instruction Throughput and
+Latency", 350392-002US, revision 2.0, March 2022 (client), CSV;
+**U** = uops.info's measured Alder Lake-P tables, downloaded 2026-12-09;
+**X** = the 1.14.17 microbenchmark on a Sapphire Rapids system; **S** =
+the Skymont workbook, 837381, sheets "Skymont Microarch. Compute" and
+"Skymont Microarch. Branch"; **CC** = Chips and Cheese, "Skymont: Intel's
+E-Cores reach for the Sky", 3 October 2024. Measured (X), cycles per
+instruction: FP add 2.0, FP multiply 4.0, FMA 4.0 (accumulator and
+multiplicand, single and double), FP divide 14.0 with one per 4 cycles,
+integer multiply 3.0 with one per cycle, integer divide 15 with one per 10
+cycles (the document gives 14-18 by operand); every one within a cycle of
+the documents, so no value needed a measured override. A dependent chain of
+`add $1` measured 0.25 cycles per instruction, below the documents' 1-cycle
+latency; the ALU row keeps 1.
+
+**Golden Cove (out-of-order)**
+
+| class | latency | ports | occupancy | source |
+|---|---|---|---|---|
+| ALU | 1 | p0,p1,p5,p6,p11 | 0 | M (5 ALUs); D ADD lat 1, TP 0.2; U p0156B |
+| MOV | 0 | p0,p1,p5,p6,p11 | 0 | D MOV r,r lat 0, TP 0.1667 (move elimination); U |
+| LEA | 1 | p0,p1,p5,p6,p11 | 0 | M (LEA on the ALUs); D lat 1, TP 0.2 |
+| SHIFT | 1 | p0,p6 | 0 | M (Shift on p0/p6); D SHL TP 0.5; U p06 |
+| CMOV | 1 | p0,p6 | 0 | D CMOVZ lat 1, TP 0.5; U p06 |
+| IMUL | 3 | p1 | 0 | M (Int Mul on p1); D IMUL r64 lat 3, TP 1; U |
+| IDIV | 18 | p1 | 9 | M (Int Div on p1); D TP 10; U quotient 14, remainder 18 |
+| FADD | 2 | p1,p5 | 0 | M (Fast Adder on p1/p5); D ADDSS/SD lat 2, TP 0.5; U p15 |
+| FMUL | 4 | p0,p1 | 0 | M (FMA units); D MULSD lat 4, TP 0.5; U p01 |
+| FDIV | 14 | p0 | 3 | M (FP Div on p0); D DIVSD lat 14, TP 4; U p0 |
+| FMA | 4 | p0,p1 | 0 | M; D VFMADD231SD lat 4, TP 0.5; U |
+| VECMOV | 1 | p0,p1,p5 | 0 | M (Vec ALU); D MOVSD reg lat 1, TP 0.333; U p015 |
+| VECALU | 1 | p0,p1,p5 | 0 | M (Vec ALU 3x256); D PADDB lat 1, TP 0.333; U p015 |
+| VECSHIFT | 1 | p0,p1 | 0 | M (Vec Shift 2x256); D PSLLD imm lat 1, TP 0.5; U p01 |
+| VECMUL | 5 | p0,p1 | 0 | D PMULLW lat 5, TP 0.5; U p01 |
+| XGMOV | 3 | p0,p5 | 1 | U MOVQ lat 3, TP 1 (p0/p5); D MOVQ lat 3 (GPR<-XMM) |
+| BRANCH | 1 | p0,p6 | 0 | M (Jump1/Jump2); U JZ TP 0.5, p06 |
+| NOP | 1 | p0,p1,p5,p6,p11 | 0 | M (the ALUs) |
+| FENCE | 1 | p0,p1,p5,p6,p11 | 0 | M (the ALUs) |
+| GENERIC | 1 | p0,p1,p5,p6,p11 | 0 | M (the ALUs) |
+| FADDS | 2 | p1,p5 | 0 | D ADDSS lat 2, TP 0.5; U |
+| FADDD | 2 | p1,p5 | 0 | D ADDSD lat 2, TP 0.5; U |
+| FMULS | 4 | p0,p1 | 0 | D MULSS lat 4, TP 0.5; U |
+| FMULD | 4 | p0,p1 | 0 | D MULSD lat 4, TP 0.5; U |
+| FMAS | 4 | p0,p1 | 0 | D VFMADD231SS lat 4, TP 0.5; U |
+| FMAD | 4 | p0,p1 | 0 | D VFMADD231SD lat 4, TP 0.5; U |
+| FDIVS | 11 | p0 | 2 | D DIVSS lat 11, TP 3 |
+| FDIVD | 14 | p0 | 3 | D DIVSD lat 14, TP 4 |
+| FSQRTS | 12 | p0 | 2 | D SQRTSS lat 12, TP 3 |
+| FSQRTSD | 18 | p0 | 5 | D SQRTSD lat 18, TP 6 |
+| CONVERT | 7 | p0 | 0 | D CVTSI2SD 5 / CVTSD2SI 7, TP 1; U two uops |
+| FCMP | 3 | p0 | 0 | D COMISD lat 3, TP 1; U p0 |
+| LOAD | 1 | p2,p3,p10 | 0 | M (three load ports); load-to-use is the cache model's |
+| STORE | 1 | p7,p8 | 0 | M (store address p7/p8) |
+| STORE_DATA | 1 | p4,p9 | 0 | M (store data p4/p9) |
+
+**Skymont (in-order)**
+
+| class | latency | ports | occupancy | source |
+|---|---|---|---|---|
+| ALU | 1 | p0..p7 | 0 | S ADD/AND/CMP/OR/SUB/XOR/TEST lat 1, TP 0.125; CC eight ALU ports |
+| MOV | 1 | p0..p7 | 0 | not stated by S; the ALU row and CC |
+| LEA | 1 | p0..p7 | 0 | not stated by S; the ALU row and CC |
+| SHIFT | 1 | p8..p11 | 0 | S ROL/SHL imm lat 1, TP 0.25; CC shifters not scaled up (four) |
+| CMOV | 2 | p0..p3 | 0 | S CMOVxx lat 2, TP 0.25 |
+| IMUL | 5 | p12,p13 | 0 | S IMUL r64 lat 5, TP 0.5 |
+| IDIV | 41 | p12 | 19 | S IDIV r64 9-41, TP 4.5-20.5; upper bounds |
+| FADD | 2 | p16..p19 | 0 | S ADDPS/ADDSD/ADDSS lat 2, TP 0.25; CC quad-pipe FPU |
+| FMUL | 3 | p16,p17 | 0 | S MULPS/MULSD/MULSS lat 3, TP 0.5 |
+| FDIV | 13 | p22 | 3 | S DIVSD lat 13, TP 4 |
+| FMA | 4 | p16..p19 | 0 | S VF(N)MADD/SUB lat 4, TP 0.25 |
+| VECMOV | 1 | p16,p17,p18 | 0 | S MOVSD/MOVSS reg lat 1, TP 0.33 |
+| VECALU | 1 | p16..p19 | 0 | S PADDB lat 1, TP 0.25 |
+| VECSHIFT | 1 | p16..p19 | 0 | S PSLLD lat 1, TP 0.25 |
+| VECMUL | 3 | p16..p19 | 0 | S PMULLW/PMULHW 3, TP 0.25 (PMULLD 4, TP 0.5) |
+| XGMOV | 5 | p16,p17 | 0 | S MOVQ r64,xmm 5 / xmm,r64 4, TP 0.5 |
+| BRANCH | 1 | p14,p15 | 0 | S Jcc lat 1, TP 0.5; CC reports a third not-taken branch port |
+| NOP | 1 | p0..p7 | 0 | the ALU row |
+| FENCE | 1 | p0..p7 | 0 | the ALU row |
+| GENERIC | 1 | p0..p7 | 0 | the ALU row |
+| FADDS | 2 | p16..p19 | 0 | S ADDSS lat 2, TP 0.25 |
+| FADDD | 2 | p16..p19 | 0 | S ADDSD lat 2, TP 0.25 |
+| FMULS | 3 | p16,p17 | 0 | S MULSS lat 3, TP 0.5 |
+| FMULD | 3 | p16,p17 | 0 | S MULSD lat 3, TP 0.5 |
+| FMAS | 4 | p16..p19 | 0 | S VF(N)MADD/SUB lat 4, TP 0.25 |
+| FMAD | 4 | p16..p19 | 0 | S VF(N)MADD/SUB lat 4, TP 0.25 |
+| FDIVS | 10 | p22,p30 | 4 | S DIVSS lat 10, TP 2.5 (two divide pipes x occupancy 4) |
+| FDIVD | 13 | p22 | 3 | S DIVSD lat 13, TP 4 |
+| FSQRTS | 11 | p22 | 2 | S SQRTSS lat 11, TP 3 |
+| FSQRTSD | 17 | p22 | 5 | S SQRTSD lat 17, TP 6 |
+| CONVERT | 7 | p16,p17 | 0 | S CVTSI2SD/SS 7, CVTSD2SI/SS2SI 5, TP 0.5 |
+| FCMP | 5 | p16,p17 | 0 | S (U)COMISD/(U)COMISS lat 5, TP 0.5 |
+| LOAD | 1 | p23,p24,p25 | 0 | CC three load AGUs; S does not list loads |
+| STORE | 1 | p26..p29 | 1 | CC four store AGUs, two stores per cycle |
+
+**Micro-op rules**
+
+| rule | source | before | after |
+|---|---|---|---|
+| micro-fusion: a load+op instruction is one micro-op through decode/rename/retire and two in the scheduler | M Section 3.4.2.1 (p. 3-11..3-12) | the decoder emitted a load uop and an ALU/FP uop; both counted against the core's issue width and retired separately | the execution half is marked FUSE_MICRO; a core whose profile states micro_fusion counts the pair once at its front end (issue width, retired uops) and both uops still take their execution ports. The documented RIP-relative + immediate exception stays two front-end micro-ops |
+| stores execute as store-address and store-data micro-ops | M Section 3.4.2.1 | one UOP_STORE on the store port | Golden Cove's STORE row is the address ports and STORE_DATA the data ports; the out-of-order core issues the second slot without a second front-end slot. A RIP-relative store with an immediate is the documented exception and counts both front-end slots. Skymont's workbook states no split, so its model keeps one store uop |
+| macro-fusion: CMP/TEST/AND + any Jcc; ADD/SUB/CMP + Jcc cond 2..7 and 12..15; INC/DEC + Jcc 4,5 and 12..15 | M Section 3.4.2.2 and Table 3-1/Table 3-2 (p. 3-12..3-14) | no macro-fusion: the flag-setting instruction and the Jcc were two uops with a FLAGS dependence | the Jcc is marked FUSE_MACRO; a core whose profile states macro_fusion drops it from the issue width, ports and retired uops. The flags dependency and the fused pair's completion are the flag-setting uop's. A memory-immediate comparison does not macro-fuse |
+| no other split | M Section 3.4.2.1 lists only stores and load+op as micro-fusions | - | - |
+
+The generic table `params/isa/x86_64_generic.yaml` carries the 1.14.16
+values with both rules off; every x86-64 result of 1.14.16 is reproduced
+byte for byte when a run selects it.
+
+**What the model cannot express**
+
+- Golden Cove move elimination: a register move has latency 0, but the
+  five ALU ports give at most five per cycle; the document's allocation
+  width gives six.
+- Golden Cove's 512-bit forms: p5 carries 512-bit FMA on server parts and
+  the 256/512-bit unit counts differ; the class set is width-agnostic, and
+  the kernels here are scalar or 128-bit. The p1 "INT ALU" footnote and the
+  512-bit restrictions are not modelled.
+- Golden Cove CMOV: the server document gives throughput 0.5 (two per
+  cycle); uops.info measured 1.0. The profile follows the server document.
+- Golden Cove conversions are two uops on different ports in uops.info;
+  PIMID emits one uop on p0 with the result latency.
+- Golden Cove integer divide latency is operand-dependent (uops.info's
+  quotient 14, remainder 18); one class value, 18, with the documented
+  throughput 10.
+- Skymont's Jcc: the workbook gives throughput 0.5 (two per cycle); Chips
+  and Cheese report a third branch port for not-taken branches. The class
+  uses two ports to match the workbook's throughput.
+- Skymont's integer divide is a 9-41 cycle range at 4.5-20.5 cycles
+  throughput; the profile takes the upper bounds (41, occupancy 19).
+- Skymont's packed-integer multiply: PMULLW/PMULHW are 3 cycles at 0.25
+  throughput, PMULLD 4 at 0.5; one VECMUL entry takes the first.
+- Skymont's conversions are 5 cycles one way and 7 the other; one CONVERT
+  entry takes 7.
+- Skymont is an out-of-order core; its timings execute on PIMID's
+  in-order scoreboard, which is the run's core model, not Skymont's
+  scheduler.
+- Load-to-use, store forwarding, bank conflicts and the memory hierarchy
+  are the cache model's, not the profile's. The LOAD/STORE rows carry the
+  pipeline port only.
 
 ### RV64: SpacemiT X60 (in-order)
 
@@ -932,7 +1135,19 @@ as latencies) is the cache block `l1d_kb: 32`, `l1d_ways: 8`, `l1d_latency_ns: 0
   cvt/compare, packed-integer logic/add/sub/mul/shift/shuffle/pack, pmovmskb,
   bsf/bsr, BMI2 bzhi/pdep/pext, vpbroadcast, lock-prefixed atomics/cmpxchg/xadd/
   xchg as fenced rmw, div/idiv with the true rdx:rax pair via a merge uop +
-  divide uop, and widening mul rd={rax,rdx}). rep movs/stos use a documented
+  divide uop, and widening mul rd={rax,rdx}). (1.14.17) Every micro-op
+  carries a profile class in `DynUop::pad`; the executing core replaces the
+  inline latency, port mask and occupancy with its own table
+  (`params/isa/x86_64.yaml`: Golden Cove out-of-order, Skymont in-order).
+  The decoder marks a load+op's execution half and a macro-fused Jcc, and
+  the core applies a mark only when its profile states the rule. The
+  instruction forms that get their own class are integer shifts/rotates
+  (`SHIFT`), vector shifts (`VECSHIFT`), packed-integer multiply
+  (`VECMUL`), `movd`/`movq` between a GPR and an XMM register (`XGMOV`) and
+  conditional moves (`CMOV`). A plain register move (`MOV`) is separate
+  from the other move forms: Golden Cove eliminates it at rename (latency
+  0), while a fetched immediate, movzx/movsx, movsxd, setcc and xchg stay
+  ALU operations. rep movs/stos use a documented
   block-copy model: register-side dependency uops plus the QEMU-delivered
   accesses through a drain after the block's last uop, counted as
   `repDrainedLoads/Stores`. ((1.12.279)) Every core type receives a REP string

@@ -167,10 +167,44 @@ file's comments and in [cores.md](cores.md#per-isa-micro-op-profiles).
 
 | Quantity | Value in use | Source | Consumed at |
 |---|---|---|---|
-| AArch64 out-of-order instruction timings (1.14.16) | 23 issue pipelines; FADD 2, FMUL 3, FMA 4 (accumulator 2), IMUL 2, MADD 3 (accumulator 1), integer divide 20 (one per 20 cycles), FDIV 8 (S) / 12 (D) | Arm Cortex-X925 Core Software Optimization Guide, 109842, Issue 5.0 (22 May 2025), Section 2.1 (pp. 11-12), Tables 3-2 to 3-12 and notes (pp. 15-23) | `params/isa/aarch64.yaml` `ooo` |
+| AArch64 out-of-order instruction timings (1.14.16) | 23 issue pipelines; FADD 2, FMUL 3, FMA 4 (accumulator 2), IMUL 2, MADD 3 (accumulator 1), integer divide 20 (one per 20 cycles), FDIV 8 (S) / 12 (D) | Arm Cortex-X925 Core Software Optimization Guide, 109842, Issue 5.0 (22 May 2025), Section 2.1 (pp. 11-12), Tables 3-2 to 3-12 and notes (pp. 15-23); (1.14.17) checked on a Cortex-X925 r0p1 in a GB10 system: integer add 1.0, integer multiply 2.0, FP add 2.0, FP multiply 3.0, FMA 4.0 with an accumulator chain at 2.0, and L1 load-to-use 4.0 cycles, the guide's values | `params/isa/aarch64.yaml` `ooo` |
 | AArch64 in-order instruction timings (1.14.16) | 8 ports; FADD, FMUL, FMA 4, IMUL 4, MADD 4 (accumulator 2), integer divide 20 (one per 20 cycles), FDIV 13 (S) / 22 (D) | Arm Cortex-A520 Core Software Optimization Guide, PJDOC-1505342170-671342, Issue 1.2 (29 May 2023), Sections 2.1 and 3.2-3.13 (pp. 10-25) | `params/isa/aarch64.yaml` `in_order` |
 | rv64 out-of-order instruction timings (1.14.16) | 7 issue pipelines; FADD, FMUL, FMA 4, IMUL 3, integer divide 35, FDIV 19 (S) / 33 (D) | LLVM `RISCVSchedSiFiveP500.td` and `RISCVSchedSiFive8.td` at commit b76d08a8fc46 (the model LLVM uses for `sifive-p550`); Chips and Cheese, "Inside SiFive's P550 Microarchitecture" (26 January 2025), measured FP add, multiply and FMA latency 4 | `params/isa/rv64.yaml` `ooo` |
 | rv64 in-order instruction timings (1.14.16) | 5 issue pipelines; IMUL 5, FADD 4 (S) / 5 (D), FMA 5 (S) / 6 (D), integer divide 20, FDIV 15 (S) / 22 (D) | LLVM `RISCVSchedSpacemitX60.td` at commit 3516ad05dfd6: load, store and atomic latencies measured on a SpacemiT K1 board (LLVM PR #144730), the other values from the XuanTie C908 documentation (PR #137343) | `params/isa/rv64.yaml` `in_order` |
+| x86-64 out-of-order instruction timings (1.14.17) | 12 ports; ALU 1 on p0/p1/p5/p6/p11, IMUL 3 (p1), IDIV 18 with throughput 10, FADD 2 (p1/p5), FMUL 4 and FMA 4 (p0/p1), FDIV 14 (D) / 11 (S), 3 load ports, 2 store-address + 2 store-data ports; MOV 0 (move elimination), load+op and store address/data micro-fusion, macro-fusion | Intel 64 and IA-32 Architectures Optimization Reference Manual, order 248966-051 (Volume 1), Section 2.4.1, Figure 2-2 and Table 2-3 (p. 2-11..2-13), Sections 3.4.2.1-3.4.2.2 and Tables 3-1/3-2 (p. 3-11..3-14); Intel, "Instruction Throughput and Latency", Ref# 354207-001US (January 2023, Golden Cove server), CSV; Intel, 350392-002US revision 2.0 (March 2022, Golden Cove client), CSV; uops.info measured Alder Lake-P tables (downloaded 2026-12-09); the 1.14.17 microbenchmark on a Sapphire Rapids system checked every row the kernels use and changed none | `params/isa/x86_64.yaml` `ooo` |
+| x86-64 in-order instruction timings (1.14.17) | 31 ports; ALU 1 on eight ports, SHIFT 1 on four, IMUL 5 on two, IDIV 41 (upper bound) at 20.5 cycles throughput, FADD 2 on four FP pipes, FMUL 3 on two, FMA 4 on four, FDIV 13 (D) / 10 (S), 3 load AGUs, 4 store AGUs | Intel, "Intel Processors and Processor Cores based on Skymont Microarchitecture: Instruction Throughput and Latency", https://www.intel.com/content/www/us/en/content-details/837381/, workbook `Xeon-6-e-core-Latency-Throughput.xlsx`, sheets "Skymont Microarch. Compute" and "Skymont Microarch. Branch" (no revision stated; last modified 2024-10-28); Chips and Cheese, "Skymont: Intel's E-Cores reach for the Sky", 3 October 2024, for the port layout | `params/isa/x86_64.yaml` `in_order` |
+
+### x86-64 documents (1.14.17)
+
+- *Intel 64 and IA-32 Architectures Optimization Reference Manual*, order
+  248966-051, Volume 1, https://cdrdv2.intel.com/v1/dl/getContent/671488
+  (downloaded 2026-12-09; the file names itself
+  `248966-051-optimization-reference-manual-vol1.pdf`). Section 2.4.1,
+  Figure 2-2 and Table 2-3 (p. 2-11..2-13) for the ports; Sections
+  3.4.2.1-3.4.2.2 and Tables 3-1/3-2 (p. 3-11..3-14) for micro-fusion and
+  macro-fusion.
+- Intel, "Instruction Throughput and Latency", Ref# 354207-001US, January
+  2023, https://cdrdv2.intel.com/v1/dl/getContent/765484 (the archive holds
+  `tpt_lat-glc-server.csv` and its README).
+- Intel, "Intel Processors and Processor Cores based on Golden Cove
+  Microarchitecture: Instruction Throughput and Latency", 350392-002US,
+  revision 2.0, March 2022,
+  https://cdrdv2.intel.com/v1/dl/getContent/723498 (`tpt_lat-glc-client.csv`
+  and its README), used as a cross-check.
+- Intel, "Intel Processors and Processor Cores based on Skymont
+  Microarchitecture: Instruction Throughput and Latency", 837381,
+  https://www.intel.com/content/www/us/en/content-details/837381/ (the
+  workbook `Xeon-6-e-core-Latency-Throughput.xlsx`; the page states no
+  revision, the workbook was last modified 2024-10-28).
+- uops.info, `instructions.xml`, https://uops.info/instructions.xml, root
+  date 2026-03-29, downloaded 2026-12-09 (the ADL-P measurements).
+- Chips and Cheese, "Skymont: Intel's E-Cores reach for the Sky",
+  https://chipsandcheese.com/p/skymont-intels-e-cores-reach-for-the-sky,
+  3 October 2024.
+- Measured on a Sapphire Rapids system (Xeon Platinum 8470), one core, with RDTSCP timing converted to core cycles
+  against a dependent 1-cycle integer-add chain: FP add 2.0, FP multiply 4.0, FMA 4.0 (accumulator and multiplicand),
+  FP divide 14.0 with one per 4 cycles, integer multiply 3.0, integer divide 15 (inside the document's 14-18), all
+  within one cycle of Intel's values, so no value needed a measured override.
 
 ## Tools' own models (integrated components)
 

@@ -1,45 +1,160 @@
-# (1.14.16) x86-64 micro-op profile. The numbers are the x86-64 decoder's
-# unchanged table (external/zsim/src/x86_decoder.h classInfo, shipped since
-# 1.12): every x86-64 run keeps its result. They are reproduced here so the
-# per-ISA files have one form and a run can override an entry; the x86-64
-# decoder's micro-ops carry these values inline and read no profile.
+# (1.14.17) x86-64 micro-op profile.
 #
-# Ports p0/p1/p5 are the three integer ALU ports, p2 the load port, p4 the
-# store port; p3 is unused by the x86-64 decoder.
+# A profile gives a reference core's instruction timings only: the latency,
+# execution ports and occupancy of each instruction class, the micro-op rules
+# and the accumulator forwarding. Core size (issue width, ROB, queues, fetch
+# width, predictor, caches) is the run's configuration, not the profile's.
+#
+# In-order core: Intel Skymont (the E-core of the Intel Core Ultra 200V
+# series and of Xeon 6 E-core parts).
+#   Sources:
+#   - Intel, "Intel Processors and Processor Cores based on Skymont
+#     Microarchitecture: Instruction Throughput and Latency",
+#     https://www.intel.com/content/www/us/en/content-details/837381/,
+#     workbook Xeon-6-e-core-Latency-Throughput.xlsx, sheet "Skymont
+#     Microarch. Compute" and sheet "Skymont Microarch. Branch". The page
+#     states no revision; the workbook was last modified 2024-10-28.
+#     Rows used: ADD/AND/CMP/OR/SUB/XOR/TEST r32/r64; IMUL r64; IDIV r64;
+#     ADDPS/ADDSD/ADDSS; MULPS/MULSD/MULSS; DIVSS/DIVSD; SQRTSD/SQRTSS;
+#     VF(N)MADD/SUB; MOVSD/MOVSS; PADDB; PMULLW; PSLLD; CMOVxx; Jcc.
+#   - Chips and Cheese, "Skymont: Intel's E-Cores reach for the Sky",
+#     3 October 2024, for the pipelines Intel's workbook does not name: four
+#     integer schedulers with two ports each (eight ALU ports), integer
+#     multipliers and shifters not scaled up, a quad-pipe FPU, three load
+#     AGUs, four store AGUs and two stores per cycle.
+#
+# Out-of-order core: Intel Golden Cove (the P-core of Sapphire Rapids).
+#   Sources:
+#   - Intel 64 and IA-32 Architectures Optimization Reference Manual,
+#     order 248966-051 (Volume 1), Section 2.4.1 "Golden Cove
+#     Microarchitecture Overview", Figure 2-2 and Table 2-3 (printed
+#     p. 2-11..2-13): the twelve ports and their execution stacks; Section
+#     3.4.2.1 (p. 3-11..3-12): micro-fusion; Section 3.4.2.2 and Table 3-1
+#     (Sandy Bridge) and Table 3-2 (Haswell), p. 3-12..3-14: macro-fusion.
+#   - Intel, "Instruction Throughput and Latency", Ref# 354207-001US,
+#     January 2023 (processors based on Golden Cove, server), CSV
+#     tpt_lat-glc-server.csv: integer add/multiply/divide, FP add/multiply/
+#     divide/square root/FMA, moves, conversions, compares, shifts.
+#   - Intel, "Intel Processors and Processor Cores based on Golden Cove
+#     Microarchitecture: Instruction Throughput and Latency", 350392-002US,
+#     revision 2.0, March 2022 (client), CSV tpt_lat-glc-client.csv:
+#     cross-check of the same rows.
+#   - uops.info, measured tables for Alder Lake-P (Golden Cove client),
+#     https://uops.info/instructions.xml, downloaded 2026-12-09: port sets
+#     and latencies used where the server document is silent (integer
+#     divide latency, the GPR<->XMM move, conversion and compare ports).
+#
+# Ports. Golden Cove: p0..p11 as Table 2-3 names them -- p0/p1/p5/p6/p11
+# integer ALU and LEA, p0/p6 integer shift and Jump1/Jump2, p1 integer
+# multiply and divide, p0/p1 FMA and FP multiply, p1/p5 the fast FP adders,
+# p0 FP divide, p0/p1/p5 vector ALU, p0/p1 vector shift and packed-integer
+# multiply, p2/p3/p10 load, p7/p8 store address, p4/p9 store data.
+# Skymont: p0..p7 integer ALU, p8..p11 shift, p12/p13 integer multiply
+# (p12 also integer divide), p14/p15 branch, p16..p19 FP add/FMA/vector
+# ALU/multiply/shift, p16/p17 FP multiply/convert/compare/GPR<->XMM move,
+# p16/p17/p18 vector move, p22 and p30 FP divide (p30 makes the documented
+# single-precision divide throughput of 2.5 cycles exact), p23..p25 load,
+# p26..p29 store address. The store row's occupancy 1 gives the documented
+# two stores per cycle through four address ports.
+#
+# Micro-op rules. Golden Cove states both rules and sets micro_fusion and
+# macro_fusion. Skymont's workbook states neither, so its model sets neither
+# and counts a split load+op as two micro-ops. The rules are in
+# external/zsim/src/x86_decoder.h and docs/cores.md; a profile that does not
+# state a rule does not get it.
+#
+# Values. The model carries one fixed latency per class. Where a document
+# gives a range, the entry is the upper bound, following the AArch64 table:
+# Golden Cove IDIV r64 latency 18 (uops.info: quotient 14, remainder 18) and
+# occupancy 9 from the server document's throughput 10; Skymont IDIV r64
+# latency 41 and throughput 20.5 -> occupancy 19 (the workbook gives 9-41 and
+# 4.5-20.5). Golden Cove MOV is a register-to-register move, which the
+# document gives latency 0 (move elimination); a fetched immediate, movzx/
+# movsx, movsxd, setcc and xchg are ALU operations in the decoder. Golden
+# Cove XGMOV takes the slower direction (GPR <- XMM, 3 cycles); XMM <- GPR is
+# 1. Skymont XGMOV takes the slower direction (5 cycles). The Golden Cove
+# conversion class takes the slower CVTSI2SD direction (7); CVTSD2SI is 5.
+#
+# Measurements. The 1.14.17 microbenchmark run on a Sapphire Rapids system
+# (RDTSC, calibrated against a dependent 1-cycle integer-add chain) checks
+# every Golden Cove row the kernel classes use; docs/cores.md lists the
+# measured values. The values below are the
+# documents' unless a measured value differs by 1 cycle or more in latency,
+# or 10 % or more in throughput; no row needed that override. The Skymont
+# values are Intel's workbook only: no Skymont system was measured.
 isa: x86_64
 in_order:
-  ALU:       {latency: 1,  ports: [p0, p1, p5]}
-  MOV:       {latency: 1,  ports: [p0, p1, p5]}
-  LEA:       {latency: 1,  ports: [p0, p1]}
-  IMUL:      {latency: 3,  ports: [p0]}
-  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
-  FADD:      {latency: 3,  ports: [p1]}
-  FMUL:      {latency: 5,  ports: [p0]}
-  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
-  FMA:       {latency: 5,  ports: [p0, p1]}
-  VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
-  VECALU:    {latency: 3,  ports: [p1]}
-  BRANCH:    {latency: 1,  ports: [p5]}
-  NOP:       {latency: 1,  ports: [p0, p1, p5]}
-  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
-  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
-  LOAD:      {latency: 1,  ports: [p2]}
-  STORE:     {latency: 1,  ports: [p4]}
+  micro_fusion: false
+  macro_fusion: false
+  ALU:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  MOV:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  LEA:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  SHIFT:     {latency: 1,  ports: [p8, p9, p10, p11]}
+  CMOV:      {latency: 2,  ports: [p0, p1, p2, p3]}
+  IMUL:      {latency: 5,  ports: [p12, p13]}
+  IDIV:      {latency: 41, ports: [p12], occupancy: 19}
+  FADD:      {latency: 2,  ports: [p16, p17, p18, p19]}
+  FMUL:      {latency: 3,  ports: [p16, p17]}
+  FDIV:      {latency: 13, ports: [p22], occupancy: 3}
+  FMA:       {latency: 4,  ports: [p16, p17, p18, p19]}
+  VECMOV:    {latency: 1,  ports: [p16, p17, p18]}
+  VECALU:    {latency: 1,  ports: [p16, p17, p18, p19]}
+  VECSHIFT:  {latency: 1,  ports: [p16, p17, p18, p19]}
+  VECMUL:    {latency: 3,  ports: [p16, p17, p18, p19]}
+  XGMOV:     {latency: 5,  ports: [p16, p17]}
+  BRANCH:    {latency: 1,  ports: [p14, p15]}
+  NOP:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
+  FADDS:     {latency: 2,  ports: [p16, p17, p18, p19]}
+  FADDD:     {latency: 2,  ports: [p16, p17, p18, p19]}
+  FMULS:     {latency: 3,  ports: [p16, p17]}
+  FMULD:     {latency: 3,  ports: [p16, p17]}
+  FMAS:      {latency: 4,  ports: [p16, p17, p18, p19]}
+  FMAD:      {latency: 4,  ports: [p16, p17, p18, p19]}
+  FDIVS:     {latency: 10, ports: [p22, p30], occupancy: 4}
+  FDIVD:     {latency: 13, ports: [p22], occupancy: 3}
+  FSQRTS:    {latency: 11, ports: [p22], occupancy: 2}
+  FSQRTSD:   {latency: 17, ports: [p22], occupancy: 5}
+  CONVERT:   {latency: 7,  ports: [p16, p17]}
+  FCMP:      {latency: 5,  ports: [p16, p17]}
+  LOAD:      {latency: 1,  ports: [p23, p24, p25]}
+  STORE:     {latency: 1,  ports: [p26, p27, p28, p29], occupancy: 1}
 ooo:
-  ALU:       {latency: 1,  ports: [p0, p1, p5]}
-  MOV:       {latency: 1,  ports: [p0, p1, p5]}
-  LEA:       {latency: 1,  ports: [p0, p1]}
-  IMUL:      {latency: 3,  ports: [p0]}
-  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
-  FADD:      {latency: 3,  ports: [p1]}
-  FMUL:      {latency: 5,  ports: [p0]}
-  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
-  FMA:       {latency: 5,  ports: [p0, p1]}
+  micro_fusion: true
+  macro_fusion: true
+  ALU:       {latency: 1,  ports: [p0, p1, p5, p6, p11]}
+  MOV:       {latency: 0,  ports: [p0, p1, p5, p6, p11]}
+  LEA:       {latency: 1,  ports: [p0, p1, p5, p6, p11]}
+  SHIFT:     {latency: 1,  ports: [p0, p6]}
+  CMOV:      {latency: 1,  ports: [p0, p6]}
+  IMUL:      {latency: 3,  ports: [p1]}
+  IDIV:      {latency: 18, ports: [p1], occupancy: 9}
+  FADD:      {latency: 2,  ports: [p1, p5]}
+  FMUL:      {latency: 4,  ports: [p0, p1]}
+  FDIV:      {latency: 14, ports: [p0], occupancy: 3}
+  FMA:       {latency: 4,  ports: [p0, p1]}
   VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
-  VECALU:    {latency: 3,  ports: [p1]}
-  BRANCH:    {latency: 1,  ports: [p5]}
-  NOP:       {latency: 1,  ports: [p0, p1, p5]}
-  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
-  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
-  LOAD:      {latency: 1,  ports: [p2]}
-  STORE:     {latency: 1,  ports: [p4]}
+  VECALU:    {latency: 1,  ports: [p0, p1, p5]}
+  VECSHIFT:  {latency: 1,  ports: [p0, p1]}
+  VECMUL:    {latency: 5,  ports: [p0, p1]}
+  XGMOV:     {latency: 3,  ports: [p0, p5], occupancy: 1}
+  BRANCH:    {latency: 1,  ports: [p0, p6]}
+  NOP:       {latency: 1,  ports: [p0, p1, p5, p6, p11]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p5, p6, p11]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p5, p6, p11]}
+  FADDS:     {latency: 2,  ports: [p1, p5]}
+  FADDD:     {latency: 2,  ports: [p1, p5]}
+  FMULS:     {latency: 4,  ports: [p0, p1]}
+  FMULD:     {latency: 4,  ports: [p0, p1]}
+  FMAS:      {latency: 4,  ports: [p0, p1]}
+  FMAD:      {latency: 4,  ports: [p0, p1]}
+  FDIVS:     {latency: 11, ports: [p0], occupancy: 2}
+  FDIVD:     {latency: 14, ports: [p0], occupancy: 3}
+  FSQRTS:    {latency: 12, ports: [p0], occupancy: 2}
+  FSQRTSD:   {latency: 18, ports: [p0], occupancy: 5}
+  CONVERT:   {latency: 7,  ports: [p0]}
+  FCMP:      {latency: 3,  ports: [p0]}
+  LOAD:      {latency: 1,  ports: [p2, p3, p10]}
+  STORE:     {latency: 1,  ports: [p7, p8]}
+  STORE_DATA: {latency: 1, ports: [p4, p9]}

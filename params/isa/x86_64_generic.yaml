@@ -1,0 +1,93 @@
+# (1.14.17) x86-64 micro-op profile: the 1.14.16 timing.
+#
+# This table is the x86-64 decoder's inline table as 1.14.16 shipped it
+# (external/zsim/src/x86_decoder.h classInfo, unchanged since 1.12), in the
+# per-ISA profile form. Every class a 1.14.16 micro-op could carry has the
+# same latency, port mask and occupancy here, and neither micro-op rule is
+# stated, so a run that selects this file reproduces a 1.14.16 x86-64 result
+# exactly. It names no reference core: it is the generic table the model
+# began with. Select it with
+#   pim:
+#     pe:
+#       isa_profile: x86_64_generic.yaml
+# (or `pim.pe.isa_profile.file`), and params/isa/x86_64.yaml remains the
+# default. See docs/cores.md for the 15-cell check.
+#
+# Ports p0/p1/p5 are the three integer ALU ports, p2 the load port, p4 the
+# store port; p3 is unused. The values are documentation of the old table,
+# not a measurement of a particular core.
+isa: x86_64
+in_order:
+  micro_fusion: false
+  macro_fusion: false
+  ALU:       {latency: 1,  ports: [p0, p1, p5]}
+  MOV:       {latency: 1,  ports: [p0, p1, p5]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  SHIFT:     {latency: 1,  ports: [p0, p1, p5]}
+  CMOV:      {latency: 1,  ports: [p0, p1, p5]}
+  IMUL:      {latency: 3,  ports: [p0]}
+  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FADD:      {latency: 3,  ports: [p1]}
+  FMUL:      {latency: 5,  ports: [p0]}
+  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FMA:       {latency: 5,  ports: [p0, p1]}
+  VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
+  VECALU:    {latency: 3,  ports: [p1]}
+  VECSHIFT:  {latency: 3,  ports: [p1]}
+  VECMUL:    {latency: 5,  ports: [p0]}
+  XGMOV:     {latency: 1,  ports: [p0, p1, p5]}
+  BRANCH:    {latency: 1,  ports: [p5]}
+  NOP:       {latency: 1,  ports: [p0, p1, p5]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
+  FADDS:     {latency: 3,  ports: [p1]}
+  FADDD:     {latency: 3,  ports: [p1]}
+  FMULS:     {latency: 5,  ports: [p0]}
+  FMULD:     {latency: 5,  ports: [p0]}
+  FMAS:      {latency: 5,  ports: [p0, p1]}
+  FMAD:      {latency: 5,  ports: [p0, p1]}
+  FDIVS:     {latency: 20, ports: [p0], occupancy: 9}
+  FDIVD:     {latency: 20, ports: [p0], occupancy: 9}
+  FSQRTS:    {latency: 20, ports: [p0], occupancy: 9}
+  FSQRTSD:   {latency: 20, ports: [p0], occupancy: 9}
+  CONVERT:   {latency: 3,  ports: [p1]}
+  FCMP:      {latency: 3,  ports: [p1]}
+  LOAD:      {latency: 1,  ports: [p2]}
+  STORE:     {latency: 1,  ports: [p4]}
+ooo:
+  micro_fusion: false
+  macro_fusion: false
+  ALU:       {latency: 1,  ports: [p0, p1, p5]}
+  MOV:       {latency: 1,  ports: [p0, p1, p5]}
+  LEA:       {latency: 1,  ports: [p0, p1]}
+  SHIFT:     {latency: 1,  ports: [p0, p1, p5]}
+  CMOV:      {latency: 1,  ports: [p0, p1, p5]}
+  IMUL:      {latency: 3,  ports: [p0]}
+  IDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FADD:      {latency: 3,  ports: [p1]}
+  FMUL:      {latency: 5,  ports: [p0]}
+  FDIV:      {latency: 20, ports: [p0], occupancy: 9}
+  FMA:       {latency: 5,  ports: [p0, p1]}
+  VECMOV:    {latency: 1,  ports: [p0, p1, p5]}
+  VECALU:    {latency: 3,  ports: [p1]}
+  VECSHIFT:  {latency: 3,  ports: [p1]}
+  VECMUL:    {latency: 5,  ports: [p0]}
+  XGMOV:     {latency: 1,  ports: [p0, p1, p5]}
+  BRANCH:    {latency: 1,  ports: [p5]}
+  NOP:       {latency: 1,  ports: [p0, p1, p5]}
+  FENCE:     {latency: 1,  ports: [p0, p1, p5]}
+  GENERIC:   {latency: 1,  ports: [p0, p1, p5]}
+  FADDS:     {latency: 3,  ports: [p1]}
+  FADDD:     {latency: 3,  ports: [p1]}
+  FMULS:     {latency: 5,  ports: [p0]}
+  FMULD:     {latency: 5,  ports: [p0]}
+  FMAS:      {latency: 5,  ports: [p0, p1]}
+  FMAD:      {latency: 5,  ports: [p0, p1]}
+  FDIVS:     {latency: 20, ports: [p0], occupancy: 9}
+  FDIVD:     {latency: 20, ports: [p0], occupancy: 9}
+  FSQRTS:    {latency: 20, ports: [p0], occupancy: 9}
+  FSQRTSD:   {latency: 20, ports: [p0], occupancy: 9}
+  CONVERT:   {latency: 3,  ports: [p1]}
+  FCMP:      {latency: 3,  ports: [p1]}
+  LOAD:      {latency: 1,  ports: [p2]}
+  STORE:     {latency: 1,  ports: [p4]}

@@ -6031,12 +6031,12 @@ static int applyIsaProfile(UnifiedConfig& config) {
     if (!merge(g_isa_rec.in_order, config.isa_profile_in_order, "in_order") ||
         !merge(g_isa_rec.ooo, config.isa_profile_ooo, "ooo"))
         return 1;
-    /* The x86-64 table is the decoder's unchanged one and its micro-ops carry
-     * it inline; print the record line only where a profile is actually read,
-     * so an x86-64 run's output keeps its lines. */
-    const bool overridden = !config.isa_profile_file.empty() || !config.isa_profile_in_order.empty() ||
-                            !config.isa_profile_ooo.empty();
-    if (config.pe_isa != "x86_64" || overridden) {
+    /* An x86-64 run has never printed this line; keep its output unchanged so
+     * a cell's log stays comparable with the release check's. (1.14.17: the
+     * x86-64 table is read like the other ISAs'.) */
+    if (config.pe_isa != "x86_64") {
+        const bool overridden = !config.isa_profile_file.empty() || !config.isa_profile_in_order.empty() ||
+                                !config.isa_profile_ooo.empty();
         std::cout << "[params] isa profile " << g_isa_rec.file << " (" << g_isa_rec.isa << "): in_order "
                   << g_isa_rec.in_order.classes.size() << " class entry(ies), ooo " << g_isa_rec.ooo.classes.size()
                   << " class entry(ies)";

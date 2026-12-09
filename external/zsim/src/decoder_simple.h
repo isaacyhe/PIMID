@@ -32,10 +32,18 @@ struct DynUop {
     uint16_t decCycle;
     UopType type;
     /* (1.14.16) 32-bit port mask: the Cortex-X925 profile names 23 issue
-     * pipelines (p0..p22); the x86-64 decoder still uses bits 0..5. */
+     * pipelines (p0..p22). (1.14.17) The x86-64 profiles use p0..p11
+     * (Golden Cove) and p0..p29 (Skymont). */
     uint32_t portMask;
     uint8_t extraSlots;
     uint8_t pad;
+    /* (1.14.17) Fusion marker of an x86-64 micro-op: FUSE_MICRO on the
+     * execution half of a micro-fused load+op pair, FUSE_MACRO on the
+     * conditional branch of a macro-fused flag-setting instruction + Jcc
+     * pair. A core whose profile states the rule counts the pair once at its
+     * front end; the execution halves still occupy their ports. The byte
+     * comes from the struct's tail padding, so sizeof(DynUop) stays 24. */
+    uint8_t fuse;
 
     void clear() {
         rs[0] = rs[1] = rs[2] = 0;
@@ -46,8 +54,16 @@ struct DynUop {
         portMask = 0;
         extraSlots = 0;
         pad = 0;
+        fuse = 0;
     }
 };
+
+/* (1.14.17) DynUop::fuse bits. FUSE_STORE_UNFUSED marks a store whose
+ * address and data micro-ops are not micro-fused (the documented
+ * RIP-relative + immediate case). */
+static const uint8_t FUSE_MICRO = 0x01;
+static const uint8_t FUSE_MACRO = 0x02;
+static const uint8_t FUSE_STORE_UNFUSED = 0x04;
 
 struct DynBbl {
     uint64_t addr;

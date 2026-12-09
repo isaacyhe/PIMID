@@ -379,15 +379,23 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     uint64_t lastDone = curCycle;
 
     regScoreboard[0] = 0;  // SB_NONE is always ready
+    uint32_t fusedRetired = 0;   // (1.14.17) second halves that do not retire separately
 
     for (uint32_t i = 0; i < nUops; i++) {
         DynUop* uop = &(db->uop[i]);
 
         // (1.14.16) A profile micro-op takes its latency, ports and occupancy
         // from this core model's profile. A micro-op with pad 0 keeps its
-        // inline values (the x86-64 decoder's unchanged table).
+        // inline values (a configuration that names no profile).
         const uint8_t pc = isaprofile::padClass(uop->pad);
         const bool profUop = (pc != 0);
+        // (1.14.17) The x86-64 micro-op rules apply only where this model's
+        // profile states them. A macro-fused Jcc is the second half of one
+        // micro-op and takes neither an issue slot nor a port; a micro-fused
+        // load+op keeps its port but not the front-end issue slot.
+        const bool fusedMicro = profUop && (uop->fuse & FUSE_MICRO) && prof.microFusion;
+        const bool fusedMacro = profUop && (uop->fuse & FUSE_MACRO) && prof.macroFusion;
+        if (fusedMacro) { fusedRetired++; continue; }
         uint32_t mask = uop->portMask ? uop->portMask : 0x01u;
         uint16_t lat = uop->lat;
         uint8_t slots = 0;
@@ -414,15 +422,19 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
 
         // --- Issue width: at most issueWidth independent uops per cycle.
         // slotsUsed counts uops issued at cycle slotCycle; slotCycle carries
-        // across BBL boundaries so cross-BBL same-cycle issue is limited too. ---
-        if (iss == slotCycle && slotsUsed >= issueWidth) { iss++; issueStalls++; }
+        // across BBL boundaries so cross-BBL same-cycle issue is limited too.
+        // (1.14.17) A micro-fused load+op's execution half does not take a
+        // second front-end slot. ---
+        if (!fusedMicro && iss == slotCycle && slotsUsed >= issueWidth) { iss++; issueStalls++; }
 
-        // --- Functional-unit port contention (in-order: whole front-end waits) ---
+        // --- Functional-unit port contention (in-order: whole front-end waits)
+        // (1.14.17) Visit the mask's set bits only; the lowest-numbered port
+        // still wins a tie, so the rv64/aarch64 schedules are unchanged.
         uint64_t bestFree = (uint64_t)-1L; int bestPort = -1;
-        for (uint32_t p = 0; p < NUM_PORTS; p++) {
-            if (mask & (1u << p)) {
-                if (portFreeCycle[p] < bestFree) { bestFree = portFreeCycle[p]; bestPort = p; }
-            }
+        const uint32_t portLimit = (NUM_PORTS >= 32) ? 0xffffffffu : ((1u << NUM_PORTS) - 1);
+        for (uint32_t pm = mask & portLimit; pm; pm &= pm - 1) {
+            const int p = __builtin_ffs((int)pm) - 1;
+            if (portFreeCycle[p] < bestFree) { bestFree = portFreeCycle[p]; bestPort = p; }
         }
         if (bestPort < 0) { bestPort = 0; bestFree = portFreeCycle[0]; }
         if (bestFree > iss) { issueStalls += (bestFree - iss); iss = bestFree; }
@@ -432,7 +444,7 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
         // 1 uop/cycle throughput on this port; a profiled non-pipelined unit
         // (integer or FP divide, square root) keeps its port for its occupancy.
         portFreeCycle[bestPort] = iss + 1 + (profUop ? slots : 0);
-        slotsUsed++;
+        if (!fusedMicro) slotsUsed++;
         curCycle = iss;  // in-order issue cursor advances monotonically
 
         // --- Execute / complete ---
@@ -518,7 +530,7 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     // Drained accesses (rep/mismatch) fold into maxOutstanding so flush and
     // scheduler-boundary drains still cover them.
     if (lastDone > maxOutstanding) maxOutstanding = lastDone;
-    uops += nUops;
+    uops += nUops - fusedRetired;   // (1.14.17) a fused pair retires one micro-op
     decodedBbls++;
 }
 

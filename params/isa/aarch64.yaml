@@ -39,6 +39,10 @@
 #   Section 4.6 "Region based fast forwarding" (p. 56-57),
 #   Section 4.11 "Zero Latency MOVs" (p. 60-61).
 #
+# (1.14.17) Checked on a Cortex-X925 r0p1 in a GB10 system (one core, user-mode
+# cycle counter): integer add 1.0, integer multiply 2.0, FP add 2.0, FP
+# multiply 3.0, FMA 4.0 with an accumulator chain at 2.0, L1 load-to-use 4.0
+# cycles, the guide's values; no entry changed.
 # The out-of-order table is the X925 guide's and the in-order table the A520
 # guide's.
 #

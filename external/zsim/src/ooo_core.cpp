@@ -406,6 +406,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
      * its 1-CPI end. */
     uint64_t lastCommitCycle = 0;
 
+    uint32_t fusedRetired = 0;   // (1.14.17) second halves that do not retire separately
     if (bbl->uops > 0) {
         /* Full OOO simulation with decoded micro-ops */
         uint32_t loadIdx = 0;
@@ -417,9 +418,24 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 
             // (1.14.16) A profile micro-op takes its latency, ports and
             // occupancy from this core model's profile. A micro-op with pad 0
-            // keeps its inline values (the x86-64 decoder's unchanged table).
+            // keeps its inline values (a configuration that names no profile).
             const uint8_t pc = isaprofile::padClass(uop->pad);
             const bool profUop = (pc != 0);
+            // (1.14.17) The x86-64 micro-op rules, applied only when this
+            // model's profile states them. A macro-fused Jcc is the second
+            // half of one micro-op: it takes no issue slot and no port. A
+            // micro-fused load+op keeps its execution slot (below) but not
+            // the front-end issue slot.
+            const bool fusedMicro = profUop && (uop->fuse & FUSE_MICRO) && prof.microFusion;
+            const bool fusedMacro = profUop && (uop->fuse & FUSE_MACRO) && prof.macroFusion;
+            if (fusedMacro) {
+                /* The fused pair is one micro-op: the Jcc adds no decode slot,
+                 * no issue slot and no port. Carry its decode stamp so the
+                 * next micro-op's spacing does not charge it again. */
+                fusedRetired++;
+                prevDecCycle = uop->decCycle;
+                continue;
+            }
             uint32_t portMask = uop->portMask;
             uint16_t uopLat = uop->lat;
             uint8_t uopSlots = uop->extraSlots;
@@ -444,16 +460,20 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             prevDecCycle = uop->decCycle;
             uopQueue.markLeave(curCycle);
 
-            // Implement issue width limit --- we can only issue 4 uops/cycle
-            if (curCycleIssuedUops >= ISSUES_PER_CYCLE) {
+            // Implement issue width limit --- we can only issue 4 uops/cycle.
+            // (1.14.17) The execution half of a micro-fused load+op pair takes
+            // its port but not a second front-end issue slot.
+            if (!fusedMicro) {
+                if (curCycleIssuedUops >= ISSUES_PER_CYCLE) {
 #ifdef OOO_STALL_STATS
-                profIssueStalls.inc();
+                    profIssueStalls.inc();
 #endif
-                curCycleIssuedUops = 0;
-                curCycleRFReads = 0;
-                insWindow.advancePos(curCycle);
+                    curCycleIssuedUops = 0;
+                    curCycleRFReads = 0;
+                    insWindow.advancePos(curCycle);
+                }
+                curCycleIssuedUops++;
             }
-            curCycleIssuedUops++;
 
             regScoreboard[0] = curCycle;
 
@@ -492,14 +512,19 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                 /* (1.14.16) A Cortex-X925 store MOP is split into a store
                  * address and a store data micro-op (guide 3.9, p. 20); the
                  * decoded memory access stays one UOP_STORE, and this second
-                 * issue occupies a store-data pipeline. A model that does not
-                 * name STORE_DATA keeps one store micro-op. */
+                 * issue occupies a store-data pipeline. (1.14.17) Golden Cove
+                 * documents the same split (optimization manual 3.4.2.1); its
+                 * profile also states micro-fusion, so the data half takes a
+                 * port but not a second front-end issue slot; a store marked
+                 * FUSE_STORE_UNFUSED (RIP-relative with an immediate) counts
+                 * that slot. A model that does not name STORE_DATA keeps one
+                 * store micro-op. */
                 const uint32_t dmask = prof.ports[isaprofile::STORE_DATA];
                 if (dmask) {
                     uint64_t dataCycle = dispatchCycle;
                     insWindow.schedule(curCycle, dataCycle, dmask, 0);
                     if (dataCycle > dispatchCycle) dispatchCycle = dataCycle;
-                    curCycleIssuedUops++;
+                    if (!prof.microFusion || (uop->fuse & FUSE_STORE_UNFUSED)) curCycleIssuedUops++;
                 }
             }
 
@@ -725,7 +750,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
     if (!coreHasFpu_ && coreFpEmulCycles_ && retiredBbl->nFp) {
         curCycle += (uint64_t)retiredBbl->nFp * coreFpEmulCycles_;
     }
-    uops += bbl->uops;
+    uops += bbl->uops - fusedRetired;   // (1.14.17) a fused pair retires one micro-op
     bbls++;
     approxInstrs += bbl->approxInstrs;
 

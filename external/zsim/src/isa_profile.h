@@ -9,14 +9,18 @@
  * decoder: a block's DynUop stream is shared by the in-order and the
  * out-of-order core, and the two cores carry their own profile. A decoder
  * therefore tags a class-based micro-op with the class in DynUop::pad
- * (bit 0..4) and the accumulator flag in bit 5; the core replaces the
+ * (bit 0..5) and the accumulator flag in bit 6; the core replaces the
  * micro-op's inline latency/port/occupancy with the entry of its profile.
- * A micro-op with pad == 0 keeps its inline values (the x86-64 path, whose
- * table is unchanged).
+ * (1.14.17) The x86-64 decoder tags its micro-ops the same way. A micro-op
+ * with pad == 0 keeps its inline values (a zsim configuration that names no
+ * profile).
  *
  * The class numbers are the wire format between PIMID and zsim: PIMID emits
  * one `NAME:latency:ports:occupancy:acc` item per class the profile lists,
- * and this parser fills a class it omits from GENERIC. The values come from
+ * and this parser fills a class it omits from GENERIC. (1.14.17) A leading
+ * `FUSE:0:0:0:0:bits` item states the model's documented micro-op rules:
+ * bit 0 = micro-fusion of a load+op pair, bit 1 = macro-fusion of a
+ * flag-setting instruction + Jcc pair. The values come from
  * params/isa/<isa>.yaml, which names the public document behind each number.
  *
  * ASCII only. SPDX-License-Identifier: GPL-2.0-or-later
@@ -33,12 +37,17 @@
 namespace isaprofile {
 
 /* Class ids 1..COUNT-1. 0 is "no profile class": the micro-op carries its
- * own latency/port/occupancy (the x86-64 decoder). */
+ * own latency/port/occupancy (a configuration that names no profile). */
 enum Class {
     ALU = 1, MOV, LEA, IMUL, IDIV, FADD, FMUL, FDIV, FMA, VECMOV, VECALU,
     BRANCH, NOP, FENCE, GENERIC,
     IMULH, FADDS, FADDD, FMULS, FMULD, FMAS, FMAD, FDIVS, FDIVD, FSQRTS,
     FSQRTSD, CONVERT, FCMP, LOAD, STORE, STORE_DATA, MAC,
+    /* (1.14.17) x86-64 instruction forms whose timing differs from the
+     * class that used to carry them: integer shift/rotate, vector shift,
+     * packed-integer multiply, a GPR<->XMM move (movd/movq) and a
+     * conditional move. */
+    SHIFT, VECSHIFT, VECMUL, XGMOV, CMOV,
     COUNT
 };
 
@@ -48,7 +57,7 @@ static const char* const kClassNames[COUNT] = {
     "VECMOV", "VECALU", "BRANCH", "NOP", "FENCE", "GENERIC", "IMULH",
     "FADDS", "FADDD", "FMULS", "FMULD", "FMAS", "FMAD", "FDIVS", "FDIVD",
     "FSQRTS", "FSQRTSD", "CONVERT", "FCMP", "LOAD", "STORE", "STORE_DATA",
-    "MAC"
+    "MAC", "SHIFT", "VECSHIFT", "VECMUL", "XGMOV", "CMOV"
 };
 
 /* DynUop::pad: bits 0..5 class, bit 6 accumulator flag. */
@@ -63,7 +72,7 @@ static inline bool padAcc(uint8_t pad) { return (pad & kAccFlag) != 0; }
 
 /* One core model's table. Entries are indexed by Class; 0 is unused.
  * (1.14.16) The port mask is 32 bits: the Cortex-X925's 23 issue pipelines
- * are p0..p22. The x86-64 decoder's six inline ports are unchanged. */
+ * are p0..p22. (1.14.17) Golden Cove names p0..p11, Skymont p0..p29. */
 struct Model {
     uint8_t lat[64];
     uint32_t ports[64];
@@ -73,6 +82,9 @@ struct Model {
      * GENERIC. Optional entries such as STORE_DATA are present only where
      * the core model splits stores. */
     bool present[64];
+    /* (1.14.17) The model's documented micro-op rules (the FUSE item). */
+    bool microFusion;
+    bool macroFusion;
 
     void clear() {
         memset(lat, 0, sizeof(lat));
@@ -80,6 +92,8 @@ struct Model {
         memset(slots, 0, sizeof(slots));
         memset(acc, 0, sizeof(acc));
         memset(present, 0, sizeof(present));
+        microFusion = false;
+        macroFusion = false;
     }
 
     /* The shipped x86-64 table (external/zsim/src/x86_decoder.h classInfo,
@@ -93,8 +107,20 @@ struct Model {
         set(FMA, 5, 0x03, 0, 0); set(VECMOV, 1, 0x0b, 0, 0); set(VECALU, 3, 0x02, 0, 0);
         set(BRANCH, 1, 0x20, 0, 0); set(NOP, 1, 0x0b, 0, 0); set(FENCE, 1, 0x0b, 0, 0);
         set(GENERIC, 1, 0x0b, 0, 0);
+        /* (1.14.17) The classes the x86-64 decoder now tags, at the values
+         * the inline table carried for the same instruction forms. */
+        set(FADDS, 3, 0x02, 0, 0); set(FADDD, 3, 0x02, 0, 0);
+        set(FMULS, 5, 0x01, 0, 0); set(FMULD, 5, 0x01, 0, 0);
+        set(FMAS, 5, 0x03, 0, 0); set(FMAD, 5, 0x03, 0, 0);
+        set(FDIVS, 20, 0x01, 9, 0); set(FDIVD, 20, 0x01, 9, 0);
+        set(FSQRTS, 20, 0x01, 9, 0); set(FSQRTSD, 20, 0x01, 9, 0);
+        set(CONVERT, 3, 0x02, 0, 0); set(FCMP, 3, 0x02, 0, 0);
+        set(SHIFT, 1, 0x0b, 0, 0); set(VECSHIFT, 3, 0x02, 0, 0);
+        set(VECMUL, 5, 0x01, 0, 0); set(XGMOV, 1, 0x0b, 0, 0);
+        set(CMOV, 1, 0x0b, 0, 0);
+        set(LOAD, 1, 0x04, 0, 0); set(STORE, 1, 0x10, 0, 0);
         /* The x86-64 decoder emits one UOP_STORE carrying address and data;
-         * STORE_DATA exists for the AArch64 split and is unused here. */
+         * STORE_DATA is named only by a model that documents the split. */
         set(STORE_DATA, 1, 0x10, 0, 0);
         /* Classes the x86-64 decoder does not use take the GENERIC row when a
          * profile omits them; x86Defaults is complete for the class ids the
@@ -126,9 +152,22 @@ struct Model {
             char* sport = strtok_r(nullptr, ":", &save);
             char* socc = strtok_r(nullptr, ":", &save);
             char* saccl = strtok_r(nullptr, ":", &save);
-            if (!name || !slat || !sport || !socc || !saccl || strtok_r(nullptr, ":", &save)) {
+            char* sextra = strtok_r(nullptr, ":", &save);
+            if (!name || !slat || !sport || !socc || !saccl || (sextra && strtok_r(nullptr, ":", &save))) {
                 snprintf(err, errLen, "profile item '%s' is not NAME:lat:ports:occupancy:acc", item); return false;
             }
+            if (strcmp(name, "FUSE") == 0) {
+                /* (1.14.17) The model's micro-op rules: bit 0 micro-fusion,
+                 * bit 1 macro-fusion. The other four fields are zero. */
+                if (!sextra) { snprintf(err, errLen, "FUSE item lacks its flag field"); return false; }
+                const long bits = strtol(sextra, nullptr, 0);
+                if (bits < 0 || bits > 255) { snprintf(err, errLen, "FUSE flags outside 0..255"); return false; }
+                microFusion = (bits & 1) != 0;
+                macroFusion = (bits & 2) != 0;
+                p = comma ? comma + 1 : p + n;
+                continue;
+            }
+            if (sextra) { snprintf(err, errLen, "class '%s' has an extra field", name); return false; }
             int cls = -1;
             for (int c = 1; c < COUNT; c++) if (strcmp(name, kClassNames[c]) == 0) { cls = c; break; }
             if (cls < 0) { snprintf(err, errLen, "unknown class '%s'", name); return false; }

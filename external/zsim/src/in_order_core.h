@@ -174,10 +174,14 @@ class InOrderCore : public Core {
         uint8_t regProducerClass[MAX_REGISTERS];
         // Per functional-unit port: earliest cycle the port is free (1 uop/cyc;
         // a profile micro-op also holds its port for its occupancy).
-        // (1.14.16) eight ports: the Cortex-A520 layout, the SpacemiT X60
-        // layout, and the x86-64 micro-ops' ports 0..5 each fit in eight;
-        // the x86-64 port use is unchanged.
-        static const uint32_t NUM_PORTS = 8;
+        // (1.14.16) The Cortex-A520 (p0..p7) and SpacemiT X60 (p0..p4)
+        // layouts fit in eight ports.
+        // (1.14.17) The x86-64 in-order profile (Skymont) names 31 ports:
+        // eight integer ALU, four shift, two multiply, two branch, four FP,
+        // two FP multiply, one FP divide, a second FP divide pipe (p30), three
+        // load and four store-address ports. rv64 and aarch64 masks stay in
+        // the low eight and their results are unchanged.
+        static const uint32_t NUM_PORTS = 31;
         uint64_t portFreeCycle[NUM_PORTS];
         // Serialization cursor for the blocking L1 / cRec weave invariant: the
         // response cycle of the last memory access threaded through the cache.

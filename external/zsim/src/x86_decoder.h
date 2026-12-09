@@ -23,6 +23,16 @@
  * architectural registers to scoreboard indices in [1, REG_LAST). It need NOT
  * match XED's enum. All widths of a GPR alias to one id (al/ax/eax/rax share).
  *
+ * (1.14.17) Every micro-op carries a profile class in DynUop::pad, the same
+ * wire form the rv64 and aarch64 decoders use; the executing core replaces
+ * the inline latency/port/occupancy below with the entry of its own profile
+ * (params/isa/x86_64.yaml: the out-of-order table is Golden Cove, the
+ * in-order table Skymont). The inline values remain the fallback for a zsim
+ * configuration that names no profile. The decoder also marks the two x86
+ * micro-op rules: the execution half of a load+op pair (FUSE_MICRO) and the
+ * Jcc of a flag-setting instruction + Jcc pair (FUSE_MACRO). A core applies
+ * a mark only when its profile states the rule.
+ *
  * This header is included ONLY by qemu_zsim_plugin.cpp (static linkage), so no
  * build-system or ODR concerns. No external decoder library is required.
  *
@@ -38,6 +48,7 @@
 #include "core.h"
 #include "decoder_simple.h"
 #include "galloc.h"
+#include "isa_profile.h"
 
 namespace x86dec {
 
@@ -115,6 +126,11 @@ struct Decoded {
     bool     readsFlags, writesFlags;
     bool     approx;
     bool     fence;        /* lock-prefixed / atomic / explicit fence -> serialize */
+    /* (1.14.17) instruction-form markers for the profile class and the x86
+     * micro-op rules. */
+    bool     sqrt;         /* 0F 51 sqrtss/sqrtsd/sqrtps/sqrtpd */
+    bool     xgprMove;     /* movd/movq between a GPR and an XMM register */
+    bool     ripRel;       /* memory operand is RIP-relative (mod=00, r/m=101) */
     /* 1.12.18: FP-operation census category + 1 (FpOpCensus,
      * decoder_simple.h; 0 = not a classified FP operation) and the scalar
      * operations the instruction performs (lanes). */
@@ -160,7 +176,8 @@ static inline void dbgUnpack(uint16_t k, int& mapIdx, int& op, int& reg) {
 static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
                            uint16_t rs1, uint16_t rd0, uint16_t rd1,
                            uint16_t lat, uint8_t port, uint8_t extraSlots,
-                           uint32_t decCycle, uint16_t rs2 = SB_NONE) {
+                           uint32_t decCycle, uint16_t rs2 = SB_NONE,
+                           uint8_t pcls = 0, uint8_t fuse = 0, bool acc = false) {
     DynUop u; u.clear();
     /* (1.14.14) rs2 is the third source; SB_NONE (0) for every uop except an
      * x86 FMA, whose VEX.vvvv operand the caller passes here. */
@@ -171,6 +188,10 @@ static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
     u.portMask = port ? port : PORTS_ALU;  /* never 0 (would hang scheduler) */
     u.extraSlots = extraSlots;
     u.decCycle = (uint16_t)decCycle;
+    /* (1.14.17) The class tag the executing core resolves against its profile,
+     * and the micro-op-rule mark. Class 0 keeps the inline values. */
+    u.pad = pcls ? isaprofile::padOf(pcls, acc) : 0;
+    u.fuse = fuse;
     v.push_back(u);
 }
 
@@ -306,6 +327,7 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
                 }
             } else if (mod == 0 && (modrm & 7) == 5) {
                 d.baseId = SB_NONE;            /* RIP-relative */
+                d.ripRel = true;               /* (1.14.17) */
             } else {
                 d.baseId = gprId(rm);
             }
@@ -589,7 +611,7 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
                 return hasModrm;
             case 0x51:                         /* sqrt */
                 setRegIds(RF_VEC, RF_VEC);
-                d.cls = C_FDIV; d.regIsDst = true; d.rmIsSrc = true;
+                d.cls = C_FDIV; d.sqrt = true; d.regIsDst = true; d.rmIsSrc = true;
                 sseFp(2);   /* 1.12.18 */
                 if (memOperand) d.mem = MEM_LOAD;
                 return hasModrm;
@@ -644,7 +666,7 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
             case 0x6E:                         /* movd/movq gpr/mem -> xmm */
                 setRegIds(RF_VEC, RF_GPR);
                 d.cls = C_VECMOV; d.isPureMove = true;
-                d.regIsDst = true; d.rmIsSrc = true;
+                d.xgprMove = !memOperand; d.regIsDst = true; d.rmIsSrc = true;
                 if (memOperand) d.mem = MEM_LOAD;
                 return hasModrm;
             case 0x7E:                         /* movd/movq xmm -> gpr/mem (or F3: xmm<-mem) */
@@ -656,7 +678,7 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
                 } else {
                     setRegIds(RF_VEC, RF_GPR);
                     d.cls = C_VECMOV; d.isPureMove = true;
-                    d.regIsSrc = true; d.rmIsDst = true;
+                    d.xgprMove = !memOperand; d.regIsSrc = true; d.rmIsDst = true;
                     if (memOperand) d.mem = MEM_STORE;
                 }
                 return hasModrm;
@@ -889,6 +911,163 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
 }
 
 /* ==================================================================== *
+ *  (1.14.17) Profile class and micro-op rules.
+ *  The instruction forms below are the ones whose timing differs from the
+ *  class that carried them before. See params/isa/x86_64.yaml for the values
+ *  and their sources.
+ * ==================================================================== */
+static inline bool insnHasImmediate(const Decoded& d) {
+    const uint8_t op = d.dbgOp;
+    if (d.dbgMapIdx == 0) {
+        if (op == 0x04 || op == 0x05 || op == 0x0C || op == 0x0D ||
+            op == 0x14 || op == 0x15 || op == 0x1C || op == 0x1D ||
+            op == 0x24 || op == 0x25 || op == 0x2C || op == 0x2D ||
+            op == 0x34 || op == 0x35 || op == 0x3C || op == 0x3D) return true;
+        if (op == 0x68 || op == 0x69 || op == 0x6A || op == 0x6B) return true;
+        if (op >= 0x80 && op <= 0x83) return true;
+        if (op == 0xA8 || op == 0xA9) return true;
+        if (op >= 0xB0 && op <= 0xBF) return true;
+        if (op == 0xC0 || op == 0xC1 || op == 0xC2 || op == 0xC6 || op == 0xC7) return true;
+        if (op == 0xCD) return true;
+        if ((op == 0xF6 || op == 0xF7) && (d.dbgReg == 0 || d.dbgReg == 1)) return true;
+        return false;
+    }
+    if (d.dbgMapIdx == 1) {
+        if (op >= 0x70 && op <= 0x73) return true;
+        if (op == 0xA4 || op == 0xA5 || op == 0xAC || op == 0xAD || op == 0xBA) return true;
+        if (op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6) return true;
+        return false;
+    }
+    if (d.dbgMapIdx == 3) return true;   /* 0F 3A forms take imm8 */
+    return false;
+}
+
+static inline bool isIntShift(const Decoded& d) {
+    if (d.dbgMapIdx == 0)
+        return (d.dbgOp == 0xC0 || d.dbgOp == 0xC1 ||
+                (d.dbgOp >= 0xD0 && d.dbgOp <= 0xD3));
+    if (d.dbgMapIdx == 1)
+        return (d.dbgOp == 0xA4 || d.dbgOp == 0xA5 || d.dbgOp == 0xAC || d.dbgOp == 0xAD);
+    return false;
+}
+
+static inline bool isVecShift(const Decoded& d) {
+    if (d.dbgMapIdx != 1) return false;
+    switch (d.dbgOp) {
+        case 0xD1: case 0xD2: case 0xD3:
+        case 0xE1: case 0xE2:
+        case 0xF1: case 0xF2: case 0xF3:
+        case 0x71: case 0x72: case 0x73:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool isConvert(const Decoded& d) {
+    if (d.dbgMapIdx != 1) return false;
+    switch (d.dbgOp) {
+        case 0x2A: case 0x2C: case 0x2D:       /* cvtsi2ss/sd, cvtss/sd2si */
+        case 0x5A: case 0x5B:                 /* cvtps2pd/cvtpd2ps, cvtps2dq/... */
+        case 0xE6:                            /* cvttpd2dq/cvtdq2pd/... */
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool isPlainGprMove(const Decoded& d) {
+    return d.cls == C_MOV && d.isPureMove && d.mem == MEM_NONE && d.dbgMapIdx == 0 &&
+           (d.dbgOp == 0x88 || d.dbgOp == 0x89 || d.dbgOp == 0x8A || d.dbgOp == 0x8B);
+}
+
+static inline uint8_t profileClass(const Decoded& d) {
+    switch (d.cls) {
+        case C_ALU:    return isIntShift(d) ? isaprofile::SHIFT : isaprofile::ALU;
+        case C_MOV:
+            if (d.dbgMapIdx == 1 && d.dbgOp >= 0x40 && d.dbgOp <= 0x4F)
+                return isaprofile::CMOV;
+            if (d.xgprMove) return isaprofile::XGMOV;
+            /* movzx/movsx, mov imm, movsxd, setcc, xchg: an ALU operation,
+             * not a register move that can be eliminated. */
+            if (d.dbgMapIdx == 0 && isPlainGprMove(d)) return isaprofile::MOV;
+            return isaprofile::ALU;
+        case C_LEA:    return isaprofile::LEA;
+        case C_IMUL:   return isaprofile::IMUL;
+        case C_IDIV:   return isaprofile::IDIV;
+        case C_FADD:
+            if (d.fpCat1 == 1) return isaprofile::FADDS;
+            return isaprofile::FADDD;      /* fpCat1 3 (double) or 0 (min/max) */
+        case C_FMUL:
+            if (d.vecInt) return isaprofile::VECMUL;
+            if (d.fpCat1 == 2) return isaprofile::FMULS;
+            return isaprofile::FMULD;
+        case C_FDIV:
+            if (d.sqrt) return (d.fpCat1 == 8) ? isaprofile::FSQRTSD : isaprofile::FSQRTS;
+            return (d.fpCat1 == 8) ? isaprofile::FDIVD : isaprofile::FDIVS;
+        case C_FMA:
+            return (d.fpCat1 == 6) ? isaprofile::FMAD : isaprofile::FMAS;
+        case C_VECMOV:
+            /* (1.14.17) movd/movq between a GPR and an XMM register is a
+             * cross-register-file move, not a vector register move. */
+            if (d.xgprMove) return isaprofile::XGMOV;
+            return isaprofile::VECMOV;
+        case C_VECALU:
+            if (d.dbgMapIdx == 1 && (d.dbgOp == 0x2E || d.dbgOp == 0x2F))
+                return isaprofile::FCMP;
+            if (isVecShift(d)) return isaprofile::VECSHIFT;
+            if (isConvert(d)) return isaprofile::CONVERT;
+            return isaprofile::VECALU;
+        case C_BRANCH: return isaprofile::BRANCH;
+        case C_NOP:    return isaprofile::NOP;
+        default:       return isaprofile::GENERIC;
+    }
+}
+
+/* (1.14.17) The macro-fusion rule of the Intel optimization manual, Table 3-1
+ * (Sandy Bridge) and Table 3-2 (Haswell; the manual's last published
+ * macro-fusion table): TEST/AND fuse with every Jcc condition, ADD/SUB/CMP
+ * with carry/zero/be/a and l/ge/le/g, INC/DEC with equal/not-equal and
+ * l/ge/le/g. A memory-immediate first instruction does not fuse. */
+enum FlagOpKind { FOK_NONE, FOK_TESTAND, FOK_ADDSUBCMP, FOK_INCDEC };
+
+static inline FlagOpKind flagOpKind(const Decoded& d) {
+    if (d.cls != C_ALU || !d.writesFlags || d.dbgMapIdx != 0) return FOK_NONE;
+    const uint8_t op = d.dbgOp;
+    if (op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9) return FOK_TESTAND;
+    if ((op == 0xF6 || op == 0xF7) && (d.dbgReg == 0 || d.dbgReg == 1)) return FOK_TESTAND;
+    if ((op == 0xFE || op == 0xFF) && (d.dbgReg == 0 || d.dbgReg == 1)) return FOK_INCDEC;
+    if (op >= 0x80 && op <= 0x83) {
+        switch (d.dbgReg) {
+            case 0: case 5: case 7: return FOK_ADDSUBCMP;   /* add, sub, cmp */
+            case 4:                 return FOK_TESTAND;     /* and */
+            default:                return FOK_NONE;        /* or, adc, sbb, xor */
+        }
+    }
+    const uint8_t hi = op & 0xF8;
+    if (hi == 0x00 || hi == 0x28 || hi == 0x38) return FOK_ADDSUBCMP;  /* add, sub, cmp */
+    if (hi == 0x20) return FOK_TESTAND;                               /* and */
+    return FOK_NONE;
+}
+
+static inline bool macroFuses(const Decoded& first, const Decoded& second) {
+    if (second.cls != C_BRANCH) return false;
+    int cond = -1;
+    if (second.dbgMapIdx == 0 && second.dbgOp >= 0x70 && second.dbgOp <= 0x7F)
+        cond = second.dbgOp & 0x0F;
+    else if (second.dbgMapIdx == 1 && second.dbgOp >= 0x80 && second.dbgOp <= 0x8F)
+        cond = second.dbgOp & 0x0F;
+    if (cond < 0) return false;
+    const FlagOpKind k = flagOpKind(first);
+    if (k == FOK_NONE) return false;
+    if ((first.mem == MEM_LOAD || first.mem == MEM_RMW) && insnHasImmediate(first))
+        return false;   /* memory-immediate comparison does not macro-fuse */
+    if (k == FOK_TESTAND) return true;
+    if (k == FOK_ADDSUBCMP) return (cond >= 2 && cond <= 7) || cond >= 0x0C;
+    return cond == 4 || cond == 5 || cond >= 0x0C;   /* INC/DEC */
+}
+
+/* ==================================================================== *
  *  Emit uops for one decoded instruction into `v`.
  *  li/si: running load/store temp indices reset per instruction.
  *  decCycle: front-end decode cycle for this instruction's uops.
@@ -897,9 +1076,17 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
 static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                             uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
     ClassInfo ci = classInfo(d.cls);
+    const uint8_t pcls = profileClass(d);
     const uint16_t LT = REG_LOAD_TEMP;    /* per-instruction load temp */
     bool doLoad  = (d.mem == MEM_LOAD || d.mem == MEM_RMW);
     bool doStore = (d.mem == MEM_STORE || d.mem == MEM_RMW);
+    /* (1.14.17) A load+op pair is one micro-op at the front end and two in the
+     * scheduler (manual 3.4.2.1). A RIP-relative access that also needs an
+     * immediate is the documented exception. */
+    const bool microFuse = doLoad && !(d.ripRel && insnHasImmediate(d));
+    /* (1.14.17) A store whose address is RIP-relative and which also needs an
+     * immediate does not micro-fuse its address and data micro-ops. */
+    const uint8_t storeFuse = (d.ripRel && insnHasImmediate(d)) ? FUSE_STORE_UNFUSED : 0;
 
     /* ---- string ops (movs/stos/lods) ---- */
     if (d.strKind) {
@@ -912,26 +1099,26 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
              * traffic (DynBbl.repInstrs > 0). Here we only model the register
              * side: pointer/count updates depending on rcx. */
             if (d.strKind == 1) {           /* rep movs: rsi, rdi, rcx */
-                pushUop(v, UOP_GENERAL, RCX, RSI, RSI, SB_NONE, 1, PORTS_ALU, 0, decCycle);
-                pushUop(v, UOP_GENERAL, RCX, RDI, RDI, RCX, 1, PORTS_ALU, 0, decCycle);
+                pushUop(v, UOP_GENERAL, RCX, RSI, RSI, SB_NONE, 1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::ALU);
+                pushUop(v, UOP_GENERAL, RCX, RDI, RDI, RCX, 1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::ALU);
             } else if (d.strKind == 2) {    /* rep stos: rax value, rdi, rcx */
-                pushUop(v, UOP_GENERAL, RCX, RDI, RDI, RCX, 1, PORTS_ALU, 0, decCycle);
+                pushUop(v, UOP_GENERAL, RCX, RDI, RDI, RCX, 1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::ALU);
             } else {                        /* rep lods (rare): rsi, rcx, rax */
-                pushUop(v, UOP_GENERAL, RCX, RSI, RSI, RAX, 1, PORTS_ALU, 0, decCycle);
+                pushUop(v, UOP_GENERAL, RCX, RSI, RSI, RAX, 1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::ALU);
             }
             return;
         }
         /* Non-REP single-shot forms: exactly one load and/or store -- emit
          * matching memory uops so runtime callback counts line up exactly. */
         if (d.strKind == 1) {               /* movs: [rsi] -> [rdi], ptr updates */
-            pushUop(v, UOP_LOAD, RSI, SB_NONE, LT, RSI, 0, PORTS_LOAD, 0, decCycle);
-            pushUop(v, UOP_STORE, LT, RDI, RDI, SB_NONE, 0, PORTS_STORE, 0, decCycle);
+            pushUop(v, UOP_LOAD, RSI, SB_NONE, LT, RSI, 0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
+            pushUop(v, UOP_STORE, LT, RDI, RDI, SB_NONE, 0, PORTS_STORE, 0, decCycle, SB_NONE, isaprofile::STORE);
             loads++; stores++;
         } else if (d.strKind == 2) {        /* stos: rax -> [rdi] */
-            pushUop(v, UOP_STORE, RAX, RDI, RDI, SB_NONE, 0, PORTS_STORE, 0, decCycle);
+            pushUop(v, UOP_STORE, RAX, RDI, RDI, SB_NONE, 0, PORTS_STORE, 0, decCycle, SB_NONE, isaprofile::STORE);
             stores++;
         } else {                            /* lods: [rsi] -> rax */
-            pushUop(v, UOP_LOAD, RSI, SB_NONE, RAX, RSI, 0, PORTS_LOAD, 0, decCycle);
+            pushUop(v, UOP_LOAD, RSI, SB_NONE, RAX, RSI, 0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
             loads++;
         }
         return;
@@ -943,7 +1130,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         uint16_t src = d.rmRegId;           /* rm register source... */
         if (doLoad) {                       /* ...or loaded memory operand */
             pushUop(v, UOP_LOAD, d.baseId, d.indexId, LT, SB_NONE,
-                    0, PORTS_LOAD, 0, decCycle);
+                    0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
             loads++;
             src = LT;
         }
@@ -952,17 +1139,17 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
              * rdx:rax pair into an exec temp, then divide. Both rax (quotient)
              * and rdx (remainder) become ready at divide completion. */
             pushUop(v, UOP_GENERAL, RAX, RDX, REG_EXEC_TEMP, SB_NONE,
-                    1, PORTS_ALU, 0, decCycle);
+                    1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::ALU);
             pushUop(v, UOP_GENERAL, REG_EXEC_TEMP, src, RAX, RDX,
-                    ci.lat, ci.port, ci.extraSlots, decCycle);
+                    ci.lat, ci.port, ci.extraSlots, decCycle, SB_NONE, pcls);
         } else if (d.gp3 == 1) {
             /* widening mul: rdx:rax = rax * src (2 sources, 2 dests: exact) */
             pushUop(v, UOP_GENERAL, RAX, src, RAX, RDX,
-                    ci.lat, ci.port, ci.extraSlots, decCycle);
+                    ci.lat, ci.port, ci.extraSlots, decCycle, SB_NONE, pcls);
         } else {
             /* 8-bit form: al/ah/ax all alias the rax scoreboard id */
             pushUop(v, UOP_GENERAL, RAX, src, RAX, SB_NONE,
-                    ci.lat, ci.port, ci.extraSlots, decCycle);
+                    ci.lat, ci.port, ci.extraSlots, decCycle, SB_NONE, pcls);
         }
         return;
     }
@@ -978,13 +1165,13 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         /* value flows mem -> dest reg: single LOAD uop writing the dest reg */
         uint16_t rd = d.regIsDst ? d.regId : (d.rmIsDst ? d.rmRegId : SB_NONE);
         pushUop(v, UOP_LOAD, d.baseId, d.indexId, rd, SB_NONE,
-                0, PORTS_LOAD, 0, decCycle);
+                0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
         loads++; return;
     }
     if (d.isPureMove && d.mem == MEM_STORE) {
         uint16_t val = d.regIsSrc ? d.regId : (d.rmIsSrc ? d.rmRegId : SB_NONE);
         pushUop(v, UOP_STORE, val, d.baseId, SB_NONE, SB_NONE,
-                0, PORTS_STORE, 0, decCycle);
+                0, PORTS_STORE, 0, decCycle, SB_NONE, isaprofile::STORE, storeFuse);
         stores++; return;
     }
     if (d.isPureMove && d.mem == MEM_NONE) {
@@ -994,7 +1181,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         if (d.regIsDst) addD(d.regId);
         if (d.rmIsDst)  addD(d.rmRegId);
         pushUop(v, UOP_GENERAL, src[0], src[1], dst[0], dst[1],
-                ci.lat, ci.port, ci.extraSlots, decCycle);
+                ci.lat, ci.port, ci.extraSlots, decCycle, SB_NONE, pcls);
         return;
     }
 
@@ -1003,7 +1190,7 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
         addS(d.baseId); addS(d.indexId);
         addD(d.regId);
         pushUop(v, UOP_GENERAL, src[0], src[1], dst[0], dst[1],
-                ci.lat, ci.port, ci.extraSlots, decCycle);
+                ci.lat, ci.port, ci.extraSlots, decCycle, SB_NONE, pcls);
         return;
     }
 
@@ -1011,20 +1198,27 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     uint32_t computeDec = decCycle;
     if (doLoad) {
         pushUop(v, UOP_LOAD, d.baseId, d.indexId, LT, SB_NONE,
-                0, PORTS_LOAD, 0, decCycle);
+                0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
         loads++;
         computeDec = decCycle;  /* same decode group; dep enforced by scoreboard */
     }
 
     /* compute sources */
-    if (d.mem == MEM_LOAD || d.mem == MEM_RMW) addS(LT);  /* loaded value */
-    if (d.rmIsSrc && d.mem == MEM_NONE) addS(d.rmRegId);
-    if (d.regIsSrc) addS(d.regId);
-    /* VEX third operand (vvvv), lowest priority: consumed only when a source
-     * slot remains (e.g. BMI2 bzhi/pdep/pext reg forms). An FMA's slots are
-     * already full with the loaded value (or r/m register) and the
-     * accumulator; its vvvv operand is passed as the third source below. */
-    if (d.vvvvId && d.cls != C_FMA) addS(d.vvvvId);
+    if (d.cls == C_FMA) {
+        /* (1.14.17) The accumulator is the destination register and source
+         * slot 2, where the core's accumulate-forwarding rule reads it; the
+         * two multiplicands take slots 0 and 1. */
+        if (d.mem == MEM_LOAD) addS(LT);
+        else if (d.rmIsSrc) addS(d.rmRegId);
+        if (d.vvvvId) addS(d.vvvvId);
+    } else {
+        if (d.mem == MEM_LOAD || d.mem == MEM_RMW) addS(LT);  /* loaded value */
+        if (d.rmIsSrc && d.mem == MEM_NONE) addS(d.rmRegId);
+        if (d.regIsSrc) addS(d.regId);
+        /* VEX third operand (vvvv), lowest priority: consumed only when a
+         * source slot remains (e.g. BMI2 bzhi/pdep/pext reg forms). */
+        if (d.vvvvId) addS(d.vvvvId);
+    }
     if (d.readsFlags) addS(SB_FLAGS);
 
     /* compute dests */
@@ -1039,22 +1233,21 @@ static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
     if (d.writesFlags) addD(SB_FLAGS);
 
     UopType ct = (d.cls == C_BRANCH) ? UOP_GENERAL : UOP_GENERAL;
-    /* (1.14.14) an x86 FMA depends on all three sources: the loaded value (or
-     * r/m register) and the accumulator keep slots 0 and 1; VEX.vvvv is slot 2. */
-    uint16_t src2 = (d.cls == C_FMA) ? d.vvvvId : SB_NONE;
+    uint16_t src2 = (d.cls == C_FMA) ? d.regId : SB_NONE;
     pushUop(v, ct, src[0], src[1], dst[0], dst[1],
-            ci.lat, ci.port, ci.extraSlots, computeDec, src2);
+            ci.lat, ci.port, ci.extraSlots, computeDec, src2,
+            pcls, microFuse ? FUSE_MICRO : 0, d.cls == C_FMA);
 
     if (doStore) {
         pushUop(v, UOP_STORE, resultReg, d.baseId, SB_NONE, SB_NONE,
-                0, PORTS_STORE, 0, computeDec);
+                0, PORTS_STORE, 0, computeDec, SB_NONE, isaprofile::STORE, storeFuse);
         stores++;
     }
 
     /* Fence (lock-prefixed atomics / mfence): serialize younger memory ops. */
     if (d.fence) {
         pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE,
-                1, PORTS_ALU, 0, computeDec);
+                1, PORTS_ALU, 0, computeDec, SB_NONE, isaprofile::FENCE);
     }
 }
 
@@ -1107,13 +1300,33 @@ static inline BblInfo* createDecodedBblInfo(uint64_t bblAddr,
     uint32_t cVmR = 0, cVmL = 0, cVmS = 0;   /* 1.12.18: pure vector moves (a subset of cFp), by form */
     FpOpCensus fpc; memset(&fpc, 0, sizeof(fpc));   /* 1.12.18: FP operations by type/precision */
     bool anyFpc = false;
+    Decoded prevD;                     /* (1.14.17) macro-fusion looks at the previous instruction */
+    memset(&prevD, 0, sizeof(prevD));
+    bool havePrev = false;
+    uint32_t fusedMicroCount = 0, fusedMacroCount = 0;
+    const isaprofile::Model& oooProf = isaprofile::oooModel();   /* (1.14.17) the decode-width compression is a property of this model */
     for (uint32_t k = 0; k < nInsns; k++) {
         Decoded d;
         decodeOne(insnBytes[k], insnLens[k], d);
         uint32_t loads = 0, stores = 0;
         uint32_t decCycle = emitted / decWidth;
+        const uint32_t nBefore = (uint32_t)uops.size();
         emitUops(d, uops, decCycle, loads, stores);
-        emitted = (uint32_t)uops.size();
+        if (havePrev && d.cls == C_BRANCH && (uint32_t)uops.size() > nBefore &&
+            macroFuses(prevD, d)) {
+            uops.back().fuse |= FUSE_MACRO;
+            fusedMacroCount++;
+        }
+        for (uint32_t u = nBefore; u < (uint32_t)uops.size(); u++) {
+            if (uops[u].fuse & FUSE_MICRO) fusedMicroCount++;
+        }
+        prevD = d; havePrev = true;
+        /* (1.14.17) A stated micro-op rule counts the pair once at the
+         * decoder's front end too. A model that does not state the rule keeps
+         * the per-uop decode spread (the 1.14.16 behaviour). */
+        const uint32_t fused = (oooProf.microFusion ? fusedMicroCount : 0) +
+                               (oooProf.macroFusion ? fusedMacroCount : 0);
+        emitted = (uint32_t)uops.size() - fused;
         cLd += loads; cSt += stores;
         switch (d.cls) {
             case C_IMUL: case C_IDIV:                       cMul++; break;

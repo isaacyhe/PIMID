@@ -252,7 +252,15 @@ pim:
 string), `occupancy` (cycles a non-pipelined unit stays busy; default 0) and
 `acc` (FMA accumulate-forwarding latency; default 0). A class the table does
 not list takes its `GENERIC` entry. The 32-bit mask holds the Cortex-X925's
-23 issue pipelines (p0..p22); the x86-64 decoder's six ports are unchanged.
+23 issue pipelines (p0..p22), Golden Cove's 12 ports (p0..p11) and Skymont's
+31 ports (p0..p30).
+
+(1.14.17) A model map may also state its documented micro-op rules as
+`micro_fusion: true|false` (a load+op pair is one front-end micro-op and two
+scheduler entries) and `macro_fusion: true|false` (a flag-setting instruction
+and the following Jcc are one micro-op). Both default false: a profile that
+does not state a rule does not get it. The rules themselves are implemented
+in the x86-64 decoder; the two model-level keys travel with the table.
 
 A profile gives a reference core's instruction timings only. Core size --
 issue width, ROB and queue sizes, fetch width, branch predictor, caches --
@@ -260,9 +268,13 @@ is the run's configuration on every ISA. The AArch64 out-of-order timings
 are the Cortex-X925 guide's; the AArch64 in-order
 timings the Cortex-A520 guide's; the rv64 timings the
 SiFive P550 and SpacemiT X60 sources named in
-[cores.md](cores.md#per-isa-micro-op-profiles); the x86-64 table is
-unchanged. The microbenchmarks verify per-instruction timings, not
-whole-kernel run time against a chip.
+[cores.md](cores.md#per-isa-micro-op-profiles); the x86-64 out-of-order
+timings Golden Cove's and the x86-64 in-order timings Skymont's, with the
+documents, published measurements and the Sapphire Rapids system
+measurement named in [cores.md](cores.md#x86-64-golden-cove-out-of-order-and-skymont-in-order).
+`params/isa/x86_64_generic.yaml` holds the 1.14.16 table for a run that
+must reproduce that release's x86-64 results. The microbenchmarks verify
+per-instruction timings, not whole-kernel run time against a chip.
 
 The key replaces the whole file when
 given as a string, or single entries when given as a map:
@@ -278,9 +290,12 @@ pim:
         FADDD: {latency: 6, ports: [p6, p7]}
 ```
 
-The key is run-wide; device scope gives it at the top level and system scope on a device/host node. The x86-64 decoder
-carries its values inline and its table is unchanged, so an x86-64 entry has
-no timing effect; the other two ISAs read their profile per micro-op class.
+The key is run-wide; device scope gives it at the top level and system scope on a device/host node. (1.14.17) All
+three ISAs read their profile per micro-op class; an x86-64 run with no key
+uses `params/isa/x86_64.yaml` (Golden Cove out-of-order, Skymont in-order).
+The `micro_fusion`/`macro_fusion` keys are properties of the profile file's
+model maps; the per-entry override map accepts `latency`, `ports`,
+`occupancy` and `acc` only.
 
 **ALU Scaling Factors** (only meaningful for `alu_core`):
 

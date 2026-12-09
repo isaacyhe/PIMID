@@ -368,6 +368,12 @@ struct IsaClassRecord {
 };
 struct IsaModelRecord {
     std::map<std::string, IsaClassRecord> classes;
+    /* (1.14.17) The model's documented micro-op rules: micro_fusion is the
+     * micro-fusion of a load+op pair into one front-end micro-op, macro_fusion
+     * the fusion of a flag-setting instruction and the following Jcc. Both
+     * default false: a profile that does not state the rule does not get it. */
+    bool micro_fusion = false;
+    bool macro_fusion = false;
 };
 struct IsaProfileRecord {
     std::string file, isa;
