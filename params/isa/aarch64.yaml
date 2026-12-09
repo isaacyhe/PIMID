@@ -43,6 +43,12 @@
 # cycle counter): integer add 1.0, integer multiply 2.0, FP add 2.0, FP
 # multiply 3.0, FMA 4.0 with an accumulator chain at 2.0, L1 load-to-use 4.0
 # cycles, the guide's values; no entry changed.
+# (1.14.18) Divide and square root measured on the same core (dependent
+# chains; a square-root step carries one FP add, 2 cycles, subtracted):
+# FDIV.S 8, FDIV.D 13, FSQRT.S 9, FSQRT.D 14 cycles; integer divide 20 with
+# a 62-bit quotient; FP divide one per cycle with 16 independent chains.
+# FDIVD, FSQRTS and FSQRTSD below carry the measured 13, 9 and 14 (the
+# guide's values were 12, 8 and 12); every other entry is the guide's.
 # The out-of-order table is the X925 guide's and the in-order table the A520
 # guide's.
 #
@@ -148,9 +154,9 @@ ooo:
   FMAS:      {latency: 4,  ports: [p17, p18, p19, p20, p21, p22], acc: 2}
   FMAD:      {latency: 4,  ports: [p17, p18, p19, p20, p21, p22], acc: 2}
   FDIVS:     {latency: 8,  ports: [p18]}
-  FDIVD:     {latency: 12, ports: [p18]}
-  FSQRTS:    {latency: 8,  ports: [p18]}
-  FSQRTSD:   {latency: 12, ports: [p18]}
+  FDIVD:     {latency: 13, ports: [p18]}
+  FSQRTS:    {latency: 9,  ports: [p18]}
+  FSQRTSD:   {latency: 14, ports: [p18]}
   CONVERT:   {latency: 3,  ports: [p17, p18, p19, p20, p21, p22]}
   FCMP:      {latency: 2,  ports: [p17, p18]}
   LOAD:      {latency: 1,  ports: [p11, p12, p13, p14]}

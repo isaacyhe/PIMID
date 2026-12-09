@@ -6,6 +6,24 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.18 -- Cortex-X925 divide and square-root latencies as measured on a GB10 system
+
+Dependent instruction chains on a Cortex-X925 r0p1 core of a GB10 system (user-mode cycle counter) measured FDIV.S 8,
+FDIV.D 13, FSQRT.S 9 and FSQRT.D 14 cycles, an integer divide of 20 cycles with a 62-bit quotient, and an FP divide
+throughput of one per cycle. The AArch64 out-of-order profile (`params/isa/aarch64.yaml`) now carries the measured
+FDIV.D 13, FSQRT.S 9 and FSQRT.D 14; the guide's values were 12, 8 and 12. FDIV.S, the integer divide and the
+occupancies stay the guide's, which the measurement matched.
+- The Cortex-A520 (in-order) table, rv64 and x86-64 do not change.
+- **Data impact.**
+  - Every gate cell equals 1.14.17: the node sweeps, the 15 small SE cells, the sampled cells, the image's SE and
+    Linux-guest reproduction cells, and all x86-64, rv64 and AArch64 PE cells. None of these kernels executes an FP
+    divide or square root on an out-of-order AArch64 PE.
+  - Dependent chains in the simulator, AArch64 out-of-order PE, cycles per operation, 1.14.17 -> 1.14.18:
+    - FDIV.D 12.0 -> 13.0;
+    - FSQRT.D 14.0 -> 16.0;
+    - FSQRT.S 10.0 -> 11.0 (each square-root step includes a 2-cycle FP add);
+    - unchanged: FDIV.S 8.0, the integer divide 21.0 (with a 1-cycle OR), and FP divide throughput 1.0.
+
 ## 1.14.17 -- x86-64 instruction timings from Intel Golden Cove and Skymont; micro- and macro-fusion
 
 x86-64 micro-ops now take their timing from the ISA's profile, as rv64 and AArch64 do since 1.14.16

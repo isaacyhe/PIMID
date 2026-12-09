@@ -228,7 +228,11 @@ per-instruction timings, not whole-kernel run time against a chip.
   guide's values. An FMA whose addend comes from an FP add measured 5.0, one
   cycle under the two latencies' sum: the core passes an FP add's result to
   an FMA's accumulator early, which the profile does not (it grants the
-  accumulate latency only from a multiply-accumulate).
+  accumulate latency only from a multiply-accumulate). (1.14.18) Divide and
+  square root on the same core: FDIV.S 8, FDIV.D 13, FSQRT.S 9 and FSQRT.D
+  14 cycles, integer divide 20 with a 62-bit quotient, FP divide one per
+  cycle; the profile carries the measured FDIV.D, FSQRT.S and FSQRT.D (the
+  guide's values were 12, 8 and 12).
 - x86-64 out-of-order: Intel Golden Cove, the P-core of Sapphire Rapids.
   The ports are the *Intel 64 and IA-32 Architectures Optimization Reference
   Manual*, order 248966-051 (Volume 1), Section 2.4.1 "Golden Cove
@@ -609,9 +613,9 @@ width, ROB, queues); the profile sets only the execution pipes.
 | FMAS | 4 | p17-p22 | 0 | 2 |
 | FMAD | 4 | p17-p22 | 0 | 2 |
 | FDIVS | 8 | p18 | 0 | 0 |
-| FDIVD | 12 | p18 | 0 | 0 |
-| FSQRTS | 8 | p18 | 0 | 0 |
-| FSQRTSD | 12 | p18 | 0 | 0 |
+| FDIVD | 13 | p18 | 0 | 0 |
+| FSQRTS | 9 | p18 | 0 | 0 |
+| FSQRTSD | 14 | p18 | 0 | 0 |
 | CONVERT | 3 | p17-p22 | 0 | 0 |
 | FCMP | 2 | p17,p18 | 0 | 0 |
 | LOAD | 1 | p11-p14 | 0 | 0 |
@@ -624,7 +628,10 @@ Table 3-8 (stores and the address/data split, p. 20); Table 3-11 and note 2
 (FP arithmetic, multiply, FMA 4(2), divide and square root, p. 21-22);
 Table 3-12 (FP convert and compare, p. 22-23); Table 3-16 (ASIMD,
 p. 26-28). FP divide and square root take one instruction per cycle in the
-guide's throughput column, so their occupancy is 0. The guide's accumulator
+guide's throughput column, so their occupancy is 0. (1.14.18) FDIVD, FSQRTS
+and FSQRTSD are the values measured on a GB10 system (13, 9, 14), above the
+guide's 12, 8 and 12; FDIVS is the guide's 8, which the measurement
+matched, as did the one-per-cycle FP divide throughput. The guide's accumulator
 sentences are quoted in `params/isa/aarch64.yaml`.
 
 ### Micro-op rules and what the model cannot express
