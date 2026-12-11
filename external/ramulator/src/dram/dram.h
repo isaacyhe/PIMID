@@ -205,6 +205,119 @@ class IDRAM : public Clocked<IDRAM> {
         return -1;
       }
     }
+
+    /* PIMID (1.14.19): the PuM bank occupancy's handles on the device.  The
+     * channel roots registered by DRAMNodeBase let the replay insert a PuM
+     * primitive's activation into Ramulator's own timing history and raise a
+     * bank's command-ready clocks; both are the state the scheduler reads, so
+     * no separate bank timeline is kept.  A technology whose nodes do not
+     * register (none in this tree) simply has no PuM occupancy. */
+    std::vector<IDRAMNode*> m_pimid_roots;
+    void pimid_add_root(IDRAMNode* n) { m_pimid_roots.push_back(n); }
+    int pimid_level(const char* name) { return m_levels.contains(name) ? m_levels(name) : -1; }
+    int pimid_command(const char* name) { return m_commands.contains(name) ? m_commands(name) : -1; }
+    int pimid_timing(const char* name) { return m_timings.contains(name) ? m_timing_vals(name) : -1; }
+    /* the deepest level that keeps the four-activation window (window > 1) at
+     * an opening command: the node the part's spec places nFAW at (rank on
+     * DDR4/DDR5/LPDDR5, pseudochannel on HBM2/HBM3, channel where the channel
+     * is the device).  -1: the standard has no window. */
+    int pimid_window_level() {
+      int best = -1;
+      for (int l = 0; l < (int)m_timing_cons.size(); l++) {
+        for (int pc = 0; pc < (int)m_timing_cons[l].size(); pc++) {
+          for (const auto& t : m_timing_cons[l][pc]) {
+            if (t.window <= 1 || t.cmd < 0 || t.cmd >= (int)m_commands.size()) continue;
+            if (!m_command_meta(t.cmd).is_opening) continue;
+            if (l > best) best = l;
+          }
+        }
+      }
+      return best;
+    }
+    int pimid_act_command() { return pimid_command("ACT") >= 0 ? pimid_command("ACT") : pimid_command("ACT-1"); }
+    /* the timing-history update of one PuM activation at the channel of a[0];
+     * (1.14.19) window = false skips the part's four-activate constraints,
+     * which the PuM token ledger replaces for a primitive */
+    bool pimid_pum_timing(int command, const AddrVec_t& a, Clk_t clk, bool window = true) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return false;
+      if (window) m_pimid_roots[(size_t)a[0]]->pimid_update_timing(command, a, clk);
+      else m_pimid_roots[(size_t)a[0]]->pimid_update_timing_nowin(command, a, clk);
+      return true;
+    }
+    /* (1.14.19) the same activation in the rank and bank-group history only:
+     * the bank level is skipped, so its tRC does not hold ordinary ACTs in
+     * other subarrays of the same bank. */
+    bool pimid_pum_timing_above(int command, const AddrVec_t& a, Clk_t clk, int skip_level) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return false;
+      m_pimid_roots[(size_t)a[0]]->pimid_update_timing_nowin_above(command, a, clk, skip_level);
+      return true;
+    }
+    /* (1.14.19) the bank node's own ACT ready clock (only its constraints,
+     * not the rank's or bank group's), and the row it has open. */
+    Clk_t pimid_bank_ready_at(int command, const AddrVec_t& a) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return -1;
+      const int bank = pimid_level("bank");
+      if (bank < 0) return -1;
+      IDRAMNode* n = m_pimid_roots[(size_t)a[0]];
+      for (int l = 1; l <= bank; l++) {
+        if (l >= (int)a.size() || !n) return -1;
+        n = n->pimid_child(a[l]);
+      }
+      return n ? n->pimid_ready_at_other(command, a) : -1;
+    }
+    int pimid_open_row(const AddrVec_t& a) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return -1;
+      const int bank = pimid_level("bank");
+      if (bank < 0) return -1;
+      IDRAMNode* n = m_pimid_roots[(size_t)a[0]];
+      for (int l = 1; l <= bank; l++) {
+        if (l >= (int)a.size() || !n) return -1;
+        n = n->pimid_child(a[l]);
+      }
+      return n ? n->pimid_open_row() : -1;
+    }
+    /* (1.14.19) the earliest clock the non-window constraints allow the
+     * command at a: the PuM primitive's own readiness (the ledger carries its
+     * window).  -2: the standard does not provide it. */
+    Clk_t pimid_ready_at_other(int command, const AddrVec_t& a) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return -1;
+      return m_pimid_roots[(size_t)a[0]]->pimid_ready_at_other(command, a);
+    }
+    /* (1.14.19) ready clocks broken down by constraining rule: all levels
+     * (serial), levels strictly above bank (parallel), or bank node only. */
+    void pimid_ready_causes_other(int command, const AddrVec_t& a, PimidReadyCauses& out) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return;
+      m_pimid_roots[(size_t)a[0]]->pimid_ready_causes(command, a, -1, out);
+    }
+    void pimid_ready_causes_above(int command, const AddrVec_t& a, int bank_level, PimidReadyCauses& out) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return;
+      m_pimid_roots[(size_t)a[0]]->pimid_ready_causes(command, a, bank_level, out);
+    }
+    void pimid_bank_ready_causes(int command, const AddrVec_t& a, PimidReadyCauses& out) {
+      if (a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return;
+      const int bank = pimid_level("bank");
+      if (bank < 0) return;
+      IDRAMNode* n = m_pimid_roots[(size_t)a[0]];
+      for (int l = 1; l <= bank; l++) {
+        if (l >= (int)a.size() || a[l] < 0 || !n) return;
+        n = n->pimid_child(a[l]);
+      }
+      if (n) n->pimid_ready_causes(command, a, bank + 1, out);
+    }
+    /* raise the bank node's ready clocks: every command to the bank is held to
+     * all_until, an activation further to act_until (the part's tRC) */
+    bool pimid_pum_hold(const AddrVec_t& a, Clk_t all_until, Clk_t act_until, int act_cmd) {
+      const int bank = pimid_level("bank");
+      if (bank < 0 || a.empty() || a[0] < 0 || a[0] >= (int)m_pimid_roots.size()) return false;
+      IDRAMNode* n = m_pimid_roots[(size_t)a[0]];
+      for (int l = 1; l <= bank; l++) {
+        if (l >= (int)a.size() || !n) return false;
+        n = n->pimid_child(a[l]);
+      }
+      if (!n) return false;
+      n->pimid_hold(all_until, act_until, act_cmd);
+      return true;
+    }
 };
 
 #define RAMULATOR_DECLARE_SPECS() \

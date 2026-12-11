@@ -1,6 +1,7 @@
 #ifndef RAMULATOR_DRAM_NODE_H
 #define RAMULATOR_DRAM_NODE_H
 
+#include <algorithm>
 #include <vector>
 #include <map>
 #include <deque>
@@ -13,6 +14,38 @@
 namespace Ramulator {
 
 class IDRAM;
+
+/* PIMID (1.14.19): a type-erased handle on one device node, for the PuM bank
+ * occupancy.  The replay pokes a bank through it without knowing the
+ * technology's node type: update_timing inserts an activation into the node's
+ * own timing history (tRRD, tRC, the activation window) while leaving the
+ * ordinary row state alone; hold raises the node's own command-ready clocks,
+ * the state Ramulator's scheduler checks. */
+struct PimidReadyCauses {   // (1.14.19) ready clocks by constraining rule
+    Clk_t bank = -1;
+    Clk_t pre = -1;
+    Clk_t trrd = -1;
+    Clk_t refresh = -1;
+};
+
+struct IDRAMNode {
+    virtual ~IDRAMNode() {}
+    virtual void pimid_update_timing(int command, const AddrVec_t& addr_vec, Clk_t clk) = 0;
+    /* (1.14.19) the same history update without the four-activate window's
+     * constraints: the PuM ledger carries the window for a PuM primitive, so
+     * the part's own window must not hold it a second time. */
+    virtual void pimid_update_timing_nowin(int command, const AddrVec_t& addr_vec, Clk_t clk) = 0;
+    /* (1.14.19) the same, stopping above `skip_level`: a per-subarray PuM
+     * activation enters the rank and bank-group history (tRRD) but not the
+     * bank's, whose tRC would then hold ordinary ACTs in other subarrays. */
+    virtual void pimid_update_timing_nowin_above(int command, const AddrVec_t& addr_vec, Clk_t clk, int skip_level) = 0;
+    /* (1.14.19) the row a bank node has open (-1 = none). */
+    virtual int pimid_open_row() = 0;
+    virtual Clk_t pimid_ready_at_other(int command, const AddrVec_t& addr_vec) = 0;   // (1.14.19)
+    virtual void pimid_ready_causes(int command, const AddrVec_t& addr_vec, int stop_level, PimidReadyCauses& out) = 0;   // (1.14.19)
+    virtual void pimid_hold(Clk_t all_until, Clk_t act_until, int act_cmd) = 0;
+    virtual IDRAMNode* pimid_child(int id) = 0;
+};
 
 template<typename T>
 concept IsDRAMSpec = requires(T t) { 
@@ -31,7 +64,7 @@ concept IsDRAMSpec = requires(T t) {
  * 
  */
 template<IsDRAMSpec T>
-struct DRAMNodeBase {
+struct DRAMNodeBase : public IDRAMNode {
     using NodeType = typename T::Node;
     NodeType* m_parent_node = nullptr;
     std::vector<NodeType*> m_child_nodes;
@@ -56,6 +89,12 @@ struct DRAMNodeBase {
      * only (the activation-window report): the timing is unchanged. */
     std::vector<Clk_t> m_pimid_win_ready;
     std::vector<Clk_t> m_pimid_oth_ready;
+    std::vector<Clk_t> m_pimid_oth_bank;
+    std::vector<Clk_t> m_pimid_oth_pre;
+    std::vector<Clk_t> m_pimid_oth_trrd;
+    std::vector<Clk_t> m_pimid_oth_ref;
+    int m_pimid_bank_level = -1;
+    int m_pimid_act_cmd = -1;
 
     using RowId_t = int;
     using RowState_t = int;
@@ -68,6 +107,12 @@ struct DRAMNodeBase {
       m_cmd_history.resize(num_cmds);
       m_pimid_win_ready.resize(num_cmds, -1);   // PIMID (1.12.273)
       m_pimid_oth_ready.resize(num_cmds, -1);
+      m_pimid_oth_bank.resize(num_cmds, -1);
+      m_pimid_oth_pre.resize(num_cmds, -1);
+      m_pimid_oth_trrd.resize(num_cmds, -1);
+      m_pimid_oth_ref.resize(num_cmds, -1);
+      m_pimid_bank_level = m_spec->pimid_level("bank");
+      m_pimid_act_cmd = m_spec->pimid_act_command();
       for (int cmd = 0; cmd < num_cmds; cmd++) {
         int window = 0;
         for (const auto& t : spec->m_timing_cons[level][cmd]) {
@@ -81,6 +126,10 @@ struct DRAMNodeBase {
       }
 
       m_state = spec->m_init_states[m_level];
+
+      // PIMID (1.14.19): a channel root registers itself with its DRAM, the
+      // handle the PuM bank occupancy walks the hierarchy through.
+      if (!parent) m_spec->pimid_add_root(this);
 
       // Recursively construct next levels
       int next_level = level + 1;
@@ -144,8 +193,31 @@ struct DRAMNodeBase {
       }
     };
 
-    void update_timing(int command, const AddrVec_t& addr_vec, Clk_t clk) {
+    /* (1.14.19) record a non-window constraint's ready clock and attribute it
+     * to the rule that produced it: refresh, precharge (PRE/PREsb/PREA),
+     * above-bank ACT->ACT (tRRD), or bank-level (tRC, RDA/WRA). */
+    void pimid_note_oth(int prec_cmd, int foll_cmd, Clk_t future) {
+      m_pimid_oth_ready[foll_cmd] = std::max(m_pimid_oth_ready[foll_cmd], future);
+      const auto& pm = m_spec->m_command_meta[prec_cmd];
+      if (pm.is_refreshing) {
+        m_pimid_oth_ref[foll_cmd] = std::max(m_pimid_oth_ref[foll_cmd], future);
+      } else if (pm.is_closing && !pm.is_accessing) {
+        m_pimid_oth_pre[foll_cmd] = std::max(m_pimid_oth_pre[foll_cmd], future);
+      } else if ((m_pimid_bank_level < 0 || m_level < m_pimid_bank_level) &&
+                 (pm.is_opening || prec_cmd == m_pimid_act_cmd)) {
+        m_pimid_oth_trrd[foll_cmd] = std::max(m_pimid_oth_trrd[foll_cmd], future);
+      } else {
+        m_pimid_oth_bank[foll_cmd] = std::max(m_pimid_oth_bank[foll_cmd], future);
+      }
+    }
+
+    /* (1.14.19) `skip_window`: the four-activate constraints (window > 1) are
+     * not applied to the ready clocks, while the issue history is still kept
+     * (the part's tRRD reads it).  The PuM side calls the skip_window form
+     * because its token ledger is the one activation window for a primitive. */
+    void update_timing_impl(int command, const AddrVec_t& addr_vec, Clk_t clk, bool skip_window, int skip_level = -1) {
       if (!m_parent_node) m_pimid_ver++;   // PIMID (1.12.229)
+      if (skip_level >= 0 && m_level == skip_level) return;   // (1.14.19): stop above the skipped level
       /************************************************
        *         Update Sibling Node Timing
        ***********************************************/
@@ -155,11 +227,12 @@ struct DRAMNodeBase {
             // not sibling timing parameter
             continue; 
           }
+          if (skip_window && t.window > 1) continue;
 
           // update earliest schedulable time of every command
           Clk_t future = clk + t.val;
-          m_cmd_ready_clk[t.cmd] = std::max(m_cmd_ready_clk[t.cmd], future); 
-          m_pimid_oth_ready[t.cmd] = std::max(m_pimid_oth_ready[t.cmd], future);   // PIMID (1.12.273)
+          m_cmd_ready_clk[t.cmd] = std::max(m_cmd_ready_clk[t.cmd], future);
+          pimid_note_oth(command, t.cmd, future);   // (1.14.19) sibling timings always update ready + cause clocks
         }
         // stop recursion
         return;
@@ -178,6 +251,7 @@ struct DRAMNodeBase {
         if (t.sibling) {
           continue; 
         }
+        if (skip_window && t.window > 1) continue;
 
         // Get the oldest history
         Clk_t past = m_cmd_history[command][t.window-1];
@@ -190,7 +264,7 @@ struct DRAMNodeBase {
         Clk_t future = past + t.val;
         m_cmd_ready_clk[t.cmd] = std::max(m_cmd_ready_clk[t.cmd], future);
         if (t.window > 1) m_pimid_win_ready[t.cmd] = std::max(m_pimid_win_ready[t.cmd], future);   // PIMID (1.12.273)
-        else              m_pimid_oth_ready[t.cmd] = std::max(m_pimid_oth_ready[t.cmd], future);
+        else              pimid_note_oth(command, t.cmd, future);
       }
 
       if (!m_child_nodes.size()) {
@@ -200,8 +274,11 @@ struct DRAMNodeBase {
 
       // recursively update all of my children
       for (auto child : m_child_nodes) {
-        child->update_timing(command, addr_vec, clk);
+        child->update_timing_impl(command, addr_vec, clk, skip_window, skip_level);
       }
+    };
+    void update_timing(int command, const AddrVec_t& addr_vec, Clk_t clk) {
+      update_timing_impl(command, addr_vec, clk, false);
     };
 
     int get_preq_command(int command, const AddrVec_t& addr_vec, Clk_t m_clk) {
@@ -236,6 +313,37 @@ struct DRAMNodeBase {
         return r;
       }
       return std::max(r, m_child_nodes[child_id]->ready_at(command, addr_vec));
+    };
+
+    /* (1.14.19) the same path with only the non-window constraints (the ready
+     * clocks update_timing writes for t.window <= 1, and a bank hold): a PuM
+     * primitive uses this for its activation, because the activation window it
+     * joins is the PuM ledger, not the part's fixed four-entry window. */
+    Clk_t pimid_ready_at_other(int command, const AddrVec_t& addr_vec) override {
+      Clk_t r = m_pimid_oth_ready[command];
+      int child_id = addr_vec[m_level+1];
+      if (m_level == m_spec->m_command_scopes[command] || !m_child_nodes.size()) {
+        return r;
+      }
+      if (child_id == -1) {
+        for (auto child : m_child_nodes) r = std::max(r, child->pimid_ready_at_other(command, addr_vec));
+        return r;
+      }
+      return std::max(r, m_child_nodes[child_id]->pimid_ready_at_other(command, addr_vec));
+    };
+    void pimid_ready_causes(int command, const AddrVec_t& addr_vec, int stop_level, PimidReadyCauses& out) override {
+      if (stop_level >= 0 && m_level >= stop_level) return;
+      out.bank = std::max(out.bank, m_pimid_oth_bank[command]);
+      out.pre = std::max(out.pre, m_pimid_oth_pre[command]);
+      out.trrd = std::max(out.trrd, m_pimid_oth_trrd[command]);
+      out.refresh = std::max(out.refresh, m_pimid_oth_ref[command]);
+      int child_id = (m_level + 1 < (int)addr_vec.size()) ? addr_vec[m_level + 1] : -1;
+      if (m_level == m_spec->m_command_scopes[command] || !m_child_nodes.size()) return;
+      if (child_id == -1) {
+        for (auto child : m_child_nodes) child->pimid_ready_causes(command, addr_vec, stop_level, out);
+        return;
+      }
+      m_child_nodes[child_id]->pimid_ready_causes(command, addr_vec, stop_level, out);
     };
 
     /* PIMID (1.12.273): the activation-window probe, on the nodes check_ready(command, addr_vec, clk) visits: the latest
@@ -321,6 +429,42 @@ struct DRAMNodeBase {
 
       // recursively check for row hits at my child
       return m_child_nodes[child_id]->check_node_open(command, addr_vec, m_clk);
+    }
+
+    /* PIMID (1.14.19): the PuM overlay, on Ramulator's own node state.  The
+     * timing-only activation inserts the command into m_cmd_history and moves
+     * the ready clocks exactly as update_timing does, but without the state
+     * machine change: a multi-row activation is one bank occupancy, not one
+     * open row.  hold sets every command's ready clock at this node, so the
+     * scheduler's own check_ready holds a later request to the bank; ACT keeps
+     * the part's tRC after the occupancy. */
+    void pimid_update_timing(int command, const AddrVec_t& addr_vec, Clk_t clk) override {
+      update_timing(command, addr_vec, clk);
+    }
+    void pimid_update_timing_nowin(int command, const AddrVec_t& addr_vec, Clk_t clk) override {
+      update_timing_impl(command, addr_vec, clk, true);
+    }
+    void pimid_update_timing_nowin_above(int command, const AddrVec_t& addr_vec, Clk_t clk, int skip_level) override {
+      update_timing_impl(command, addr_vec, clk, true, skip_level);
+    }
+    int pimid_open_row() override {
+      return m_row_state.empty() ? -1 : m_row_state.begin()->first;
+    }
+    void pimid_hold(Clk_t all_until, Clk_t act_until, int act_cmd) override {
+      for (size_t c = 0; c < m_cmd_ready_clk.size(); c++) {
+        m_cmd_ready_clk[c] = std::max(m_cmd_ready_clk[c], all_until);
+        m_pimid_oth_ready[c] = std::max(m_pimid_oth_ready[c], all_until);
+        m_pimid_oth_bank[c] = std::max(m_pimid_oth_bank[c], all_until);
+      }
+      if (act_cmd >= 0 && act_cmd < (int)m_cmd_ready_clk.size()) {
+        m_cmd_ready_clk[act_cmd] = std::max(m_cmd_ready_clk[act_cmd], act_until);
+        m_pimid_oth_ready[act_cmd] = std::max(m_pimid_oth_ready[act_cmd], act_until);
+        m_pimid_oth_bank[act_cmd] = std::max(m_pimid_oth_bank[act_cmd], act_until);
+      }
+    }
+    IDRAMNode* pimid_child(int id) override {
+      if (id < 0 || id >= (int)m_child_nodes.size()) return nullptr;
+      return m_child_nodes[id];
     }
 };
 

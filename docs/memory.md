@@ -256,6 +256,11 @@ datapaths, so they contend more. The detailed model charges this contention for
 real -- including cross-rank contention under message-passing (see
 [network.md](network.md)).
 
+At `SUBARRAY` placement on DRAM, each placement unit is one subarray of its
+bank: its rows lie in that unit's own subarray of the bank (`subarray *
+rows_per_subarray + local_row`), so accesses from PEs in different subarrays of
+one bank do not alias the same rows and conflict on the bank's row buffer.
+
 Access pricing is purely by data location: a PE's access to its own placement
 unit traverses zero network hops; anything else pays the real tiered tree
 distance to where the data lives (or to its region's abstract endpoint, for

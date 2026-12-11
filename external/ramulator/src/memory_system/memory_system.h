@@ -105,6 +105,30 @@ class IMemorySystem : public TopLevel<IMemorySystem> {
      * (stamped after the ROI end), summed over every controller, cumulative. */
     virtual bool pimid_out_totals(uint64_t& /*hits*/, uint64_t& /*misses*/, uint64_t& /*conflicts*/,
                                   uint64_t& /*activates*/, uint64_t& /*hostActs*/) { return false; };
+    /* PIMID (1.14.19): the PuM primitive's entry into the replayed array.  The
+     * address is the replay's composed Ramulator address; the memory system
+     * decodes it with its own address mapper and hands it to the channel's
+     * controller (see IDRAMController::pimid_pum_try).
+     * (1.14.19) a failed try returns the cause that ends last (see
+     * PumWaitCause) and the tick it clears at; the replay books each waiting
+     * tick to it. */
+    virtual bool pimid_pum_try(uint64_t /*addr*/, uint32_t /*tokens_milli*/, int /*mode*/,
+                               uint64_t /*dur_ticks*/, uint64_t& /*end*/, int& /*cause*/, uint64_t& /*cause_at*/,
+                               int /*sub_lo*/, int /*sub_hi*/) { return false; }
+    virtual int pimid_pum_window_level() { return -1; }
+    virtual std::string pimid_pum_window_name() { return std::string(); }
+    /* (1.14.19) the refresh commands issued while a PuM cell ran and the ones
+     * that overlapped a primitive's bank hold (a debug check: must be 0), and
+     * the ordinary ACTs the PuM gate held, by cause (1 window, 2 tRRD). */
+    virtual bool pimid_pum_refresh(uint64_t& /*cmds*/, uint64_t& /*overlaps*/) { return false; }
+    virtual bool pimid_pum_gate(uint64_t& /*window*/, uint64_t& /*trrd*/) { return false; }
+    /* (1.14.19) the per-subarray debug checks of the replayed controllers. */
+    virtual bool pimid_pum_checks(uint64_t& /*primOverlap*/, uint64_t& /*refOverlap*/,
+                                  uint64_t& /*ordOverlap*/, uint64_t& /*preClosed*/,
+                                  uint64_t& /*subTimingViol*/) { return false; }
+    /* (1.14.19) the power-down entries a PuM primitive caused and the exits a
+     * primitive took (its tXP wait), summed over the controllers. */
+    virtual bool pimid_pum_pd(uint64_t& /*entries*/, uint64_t& /*exits*/) { return false; }
 };
 
 }        // namespace Ramulator

@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <unordered_map>
 #include <queue>
 #include <iterator>
@@ -134,6 +136,724 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     std::vector<AddrVec_t> m_ls_a;   // the chips' addresses of the lock-step request last evaluated (ls_group_cmd)
     std::vector<uint8_t> m_ls_sel;   // the chips the group command goes to
     AddrVec_t m_ls_tmp;
+    /* PIMID (1.14.19): the PuM activation ledger.  The window unit is the node
+     * the part's spec places nFAW at (IDRAM::pimid_window_level), and the
+     * ledger holds fractional activation tokens there: an ordinary ACT enters
+     * 1.000 at the clock this controller issues it (pum_note_act, from the
+     * 1.12.273 issue path), a PuM primitive its weighted amount (1.22 for an
+     * AAP, 1.44 for a TRA under the default k = 0.22).  The window is nFAW
+     * clocks wide and holds at most 4.000: while the tokens in it plus a new
+     * request exceed 4.000, that request waits for the oldest token to leave.
+     * The ledger also keeps the latest activation per window unit and bank
+     * group, so tRRD spaces a PuM primitive from the unit's latest ordinary
+     * ACT and an ordinary ACT from the latest PuM start (nRRD_S across bank
+     * groups, nRRD_L within one).  The ordinary-only case is untouched: the
+     * gate below is off until the first PuM primitive starts, and a run with
+     * no PuM record never reaches this code. */
+    struct PumTok { Clk_t at = 0; int64_t milli = 0; };
+    std::map<int, std::deque<PumTok>> m_pum_win;
+    std::map<int, Clk_t> m_pum_last_act, m_pum_last_pum;
+    std::map<std::pair<int, int>, Clk_t> m_pum_last_act_bg, m_pum_last_pum_bg;
+    bool m_pum_seen = false;
+    /* (1.14.19) the PuM cell flag: the ledger is filled from the run's first
+     * ordinary ACT when the configuration selects the command model, so a
+     * cell's first primitive joins a window that already holds those ACTs.  A
+     * run without a PuM record never reads the ledger (m_pum_seen stays
+     * false). */
+    bool m_pimid_pum_cell = false;
+    /* (1.14.19) the bank hold of a PuM primitive, for the refresh gate: flat
+     * bank -> the tick its occupancy ends.  The hold lives in Ramulator's own
+     * node ready clocks; this map is the query the refresh scheduler needs
+     * (Ramulator has no "is a PuM primitive on this bank" state). */
+    std::map<int, Clk_t> m_pum_bank_free;
+    /* (1.14.19) the bank's row closed by a PuM PRE is not reopened before the
+     * part's tRP; the replay books that turn as the row close (pre). */
+    std::map<int, Clk_t> m_pum_pre_until;
+    /* (1.14.19) refresh: the part's all-bank refresh command, the tick its
+     * tRFC ends, the last refresh command issued and the overlap check. */
+    int m_pum_ref_cmd = -1;
+    /* (1.14.19) per refresh unit (the window unit: a rank on DDR5, a
+     * pseudo-channel on HBM3), the tick its tRFC ends.  A single controller-
+     * wide tick blocked a primitive on refreshes of other ranks and, with
+     * sixteen ranks refreshing, could starve it. */
+    std::map<int, Clk_t> m_pum_ref_busy;
+    Clk_t m_pum_ref_busy_all = -1;   // a refresh at a scope coarser than the window unit covers every unit
+    uint64_t s_pum_ref_cmds = 0, s_pum_ref_overlap = 0, s_pum_act_win = 0, s_pum_act_trrd = 0;
+    /* (1.14.19) a power-down unit that holds a PuM primitive is kept awake
+     * until the primitive's occupancy ends (the ordinary queues do not see
+     * the primitive).  The idle timer starts at that end (pd_tick), and the
+     * unit remembers that a PuM primitive last touched it, so the power-down
+     * entries that follow a primitive and the exits a primitive takes can be
+     * counted apart from ordinary traffic. */
+    std::vector<Clk_t> m_pd_pum_free;
+    std::vector<uint8_t> m_pd_pum_touched;
+    uint64_t s_pum_pd_entries = 0, s_pum_pd_exits = 0;
+    /* (1.14.19) pim.pe.pum.subarrays: parallel.  The unit of PuM occupancy is
+     * the subarray, a part with per-subarray row-address latches (SALP).  A
+     * primitive holds only its own subarray (or, for a LISA copy, every
+     * subarray from its source to its destination), leaves an ordinary open
+     * row in another subarray untouched, and is kept out of the bank node's
+     * ready clocks and timing history: the bank's tRC must not hold ordinary
+     * ACTs in the bank's other subarrays.  The table below is the hold. */
+    bool m_pum_parallel = false;
+    int m_pum_subarrays = 1;
+    int m_pum_sub_rows = 1;
+    int m_pum_row_level = -1;
+    struct PumSubState { Clk_t busy = 0; Clk_t act = 0; Clk_t pre = 0; PimidReadyCauses ord_rc{}; };
+    std::map<std::pair<int, int>, PumSubState> m_pum_sub;      // (flat bank, subarray) -> hold & ord ready causes
+    std::map<std::pair<int, int>, Clk_t> m_pum_sub_hold;       // (flat bank, subarray) -> occupancy end, for refresh
+    std::map<std::pair<int, int>, Clk_t> m_pum_dbg_ord_act, m_pum_dbg_ord_pre;   // (1.14.19) PIMID_DEBUG_CHECKS only
+    std::map<std::pair<int, int>, std::deque<std::pair<Clk_t, Clk_t>>> m_pum_dbg_holds;
+    uint64_t s_pum_prim_overlap = 0, s_pum_ord_overlap = 0, s_pum_pre_closed = 0, s_pum_sub_timing_viol = 0;
+    int pum_sub_of(const AddrVec_t& a) {
+      if (!m_pum_parallel || m_pum_sub_rows <= 0 || m_pum_row_level < 0 || m_pum_row_level >= (int)a.size()) return -1;
+      const int r = (a[m_pum_row_level] < 0) ? -1 : a[m_pum_row_level];
+      if (r < 0) return -1;
+      return std::min(r / m_pum_sub_rows, m_pum_subarrays - 1);
+    }
+    /* (1.14.19) parallel: raise subarray (f, s)'s bank-level ACT ready causes
+     * by whatever issue_command raised on the bank node; commands to other
+     * subarrays never alter this entry.  Under PIMID_DEBUG_CHECKS, also keeps
+     * the last ordinary ACT and PRE clocks independently for the check. */
+    void pum_raise_sub_rc(int f, int s, const PimidReadyCauses& bef, const PimidReadyCauses& aft) {
+      if (f < 0 || s < 0) return;
+      auto raise = [](Clk_t& dst, Clk_t b, Clk_t a) {
+        if (a > b && a > dst) dst = a;
+      };
+      PimidReadyCauses& dst = m_pum_sub[std::make_pair(f, s)].ord_rc;
+      raise(dst.bank, bef.bank, aft.bank);
+      raise(dst.pre, bef.pre, aft.pre);
+      raise(dst.trrd, bef.trrd, aft.trrd);
+      raise(dst.refresh, bef.refresh, aft.refresh);
+    }
+    void pum_issue_dram(int cmd, const AddrVec_t& av, bool ordinary) {
+      if (!m_pum_parallel || !m_dram || m_dram->m_command_meta(cmd).is_refreshing) {
+        m_dram->issue_command(cmd, av);
+        return;
+      }
+      static const bool pum_dbg = std::getenv("PIMID_DEBUG_CHECKS") != nullptr;
+      const auto& meta = m_dram->m_command_meta(cmd);
+      const int act = m_dram->pimid_act_command();
+      const int f = pum_bank_flat(av);
+      if (f >= 0) {
+        int s = -1;
+        if (meta.is_closing && !meta.is_accessing) {
+          const int orow = m_dram->pimid_open_row(av);
+          if (orow >= 0) s = std::min(orow / std::max(1, m_pum_sub_rows), m_pum_subarrays - 1);
+        } else {
+          s = pum_sub_of(av);
+        }
+        if (s >= 0) {
+          if (ordinary && pum_dbg) {
+            if (meta.is_opening) m_pum_dbg_ord_act[std::make_pair(f, s)] = m_clk;
+            else if (meta.is_closing && !meta.is_accessing) m_pum_dbg_ord_pre[std::make_pair(f, s)] = m_clk;
+          }
+          if (act >= 0) {
+            PimidReadyCauses bef{}, aft{};
+            m_dram->pimid_bank_ready_causes(act, av, bef);
+            m_dram->issue_command(cmd, av);
+            m_dram->pimid_bank_ready_causes(act, av, aft);
+            pum_raise_sub_rc(f, s, bef, aft);
+            return;
+          }
+        }
+        m_dram->issue_command(cmd, av);
+        return;
+      }
+      if (meta.is_closing && !meta.is_accessing && m_bank_addr_idx >= 0 && !av.empty()) {
+        struct BankSnap { int g; int s; AddrVec_t av; PimidReadyCauses bef; };
+        std::vector<BankSnap> snaps;
+        AddrVec_t tmp = av;
+        if ((int)tmp.size() <= m_bank_addr_idx) tmp.resize(m_bank_addr_idx + 1, -1);
+        const int n = (int)m_pl_bank_ver.size();
+        for (int g = 0; g < n; g++) {
+          if (!pum_scope_match(g, av)) continue;
+          int r = g;
+          for (int l = m_bank_addr_idx; l >= 0; l--) {
+            const int c = std::max(1, m_pl_bank_radix[l]);
+            tmp[l] = r % c; r /= c;
+          }
+          const int orow = m_dram->pimid_open_row(tmp);
+          if (orow >= 0) {
+            const int s = std::min(orow / std::max(1, m_pum_sub_rows), m_pum_subarrays - 1);
+            if (ordinary && pum_dbg) m_pum_dbg_ord_pre[std::make_pair(g, s)] = m_clk;
+            if (act >= 0) {
+              BankSnap snap{g, s, tmp, {}};
+              m_dram->pimid_bank_ready_causes(act, snap.av, snap.bef);
+              snaps.push_back(std::move(snap));
+            }
+          }
+        }
+        m_dram->issue_command(cmd, av);
+        for (const auto& snap : snaps) {
+          PimidReadyCauses aft{};
+          m_dram->pimid_bank_ready_causes(act, snap.av, aft);
+          pum_raise_sub_rc(snap.g, snap.s, snap.bef, aft);
+        }
+        return;
+      }
+      m_dram->issue_command(cmd, av);
+    }
+    bool pum_sub_held(const AddrVec_t& a) {
+      if (!m_pum_parallel || a.empty()) return false;
+      const int f = pum_bank_flat(a);
+      if (f < 0) return pum_any_held(a);
+      const int s = pum_sub_of(a);
+      if (s < 0) {
+        for (const auto& kv : m_pum_sub_hold)
+          if (kv.first.first == f && kv.second > m_clk) return true;
+        return false;
+      }
+      auto it = m_pum_sub_hold.find(std::make_pair(f, s));
+      return it != m_pum_sub_hold.end() && it->second > m_clk;
+    }
+
+    int pum_unit(const AddrVec_t& a) {
+      const int wl = m_dram->pimid_window_level();
+      if (wl < 0) return 0;
+      int u = 0;
+      for (int l = 1; l <= wl && l < (int)a.size(); l++) {
+        const int c = std::max(1, m_dram->m_organization.count[l]);
+        const int v = (a[l] < 0) ? 0 : a[l];
+        u = u * c + v;
+      }
+      return u;
+    }
+    int pum_bg(const AddrVec_t& a) {
+      const int l = m_dram->pimid_level("bankgroup");
+      if (l < 0 || l >= (int)a.size()) return -1;
+      return (a[l] < 0) ? 0 : a[l];
+    }
+    int64_t pum_nfaw() { const int n = m_dram->pimid_timing("nFAW"); return n > 0 ? n : 0; }
+    int64_t pum_nrrds() { const int n = m_dram->pimid_timing("nRRDS"); return n > 0 ? n : 0; }
+    int64_t pum_nrrdl() { const int n = m_dram->pimid_timing("nRRDL"); return n > 0 ? n : pum_nrrds(); }
+    /* the first tick at or after `at` at which the window can take `milli`
+     * tokens; with insert, the tokens enter there. */
+    Clk_t pum_ledger( int unit, int64_t milli, Clk_t at, bool insert) {
+      const int64_t nfaw = pum_nfaw();
+      if (nfaw <= 0 || milli <= 0) return at;
+      auto& q = m_pum_win[unit];
+      auto drop = [&q, nfaw](Clk_t t) {
+        while (!q.empty() && q.front().at + nfaw <= t) q.pop_front();
+      };
+      drop(at);
+      int64_t sum = 0;
+      for (const auto& e : q) sum += e.milli;
+      Clk_t ready = at;
+      while (sum + milli > 4000 && !q.empty()) {
+        const Clk_t t = q.front().at + nfaw;
+        if (t > ready) ready = t;
+        drop(ready);
+        sum = 0;
+        for (const auto& e : q) sum += e.milli;
+      }
+      if (insert) q.push_back(PumTok{ready, milli});
+      return ready;
+    }
+    /* (1.14.19) the flat bank of a: the index the hold map and the refresh
+     * scope use (the same flat order pimid_bank_parallel's scheduler keeps). */
+    int pum_bank_flat(const AddrVec_t& a) {
+      pl_setup();
+      int f = 0;
+      for (int l = 0; l <= m_bank_addr_idx; l++) {
+        if (l >= (int)a.size() || a[l] < 0) return -1;
+        f = f * m_pl_bank_radix[l] + a[l];
+      }
+      return f;
+    }
+    /* whether flat bank f is inside the scope of a (a[l] < 0: any) */
+    bool pum_scope_match(int flat, const AddrVec_t& a) const {
+      int r = flat;
+      for (int l = m_bank_addr_idx; l >= 0; l--) {
+        const int c = std::max(1, m_pl_bank_radix[l]);
+        const int v = r % c; r /= c;
+        if (l < (int)a.size() && a[l] >= 0 && a[l] != v) return false;
+      }
+      return true;
+    }
+    bool pum_any_held(const AddrVec_t& a) {
+      if (m_pum_parallel) {
+        /* (1.14.19) a refresh is blocked when any subarray of a bank it
+         * covers is held.  Expired entries are pruned here, so the table holds
+         * the subarrays a primitive holds now. */
+        for (auto it = m_pum_sub_hold.begin(); it != m_pum_sub_hold.end();) {
+          if (it->second <= m_clk) { it = m_pum_sub_hold.erase(it); continue; }
+          if (pum_scope_match(it->first.first, a)) return true;
+          ++it;
+        }
+        return false;
+      }
+      if (m_pum_bank_free.empty()) return false;
+      for (const auto& kv : m_pum_bank_free)
+        if (kv.second > m_clk && pum_scope_match(kv.first, a)) return true;
+      return false;
+    }
+    void pum_note_hold(const AddrVec_t& a, Clk_t until, int sub_lo = -1, int sub_hi = -1, Clk_t since = -1) {
+      const int f = pum_bank_flat(a);
+      if (f < 0) return;
+      if (m_pum_parallel) {
+        static const bool pum_dbg = std::getenv("PIMID_DEBUG_CHECKS") != nullptr;
+        const int s = pum_sub_of(a);
+        int lo = (sub_lo >= 0) ? sub_lo : s, hi = (sub_hi >= 0) ? sub_hi : s;
+        if (lo < 0) return;
+        lo = std::max(0, std::min(lo, m_pum_subarrays - 1));
+        hi = std::max(lo, std::min(hi, m_pum_subarrays - 1));
+        const Clk_t s0 = (since >= 0) ? since : m_clk;
+        if (pum_dbg && lo < hi) {
+          static int said_lisa = 0;
+          if (said_lisa++ < 8)
+            std::fprintf(stderr, "[pumdbg] hold bank=%d sub=%d..%d clk=%lld..%lld\n",
+                         f, lo, hi, (long long)s0, (long long)until);
+        }
+        for (int u = lo; u <= hi; u++) {
+          const auto key = std::make_pair(f, u);
+          if (pum_dbg) {
+            auto& hv = m_pum_dbg_holds[key];
+            for (auto it = hv.begin(); it != hv.end(); ) {
+              if (it->second <= s0) it = hv.erase(it);
+              else ++it;
+            }
+            for (const auto& iv : hv) {
+              if (iv.first < until && s0 < iv.second) { s_pum_prim_overlap++; break; }
+            }
+            hv.push_back(std::make_pair(s0, until));
+          }
+          Clk_t& h = m_pum_sub_hold[key];
+          h = std::max(h, until);
+        }
+        return;
+      }
+      auto it = m_pum_bank_free.find(f);
+      if (it == m_pum_bank_free.end()) m_pum_bank_free.emplace(f, until);
+      else it->second = std::max(it->second, until);
+    }
+    /* (1.14.19) a queued refresh at the head of the priority buffer stops every
+     * ordinary ACT while no primitive holds a bank it covers (schedule_request
+     * and pimid_tick_bank_parallel); a PuM ACT follows the exact same rule. */
+    bool pum_ref_pending() {
+      if (m_pum_ref_cmd < 0 || m_priority_buffer.size() == 0) return false;
+      const auto head = m_priority_buffer.begin();
+      return head->final_command == m_pum_ref_cmd && !pum_any_held(head->addr_vec);
+    }
+    /* a refresh command the scheduler may not issue now because a primitive
+     * holds one of the banks it covers; it is left queued, not used to stop
+     * the channel's other traffic. */
+    int64_t pum_nrfc() {   // (1.14.19) the part names tRFC per density: nRFC1 first
+      for (const char* n : {"nRFC", "nRFC1", "nRFC2", "nRFCsb"}) {
+        const int v = m_dram->pimid_timing(n);
+        if (v > 0) return v;
+      }
+      return 0;
+    }
+    void pum_ref_note(int cmd, const AddrVec_t& a) {   // (1.14.19)
+      const int64_t nrfc = pum_nrfc();
+      if (nrfc <= 0) return;
+      const int wl = m_dram->pimid_window_level();
+      const int scope = (cmd >= 0 && cmd < (int)m_dram->m_commands.size()) ? m_dram->m_command_scopes(cmd) : -1;
+      if (wl >= 0 && scope >= 0 && scope < wl)
+        m_pum_ref_busy_all = std::max(m_pum_ref_busy_all, m_clk + nrfc);
+      else {
+        auto& b = m_pum_ref_busy[pum_unit(a)];
+        b = std::max(b, m_clk + nrfc);
+      }
+    }
+    bool pum_ref_blocked(int cmd, const AddrVec_t& a) {
+      return cmd >= 0 && cmd < (int)m_dram->m_commands.size() && m_dram->m_command_meta(cmd).is_refreshing && pum_any_held(a);
+    }
+    /* a power-down unit holding a primitive exits and waits tXP, as an
+     * ordinary request would wake it; returns the wake tick or -1. */
+    Clk_t pum_pd_wake_at(const AddrVec_t& a) {
+      if (!m_pimid_pd || m_pd_in.empty()) return -1;
+      const int u = pd_unit(a);
+      if (u < 0 || u >= (int)m_pd_in.size()) return -1;
+      if (m_pd_in[u]) {
+        m_pd_in[u] = 0;
+        s_pimid_pd_cycles += (uint64_t)(m_clk - m_pd_since[u]);
+        s_pimid_pd_exits++;
+        s_pum_pd_exits++;   /* (1.14.19) a primitive took this exit */
+        m_pd_wake[u] = m_clk + m_pimid_pd_txp;
+        /* (1.14.19) the exit restarts the idle timer: without this the unit
+         * re-entered power-down on the next tick (its last activity was long
+         * ago) and a primitive waiting at tXP never found it awake. */
+        m_pd_last[u] = m_clk;
+        if (u < (int)m_pd_pum_free.size()) m_pd_pum_free[u] = std::max(m_pd_pum_free[u], m_pd_wake[u] + 1);
+      }
+      return (m_clk < m_pd_wake[u]) ? m_pd_wake[u] : -1;
+    }
+    void pum_pd_hold(const AddrVec_t& a, Clk_t until) {
+      if (!m_pimid_pd || m_pd_pum_free.empty()) return;
+      const int u = pd_unit(a);
+      if (u >= 0 && u < (int)m_pd_pum_free.size()) {
+        m_pd_pum_free[u] = std::max(m_pd_pum_free[u], until);
+        m_pd_pum_touched[u] = 1;   /* (1.14.19) a power-down entry after this is a PuM entry */
+      }
+    }
+    /* the earliest clock an ordinary ACT to a may issue (0: no gate).  It is
+     * the ledger's capacity for 1.000 and the part's tRRD from the unit's
+     * latest PuM primitive; cause (1 window, 2 tRRD) names the later bound. */
+    Clk_t pum_gate_act(const AddrVec_t& a, int* cause = nullptr) {
+      if (cause) *cause = 0;
+      /* (1.14.19) parallel: an ordinary ACT in a subarray a primitive still
+       * holds (its tRC) waits, in its own request, without holding the bank. */
+      Clk_t sub_at = 0;
+      if (m_pum_parallel) {
+        const int f = pum_bank_flat(a);
+        const int s = pum_sub_of(a);
+        if (f >= 0 && s >= 0) {
+          auto it = m_pum_sub.find(std::make_pair(f, s));
+          if (it != m_pum_sub.end() && it->second.act > m_clk) sub_at = it->second.act;
+        }
+      }
+      if (!m_pum_seen) return sub_at;
+      const int u = pum_unit(a);
+      Clk_t t = pum_ledger(u, 1000, m_clk, false);
+      int c = (t > m_clk) ? 1 : 0;
+      Clk_t trrd = 0;
+      auto iu = m_pum_last_pum.find(u);
+      if (iu != m_pum_last_pum.end()) trrd = std::max(trrd, iu->second + pum_nrrds());
+      const int bg = pum_bg(a);
+      if (bg >= 0) {
+        auto ib = m_pum_last_pum_bg.find(std::make_pair(u, bg));
+        if (ib != m_pum_last_pum_bg.end()) trrd = std::max(trrd, ib->second + pum_nrrdl());
+      }
+      if (trrd > t) { t = trrd; c = 2; }
+      if (sub_at > t) { t = sub_at; c = 3; }
+      if (cause) *cause = c;
+      return std::max<Clk_t>(0, t);
+    }
+    /* an ordinary ACT issued now: 1.000 into the ledger, and the unit's and
+     * bank group's latest activation for the PuM side of tRRD.  From the
+     * 1.12.273 issue path, at the clock the command issues.  Only a cell that
+     * selected the command model fills the ledger from the start: an
+     * ordinary-only run never touches it. */
+    void pum_note_act(const AddrVec_t& a) {
+      if (!m_pimid_pum_cell && !m_pum_seen) return;
+      const int u = pum_unit(a);
+      pum_ledger(u, 1000, m_clk, true);
+      m_pum_last_act[u] = m_clk;
+      const int bg = pum_bg(a);
+      if (bg >= 0) m_pum_last_act_bg[std::make_pair(u, bg)] = m_clk;
+    }
+    /* (1.14.19) parallel: one primitive in subarray s of the bank (a LISA copy
+     * spans lo..hi).  It waits for the previous primitive of every subarray it
+     * occupies and that primitive's tRC, and for an ordinary ACT or PRE to s
+     * that the bank node still times; a row open in another subarray stays
+     * open.  Its activation enters the rank and bank-group history but not the
+     * bank's, and it holds only its subarrays. */
+    bool pimid_pum_try_parallel(const AddrVec_t& a, uint32_t tokens_milli, int mode, Clk_t dur,
+                                Clk_t& end, int& cause, Clk_t& cause_at, int sub_lo, int sub_hi) {
+      if (!m_dram || a.empty() || dur <= 0) return false;
+      const int act = m_dram->pimid_act_command();
+      const int pre = m_dram->pimid_command("PRE");
+      if (act < 0) return false;
+      const int f = pum_bank_flat(a);
+      const int s = pum_sub_of(a);
+      if (f < 0 || s < 0) return false;
+      int lo = (sub_lo >= 0) ? sub_lo : s, hi = (sub_hi >= 0) ? sub_hi : s;
+      lo = std::max(0, std::min(lo, m_pum_subarrays - 1));
+      hi = std::max(lo, std::min(hi, m_pum_subarrays - 1));
+      const bool exempt = (mode == 3);
+      const int rd = m_dram->pimid_command("RD");
+      const bool open = (rd >= 0) && m_dram->check_node_open(rd, a);
+      if (open) {
+        /* (1.14.19) only a row in this subarray is closed; the bank node's open
+         * row names its subarray.  A row in another subarray stays open. */
+        const int orow = m_dram->pimid_open_row(a);
+        const int os = (orow >= 0) ? std::min(orow / std::max(1, m_pum_sub_rows), m_pum_subarrays - 1) : -1;
+        if (os < 0 || (os >= lo && os <= hi)) {
+          if (pre < 0) return false;
+          const Clk_t pr = m_dram->pimid_ready_at(pre, a);
+          if (pr > m_clk) { cause = PUM_WAIT_PRE; cause_at = pr; return false; }
+          pum_issue_dram(pre, a, false);
+          pl_bump(a);   // (1.14.19) PuM PRE closed the bank's row; invalidate cached prerequisites
+          s_pum_pre_closed++;
+          const int64_t nrp = m_dram->pimid_timing("nRP");
+          if (nrp > 0) {
+            PumSubState& st = m_pum_sub[std::make_pair(f, (os >= 0) ? os : s)];
+            st.pre = std::max(st.pre, m_clk + nrp);
+          }
+          cause = PUM_WAIT_PRE; cause_at = m_clk + 1;   /* the ACT follows after the part's tRP */
+          return false;
+        }
+      }
+      Clk_t pre_at = -1;
+      Clk_t ref_at = -1;
+      for (int v = lo; v <= hi; v++) {
+        auto ip = m_pum_sub.find(std::make_pair(f, v));
+        if (ip != m_pum_sub.end() && ip->second.pre > m_clk) pre_at = std::max(pre_at, ip->second.pre);
+      }
+      /* (1.14.19) honour every non-window timing entry above the bank level
+       * (channel, rank, bank group: PREA->ACT nRP, nRRD_S/L, refresh) as
+       * serial does, and at the bank level only each subarray's own ordinary
+       * constraints (plus bank-level refresh). */
+      PimidReadyCauses above_rc{}, bank_rc{};
+      const int bank_lv = m_dram->pimid_level("bank");
+      if (bank_lv >= 0) {
+        m_dram->pimid_ready_causes_above(act, a, bank_lv, above_rc);
+        m_dram->pimid_bank_ready_causes(act, a, bank_rc);
+      } else {
+        m_dram->pimid_ready_causes_other(act, a, above_rc);
+      }
+      if (above_rc.pre > m_clk) pre_at = std::max(pre_at, above_rc.pre);
+      Clk_t bank_at = (above_rc.bank > 0) ? above_rc.bank : 0;
+      Clk_t dram_trrd_at = (above_rc.trrd > 0) ? above_rc.trrd : 0;
+      for (int v = lo; v <= hi; v++) {
+        auto is = m_pum_sub.find(std::make_pair(f, v));
+        if (is == m_pum_sub.end()) continue;
+        const PimidReadyCauses& orc = is->second.ord_rc;
+        if (orc.pre > m_clk) pre_at = std::max(pre_at, orc.pre);
+        if (orc.trrd > 0) dram_trrd_at = std::max(dram_trrd_at, orc.trrd);
+        if (orc.bank > 0) bank_at = std::max(bank_at, orc.bank);
+        if (orc.refresh > m_clk) ref_at = std::max(ref_at, orc.refresh);
+      }
+      /* the refresh a primitive must wait for (as serial) */
+      const int u = pum_unit(a);
+      if (m_pum_ref_busy_all > m_clk) ref_at = std::max(ref_at, m_pum_ref_busy_all);
+      auto ir = m_pum_ref_busy.find(u);
+      if (ir != m_pum_ref_busy.end() && ir->second > m_clk) ref_at = std::max(ref_at, ir->second);
+      if (above_rc.refresh > m_clk) ref_at = std::max(ref_at, above_rc.refresh);
+      if (bank_rc.refresh > m_clk) ref_at = std::max(ref_at, bank_rc.refresh);
+      if (pum_ref_pending()) {
+        const int64_t nrfc = pum_nrfc();
+        ref_at = std::max(ref_at, m_clk + std::max<Clk_t>(1, nrfc));
+      }
+      Clk_t pd_at = -1;
+      const Clk_t pdw = pum_pd_wake_at(a);
+      if (pdw > m_clk) pd_at = pdw;
+      /* (1.14.19) the subarray's previous primitive: its occupancy and tRC */
+      Clk_t sub_at = 0;
+      for (int v = lo; v <= hi; v++) {
+        auto is = m_pum_sub.find(std::make_pair(f, v));
+        if (is != m_pum_sub.end()) sub_at = std::max(sub_at, std::max(is->second.busy, is->second.act));
+      }
+      /* tRRD from the latest activation, ordinary or PuM (all subarrays) */
+      const int bg = pum_bg(a);
+      Clk_t trrd_at = dram_trrd_at;
+      if (!exempt) {
+        auto ia = m_pum_last_act.find(u);
+        if (ia != m_pum_last_act.end()) trrd_at = std::max(trrd_at, ia->second + pum_nrrds());
+        auto ip = m_pum_last_pum.find(u);
+        if (ip != m_pum_last_pum.end()) trrd_at = std::max(trrd_at, ip->second + pum_nrrds());
+        if (bg >= 0) {
+          auto ib = m_pum_last_act_bg.find(std::make_pair(u, bg));
+          if (ib != m_pum_last_act_bg.end()) trrd_at = std::max(trrd_at, ib->second + pum_nrrdl());
+          auto ipb = m_pum_last_pum_bg.find(std::make_pair(u, bg));
+          if (ipb != m_pum_last_pum_bg.end()) trrd_at = std::max(trrd_at, ipb->second + pum_nrrdl());
+        }
+      }
+      const Clk_t bank_sub_at = std::max(bank_at, sub_at);
+      const Clk_t base = std::max(std::max(std::max(m_clk, bank_sub_at),
+                                           std::max(std::max(ref_at, pd_at), trrd_at)), pre_at);
+      Clk_t win_at = base;
+      if (!exempt) win_at = pum_ledger(u, (int64_t)tokens_milli, base, false);
+      const Clk_t start = std::max(base, win_at);
+      if (start > m_clk) {
+        Clk_t at = m_clk;
+        int why = PUM_WAIT_NONE;
+        auto take = [&](int c, Clk_t t) {
+          if (t > m_clk && (t > at || (t == at && c < why))) { at = t; why = c; }
+        };
+        take(PUM_WAIT_REFRESH, ref_at);
+        take(PUM_WAIT_PD, pd_at);
+        take(PUM_WAIT_PRE, pre_at);
+        take(PUM_WAIT_BANK, bank_sub_at);
+        take(PUM_WAIT_TRRD, trrd_at);
+        take(PUM_WAIT_WINDOW, win_at);
+        cause = why; cause_at = at;
+        return false;
+      }
+      if (!exempt) {
+        pum_ledger(u, (int64_t)tokens_milli, start, true);
+        m_pum_last_pum[u] = start;
+        if (bg >= 0) m_pum_last_pum_bg[std::make_pair(u, bg)] = start;
+        /* the rank and bank-group history, not the bank's: the bank's tRC
+         * must not hold ordinary ACTs in the other subarrays. */
+        m_dram->pimid_pum_timing_above(act, a, start, m_dram->pimid_level("bank"));
+      }
+      m_pum_seen = true;
+      const int64_t nrc = m_dram->pimid_timing("nRC");
+      static const bool pum_dbg = std::getenv("PIMID_DEBUG_CHECKS") != nullptr;
+      if (pum_dbg) {
+        const int rp_raw = m_dram->pimid_timing("nRP");
+        const int64_t nrp_v = (rp_raw > 0) ? rp_raw : m_dram->pimid_timing("nRPpb");
+        bool bad = false;
+        for (int v = lo; v <= hi && !bad; v++) {
+          const auto key = std::make_pair(f, v);
+          auto ia = m_pum_dbg_ord_act.find(key);
+          if (ia != m_pum_dbg_ord_act.end() && nrc > 0 && start < ia->second + nrc) bad = true;
+          auto ip = m_pum_dbg_ord_pre.find(key);
+          if (ip != m_pum_dbg_ord_pre.end() && nrp_v > 0 && start < ip->second + nrp_v) bad = true;
+        }
+        if (bad) s_pum_sub_timing_viol++;
+      }
+      const Clk_t act_until = start + std::max<Clk_t>(dur, nrc > 0 ? nrc : dur);
+      for (int v = lo; v <= hi; v++) {
+        PumSubState& st = m_pum_sub[std::make_pair(f, v)];
+        st.busy = std::max(st.busy, start + dur);
+        st.act = std::max(st.act, act_until);
+      }
+      pum_note_hold(a, start + dur, lo, hi, start);
+      pum_pd_hold(a, start + dur);
+      end = start + dur;
+      cause_at = start;
+      return true;
+    }
+    /* one PuM primitive: close an open row, obey refresh and power-down, then
+     * take the bank (see IDRAMController::pimid_pum_try).  cause/cause_at say
+     * why it could not start: the constraint that ends last, ties broken in
+     * the PumWaitCause order (refresh, power-down, pre, bank, tRRD, window). */
+    bool pimid_pum_try(const AddrVec_t& a, uint32_t tokens_milli, int mode, Clk_t dur, Clk_t& end,
+                       int& cause, Clk_t& cause_at, int sub_lo, int sub_hi) override {
+      cause = PUM_WAIT_NONE; cause_at = m_clk;
+      /* (1.14.19) with pim.pe.pum.subarrays: parallel the primitive's
+       * occupancy is its subarray(s); the serial path below is untouched. */
+      if (m_pum_parallel) return pimid_pum_try_parallel(a, tokens_milli, mode, dur, end, cause, cause_at, sub_lo, sub_hi);
+      if (!m_dram || a.empty() || dur <= 0) return false;
+      const int act = m_dram->pimid_act_command();
+      const int pre = m_dram->pimid_command("PRE");
+      if (act < 0) return false;
+      const bool exempt = (mode == 3);
+      const int rd = m_dram->pimid_command("RD");
+      const bool open = (rd >= 0) && m_dram->check_node_open(rd, a);
+      if (open) {
+        if (pre < 0) return false;
+        const Clk_t pr = m_dram->pimid_ready_at(pre, a);
+        if (pr > m_clk) { cause = PUM_WAIT_PRE; cause_at = pr; return false; }
+        m_dram->issue_command(pre, a);
+        pl_bump(a);   // (1.14.19) PuM PRE closed the bank's row; invalidate cached prerequisites
+        const int f = pum_bank_flat(a);
+        const int64_t nrp = m_dram->pimid_timing("nRP");
+        if (f >= 0 && nrp > 0) m_pum_pre_until[f] = std::max(m_pum_pre_until[f], m_clk + nrp);
+        cause = PUM_WAIT_PRE; cause_at = m_clk + 1;   /* the ACT follows after the part's tRP */
+        return false;
+      }
+      /* the row a PuM PRE just closed waits out the part's tRP, and every
+       * non-window constraint is attributed to its causing rule */
+      Clk_t pre_at = -1;
+      {
+        const int f = pum_bank_flat(a);
+        auto ip = (f >= 0) ? m_pum_pre_until.find(f) : m_pum_pre_until.end();
+        if (ip != m_pum_pre_until.end() && ip->second > m_clk) pre_at = ip->second;
+      }
+      PimidReadyCauses rc{};
+      m_dram->pimid_ready_causes_other(act, a, rc);
+      if (rc.pre > m_clk) pre_at = std::max(pre_at, rc.pre);
+      /* (1.14.19) The refresh a primitive must wait for, kept separate from
+       * power-down: a refresh in progress on its unit (the part's tRFC,
+       * recorded when the refresh issued) or one that can issue now (its
+       * tRFC follows).  The bank's ready clocks also carry the refresh; the
+       * accounting books it to the refresh cause, not to the bank.  The
+       * explicit maintenance gate is the scheduler's (a refresh is issued
+       * before the primitive and never during its bank hold). */
+      const int u = pum_unit(a);
+      Clk_t ref_at = -1;
+      if (m_pum_ref_busy_all > m_clk) ref_at = m_pum_ref_busy_all;
+      auto ir = m_pum_ref_busy.find(u);
+      if (ir != m_pum_ref_busy.end() && ir->second > m_clk) ref_at = std::max(ref_at, ir->second);
+      if (rc.refresh > m_clk) ref_at = std::max(ref_at, rc.refresh);
+      if (pum_ref_pending()) {
+        const int64_t nrfc = pum_nrfc();
+        ref_at = std::max(ref_at, m_clk + std::max<Clk_t>(1, nrfc));
+      }
+      /* (1.14.19) a rank in power-down exits at its tXP first; the exit is
+       * its own cause, not a refresh. */
+      Clk_t pd_at = -1;
+      const Clk_t pdw = pum_pd_wake_at(a);
+      if (pdw > m_clk) pd_at = pdw;
+      /* the bank's own ready clocks and tRC, without the part's fixed window
+       * (the ledger is the window for a primitive) */
+      const Clk_t bank_at = (rc.bank > 0) ? rc.bank : 0;
+      /* tRRD from the unit's latest activation, ordinary or PuM */
+      const int bg = pum_bg(a);
+      Clk_t trrd_at = (rc.trrd > 0) ? rc.trrd : 0;
+      if (!exempt) {
+        auto ia = m_pum_last_act.find(u);
+        if (ia != m_pum_last_act.end()) trrd_at = std::max(trrd_at, ia->second + pum_nrrds());
+        auto ip = m_pum_last_pum.find(u);
+        if (ip != m_pum_last_pum.end()) trrd_at = std::max(trrd_at, ip->second + pum_nrrds());
+        if (bg >= 0) {
+          auto ib = m_pum_last_act_bg.find(std::make_pair(u, bg));
+          if (ib != m_pum_last_act_bg.end()) trrd_at = std::max(trrd_at, ib->second + pum_nrrdl());
+          auto ipb = m_pum_last_pum_bg.find(std::make_pair(u, bg));
+          if (ipb != m_pum_last_pum_bg.end()) trrd_at = std::max(trrd_at, ipb->second + pum_nrrdl());
+        }
+      }
+      const Clk_t base = std::max(std::max(std::max(m_clk, bank_at),
+                                           std::max(std::max(ref_at, pd_at), trrd_at)), pre_at);
+      Clk_t win_at = base;
+      if (!exempt) win_at = pum_ledger(u, (int64_t)tokens_milli, base, false);
+      const Clk_t start = std::max(base, win_at);
+      if (start > m_clk) {
+        Clk_t at = m_clk;
+        auto take = [&](int c, Clk_t t) {
+          if (t > m_clk && (t > at || (t == at && c < cause))) { at = t; cause = c; }
+        };
+        take(PUM_WAIT_REFRESH, ref_at);
+        take(PUM_WAIT_PD, pd_at);
+        take(PUM_WAIT_PRE, pre_at);
+        take(PUM_WAIT_BANK, bank_at);
+        take(PUM_WAIT_TRRD, trrd_at);
+        take(PUM_WAIT_WINDOW, win_at);
+        /* (1.14.19) the debug checks: the variable is read once, not on
+         * every failed try; the first few waits of each kind name their
+         * state.  Normal runs read none of this. */
+        static const bool pum_dbg = std::getenv("PIMID_DEBUG_CHECKS") != nullptr;
+        if (pum_dbg && cause == PUM_WAIT_PD && pd_at > m_clk) {
+          static int said_pd = 0;
+          if (said_pd++ < 6)
+            std::fprintf(stderr, "[pumdbg] pd wait clk=%lld wake=%lld txp=%d unit=%d\n",
+                         (long long)m_clk, (long long)pd_at, m_pimid_pd_txp, u);
+        }
+        if (pum_dbg && cause == PUM_WAIT_REFRESH) {
+          static int said_ref = 0;
+          if (said_ref++ < 6) {
+            auto iu = m_pum_ref_busy.find(u);
+            const long long ub = (iu == m_pum_ref_busy.end()) ? -1 : (long long)iu->second;
+            std::fprintf(stderr, "[pumdbg] refresh wait clk=%lld ref_at=%lld busy_all=%lld busy_unit=%lld nRFC=%lld\n",
+                         (long long)m_clk, (long long)ref_at, (long long)m_pum_ref_busy_all, ub, (long long)pum_nrfc());
+          }
+        }
+        cause_at = at;
+        return false;
+      }
+      if (!exempt) {
+        pum_ledger(u, (int64_t)tokens_milli, start, true);
+        m_pum_last_pum[u] = start;
+        if (bg >= 0) m_pum_last_pum_bg[std::make_pair(u, bg)] = start;
+        /* the activation enters Ramulator's history for tRRD and tRC but not
+         * for the fixed four-activate window: the ledger carries that. */
+        m_dram->pimid_pum_timing(act, a, start, false);
+      }
+      m_pum_seen = true;
+      const int64_t nrc = m_dram->pimid_timing("nRC");
+      const Clk_t act_until = start + std::max<Clk_t>(dur, nrc > 0 ? nrc : dur);
+      m_dram->pimid_pum_hold(a, start + dur, act_until, act);
+      pum_note_hold(a, start + dur);
+      pum_pd_hold(a, start + dur);
+      end = start + dur;
+      cause_at = start;
+      return true;
+    }
+    int pimid_pum_window_level() override { return m_dram ? m_dram->pimid_window_level() : -1; }
+    void pimid_pum_refresh(uint64_t& cmds, uint64_t& overlaps) const override {
+      cmds += s_pum_ref_cmds; overlaps += s_pum_ref_overlap;
+    }
+    void pimid_pum_gate(uint64_t& window, uint64_t& trrd) const override {
+      window += s_pum_act_win; trrd += s_pum_act_trrd;
+    }
+    /* (1.14.19) the power-down entries a PuM primitive caused and the exits
+     * a primitive took (tXP waits). */
+    void pimid_pum_pd(uint64_t& entries, uint64_t& exits) const override {
+      entries += s_pum_pd_entries; exits += s_pum_pd_exits;
+    }
+    void pimid_pum_checks(uint64_t& primOverlap, uint64_t& refOverlap,
+                          uint64_t& ordOverlap, uint64_t& preClosed,
+                          uint64_t& subTimingViol) const override {
+      primOverlap += s_pum_prim_overlap; refOverlap += s_pum_ref_overlap;
+      ordOverlap += s_pum_ord_overlap; preClosed += s_pum_pre_closed;
+      subTimingViol += s_pum_sub_timing_viol;
+    }
+
     bool pimid_ls(const Request& r) const { return m_pimid_ls > 1 && (r.source_id == 1 || r.source_id == 3); }
     int ls_chip0(const AddrVec_t& a) const { return (a[m_pimid_rank_lv] / m_pimid_ls) * m_pimid_ls; }
     int ls_stage(int cmd) const {
@@ -219,7 +939,29 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       for (size_t i = 0; i < m_pd_in.size(); i++) if (m_pd_in[i] || m_clk < m_pd_wake[i]) return false;
       return true;
     }
-    bool pimid_ready(int cmd, const AddrVec_t& a) { return pd_ok(a) && m_dram->check_ready(cmd, a); }
+    bool pimid_ready(int cmd, const AddrVec_t& a) {
+      /* (1.14.19) an ordinary ACT the shared PuM activation ledger cannot take
+       * (or that the part's tRRD spaces from a PuM start) waits here, inside
+       * its controller queue: the scheduler simply does not pick it, so no
+       * other bank or request is held behind it. */
+      if (m_dram->m_command_meta(cmd).is_opening) {
+        int gc = 0;
+        const Clk_t g = pum_gate_act(a, &gc);
+        if (g > m_clk) {
+          if (gc == 1) s_pum_act_win++;
+          else if (gc == 2) s_pum_act_trrd++;
+          return false;
+        }
+      }
+      /* (1.14.19) a refresh may not issue while a PuM primitive holds one of
+       * the banks it covers; the scheduler leaves it queued. */
+      if (m_dram->m_command_meta(cmd).is_refreshing && pum_any_held(a)) return false;
+      /* (1.14.19) parallel: no ordinary command reaches a subarray a primitive
+       * holds.  A bank-scoped command with no row (precharge-all) is held by
+       * any held subarray of the bank. */
+      if (m_pum_parallel && !m_dram->m_command_meta(cmd).is_refreshing && pum_sub_held(a)) return false;
+      return pd_ok(a) && m_dram->check_ready(cmd, a);
+    }
     void pd_mark(const AddrVec_t& a, std::vector<uint8_t>& v) {
       const int u = pd_unit(a);
       if (u >= 0) v[u] = 1; else std::fill(v.begin(), v.end(), 1);
@@ -256,8 +998,25 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         if (m_pd_busy[u]) {
           if (m_pd_in[u]) { m_pd_in[u] = 0; s_pimid_pd_cycles += (uint64_t)(m_clk - m_pd_since[u]); s_pimid_pd_exits++; m_pd_wake[u] = m_clk + m_pimid_pd_txp; }
           m_pd_last[u] = m_clk;
-        } else if (!m_pd_in[u] && m_clk - m_pd_last[u] >= m_pimid_pd_idle) {
-          m_pd_in[u] = 1; m_pd_since[u] = m_clk;
+        } else if (!m_pd_in[u]) {
+          /* (1.14.19) The idle timer starts at a primitive's END, not at its
+           * start: m_pd_pum_free is the end of the primitive that last held
+           * the unit.  With the start as the reference, a part whose idle
+           * threshold is shorter than one primitive entered power-down at
+           * every primitive's end and the following primitive of the same
+           * operation paid tXP. */
+          const Clk_t last = (u < m_pd_pum_free.size())
+                                 ? std::max(m_pd_last[u], m_pd_pum_free[u]) : m_pd_last[u];
+          if (m_clk >= last && m_clk - last >= m_pimid_pd_idle) {
+            m_pd_in[u] = 1; m_pd_since[u] = m_clk;
+            if (u < m_pd_pum_touched.size() && m_pd_pum_touched[u]) {
+              /* (1.14.19) count it when the idle interval that expired is the
+               * one that started at the primitive's end, not an ordinary
+               * access's later idle */
+              if (u < m_pd_pum_free.size() && m_pd_pum_free[u] >= m_pd_last[u]) s_pum_pd_entries++;
+              m_pd_pum_touched[u] = 0;
+            }
+          }
         }
       }
     }
@@ -307,6 +1066,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       m_pimid_pd_txp = param<int>("pimid_pd_txp_clocks").desc("PIMID 1.12.20: power-down exit time tXP, memory clocks (0: from the ns/nCK pair).").default_val(0);
       m_pimid_pd_txp_ns = param<double>("pimid_pd_txp_ns").desc("PIMID 1.12.20: tXP, ns part of max(nCK, ns).").default_val(0.0);
       m_pimid_pd_txp_nck = param<int>("pimid_pd_txp_nck").desc("PIMID 1.12.20: tXP, nCK part of max(nCK, ns).").default_val(0);
+      m_pimid_pum_cell = param<bool>("pimid_pum_cell").desc("PIMID (1.14.19): the cell selected the PuM command model; its ordinary ACTs fill the activation ledger from the start.").default_val(false);
+      m_pum_parallel = param<bool>("pimid_pum_parallel").desc("PIMID (1.14.19): pim.pe.pum.subarrays: parallel -- the subarray is the unit of PuM occupancy.").default_val(false);
+      m_pum_subarrays = param<int>("pimid_pum_subarrays").desc("PIMID (1.14.19): the part's subarrays per bank (the structural L0 count).").default_val(1);
       m_pimid_host_ca = param<bool>("pimid_host_ca_bus").desc("PIMID 1.12.18: host commands obey the DIMM CA bus.").default_val(false);
       m_pimid_ls = param<int>("pimid_lockstep_chips").desc("PIMID (1.12.151): chips of a rank a host request (source_id 1/3) drives in lock step (1: none).").default_val(1);
       m_scheduler = create_child_ifce<IScheduler>();
@@ -324,7 +1086,23 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     void setup(IFrontEnd* frontend, IMemorySystem* memory_system) override {
       m_dram = memory_system->get_ifce<IDRAM>();
       m_bank_addr_idx = m_dram->m_levels("bank");
+      /* (1.14.19) subarray-parallel occupancy: the part's rows per bank and
+       * subarray count give the subarray boundary the replay uses. */
+      if (m_pum_parallel) {
+        if (!m_dram->m_levels.contains("row"))
+          throw std::runtime_error("pim.pe.pum.subarrays: parallel needs a DRAM with a row level");
+        m_pum_row_level = m_dram->m_levels("row");
+        if (m_pum_subarrays < 1) m_pum_subarrays = 1;
+        const int rows = m_dram->m_organization.count[m_pum_row_level];
+        if (rows <= 0 || rows % m_pum_subarrays != 0)
+          throw std::runtime_error("pim.pe.pum.subarrays: the part's rows per bank must divide its subarray count");
+        m_pum_sub_rows = rows / m_pum_subarrays;
+      }
       m_priority_buffer.max_size = 512*3 + 32;
+      /* (1.14.19) the refresh command the primitive/gate checks and the
+       * bank-parallel scheduler's flat-bank table the hold map uses */
+      if (m_dram->m_requests.contains("all-bank-refresh"))
+        m_pum_ref_cmd = m_dram->m_request_translations(m_dram->m_requests("all-bank-refresh"));
       if (m_pimid_bank_parallel) {
         /* every bank has its own requester: the buffers hold one default-sized
          * queue per bank rather than one per channel */
@@ -390,6 +1168,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         int nu = 1;
         for (int l = 1; l <= m_pimid_pd_level; l++) { const int c = std::max(1, m_dram->m_organization.count[l]); m_pimid_pd_radix.push_back(c); nu *= c; }
         m_pd_in.assign(nu, 0); m_pd_busy.assign(nu, 0); m_pd_since.assign(nu, 0); m_pd_last.assign(nu, 0); m_pd_wake.assign(nu, 0);
+        m_pd_pum_free.assign(nu, 0);   // (1.14.19) a PuM primitive's occupancy
+        m_pd_pum_touched.assign(nu, 0);   // (1.14.19) the unit's latest power-down entry followed a primitive
         if (m_pimid_pd_txp <= 0) {   // tXP = max(nCK, ns) at this standard's own clock
           const int tck_ps = m_dram->m_timings.contains("tCK_ps") ? m_dram->m_timing_vals("tCK_ps") : 0;
           int c = m_pimid_pd_txp_nck;
@@ -398,6 +1178,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         }
       }
       m_num_cores = frontend->get_num_cores();
+      pl_setup();   // (1.14.19): the flat-bank table the PuM hold map uses
 
       s_read_row_hits_per_core.resize(m_num_cores, 0);
       s_read_row_misses_per_core.resize(m_num_cores, 0);
@@ -543,8 +1324,16 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         }
         pimid_choose_autoprecharge(req_it);   // PIMID 1.12.18
         pd_issued(req_it->addr_vec);   // PIMID 1.12.19
+        if (m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19)
+          s_pum_ref_cmds++;
+          if (pum_any_held(req_it->addr_vec)) s_pum_ref_overlap++;
+          pum_ref_note(req_it->command, req_it->addr_vec);
+        }
+        if (m_pum_parallel && !m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19)
+          if (pum_sub_held(req_it->addr_vec)) s_pum_ord_overlap++;
+        }
         if (m_dram->m_command_meta(req_it->command).is_opening) pimid_win_count(req_it->command, req_it->addr_vec, req_it->arrive);   // PIMID (1.12.273)
-        m_dram->issue_command(req_it->command, req_it->addr_vec);
+        pum_issue_dram(req_it->command, req_it->addr_vec, true);
         if (m_dram->m_command_meta(req_it->command).is_opening) pimid_count_act(req_it->source_id, false);   // PIMID 1.12.18; 1.12.18: the host's share
 
         // If we are issuing the last command, set depart clock cycle and move the request to the pending queue
@@ -904,6 +1693,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           if (!known) { s.cmd = it->command; s.cached = s.bank >= 0; s.ep = m_pl_ep; s.ver = s.bank >= 0 ? pl_ver(s) : 0; }
           Clk_t ra = -1;
           for (int c = 0; c < m_pimid_ls; c++) if (m_ls_sel[c]) { const Clk_t r = m_dram->pimid_ready_at(it->command, m_ls_a[c]); if (r > ra) ra = r; }
+          if (m_dram->m_command_meta(it->command).is_opening) {
+            for (int c = 0; c < m_pimid_ls; c++) if (m_ls_sel[c]) ra = std::max(ra, pum_gate_act(m_ls_a[c]));
+          }
           { const Clk_t h = hdb_ready_at(*it, it->command); if (h > ra) ra = h; }   // PIMID (1.12.169): the host data bus
           if (ra >= 0 && m_clk < ra) {
             s.nb = ra;
@@ -911,6 +1703,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             continue;
           }
           s.nb = 0;
+          if (m_pum_parallel) {   // (1.14.19) no ordinary command reaches a held subarray
+            bool held = false;
+            for (int c = 0; c < m_pimid_ls; c++) if (m_ls_sel[c] && pum_sub_held(m_ls_a[c])) { held = true; break; }
+            if (held) continue;
+          }
           if (!ls_pd_ok()) continue;
           if (hdb_dir_blocked(*it, false)) continue;   // PIMID (1.12.173): the host write drain
           if (pimid_ca_host(*it) && m_clk < m_pimid_ca_free) { s_pimid_ca_waits++; continue; }
@@ -925,6 +1722,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         }
         it->command = s.cmd;
         Clk_t ra = m_dram->pimid_ready_at(it->command, it->addr_vec);
+        if (m_dram->m_command_meta(it->command).is_opening) ra = std::max(ra, pum_gate_act(it->addr_vec));
         { const Clk_t h = hdb_ready_at(*it, it->command); if (h > ra) ra = h; }   // PIMID (1.12.169): the host data bus
         if (ra >= 0 && m_clk < ra) {   // not ready (= !check_ready, or the host data bus is busy): dormant until ra
           s.nb = ra;
@@ -932,6 +1730,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           continue;
         }
         s.nb = 0;
+        if (m_pum_parallel && pum_sub_held(it->addr_vec)) continue;   // (1.14.19) no ordinary command reaches a held subarray
         if (!pd_ok(it->addr_vec)) continue;   // = !pimid_ready
         if (hdb_dir_blocked(*it, false)) continue;   // PIMID (1.12.173): the host write drain
         if (pimid_ca_host(*it) && m_clk < m_pimid_ca_free) { s_pimid_ca_waits++; continue; }   // PIMID 1.12.18: the DIMM CA bus is busy
@@ -995,6 +1794,21 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       const bool ls = pimid_ls(*req_it);
       if (ls) req_it->command = ls_group_cmd(*req_it);   // PIMID (1.12.151): the rank-wide command and the chips that take it
       pimid_choose_autoprecharge(req_it);   // PIMID 1.12.18
+      if (m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19) the refresh bookkeeping
+        s_pum_ref_cmds++;
+        if (pum_any_held(req_it->addr_vec)) s_pum_ref_overlap++;
+        pum_ref_note(req_it->command, req_it->addr_vec);
+      }
+      /* (1.14.19) parallel: the bank's last ordinary ACT or PRE (and its
+       * subarray), and the debug check that no ordinary command reaches a
+       * subarray a primitive holds. */
+      if (m_pum_parallel && !m_dram->m_command_meta(req_it->command).is_refreshing) {
+        auto note = [&](const AddrVec_t& av) {
+          if (pum_sub_held(av)) s_pum_ord_overlap++;
+        };
+        if (ls) { for (int c = 0; c < m_pimid_ls; c++) if (m_ls_sel[c]) note(m_ls_a[c]); }
+        else note(req_it->addr_vec);
+      }
       if (ls) {   /* PIMID (1.12.151): one rank-wide command, issued in this cycle to every chip that needs it */
         const bool opening = m_dram->m_command_meta(req_it->command).is_opening;
         const int c0 = req_it->addr_vec[m_pimid_rank_lv] % m_pimid_ls;
@@ -1003,14 +1817,14 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           pd_issued(m_ls_a[c]);
           pl_bump(m_ls_a[c]);
           if (opening) pimid_win_count(req_it->command, m_ls_a[c], req_it->arrive);   // PIMID (1.12.273)
-          m_dram->issue_command(req_it->command, m_ls_a[c]);
+          pum_issue_dram(req_it->command, m_ls_a[c], true);
           if (opening) pimid_count_act(req_it->source_id, c != c0);   // every chip's ACT (energy); chips past chip 0 also as shadow ACTs
         }
       } else {
       pd_issued(req_it->addr_vec);   // PIMID 1.12.19
       pl_bump(req_it->addr_vec);   // PIMID (1.12.127): its bank's state may change
       if (m_dram->m_command_meta(req_it->command).is_opening) pimid_win_count(req_it->command, req_it->addr_vec, req_it->arrive);   // PIMID (1.12.273)
-      m_dram->issue_command(req_it->command, req_it->addr_vec);
+      pum_issue_dram(req_it->command, req_it->addr_vec, true);
       if (m_dram->m_command_meta(req_it->command).is_opening) pimid_count_act(req_it->source_id, false);   // PIMID 1.12.18; 1.12.18: the host's share
       }
       if (pimid_ca_host(*req_it) && req_it->command >= 0 && req_it->command < (int)m_pimid_ca_occ.size()) {   // PIMID 1.12.18
@@ -1109,6 +1923,20 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             blocked.push(it->addr_vec);   // its bank waits for it
           }
         }
+        /* (1.14.19) in a PuM cell a ready maintenance refresh goes before the
+         * active buffer: a primitive waits for it, and an active stream could
+         * otherwise keep the priority head from ever being the first command
+         * (a refresh starvation the primitive must not turn into a deadlock). */
+        if (!found && m_pimid_pum_cell && issued == 0 && !bankScopedHead && m_priority_buffer.size() != 0) {
+          req_it = m_priority_buffer.begin();
+          req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
+          if (req_it->final_command == m_pum_ref_cmd && pum_any_held(req_it->addr_vec)) {
+            /* held by a primitive: leave it */
+          } else if (pimid_ready(req_it->command, req_it->addr_vec)) {
+            buffer = &m_priority_buffer;
+            found = true;
+          }
+        }
         // 1. requests already activating
         if (!found && pimid_best(m_active_buffer, blocked, req_it)) { buffer = &m_active_buffer; found = true; }
         // 2. maintenance (refresh) keeps schedule_request's rule: when its head is
@@ -1117,9 +1945,17 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           if (issued > 0) break;
           req_it = m_priority_buffer.begin();
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
-          if (!pimid_ready(req_it->command, req_it->addr_vec)) break;
-          buffer = &m_priority_buffer;
-          found = true;
+          /* (1.14.19) a refresh held off by a PuM primitive's bank (its
+           * REFab or a prerequisite close) stays queued without stopping the
+           * channel's other banks */
+          if (req_it->final_command == m_pum_ref_cmd && pum_any_held(req_it->addr_vec)) {
+            /* leave it queued */
+          } else if (!pimid_ready(req_it->command, req_it->addr_vec)) {
+            break;
+          } else {
+            buffer = &m_priority_buffer;
+            found = true;
+          }
         }
         // 3. reads and writes: no shared data bus, so both are candidates
         if (!found) {
@@ -1198,6 +2034,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     struct PimidWinUnit { std::vector<int> path; uint64_t acts = 0, waited = 0, cycles = 0, maxd = 0, brk = 0; };
     std::unordered_map<uint64_t, PimidWinUnit> m_win_units;
     void pimid_win_count(int command, const AddrVec_t& a, Clk_t arrive) {
+      /* (1.14.19) the shared PuM activation ledger sees this ACT at the clock it
+       * is issued, whether or not the standard keeps an activation window. */
+      if (m_dram->m_command_meta(command).is_opening) pum_note_act(a);
       Clk_t w = -1, o = -1; bool has = false, brk = false; int wlv = -1;
       if (!m_dram->pimid_window_probe(command, a, w, o, has, brk, wlv)) return;
       s_win_probed++;
@@ -1380,9 +2219,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           req_it = m_priority_buffer.begin();
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
           
-          request_found = pimid_ready(req_it->command, req_it->addr_vec);
-          if (!request_found & m_priority_buffer.size() != 0) {
-            return false;
+          if (req_it->final_command == m_pum_ref_cmd && pum_any_held(req_it->addr_vec)) {
+            /* (1.14.19) leave the refresh queued; serve other traffic */
+          } else {
+            request_found = pimid_ready(req_it->command, req_it->addr_vec);
+            if (!request_found) return false;
           }
         }
 

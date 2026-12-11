@@ -26,9 +26,11 @@
 #include "alu_core.h"
 #include "pe_memory_interface.h"
 #include "dram_epoch_replay.h"   // (1.12.189): DMA transfers in the closed-loop replay
+#include "pum_model.h"           // (1.14.19): the PuM command model
 #include "zsim.h"
 #include "constants.h"
 #include <algorithm>
+#include <cerrno>
 #include <vector>
 
 // 1.8.7 post-ROI protocol-tail receipt, indexed by global core index (srcId_).
@@ -229,6 +231,8 @@ uint64_t ALUCore::syncToWaker(uint64_t t) {   // 1.12.18, see core.h
 
 // Basic block execution - only ALU operations, NO memory
 inline void ALUCore::bbl(BblInfo* bblInfo) {
+    /* (1.14.19) the PuM fallback window is untimed. */
+    if (unlikely(pimid::pumEngine().emuActive())) return;   /* neither charged nor counted */
     if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase (core.h): g_ffCpi cycles per instruction, nothing simulated
         instrs += bblInfo->instrs;
         curCycle += (uint64_t)bblInfo->instrs * g_ffCpi;   // the PE's own clock, as addDelay
@@ -292,6 +296,7 @@ void ALUCore::BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {
 // already charged on the host-device link, so the loop charges flat cost.
 void ALUCore::LoadFunc(THREADID tid, ADDRINT addr) {
     ALUCore* core = static_cast<ALUCore*>(cores[tid]);
+    if (unlikely(pimid::pumEngine().emuActive())) return;   // (1.14.19) untimed fallback
     if (core->spmCap_ && !core->stkInSpm_) core->peekStack(addr);   // 1.12.18: stack: dram, measured only
     if (core->inSpm(addr)) {   // 1.12.18: the scratchpad, never the memory interface
         core->curCycle += core->chargeAccess() + core->chargeSpm();
@@ -323,6 +328,7 @@ void ALUCore::LoadFunc(THREADID tid, ADDRINT addr) {
 
 void ALUCore::StoreFunc(THREADID tid, ADDRINT addr) {
     ALUCore* core = static_cast<ALUCore*>(cores[tid]);
+    if (unlikely(pimid::pumEngine().emuActive())) return;   // (1.14.19) untimed fallback
     if (core->spmCap_ && !core->stkInSpm_) core->peekStack(addr);   // 1.12.18: stack: dram, measured only
     if (core->inSpm(addr)) {   // 1.12.18: the scratchpad, never the memory interface
         core->curCycle += core->chargeAccess() + core->chargeSpm();
@@ -549,6 +555,153 @@ bool ALUCore::spmDma(uint64_t dst, uint64_t src, uint64_t bytes, bool toDram) {
     dmaCycles_ += done - curCycle;
     curCycle = done;
     return true;
+}
+
+/* (1.14.19) one PuM operation: the command-level model prices the call on this
+ * PE's clock. The address block is in the guest's memory (user mode shares the
+ * address space). -ENOTSUP: there is no command model for this cell (factor
+ * model selected); -EINVAL: malformed block, an operand outside the arena
+ * when the arena is required, or an unsupported width. */
+int ALUCore::pumOp(pimid::PimidPumParams* p) {
+    if (!p || p->magic != pimid::kPumMagic || p->version != 1) return -EINVAL;
+    if (!zinfo->hierarchy.pumCommand) return -ENOTSUP;
+    if (!mi_) return -ENOTSUP;
+    if (!pimid::pumEngine().configured() || !pimid::pumEngine().tech().valid) return -ENOTSUP;
+    if (!p->dst || !p->bytes) return -EINVAL;
+    if (zinfo->hierarchy.pumRequireAlloc) {
+        if (!pimid::pumEngine().inArena(p->dst, p->bytes)) return -EINVAL;
+        if (p->src_a && !pimid::pumEngine().inArena(p->src_a, p->bytes)) return -EINVAL;
+        if (p->src_b && !pimid::pumEngine().inArena(p->src_b, p->bytes)) return -EINVAL;
+    }
+    pimid::PumRequest r;
+    r.op = p->op;
+    r.dst = p->dst; r.srcA = p->src_a; r.srcB = p->src_b;
+    r.bytes = p->bytes; r.width = p->width; r.flags = p->flags;
+    const uint32_t du = mi_->unitOfLine((Address)(p->dst >> lineBits));
+    r.unit = du;
+    const uint32_t au = p->src_a ? mi_->unitOfLine((Address)(p->src_a >> lineBits)) : du;
+    const uint32_t bu = p->src_b ? mi_->unitOfLine((Address)(p->src_b >> lineBits)) : du;
+    uint32_t dsub = 0;
+    mi_->pumUnitPosition(du, r.bank, r.channel, &dsub);
+
+    const auto& pt = pimid::pumEngine().tech();
+    const uint32_t subCnt = std::max<uint32_t>(1, pt.subarraysPerBank);
+    const uint32_t rowsPerBank = pt.rowsPerBank ? pt.rowsPerBank : zinfo->hierarchy.dramRowsPerBank;
+    const uint32_t rps = std::max<uint32_t>(1, rowsPerBank / subCnt);
+    static const bool unitLocalRows = []() {
+        const char* e = std::getenv("PIMID_PAGE_ROWS");
+        return !e || !e[0] || std::strcmp(e, "address") != 0;
+    }();
+    const uint32_t pl = zinfo->hierarchy.placementLevel;
+    auto sameBankOf = [pl, subCnt](uint32_t u1, uint32_t sl1, uint32_t u2, uint32_t sl2) -> bool {
+        if (pl == 0) return (u1 / subCnt) == (u2 / subCnt);
+        if (pl == 1) return u1 == u2;
+        return u1 == u2 && sl1 == sl2;
+    };
+    auto subOfPos = [pl, subCnt, rps](uint32_t u, uint64_t row) -> uint32_t {
+        if (pl == 0 && unitLocalRows) return u % subCnt;
+        return (uint32_t)std::min<uint64_t>(row / rps, subCnt - 1);
+    };
+
+    uint32_t dslot = 0, aslot = 0, bslot = 0;
+    uint64_t drow = 0, arow = 0, brow = 0;
+    uint32_t dupos = du;
+    mi_->pumTrafficPosition(p->dst, dupos, dslot, drow);
+    r.slot = dslot; r.row = drow;
+    const uint32_t dSub = subOfPos(du, drow);
+    r.subarray = dSub;
+
+    uint32_t duEnd = du, dslotEnd = 0; uint64_t drowEnd = drow;
+    mi_->pumTrafficPosition(p->dst + p->bytes - 1, duEnd, dslotEnd, drowEnd);
+    const uint32_t dSubEnd = subOfPos(duEnd, drowEnd);
+    const bool dstSameBank = sameBankOf(du, dslot, duEnd, dslotEnd);
+    const bool dstSingleSub = dstSameBank && (pl == 0 ? (duEnd == du) : true) && (dSub == dSubEnd);
+
+    bool aSameBank = true, aSingleSub = true, aSameSub = true;
+    uint32_t aSub = dSub, aSubEnd = dSubEnd;
+    if (p->src_a) {
+        uint32_t au2 = au;
+        mi_->pumTrafficPosition(p->src_a, au2, aslot, arow);
+        r.srcUnit = au; r.srcSlot = aslot; r.srcRow = arow; r.srcRowKnown = true;
+        uint32_t auEnd = au, aslotEnd = 0; uint64_t arowEnd = arow;
+        mi_->pumTrafficPosition(p->src_a + p->bytes - 1, auEnd, aslotEnd, arowEnd);
+        aSub = subOfPos(au, arow); aSubEnd = subOfPos(auEnd, arowEnd);
+        aSameBank = sameBankOf(du, dslot, au, aslot) && sameBankOf(du, dslot, auEnd, aslotEnd);
+        aSingleSub = sameBankOf(au, aslot, auEnd, aslotEnd) && (pl == 0 ? (auEnd == au) : true) && (aSub == aSubEnd);
+        aSameSub = aSameBank && aSingleSub && (aSub == dSub);
+    } else {
+        arow = drow;
+        r.srcUnit = du; r.srcSlot = dslot; r.srcRow = drow;
+    }
+
+    bool bSameBank = true, bSingleSub = true, bSameSub = true;
+    uint32_t bSub = dSub, bSubEnd = dSubEnd;
+    if (p->src_b) {
+        uint32_t bu2 = bu;
+        mi_->pumTrafficPosition(p->src_b, bu2, bslot, brow);
+        r.srcBUnit = bu; r.srcBSlot = bslot; r.srcBRow = brow; r.srcBRowKnown = true;
+        const uint64_t bBytes = (p->flags & pimid::PUM_F_BROADCAST)
+            ? std::max<uint64_t>(1, p->width / 8) : p->bytes;
+        uint32_t buEnd = bu, bslotEnd = 0; uint64_t browEnd = brow;
+        mi_->pumTrafficPosition(p->src_b + bBytes - 1, buEnd, bslotEnd, browEnd);
+        bSub = subOfPos(bu, brow); bSubEnd = subOfPos(buEnd, browEnd);
+        bSameBank = sameBankOf(du, dslot, bu, bslot) && sameBankOf(du, dslot, buEnd, bslotEnd);
+        bSingleSub = sameBankOf(bu, bslot, buEnd, bslotEnd) && (pl == 0 ? (buEnd == bu) : true) && (bSub == bSubEnd);
+        bSameSub = bSameBank && bSingleSub && (bSub == dSub);
+    } else {
+        brow = drow;
+        r.srcBUnit = du; r.srcBSlot = dslot; r.srcBRow = drow;
+    }
+
+    /* (1.14.19) Operands are co-located only if every operand (first and last
+     * byte) shares dst's subarray, at any placement level; sameBank tracks
+     * whether all operands share dst's bank (for LISA vs controller copy). */
+    r.sameBank = dstSameBank && aSameBank && bSameBank;
+    r.localOperands = dstSingleSub && aSameSub && bSameSub;
+    if (r.sameBank) {
+        uint32_t lo = std::min(dSub, dSubEnd), hi = std::max(dSub, dSubEnd);
+        if (p->src_a) {
+            lo = std::min(lo, std::min(aSub, aSubEnd));
+            hi = std::max(hi, std::max(aSub, aSubEnd));
+        }
+        if (p->src_b) {
+            lo = std::min(lo, std::min(bSub, bSubEnd));
+            hi = std::max(hi, std::max(bSub, bSubEnd));
+        }
+        r.subLo = lo; r.subHi = hi; r.spanSet = true;
+    }
+
+    if (pimid::debugChecks() && zinfo->dramReplay && (pl == 0 || pl == 1)) {
+        if (!dstSingleSub || !aSingleSub || !bSingleSub)
+            zinfo->dramReplay->notePumOperandSpan();
+    }
+    /* (1.14.19) the ROI-relative stamp and epoch put the record on the replay's
+     * axes; the copy traffic's lines are recorded at the same stamp.  The
+     * engine charges the call and records one PuM record; nothing here ticks
+     * the replay. */
+    PEMemoryInterface::pumStampAndEpoch(srcId_, curCycle, r.epoch, r.stampCycles);
+    r.core = srcId_;
+    r.mi = mi_->mcIdOf();
+    r.traffic = [this, epoch = r.epoch, stamp = r.stampCycles](uint64_t addr, uint64_t bytes, bool write) -> uint32_t {
+        uint32_t cyc = 0;
+        for (uint64_t off = 0; off < bytes; off += 64) {
+            const uint64_t a = addr + off;
+            uint32_t unit = 0, slot = 0; uint64_t row = 0;
+            mi_->pumTrafficPosition(a, unit, slot, row);
+            const uint32_t v = zinfo->dramReplay->serviceLatency(mi_->mcIdOf(), epoch, write);
+            zinfo->dramReplay->record(epoch, stamp, unit, slot, row, a >> lineBits, write,
+                                      mi_->mcIdOf(), v, false, srcId_, true);
+            zinfo->dramReplay->notePriced(v > 0);
+            cyc += v ? v : 1;
+        }
+        return cyc;
+    };
+    const pimid::PumResult res = pimid::pumEngine().submit(r, curCycle, (double)zinfo->freqMHz, zinfo->dramReplay);
+    if (res.status) return res.status;
+    curCycle += res.cycles;
+    p->cycles = res.cycles;
+    p->bytes_moved = res.copyBytes;
+    return 0;
 }
 
 /* (1.13.2): one command of the message engine (pim.pe.mpi_copy: engine), for pimid_mpi.cpp's one-copy transport. The

@@ -266,6 +266,7 @@ class ALUCore : public Core {
         uint32_t mpiCopyMode() const override { return mpiCopy_; }
         bool mpiEngine(uint32_t kind, uint64_t dst, uint64_t src, uint64_t bytes, uint64_t desc,
                        const PEMemoryInterface* srcOwner, uint64_t (*xl)(uint64_t) = nullptr) override;
+        int pumOp(pimid::PimidPumParams* params) override;   // (1.14.19)
 
     protected:
         inline void bbl(BblInfo* bblInstrs);

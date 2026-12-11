@@ -424,6 +424,48 @@ public:
     void setBankServiceCycles(double c) { bankSvcCycles_ = (c > 0.0) ? c : 0.0; }   // (1.12.111)
     void setWriteSlotCycles(double c) { writeSlotCycles_ = (c > 0.0) ? c : 0.0; }   // (1.12.114)
     uint32_t unitOfLine(Address lineAddr) const { return addrToUnit(lineAddr); }
+    /* (1.14.19) the bank and channel of a placement unit, and whether a byte
+     * address is in this element's own unit.  The PuM scheduler keys its
+     * bank reservation and tFAW window on these. */
+    void pumUnitPosition(uint32_t unit, uint32_t& bank, uint32_t& channel, uint32_t* subarray = nullptr) const {
+        const auto& h = zinfo->hierarchy;
+        const HierPos pos = unitToHierPos(unit, h.placementLevel, h.subarraysPerBank,
+                                          h.banksPerBG, h.bgPerChip, h.chipsPerRank,
+                                          h.ranksPerChannel);
+        bank = (uint32_t)pos.bank_group * std::max<uint32_t>(1u, h.banksPerBG) + (uint32_t)pos.bank;
+        channel = (uint32_t)pos.channel;
+        if (subarray) *subarray = (uint32_t)pos.subarray;
+    }
+    /* (1.14.19) the replay stamp and epoch of a PuM call, on the same axes the
+     * interface's ordinary records use: the ROI-relative stamp in cut mode, the
+     * device phase grid otherwise. */
+    static void pumStampAndEpoch(uint32_t srcId, uint64_t cycle, uint64_t& epoch, uint64_t& stamp) {
+        const uint32_t E = DramEpochReplay::epochPhases();
+        const bool replayCut = zinfo->dramReplay && zinfo->dramReplay->cutMode();
+        if (replayCut) {
+            const uint32_t pl = pimidEpochPl() > 0 ? pimidEpochPl() : 10000;
+            stamp = cutRoiRel(srcId, cycle);
+            epoch = stamp / ((uint64_t)pl * E);
+        } else {
+            const uint64_t bp = zinfo->hierarchy.mpiNocRoiBasePhase;
+            const uint64_t rel = (zinfo->numPhases >= bp) ? zinfo->numPhases - bp : 0;
+            epoch = rel / E;
+            stamp = phaseStampDev(cycle);
+        }
+    }
+    /* (1.14.19) the placement unit, bank slot and row of a byte address of the
+     * copy/transposition traffic, through the same one row rule the interface's
+     * own records use. */
+    void pumTrafficPosition(uint64_t byteAddr, uint32_t& unit, uint32_t& slot, uint64_t& row) const {
+        const uint64_t line = byteAddr >> lineBits;
+        unit = unitOfLine((Address)line);
+        uint64_t whole = 0;
+        rowOf(rowByteAddr((Address)line), slot, row, whole);
+    }
+    uint32_t mcIdOf() const { return mcId_; }   // (1.14.19) the interface's replay id
+    bool pumLocalByte(uint64_t byteAddr) const {
+        return isLocal(addrToUnit(byteAddr >> lineBits));
+    }
 
     /* 1.12.18: the registered guest stack holding byteAddr, if this PE owns
      * it. (1.14): ownership is set by the plugin from the PE that

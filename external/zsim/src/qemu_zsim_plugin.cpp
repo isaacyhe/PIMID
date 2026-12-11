@@ -74,6 +74,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "cache.h"   // 1.11.40 (N7): zsimAllCaches; 1.11.57 (D001-D003): flushDirtyLines
 #include "zsim.h"
 #include "dram_epoch_replay.h"   // 1.11.98
+#include "pum_model.h"           // (1.14.19): the PuM command model
 #include "pe_memory_interface.h"  // 1.12.18: singleProcCut / cutRoiRel
 #include "mem_ctrls.h"           // 1.12.18 (bug 7): SimpleMemory::flushWriteback
 #include "ooo_core.h"     // CtrlFlowKind codes for the branch/indirect feed
@@ -360,6 +361,13 @@ static std::atomic<uint64_t> roi_transition_count{0};
 #define ZSIM_MAGIC_OP_SPM_QUERY     2061  /* 1.12.18: %rdx -> pimid_spm_msg_t; returns capacity, staging mode */
 #define ZSIM_MAGIC_OP_SPM_BIND      2062  /* 1.12.18: {base, bytes, cmd} of this thread's scratchpad RAM and DMA command block; {0,0} releases */
 #define ZSIM_MAGIC_OP_SPM_DMA       2063  /* 1.12.18: {dst, src, bytes, dir}: one DMA block transfer */
+/* (1.14.19) PuM: one operation (the parameter block's address in %rdx), the untimed fallback window,
+ * the arena registration and the geometry query. */
+#define ZSIM_MAGIC_OP_PUM_OP        3100
+#define ZSIM_MAGIC_OP_PUM_EMU_BEGIN 3101
+#define ZSIM_MAGIC_OP_PUM_EMU_END   3102
+#define ZSIM_MAGIC_OP_PUM_ALLOC     3103
+#define ZSIM_MAGIC_OP_PUM_INFO      3104
 #define ZSIM_MAGIC_OP_MPI_SEND      2049
 #define ZSIM_MAGIC_OP_MPI_RECV      2050
 #define ZSIM_MAGIC_OP_MPI_BARRIER   2051
@@ -3613,6 +3621,11 @@ void SimEnd() {
                         "nothing was measured (exit %d)\n", kExitRoiNeverOpened);
         g_guest_exit_status = kExitRoiNeverOpened;
     }
+    if (pimid::debugChecks() &&
+        ((zinfo->dramReplay && zinfo->dramReplay->pumCheckFailed()) ||
+         (zinfo->hostDramReplay && zinfo->hostDramReplay->pumCheckFailed()))) {
+        if (g_guest_exit_status == 0) g_guest_exit_status = 1;
+    }
 
     if (g_peIsa == peisa::ISA_RV64) riscvdec::report();          // (1.14.14) rv64 coverage and unknowns
     else if (g_peIsa == peisa::ISA_AARCH64) { a64dec::report(); a64dec::diag::report(); }    // (1.14.15) aarch64 coverage and unknowns
@@ -5970,6 +5983,14 @@ static void mem_cb(unsigned int vcpu_index,
     if (tid >= MAX_THREADS) return;
     ensureThreadInit(tid);
 
+    /* (1.14.19) inside the PuM fallback loop's untimed window: place the page
+     * (the arena's first touch must land in this PE's unit) but price and
+     * record nothing; the PuM marker prices the command list instead. */
+    if (pimid::pumEngine().emuActive() && zinfo->hierarchy.pumCommand) {
+        if (zinfo->pagePlacementStandalone) pagePlaceClaim(vcpu_index, vaddr);
+        return;
+    }
+
     /* Inside an MPI comm window: skip counting the transport's own accesses
      * (keeps the core attached but the wall-clock poll invisible). */
     if (mpi_comm_window[tid].load(std::memory_order_acquire)) return;
@@ -6306,8 +6327,10 @@ static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
         g_ffInsns.fetch_add(tud->numInsns, std::memory_order_relaxed);
         if (!g_roiCold) ffWarmBlock(tid, tud);
     }
-    fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address
-    if (unlikely(roiStartAfter)) rankRoiStart(tid);
+    /* (1.14.19) the PuM fallback loop's blocks are not charged when the
+     * command model owns the operation: the marker prices the command list. */
+    if (!(pimid::pumEngine().emuActive() && zinfo->hierarchy.pumCommand))
+        fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address    if (unlikely(roiStartAfter)) rankRoiStart(tid);
     if (g_detQ && g_detOrder && detActive() && tid < MAX_THREADS) {   // (1.12.123): the turn ends after kDetTurnCycles
         const uint32_t cid = cids[tid];
         if (cid < zinfo->numCores && zinfo->cores[cid] && fPtrs[tid].bblPtr != JoinBbl) {
@@ -7600,9 +7623,71 @@ static void handleSpmMagicOp(uint64_t op, uint32_t tid) {
     }
 }
 
+static inline bool isPumMagicOp(uint64_t op) {   // (1.14.19)
+    return op >= ZSIM_MAGIC_OP_PUM_OP && op <= ZSIM_MAGIC_OP_PUM_INFO;
+}
+
+/* (1.14.19) the PuM ops.  PUM_OP carries a parameter block in %rdx / t1 /
+ * x10; PUM_EMU_BEGIN/END bracket the fallback loop that produces the data;
+ * PUM_ALLOC registers the arena; PUM_INFO answers the guest's geometry query.
+ * Under a guest kernel (os: linux) the call is refused: the PuM operation
+ * belongs to a device PE's controller and the OS path has no command ring in
+ * this version.  The fallback loop still runs, so the data stays correct. */
+static void handlePumMagicOp(uint64_t op, uint32_t tid) {
+    if (!zinfo || tid >= MAX_THREADS) return;
+    /* (1.14.19) the fallback window carries no argument: its markers must be
+     * handled before the parameter register is read.  They used to be dropped
+     * here (the register is zero), so the fallback loop stayed in the timed,
+     * counted instruction stream and a multi-PE kernel hit max_instructions
+     * before roi_end. */
+    if (!g_sysMode && op == ZSIM_MAGIC_OP_PUM_EMU_BEGIN) { pimid::pumEngine().emuBegin(); return; }
+    if (!g_sysMode && op == ZSIM_MAGIC_OP_PUM_EMU_END) { pimid::pumEngine().emuEnd(); return; }
+    uint64_t addr = 0;
+    if (!readRdx(&addr) || addr == 0) return;
+    if (g_sysMode) {
+        static std::atomic<uint8_t> said{0};
+        if (!said.exchange(1))
+            info("[pum] a PuM API call under a guest kernel (os: linux) is refused: the call returns -ENOTSUP "
+                 "and the library's fallback loop still produces the data [(1.14.19)]");
+        if (op == ZSIM_MAGIC_OP_PUM_OP) ((volatile pimid::PimidPumParams*)addr)->status = -ENOTSUP;
+        return;
+    }
+    if (op == ZSIM_MAGIC_OP_PUM_OP) {
+        pimid::PimidPumParams* p = (pimid::PimidPumParams*)addr;
+        Core* c = (tid < MAX_THREADS) ? cores[tid] : nullptr;
+        const int st = c ? c->pumOp(p) : -ENOTSUP;
+        p->status = st;
+        if (st == -ENOTSUP) {
+            static std::atomic<uint8_t> said{0};
+            if (!said.exchange(1))
+                info("[pum] pimid_pum_op on a cell without the command model (pim.pe.pum.model is factor): the call "
+                     "returns -ENOTSUP; its fallback loop stays in the timed instruction stream and the factor "
+                     "charge applies [(1.14.19)]");
+        }
+        return;
+    }
+    if (op == ZSIM_MAGIC_OP_PUM_ALLOC) {
+        const uint64_t* b = (const uint64_t*)addr;
+        pimid::pumEngine().registerArena(b[0], b[1]);
+        return;
+    }
+    if (op == ZSIM_MAGIC_OP_PUM_INFO) {
+        uint64_t* b = (uint64_t*)addr;
+        const pimid::PumTech& t = pimid::pumEngine().tech();
+        const uint64_t subRows = (t.subarraysPerBank && t.rowsPerBank)
+                                     ? t.rowsPerBank / t.subarraysPerBank : 512;
+        b[0] = 0x50494D50554D3031ull;
+        b[1] = t.rowBytes ? t.rowBytes : (zinfo->hierarchy.dramRowBytes ? zinfo->hierarchy.dramRowBytes : 1024);
+        b[2] = t.rowStrideBytes ? t.rowStrideBytes : (zinfo->hierarchy.dramRowStrideBytes ? zinfo->hierarchy.dramRowStrideBytes : 1024);
+        b[3] = subRows * b[1];
+        b[4] = zinfo->hierarchy.placementLevel;
+        b[5] = zinfo->hierarchy.pumCommand ? 1 : 0;
+        return;
+    }
+}
+
 /* (1.12.164): the device's PE answers a host-side scratchpad query (every PE of the device has the same one). */
-static Core* spmDeviceTemplate() {
-    if (!zinfo || device_core_list.empty()) return nullptr;
+static Core* spmDeviceTemplate() {    if (!zinfo || device_core_list.empty()) return nullptr;
     return zinfo->cores[device_core_list[0]];
 }
 /* (1.12.164): a thread that joins a device PE with a scratchpad opened before the offload binds it there. */
@@ -8865,6 +8950,10 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
     }
     if (g_sysMode && (isMpiMagicOp(op) || isSpmMagicOp(op) || isRtMagicOp(op))) { sysRuntimeOpIgnored(op); return; }
 
+    if (isPumMagicOp(op)) {   // (1.14.19)
+        if (tid < MAX_THREADS) { ensureThreadInit(tid); handlePumMagicOp(op, tid); }
+        return;
+    }
     if (isMpiMagicOp(op)) {
         if (tid < MAX_THREADS) {
             ensureThreadInit(tid);
@@ -9007,6 +9096,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
         // co-sim workloads -- there is no special kind.
         cosimRoiBeginOffload(tid);
     } else if (opcode == ZSIM_MAGIC_OP_ROI_END) {
+        pimid::pumReportRoi();   // (1.14.19): the per-run PuM table, once
         if (!g_mpi_thread_mode) roiWallEnd(tid, "roi_end");   // 1.12.18: on the core that ran the ROI, before any migration
         // Co-sim: return the launching thread to a host core BEFORE the
         // termination flag, so the host core rejoin fast-forwards to the
@@ -9294,6 +9384,10 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
     }
     if (g_sysMode && (isMpiMagicOp(op) || isSpmMagicOp(op) || isRtMagicOp(op))) { sysRuntimeOpIgnored(op); return; }
 
+    if (isPumMagicOp(op)) {   // (1.14.19)
+        if (tid < MAX_THREADS) { ensureThreadInit(tid); handlePumMagicOp(op, tid); }
+        return;
+    }
     if (isMpiMagicOp(op)) {
         ensureThreadInit(tid);
         handleMpiMagicOp(op, tid);
@@ -9407,6 +9501,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
         // Co-sim: ROI = offload region (see the twin handler above).
         cosimRoiBeginOffload(tid);
     } else if (opcode == ZSIM_MAGIC_OP_ROI_END) {
+        pimid::pumReportRoi();   // (1.14.19): the per-run PuM table, once
         if (!g_mpi_thread_mode) roiWallEnd(tid, "roi_end");   // 1.12.18: on the core that ran the ROI, before any migration
         if (g_cosim_mode && !g_cosim_no_offload && tid < MAX_THREADS && !g_sysMode) {   // system mode: no thread moved
             g_in_device_region.store(false);
@@ -9827,7 +9922,8 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
                     || prev_opcode == ZSIM_MAGIC_OP_WORK_END
                     || isMpiMagicOp(prev_magic_op)
                     || isSpmMagicOp(prev_magic_op)
-                    || isRtMagicOp(prev_magic_op)) {   // 1.12.18
+                    || isRtMagicOp(prev_magic_op)
+                    || isPumMagicOp(prev_magic_op)) {   // 1.12.18; (1.14.19) PuM
                 /* In-TB case: mov+xchg in same TB -- opcode known at
                  * translation time, passed as fallback via userdata.  The
                  * callback reads the real %rcx at execution time (R_REGS) as

@@ -24,5 +24,8 @@ struct LiveOrganization {
 };
 /* Returns valid=false if no IDRAM interface is reachable. Never throws. */
 LiveOrganization liveOrganization(IMemorySystem* sys);
+/* (1.14.19): one timing parameter of the instantiated part in DRAM clocks, or
+ * -1 when the part does not define it. Never throws. */
+int liveTiming(IMemorySystem* sys, const char* name);
 }}
 #endif

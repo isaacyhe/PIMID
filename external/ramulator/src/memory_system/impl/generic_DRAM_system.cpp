@@ -138,6 +138,56 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
 
     int pimid_close_all_banks() override { return m_dram ? m_dram->pimid_precharge_all() : 0; }   // PIMID: the region's cold start
 
+    /* PIMID (1.14.19): the PuM primitive's entry (see IMemorySystem).  The
+     * replay's composed address is decoded here with the memory system's own
+     * mapper, exactly as an ordinary request is, so the bank the primitive
+     * occupies is the bank an ordinary request to the same address reaches. */
+    bool pimid_pum_try(uint64_t addr, uint32_t tokens_milli, int mode,
+                       uint64_t dur_ticks, uint64_t& end, int& cause, uint64_t& cause_at,
+                       int sub_lo, int sub_hi) override {
+      if (!m_dram || !m_addr_mapper) return false;
+      Request req((Addr_t)addr, Request::Type::Read);
+      m_addr_mapper->apply(req);
+      if (req.addr_vec.empty()) return false;
+      const int ch = req.addr_vec[0];
+      if (ch < 0 || ch >= (int)m_controllers.size()) return false;
+      Clk_t e = 0, at = 0;
+      int why = 0;
+      const bool ok = m_controllers[(size_t)ch]->pimid_pum_try(req.addr_vec, tokens_milli, mode,
+                                                               (Clk_t)dur_ticks, e, why, at, sub_lo, sub_hi);
+      if (ok) { end = (uint64_t)e; cause = 0; cause_at = (uint64_t)at; }
+      else { cause = why; cause_at = (uint64_t)at; }
+      return ok;
+    }
+    int pimid_pum_window_level() override { return m_dram ? m_dram->pimid_window_level() : -1; }
+    bool pimid_pum_refresh(uint64_t& cmds, uint64_t& overlaps) override {
+      cmds = overlaps = 0;
+      for (auto controller : m_controllers) controller->pimid_pum_refresh(cmds, overlaps);
+      return true;
+    }
+    bool pimid_pum_gate(uint64_t& window, uint64_t& trrd) override {
+      window = trrd = 0;
+      for (auto controller : m_controllers) controller->pimid_pum_gate(window, trrd);
+      return true;
+    }
+    bool pimid_pum_checks(uint64_t& primOverlap, uint64_t& refOverlap, uint64_t& ordOverlap,
+                          uint64_t& preClosed, uint64_t& subTimingViol) override {
+      primOverlap = refOverlap = ordOverlap = preClosed = subTimingViol = 0;
+      for (auto controller : m_controllers) controller->pimid_pum_checks(primOverlap, refOverlap, ordOverlap, preClosed, subTimingViol);
+      return true;
+    }
+    bool pimid_pum_pd(uint64_t& entries, uint64_t& exits) override {   // (1.14.19)
+      entries = exits = 0;
+      for (auto controller : m_controllers) controller->pimid_pum_pd(entries, exits);
+      return true;
+    }
+    std::string pimid_pum_window_name() override {
+      if (!m_dram) return std::string();
+      const int l = m_dram->pimid_window_level();
+      if (l < 0) return std::string();
+      return std::string(m_dram->m_levels(l)) + " (level " + std::to_string(l) + ")";
+    }
+
     float get_tCK() override {
       return m_dram->m_timing_vals("tCK_ps") / 1000.0f;
     }

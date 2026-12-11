@@ -59,6 +59,7 @@
 #include <mutex>
 #include "locks.h"
 #include "stats.h"
+#include "pum_commands.h"   /* (1.14.19): the PuM command plan (PumPhase) */
 
 namespace Ramulator { class IFrontEnd; class IMemorySystem; class IDRAM; }
 
@@ -172,7 +173,7 @@ class DramEpochReplay {
      * replaying epoch curEpoch-1 (replayed on demand, once). 0 = not yet
      * measurable (first epoch, or the interface had no access in the previous
      * epoch): the caller keeps its analytical service. */
-    uint32_t serviceLatency(uint32_t mi, uint64_t curEpoch, bool write = false, bool pf = false);   // (1.12.189): write = a store's price (its interface's writes)
+    uint32_t serviceLatency(uint32_t mi, uint64_t curEpoch, bool write = false, bool pf = false, bool pum = false);   // (1.12.189): write = a store's price (its interface's writes); (1.14.19): pum = the PuM wait price
 
     /* 1.12.17: the exec-method message-passing mode (thread-MPI: every rank a
      * thread of one process). The global phase clock keeps advancing while
@@ -221,8 +222,8 @@ class DramEpochReplay {
      * the closed-loop replay then measured (count^2 over every request, count over every request, count over the
      * reads), the reads alone by count erred least on reads (host 269 / 314 / 324 cycles mean |measured - charged|,
      * device 11.4 / 12.6 / 12.4), and a store priced at the read window was over-charged 6x (29.5 vs 5.1 cycles). */
-    static constexpr uint32_t kPriceKinds = 3;   // (1.12.189): a read a core waits for, a write, a prefetch's read
-    static uint32_t priceSlot(uint32_t mi, bool write, bool pf = false) { return kPriceKinds * mi + (pf ? 2 : (write ? 1 : 0)); }
+    static constexpr uint32_t kPriceKinds = 4;   // (1.12.189): a read a core waits for, a write, a prefetch's read; (1.14.19): a PuM operation's extra wait
+    static uint32_t priceSlot(uint32_t mi, bool write, bool pf = false, bool pum = false) { return kPriceKinds * mi + (pum ? 3 : (pf ? 2 : (write ? 1 : 0))); }
     static uint32_t epochPhases() {
         static const uint32_t e = [] {
             const char* v = getenv("PIMID_DRAM_EPOCH_PHASES");
@@ -315,10 +316,57 @@ class DramEpochReplay {
     bool available() const { return sys_ != nullptr; }
     double dramTicksPerCoreCycle() const { return ticksPerCycle_; }
 
+    /* (1.14.19) The PuM command model's side of the replay.  A PuM operation
+     * is one replay record: recordPum queues it at the caller's stamp and
+     * epoch next to the ordinary records, and replayEpoch releases it in stamp
+     * order.  (1.14.19) A record whose epoch the cut has already folded is fed
+     * alone at the controller's clock instead, its charge and interval counted
+     * in the epoch it is moved to.  The record then waits in a per-bank PuM
+     * queue, never in a channel door: the bank's earlier accepted requests
+     * complete first, later requests to that bank are held in a per-bank queue
+     * (not at the door, so other banks of the channel proceed), and the
+     * primitive itself raises the bank node's command-ready clocks in the
+     * replayed Ramulator controller (pimid_pum_try).  The activation window and
+     * tRRD live in that controller (see generic_dram_controller.cpp), so no
+     * second timeline is kept here.  Nothing in the calling PE's phase
+     * ticks this replay. */
+    void pumConfigure(uint32_t nFAW, uint32_t nRRD, double tckNs);
+    void recordPum(uint64_t epoch, uint64_t stamp, uint32_t unit, uint32_t slot, uint64_t row,
+                   uint64_t lineAddr, uint32_t srcUnit, uint32_t srcSlot, uint64_t srcRow, uint64_t srcLine,
+                   uint32_t srcBUnit, uint32_t srcBSlot, uint64_t srcBRow, uint64_t srcBLine,
+                   uint32_t mi, uint32_t core, uint32_t chg, int mode,
+                   const std::vector<pimid::PumPhase>& phases,
+                   bool spanSet = false, uint32_t spanLo = 0, uint32_t spanHi = 0);
+    /* (1.14.19) a debug check: the subarray a row falls in, and a count of
+     * operations whose operands did not all fall in one subarray. */
+    uint32_t pumSubarrayOfRow(uint64_t row) const;
+    void notePumOperandSpan();
+    /* the interface's measured PuM wait of the epoch below `epoch`: the mean
+     * of (completion - charged) over its PuM records (core cycles, 0 before
+     * the first).  The calling PE adds it to the operation's uncontended
+     * command time, as an ordinary access is priced from the previous epoch. */
+    uint32_t pumWaitPrice(uint32_t mi, uint64_t epoch);
+    double pumTckNs() const { return pumTckNs_; }
+    uint64_t pumClock();
+    std::string pumWindowName();
+    /* the per-run PuM totals (all under the replay's lock) */
+    void pumStats(uint64_t& ops, uint64_t& tokens, uint64_t& tfawWaits, uint64_t& bankWaits,
+                  uint64_t& trrdWaits, uint64_t& refreshWaits, uint64_t& pdWaits, uint64_t& preWaits,
+                  double& tfawWaitNs, double& bankWaitNs, double& trrdWaitNs,
+                  double& refreshWaitNs, double& pdWaitNs, double& preWaitNs, uint64_t& measCycles,
+                  uint64_t& chgCycles, uint64_t& lateN, uint64_t& lateT,
+                  uint64_t& pdEntries, uint64_t& pdExits, uint64_t& spanCycles);
+    /* (1.14.19) the late-record counts alone, for a run without a PuM record
+     * (a debug-checks line; the ordinary replay's lateN_/lateT_) */
+    void pumLateStats(uint64_t& lateN, uint64_t& lateT) const {
+        lateN = lateN_; lateT = lateT_;
+    }
+    bool pumCheckFailed() const { return pumCheckFailed_; }
+
   private:
     struct Rec { uint64_t stamp; uint64_t addr; uint32_t mi; uint8_t wr; uint32_t ch; uint8_t shadow = 0; uint32_t grp = 0;
-                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; uint32_t dmab = 0; uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; uint32_t fence = 0; };   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
-    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool pfg = false; uint32_t pfTag = 0;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; uint32_t fence = 0; };   // (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
+                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; uint32_t dmab = 0; uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; uint32_t fence = 0; uint32_t pum = 0; };   /* pum: the PuM record's id (0: an ordinary access), see recordPum */   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
+    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool pfg = false; uint32_t pfTag = 0; uint64_t bank = ~0ull;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; uint32_t fence = 0; };   // (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
     /* 1.12.18 (drain the lag): a record that finds
      * its controller queue full waits at that queue's door (FIFO per channel
      * and direction) and enters the instant the controller can take it; an
@@ -364,6 +412,88 @@ class DramEpochReplay {
         uint32_t fence = 0; double fenceT = 0.0;   // (1.13.2): a flush fence it waits for; the tick its writes were done
     };
     std::map<uint32_t, CoreCL> cl_;
+    /* (1.14.19) the PuM records' state.  PumJob is one operation's plan and
+     * its place on the controller's timeline; pumRecs_ holds the plans the
+     * records name, pumJobs_ the per-bank queues (ordered by bank, then by the
+     * records' stamp order), pumAfter_ the later ordinary records held off a
+     * bank that a PuM operation owns.  pumOut_ counts each bank's accepted
+     * ordinary requests that have not completed: a primitive waits for them.
+     * All three are PIMID-side structures because Ramulator has no state for
+     * a PuM command or for a request held behind one. */
+    /* (1.14.19) the wait causes, in the controller's PumWaitCause order; the
+     * replay books each waiting tick to the cause that ends last.  A
+     * power-down exit is its own cause, separate from a refresh. */
+    enum : uint32_t {
+        kPumWaitNone = 0, kPumWaitRefresh = 1, kPumWaitPd = 2, kPumWaitPre = 3,
+        kPumWaitBank = 4, kPumWaitTrrd = 5, kPumWaitWindow = 6, kPumWaitCauses = 7
+    };
+    struct PumJob {
+        uint64_t id = 0, stamp = 0, target = 0, epoch = 0, key = 0, addr = 0;
+        uint64_t bankKey = 0;       // (1.14.19) bank key for span checks under parallel
+        uint32_t sub = 0, srcSub = 0;
+        uint32_t subLo = 0, subHi = 0;   // (1.14.19) inclusive subarray span on bankKey
+        bool hasLisa = false;
+        bool active = false;        // (1.14.19) true once this job has started its first primitive
+        uint64_t enqOrder = 0;      // (1.14.19) enqueue sequence for overlapping-span turn order
+        uint32_t mi = 0, core = ~0u, chg = 0, mode = 0, unit = 0;
+        bool out = false, hold = true;
+        uint64_t seq = 0, late = 0;   // (1.14.19) released behind the clock, DRAM ticks
+        std::vector<pimid::PumPhase> phases;
+        size_t ph = 0;
+        uint64_t left = 0;
+        bool inPrim = false;
+        uint64_t primStart = 0, primEnd = 0, dur = 0, headFrom = 0;
+        uint64_t prim0 = 0;   // (1.14.19) the first primitive's start tick
+        bool prim0Set = false;
+        uint64_t waitTicks[kPumWaitCauses] = {};
+        uint32_t waitN[kPumWaitCauses] = {};
+        uint32_t waitMask = 0;   // (1.14.19) causes this primitive has already counted; bits 7/8: the bank-wait and no-start debug prints
+    };
+    bool pumCell_ = false;
+    bool pumCfg_ = false;
+    double pumTckNs_ = 0.0;
+    /* (1.14.19) pim.pe.pum.subarrays: false = the bank is the unit of PuM
+     * occupancy (occupancy key = pumKeyOf), true = the subarray is (the bank
+     * key combined with the subarray index; a part with per-subarray
+     * row-address latches). */
+    bool pumParallel_ = false;
+    uint32_t pumSubarrays_ = 1;
+    uint32_t pumRowsPerSub_ = 1;
+    uint64_t pumNextId_ = 1;
+    uint64_t pumEnqSeq_ = 0;
+    std::map<uint64_t, PumJob> pumRecs_;                    // record id -> plan
+    std::map<uint64_t, std::deque<PumJob>> pumJobs_;        // occupancy key -> operations waiting for it
+    std::map<uint64_t, uint32_t> pumSpanCnt_;               // (1.14.19) parallel: occupancy key -> active/queued span count
+    std::map<uint64_t, std::deque<Waiting>> pumAfter_;      // occupancy key -> ordinary records that arrived after a PuM operation
+    std::map<uint64_t, uint32_t> pumOut_;                   // occupancy key -> ordinary requests accepted, not complete
+    uint64_t pumOps_ = 0, pumTokens_ = 0, pumTfawWaits_ = 0, pumBankWaits_ = 0;
+    uint64_t pumTrrdWaits_ = 0, pumRefreshWaits_ = 0, pumPdWaits_ = 0, pumPreWaits_ = 0;
+    double pumTfawWaitTicks_ = 0.0, pumBankWaitTicks_ = 0.0, pumTrrdWaitTicks_ = 0.0;
+    double pumRefreshWaitTicks_ = 0.0, pumPdWaitTicks_ = 0.0, pumPreWaitTicks_ = 0.0;
+    uint64_t pumMeasCycles_ = 0, pumChgCycles_ = 0;
+    uint64_t pumFirstRel_ = 0, pumLastDone_ = 0;   // (1.14.19) the PuM span's ends, DRAM ticks
+    bool pumSpanSet_ = false;
+    bool pumFinalSaid_ = false;
+    /* (1.14.19) the debug checks' one-replay/one-finalize assertion: every
+     * epoch the cut replays and every epoch whose price is finalized, once */
+    std::set<uint64_t> dbgReplayed_, dbgFinalized_;
+    uint64_t dbgReplayTwice_ = 0, dbgFinalTwice_ = 0;
+    uint64_t pumOperandSpan_ = 0;   // (1.14.19) debug check: operands outside one subarray
+    std::atomic<uint64_t> subRowWrap_{0}, subRowWrapRoi_{0};   // (1.14.19) debug check: unit-local rows >= rows per subarray wrapped by SUBARRAY fold
+    bool pumCheckFailed_ = false;
+    bool pumCheckFailSaid_ = false;
+    uint64_t pumKeyOf(uint64_t addr) const;
+    uint64_t pumOccOf(uint64_t addr) const;
+    uint64_t pumOccKey(uint64_t bankKey, uint32_t sub) const;
+    uint32_t pumRowOf(uint64_t addr) const;
+    uint32_t pumSubarrayOf(uint64_t addr) const;
+    void feedWaiting(Waiting& w);
+    void pumEnqueue(const Waiting& w);
+    void pumTick();
+    void pumDone(std::map<uint64_t, std::deque<PumJob>>::iterator it);
+    void pumFlush(uint64_t key);
+    uint64_t pumHeldCount() const;
+
     std::multimap<std::pair<uint64_t, uint64_t>, Waiting> rel_;   // (tick, order) -> a released record, fed at that tick
     uint64_t relSeq_ = 0, clHeld_ = 0;
     static constexpr uint32_t kRecCores = 4096;
@@ -462,7 +592,8 @@ class DramEpochReplay {
     bool hostDataBus_ = false, hdbReported_ = false;   // (1.12.169): the host data bus (bank-parallel DDR5) and its report line
     std::map<uint32_t, std::pair<uint32_t, uint64_t>> grpLat_;   // host request -> (copies outstanding, slowest latency)
     std::vector<int> counts_;     // Ramulator level counts (channel first, column last)
-    int rowIdx_ = -1, colIdx_ = -1;
+    int rowIdx_ = -1, colIdx_ = -1, bankIdx_ = -1;
+    uint64_t pumLowCount_ = 1;    // (1.14.19) levels below the bank: the key's divisor
     uint64_t colCount_ = 1;       // column addresses per row at the transfer granularity
     uint32_t txBits_ = 0;         // log2(bytes per column access)
     uint64_t banksPerChannel_ = 1;

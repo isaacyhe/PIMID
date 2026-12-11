@@ -322,6 +322,18 @@ struct GlobSimInfo {
          * instantiates). The PE row count folds a row number onto them as the replay does. 0 = not sent: the
          * row count keeps the whole row number. */
         uint32_t dramRowsPerBank = 0;
+        /* (1.14.19) the PuM command model's part facts and the run's PuM keys
+         * (pim.pe.pum.*): whether the cell uses the command model, the tFAW
+         * accounting mode and k, the LISA option, and the timing and energy
+         * values the command scheduler prices from. 0/false until the emitter
+         * sends them; the engine then stays off. */
+        bool pumCommand = false, pumCell = false, pumRequireAlloc = true, pumLisa = false, pumSubarrayParallel = false;
+        uint32_t pumTfawMode = 0;
+        double pumTfawK = 0.22, pumAapOverheadNs = 4.0;
+        double pumTckNs = 0.0, pumActPrechargeNJ = 0.0, pumArrayReadNJ = 0.0, pumArrayWriteNJ = 0.0;
+        int pumNRAS = 0, pumNRP = 0, pumNRRD = 0, pumNFAW = 0;
+        uint32_t pumRowBytes = 0, pumRowStrideBytes = 0, pumRowsPerBank = 0;
+        uint32_t pumSubarraysPerBank = 0, pumBanksPerDevice = 0, pumReservedRows = 16;
         uint32_t hostInterleaveBytes = 4096;   // (1.12.282): memory.controller.host_interleave_bytes (pe_memory_interface.h hostTarget)
         /* (1.12.276): the memory technology's timing rules (src/main.cpp resolves them from the part record or the run's
          * YAML, pim.mc.*): the channel level is the device, so the bank-parallel controller keeps its timing there; the

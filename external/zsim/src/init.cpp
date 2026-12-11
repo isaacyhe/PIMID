@@ -44,6 +44,7 @@ using namespace std;
 #include "debug_zsim.h"
 #include "pe_memory_interface.h"
 #include "dram_epoch_replay.h"   // 1.11.98
+#include "pum_model.h"           // (1.14.19): the PuM command model
 #include "event_queue.h"
 #include "filter_cache.h"
 #include "galloc.h"
@@ -748,6 +749,53 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.dramRowBytes = config.get<uint32_t>("sys.hierarchy.dramRowBytes", 0);  // 1.11.52 (D003)
         zinfo->hierarchy.dramRowStrideBytes = config.get<uint32_t>("sys.hierarchy.dramRowStrideBytes", 0);  // 1.11.91
         zinfo->hierarchy.dramRowsPerBank = config.get<uint32_t>("sys.hierarchy.dramRowsPerBank", 0);  // (1.12.268)
+        /* (1.14.19) the PuM command model's part facts and the run's PuM keys. */
+        zinfo->hierarchy.pumCommand = config.get<bool>("sys.hierarchy.pumCommand", false);
+        zinfo->hierarchy.pumCell = config.get<bool>("sys.hierarchy.pumCell", false);
+        zinfo->hierarchy.pumRequireAlloc = config.get<bool>("sys.hierarchy.pumRequireAlloc", true);
+        zinfo->hierarchy.pumLisa = config.get<bool>("sys.hierarchy.pumLisa", false);
+        zinfo->hierarchy.pumSubarrayParallel = config.get<bool>("sys.hierarchy.pumSubarrayParallel", false);
+        zinfo->hierarchy.pumTfawMode = config.get<uint32_t>("sys.hierarchy.pumTfawMode", 0);
+        zinfo->hierarchy.pumTfawK = config.get<double>("sys.hierarchy.pumTfawK", 0.22);
+        zinfo->hierarchy.pumAapOverheadNs = config.get<double>("sys.hierarchy.pumAapOverheadNs", 4.0);
+        zinfo->hierarchy.pumTckNs = config.get<double>("sys.hierarchy.pumTckNs", 0.0);
+        zinfo->hierarchy.pumActPrechargeNJ = config.get<double>("sys.hierarchy.pumActPrechargeNJ", 0.0);
+        zinfo->hierarchy.pumArrayReadNJ = config.get<double>("sys.hierarchy.pumArrayReadNJ", 0.0);
+        zinfo->hierarchy.pumArrayWriteNJ = config.get<double>("sys.hierarchy.pumArrayWriteNJ", 0.0);
+        zinfo->hierarchy.pumNRAS = config.get<uint32_t>("sys.hierarchy.pumNRAS", 0);
+        zinfo->hierarchy.pumNRP = config.get<uint32_t>("sys.hierarchy.pumNRP", 0);
+        zinfo->hierarchy.pumNRRD = config.get<uint32_t>("sys.hierarchy.pumNRRD", 0);
+        zinfo->hierarchy.pumNFAW = config.get<uint32_t>("sys.hierarchy.pumNFAW", 0);
+        zinfo->hierarchy.pumRowBytes = config.get<uint32_t>("sys.hierarchy.pumRowBytes", 0);
+        zinfo->hierarchy.pumRowStrideBytes = config.get<uint32_t>("sys.hierarchy.pumRowStrideBytes", 0);
+        zinfo->hierarchy.pumRowsPerBank = config.get<uint32_t>("sys.hierarchy.pumRowsPerBank", 0);
+        zinfo->hierarchy.pumSubarraysPerBank = config.get<uint32_t>("sys.hierarchy.pumSubarraysPerBank", 0);
+        zinfo->hierarchy.pumBanksPerDevice = config.get<uint32_t>("sys.hierarchy.pumBanksPerDevice", 0);
+        zinfo->hierarchy.pumReservedRows = config.get<uint32_t>("sys.hierarchy.pumReservedRows", 16);
+        if (zinfo->hierarchy.pumCommand) {
+            pimid::PumTech pt;
+            pt.valid = true;
+            pt.tckNs = zinfo->hierarchy.pumTckNs;
+            pt.nRAS = zinfo->hierarchy.pumNRAS;
+            pt.nRP = zinfo->hierarchy.pumNRP;
+            pt.nRRD = zinfo->hierarchy.pumNRRD;
+            pt.nFAW = zinfo->hierarchy.pumNFAW;
+            pt.aapOverheadNs = zinfo->hierarchy.pumAapOverheadNs;
+            pt.rowBytes = zinfo->hierarchy.pumRowBytes ? zinfo->hierarchy.pumRowBytes : zinfo->hierarchy.dramRowBytes;
+            pt.rowStrideBytes = zinfo->hierarchy.pumRowStrideBytes ? zinfo->hierarchy.pumRowStrideBytes : zinfo->hierarchy.dramRowStrideBytes;
+            pt.rowsPerBank = zinfo->hierarchy.pumRowsPerBank;
+            pt.subarraysPerBank = zinfo->hierarchy.pumSubarraysPerBank;
+            pt.banksPerDevice = zinfo->hierarchy.pumBanksPerDevice;
+            pt.actPrechargeNJ = zinfo->hierarchy.pumActPrechargeNJ;
+            pt.arrayReadNJ = zinfo->hierarchy.pumArrayReadNJ;
+            pt.arrayWriteNJ = zinfo->hierarchy.pumArrayWriteNJ;
+            pt.tfawK = zinfo->hierarchy.pumTfawK;
+            pt.tfawMode = (int)zinfo->hierarchy.pumTfawMode;
+            pt.lisa = zinfo->hierarchy.pumLisa;
+            pt.subarrayParallel = zinfo->hierarchy.pumSubarrayParallel;
+            pt.reservedRows = zinfo->hierarchy.pumReservedRows;
+            pimid::pumEngine().configure(pt);
+        }
         zinfo->hierarchy.hostInterleaveBytes = config.get<uint32_t>("sys.hierarchy.hostInterleaveBytes", 4096);  // (1.12.282)
         zinfo->hierarchy.dramChannelIsDevice = config.get<bool>("sys.hierarchy.dramChannelIsDevice", false);   // (1.12.276)
         zinfo->hierarchy.dramChannelIsDeviceFromYaml = config.get<bool>("sys.hierarchy.dramChannelIsDeviceFromYaml", false);

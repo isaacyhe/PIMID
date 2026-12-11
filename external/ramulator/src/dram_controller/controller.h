@@ -90,6 +90,41 @@ class IDRAMController : public Clocked<IDRAMController> {
     virtual void pimid_out_totals(uint64_t& /*hits*/, uint64_t& /*misses*/, uint64_t& /*conflicts*/,
                                   uint64_t& /*activates*/, uint64_t& /*hostActs*/) const {}
 
+    /* PIMID (1.14.19): one PuM primitive on this controller's clock.  Called by
+     * the replay when the bank's earlier requests are done.  The controller
+     * closes an open row (one PRE at the part's tRP, obeying tRAS/tWR/tRTP as
+     * Ramulator does) and then, when the part's own ACT constraint, the
+     * controller's activation ledger weighted tokens and tRRD allow it, starts
+     * the primitive: its activation enters the node's timing history
+     * (pimid_pum_timing) and its bank is held for durTicks.  Returns true when
+     * the primitive started, with end = its completion tick; false when the
+     * caller must try again at a later tick (the controller may have issued a
+     * PRE and returned false).  sub_lo/sub_hi bound the subarrays the
+     * primitive occupies (a LISA copy spans its source to its destination
+     * inclusive); -1 lets the controller derive the subarray from the
+     * address.  A controller without the overlay returns false. */
+    virtual bool pimid_pum_try(const AddrVec_t& a, uint32_t tokens_milli, int mode,
+                               Clk_t dur_ticks, Clk_t& end, int& cause, Clk_t& cause_at,
+                               int sub_lo, int sub_hi) { return false; }
+    /* (1.14.19) the per-subarray debug checks (parallel occupancy): primitive
+     * pairs that overlapped in one subarray, refresh commands issued while a
+     * held subarray they cover was busy, ordinary commands issued to a held
+     * subarray, the PREs a primitive issued to close an open row, and
+     * parallel PuM ACTs that violated a subarray's own nRC or nRP. */
+    virtual void pimid_pum_checks(uint64_t& /*primOverlap*/, uint64_t& /*refOverlap*/,
+                                  uint64_t& /*ordOverlap*/, uint64_t& /*preClosed*/,
+                                  uint64_t& /*subTimingViol*/) const {}
+    /* the level the activation window sits at (see IDRAM::pimid_window_level) */
+    virtual int pimid_pum_window_level() { return -1; }
+    /* (1.14.19) the refresh commands issued while the run had a PuM cell and
+     * how many of them overlapped a primitive's bank hold (a debug check:
+     * must be 0), and the ordinary ACTs the PuM gate held by cause. */
+    virtual void pimid_pum_refresh(uint64_t& /*cmds*/, uint64_t& /*overlaps*/) const {}
+    virtual void pimid_pum_gate(uint64_t& /*window*/, uint64_t& /*trrd*/) const {}
+    /* (1.14.19) the power-down entries a PuM primitive caused and the exits a
+     * primitive took (its tXP wait). */
+    virtual void pimid_pum_pd(uint64_t& /*entries*/, uint64_t& /*exits*/) const {}
+
     /**
      * @brief       Ticks the memory controller.
      * 

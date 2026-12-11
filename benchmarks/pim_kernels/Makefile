@@ -22,7 +22,7 @@ MPICXX   ?= mpicxx
 OUT      ?= $(BENCHDIR)
 SUBDIR   ?=
 SUBDIRARG = $(if $(SUBDIR),/$(SUBDIR),)
-CXXFLAGS := -std=c++11 -O2 -Wall -I$(ZSIM_HOOKS)
+CXXFLAGS := -std=c++11 -O2 -Wall -I$(ZSIM_HOOKS) -I$(BENCHDIR)../include
 OMPFLAGS := -fopenmp
 # 1.12.18 (bind at load): every symbol is bound before main
 # (no lazy-binding resolution inside the ROI); the simulator also sets
@@ -34,7 +34,6 @@ MPI_INC     ?=
 MPI_LDFLAGS ?=
 
 KERNELS := stream_triad vector_add gemv spmv_csr bfs histogram reduction stencil_2d pointer_chase
-
 # Targets per kernel
 SERIAL_BINS := $(foreach k,$(KERNELS),$(OUT)$(k)$(SUBDIRARG)/$(k))
 OMP_BINS    := $(foreach k,$(KERNELS),$(OUT)$(k)$(SUBDIRARG)/$(k)_omp)
@@ -49,7 +48,7 @@ HAS_MPI := $(shell command -v $(MPICXX) >/dev/null 2>&1 && echo yes || echo no)
 
 .PHONY: all clean serial omp mpi
 
-all: serial omp
+all: serial omp pum
 ifeq ($(HAS_MPI),yes)
 all: mpi
 else
@@ -91,5 +90,53 @@ $(OUT)mpi_micro$(SUBDIRARG)/mpi_micro_mpi: $(BENCHDIR)mpi_micro/mpi_micro_mpi.c 
 	@mkdir -p $(OUT)mpi_micro$(SUBDIRARG)
 	$(MPICXX) $(CXXFLAGS) $(MPI_INC) $(LDFLAGS) -o $@ $< $(MPI_LDFLAGS)
 
+# (1.14.19) the PuM variants: the integer baselines, the API kernels and the
+# per-operation microbenchmark.  The sources include pimid_pum.h, which is
+# header-only, so they build with the same flags as every other kernel.
+PUM_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32 \
+            $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum \
+            $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32 \
+            $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum \
+            $(OUT)bfs$(SUBDIRARG)/bfs_pum \
+            $(OUT)pum_micro$(SUBDIRARG)/pum_micro
+
+pum: $(PUM_BINS)
+
+$(OUT)vector_add$(SUBDIRARG)/vector_add_i32: $(BENCHDIR)vector_add/vector_add_i32.c $(KERNEL_HDRS)
+	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum: $(BENCHDIR)vector_add/vector_add_i32_pum.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32: $(BENCHDIR)stream_triad/stream_triad_i32.c $(KERNEL_HDRS)
+	@mkdir -p $(OUT)stream_triad$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum: $(BENCHDIR)stream_triad/stream_triad_i32_pum.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)stream_triad$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)bfs$(SUBDIRARG)/bfs_pum: $(BENCHDIR)bfs/bfs_pum.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)bfs$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)pum_micro$(SUBDIRARG)/pum_micro: $(BENCHDIR)pum_micro/pum_micro.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)pum_micro$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+
+# (1.14.19) the multi-PE PuM kernels: an OpenMP variant per kernel
+# (one PuM operation per thread on that PE) and an MPI variant per rank.
+PUM_OMP_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_omp \
+                $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum_omp
+PUM_MPI_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_mpi
+omp: $(PUM_OMP_BINS)
+mpi: $(PUM_MPI_BINS)
+$(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_omp: $(BENCHDIR)vector_add/vector_add_i32_pum_omp.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum_omp: $(BENCHDIR)stream_triad/stream_triad_i32_pum_omp.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)stream_triad$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_mpi: $(BENCHDIR)vector_add/vector_add_i32_pum_mpi.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
+	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
+	$(MPICXX) $(CXXFLAGS) $(MPI_INC) $(LDFLAGS) -o $@ $< $(MPI_LDFLAGS)
+
 clean:
-	rm -f $(SERIAL_BINS) $(OMP_BINS) $(MPI_BINS) $(MICRO_BINS)
+	rm -f $(SERIAL_BINS) $(OMP_BINS) $(MPI_BINS) $(MICRO_BINS) $(PUM_BINS) $(PUM_OMP_BINS) $(PUM_MPI_BINS)

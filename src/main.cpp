@@ -3627,6 +3627,7 @@ static const char* kSchemaPaths[] = {
     "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.isa_profile", "pim.pe.isa_profile.file",
     "pim.pe.isa_profile.in_order", "pim.pe.isa_profile.ooo", "pim.pe.issue_width", "pim.pe.lanes",
     "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
+    "pim.pe.pum.model", "pim.pe.pum.lisa", "pim.pe.pum.subarrays", "pim.pe.pum.tfaw_mode", "pim.pe.pum.tfaw_k", "pim.pe.pum.require_alloc", "pim.pe.pum.emu_max_insns",   // (1.14.19)
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
     "power.models.clock_network", "power.models.dram_activates_counted", "power.models.dram_bank_open_measured", "power.models.dram_dbi", "power.models.dram_data_pattern", "power.models.dram_refresh_counted", "power.models.mc_command_ops",
@@ -4172,6 +4173,14 @@ struct UnifiedConfig {
     int    alu_operand_width;      // operand bit-width (default 32)
     double alu_energy_factor;      // per-op energy scale for reporting (default 1.0)
     bool   alu_bit_serial = false; // bit-serial datapath (false = parallel; default)
+    /* (1.14.19) pim.pe.pum.*: the PuM model selection and its sweep knobs. */
+    std::string pum_model = "auto";            /* auto | command | factor */
+    bool   pum_lisa = false;                   /* LISA inter-subarray copy path */
+    std::string pum_subarrays = "serial";      /* serial | parallel: the unit of PuM occupancy */
+    std::string pum_tfaw_mode = "weighted";    /* weighted | per_primitive | per_wordline | exempt */
+    double pum_tfaw_k = 0.22;                  /* tokens per additional wordline */
+    bool   pum_require_alloc = true;
+    int    pum_emu_max_insns = 16000000;
 
     // In-order PE issue width (pim.pe.issue_width; in_order_core only).
     // Default 2 (dual-issue) = the core's historical hardcoded value, so
@@ -10474,6 +10483,12 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
         uint32_t row_stride = 0;
         uint64_t row_rows = 0;   // (1.12.268): the preset's rows per bank (the one row rule's fold)
         std::string stride_why;
+        /* (1.14.19) the part facts the PuM scheduler needs, read while the
+         * wrapper is alive (the emission block below uses these). */
+        bool pumPoValid = false;
+        int pumNRAS = 0, pumNRP = 0, pumNRRD = 0, pumNFAW = 0;
+        double pumTck = 0.0, pumActNJ = 0.0, pumReadNJ = 0.0, pumWriteNJ = 0.0;
+        uint32_t pumBanks = 0;
         const bool is_dram = (mt == "DDR3" || mt == "DDR4" || mt == "DDR5" ||
                               mt == "LPDDR5" || mt == "GDDR6" || mt == "HBM2" || mt == "HBM3");
         if (is_dram) {
@@ -10483,7 +10498,26 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 rb.setAnchorQuiet(true);
                 rb.initialize();
                 const auto& po = rb.getPresetOrganization();
+                pumPoValid = po.valid;
                 if (po.valid) {
+                    pumTck = rb.getTckNs();
+                    pumNRAS = rb.getTimingCycles("nRAS");
+                    pumNRP = rb.getTimingCycles("nRP");
+                    pumNRRD = rb.getTimingCycles("nRRDS") >= 0 ? rb.getTimingCycles("nRRDS")
+                                                              : rb.getTimingCycles("nRRD");
+                    pumNFAW = rb.getTimingCycles("nFAW");
+                    /* the empty-config oracle answers -1; a wrapper with the
+                     * run's Ramulator YAML has the instantiated part's values.
+                     * Fall back to the transcribed preset where it has them. */
+                    if (pumNRAS < 0) pumNRAS = rb.getPresetTiming().nRAS;
+                    if (pumNRP < 0) pumNRP = rb.getPresetTiming().nRP;
+                    if (pumNRRD < 0) pumNRRD = 0;
+                    if (pumNFAW < 0) pumNFAW = 0;
+                    if (!(pumTck > 0.0)) pumTck = rb.getPresetTiming().tCK_ns();
+                    pumActNJ = rb.getActivatePrechargeEnergyNJ();
+                    pumReadNJ = rb.getArrayReadEnergyNJ();
+                    pumWriteNJ = rb.getArrayWriteEnergyNJ();
+                    pumBanks = (uint32_t)(rb.getBanksPerBankGroup() * rb.getBankGroupsPerChip());
                     row_bytes = static_cast<uint32_t>(po.rowBytes());
                     const int dev = rb.getDevicesPerAccess();
                     row_stride = static_cast<uint32_t>(rb.getRowStrideBytes());
@@ -10518,6 +10552,69 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
         out << "        dramRowBytes = " << row_bytes << ";\n";
         out << "        dramRowStrideBytes = " << row_stride << ";\n";   // 1.11.91
         out << "        dramRowsPerBank = " << row_rows << ";\n";   // (1.12.268): the PE row count folds onto the replay's rows
+        /* (1.14.19) the PuM design point and the command model's part facts.
+         * A PuM design point is an alu_core at SUBARRAY or BANK placement with
+         * access_factor 0 on a DRAM technology.  auto selects the command
+         * model there and the factor model elsewhere; command on a non-PuM
+         * cell is refused; factor forces the factor model everywhere. */
+        {
+            const bool pumCell = (config.pe_type == "alu_core") &&
+                                 (config.placement_level == "SUBARRAY" || config.placement_level == "BANK") &&
+                                 config.alu_access_factor == 0.0 && is_dram;
+            const bool command = (config.pum_model == "command") ||
+                                 (config.pum_model == "auto" && pumCell);
+            if (config.pum_model == "command" && !pumCell) {
+                std::cerr << "[config] FATAL: pim.pe.pum.model: command is set, but this is not a PuM design point "
+                             "(alu_core at SUBARRAY/BANK placement, access_factor 0, DRAM memory); the command model "
+                             "cannot be claimed here." << std::endl;
+                std::exit(2);
+            }
+            /* (1.14.19) The subarray setting changes the unit of PuM
+             * occupancy, so it needs the command model: the factor model has
+             * no occupancy to change and a silent no-op is refused. */
+            if (config.pum_subarrays == "parallel" && !command) {
+                std::cerr << "[config] FATAL: pim.pe.pum.subarrays: parallel needs the PuM command model in effect; "
+                             "this cell resolves pim.pe.pum.model to factor, which has no PuM occupancy to make "
+                             "per-subarray." << std::endl;
+                std::exit(2);
+            }
+            if (pumCell || config.pum_model != "auto")
+                std::cout << "  [config] pim.pe.pum.model: " << config.pum_model << " -> "
+                          << (command ? "command" : "factor") << " ("
+                          << (pumCell ? "a PuM design point: alu_core, " + config.placement_level +
+                                        " placement, access_factor 0, " + config.memory_tech
+                                      : std::string("not a PuM design point"))
+                          << ")" << std::endl;
+            out << "        pumCell = " << (pumCell ? "true" : "false") << ";\n";
+            out << "        pumCommand = " << (command ? "true" : "false") << ";\n";
+            if (pumCell) {
+                out << "        pumLisa = " << (config.pum_lisa ? "true" : "false") << ";\n";
+                out << "        pumSubarrayParallel = " << (config.pum_subarrays == "parallel" ? "true" : "false") << ";\n";
+                out << "        pumTfawMode = "
+                    << (config.pum_tfaw_mode == "per_primitive" ? 1 :
+                        config.pum_tfaw_mode == "per_wordline" ? 2 :
+                        config.pum_tfaw_mode == "exempt" ? 3 : 0) << ";\n";
+                out << "        pumTfawK = " << config.pum_tfaw_k << ";\n";
+                out << "        pumRequireAlloc = " << (config.pum_require_alloc ? "true" : "false") << ";\n";
+                out << "        pumReservedRows = 16;\n";
+                out << "        pumAapOverheadNs = 4.0;\n";
+            }
+            if (command && pumPoValid) {
+                out << "        pumTckNs = " << pumTck << ";\n";
+                out << "        pumNRAS = " << pumNRAS << ";\n";
+                out << "        pumNRP = " << pumNRP << ";\n";
+                out << "        pumNRRD = " << pumNRRD << ";\n";
+                out << "        pumNFAW = " << pumNFAW << ";\n";
+                out << "        pumRowBytes = " << row_bytes << ";\n";
+                out << "        pumRowStrideBytes = " << row_stride << ";\n";
+                out << "        pumRowsPerBank = " << row_rows << ";\n";
+                out << "        pumSubarraysPerBank = " << config.subarrays_per_bank << ";\n";
+                out << "        pumBanksPerDevice = " << pumBanks << ";\n";
+                out << "        pumActPrechargeNJ = " << pumActNJ << ";\n";
+                out << "        pumArrayReadNJ = " << pumReadNJ << ";\n";
+                out << "        pumArrayWriteNJ = " << pumWriteNJ << ";\n";
+            }
+        }
         {   // (1.12.282): the host layout on the shared array, from the run's YAML or the part record (hostInterleaveOf)
             std::string hsrc;
             const int hib = hostInterleaveOf(config, hsrc);
@@ -24057,6 +24154,39 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
             }
             config.alu_bit_serial = yamlBool(root["pim"]["pe"]["bit_serial"], config.alu_bit_serial, sc.pfx + "pim.pe.bit_serial");
             config.alu_energy_factor = yamlDouble(root["pim"]["pe"]["energy_factor"], config.alu_energy_factor, sc.pfx + "pim.pe.energy_factor");
+            /* (1.14.19) the PuM keys: model auto|command|factor, the LISA
+             * copy option, and the tFAW accounting mode and k. */
+            if (root["pim"]["pe"]["pum"]) {
+                const YAML::Node pn = root["pim"]["pe"]["pum"];
+                config.pum_model = yamlString(pn["model"], config.pum_model, sc.pfx + "pim.pe.pum.model");
+                if (config.pum_model != "auto" && config.pum_model != "command" && config.pum_model != "factor") {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "pim.pe.pum.model = " << config.pum_model
+                              << ": the values are auto, command and factor." << std::endl;
+                    std::exit(2);
+                }
+                config.pum_lisa = yamlBool(pn["lisa"], config.pum_lisa, sc.pfx + "pim.pe.pum.lisa");
+                config.pum_subarrays = yamlString(pn["subarrays"], config.pum_subarrays, sc.pfx + "pim.pe.pum.subarrays");
+                if (config.pum_subarrays != "serial" && config.pum_subarrays != "parallel") {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "pim.pe.pum.subarrays = " << config.pum_subarrays
+                              << ": the values are serial and parallel." << std::endl;
+                    std::exit(2);
+                }
+                config.pum_tfaw_mode = yamlString(pn["tfaw_mode"], config.pum_tfaw_mode, sc.pfx + "pim.pe.pum.tfaw_mode");
+                if (config.pum_tfaw_mode != "weighted" && config.pum_tfaw_mode != "per_primitive" &&
+                    config.pum_tfaw_mode != "per_wordline" && config.pum_tfaw_mode != "exempt") {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "pim.pe.pum.tfaw_mode = " << config.pum_tfaw_mode
+                              << ": the values are weighted, per_primitive, per_wordline and exempt." << std::endl;
+                    std::exit(2);
+                }
+                config.pum_tfaw_k = yamlDouble(pn["tfaw_k"], config.pum_tfaw_k, sc.pfx + "pim.pe.pum.tfaw_k");
+                if (!(config.pum_tfaw_k >= 0.0) || config.pum_tfaw_k > 4.0) {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "pim.pe.pum.tfaw_k = " << config.pum_tfaw_k
+                              << ": it must be in [0, 4] (tokens per additional wordline)." << std::endl;
+                    std::exit(2);
+                }
+                config.pum_require_alloc = yamlBool(pn["require_alloc"], config.pum_require_alloc, sc.pfx + "pim.pe.pum.require_alloc");
+                config.pum_emu_max_insns = yamlInt(pn["emu_max_insns"], config.pum_emu_max_insns, sc.pfx + "pim.pe.pum.emu_max_insns");
+            }
             // In-order PE issue width (in_order_core only; default 2)
             config.inorder_issue_width = yamlInt(root["pim"]["pe"]["issue_width"], config.inorder_issue_width, sc.pfx + "pim.pe.issue_width");
             /* 1.12.2: a width outside 1..6 is refused, as

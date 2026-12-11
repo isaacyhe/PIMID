@@ -118,6 +118,14 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     syncP_.reset(new std::atomic<uint8_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) syncP_[k].store(0);   // (1.12.189)
     seqA_.reset(new uint64_t[kRecCores]()); maxS_.reset(new uint64_t[kRecCores]());   // (1.12.216): see settleMark
     hostOnly_ = hostOnly;   // 1.12.18
+    pumCell_ = zinfo && zinfo->hierarchy.pumCommand;   // (1.14.19): a command-model cell counts its banks' accepted requests from the start
+    /* (1.14.19) pim.pe.pum.subarrays: parallel replaces the bank with the
+     * subarray as the unit of PuM occupancy.  The subarray count is the part's
+     * structural L0 count (rows per bank / rows per subarray), the same one
+     * the emitter sends as pumSubarraysPerBank and pimid_pum_alloc uses for
+     * its alignment. */
+    pumParallel_ = pumCell_ && zinfo->hierarchy.pumSubarrayParallel;
+    pumSubarrays_ = std::max<uint32_t>(1, zinfo->hierarchy.pumSubarraysPerBank);
     {   /* 1.12.17: message passing (thread-MPI) replays in cut mode */
         const char* r = getenv("PIMID_MPI_RANKS");
         cutMode_ = (r && atoi(r) > 1 && !getenv("PIMID_MPI_RANK") && !getenv("PIMID_SYSTEM_MODE"));   // OS mode: one process
@@ -169,6 +177,19 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         pdOn_ = true;
     }
     if (bankPar) config["MemorySystem"]["Controller"]["pimid_bank_parallel"] = true;
+    /* (1.14.19) a command-model cell fills the PuM activation ledger from its
+     * first ordinary ACT, so the first primitive joins the window those ACTs
+     * already occupy; any other cell never touches the ledger.  Under
+     * pim.pe.pum.subarrays: parallel the controller also keys the primitive's
+     * occupancy by subarray and needs the part's subarray count. */
+    if (!hostOnly_ && zinfo && zinfo->hierarchy.pumCommand) {
+        config["MemorySystem"]["Controller"]["pimid_pum_cell"] = true;
+        if (zinfo->hierarchy.pumSubarrayParallel) {
+            config["MemorySystem"]["Controller"]["pimid_pum_parallel"] = true;
+            config["MemorySystem"]["Controller"]["pimid_pum_subarrays"] =
+                (int)std::max<uint32_t>(1, zinfo->hierarchy.pumSubarraysPerBank);
+        }
+    }
     /* (1.12.169): a host column command crosses the DIMM data bus, which the bank-parallel controller does not model for the PEs
      * (their data stays in the chip). DDR5 only: the standard whose DIMM sub-channel bus the host baselines and co-sim hosts share. */
     hostDataBus_ = bankPar && dimpl == "DDR5";
@@ -181,6 +202,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         Ramulator::IDRAM* d = sys_->get_ifce<Ramulator::IDRAM>();
         counts_.assign(d->m_organization.count.begin(), d->m_organization.count.end());
         rowIdx_ = d->m_levels("row");
+        bankIdx_ = d->m_levels.contains("bank") ? d->m_levels("bank") : -1;   // (1.14.19) the PuM occupancy's unit
         /* (1.12.268): the PE row count folds a row number onto the rows per bank the emitter sent; the composition
          * below folds it onto this organisation's. One row rule needs one count. */
         if (!hostOnly_ && zinfo->hierarchy.dramRowsPerBank > 0 &&
@@ -193,6 +215,15 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         colCount_ = (uint64_t)std::max(1, counts_[colIdx_] / prefetch);
         const uint32_t txBytes = (uint32_t)std::max(1, prefetch * d->m_channel_width / 8);
         while ((1u << txBits_) < txBytes) txBits_++;
+        pumLowCount_ = 1;
+        for (int l = bankIdx_ + 1; l < colIdx_; l++) pumLowCount_ *= (uint64_t)std::max(1, counts_[l]);
+        pumLowCount_ *= colCount_;
+        /* (1.14.19) rows of one subarray: the part's rows per bank divided by
+         * its subarray count.  pimid_pum_alloc aligns a block to this many rows
+         * times the part's page, so an operation's operands share a subarray
+         * when they come from one allocation. */
+        pumRowsPerSub_ = std::max<uint32_t>(1, (uint32_t)((uint64_t)std::max(1, counts_[rowIdx_]) /
+                                                         (uint64_t)std::max<uint32_t>(1, pumSubarrays_)));
         banksPerChannel_ = 1;
         for (int i = 1; i < rowIdx_; i++) banksPerChannel_ *= (uint64_t)std::max(1, counts_[i]);
         if (bankPar) {
@@ -338,6 +369,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         panic("DramEpochReplay %s: no DRAM clock (tCK %.3f ns, core %.3f ns)", name, tck, corePeriodNs);
     ticksPerCycle_ = corePeriodNs / tck;
     coreFreqHz_ = coreFreqHz; tckNs_ = tck;   // 1.12.18: the run time's clock may be another node's
+    pumTckNs_ = tck;                          // (1.14.19) the DRAM clock's ns, for a part record without one
     miRd_.assign(numMIs_, nullptr); miWr_.assign(numMIs_, nullptr);   // 1.12.18
     miPriced_.assign(numMIs_, nullptr); miChgLat_.assign(numMIs_, nullptr);   // (1.12.153)
     outPriced_.assign(numMIs_, 0); outChgLat_.assign(numMIs_, 0); outPricedApplied_.assign(numMIs_, 0); outChgLatApplied_.assign(numMIs_, 0);
@@ -351,7 +383,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
      * standards are not validated: they keep the single instance. */
     /* (1.12.189): the closed-loop replay holds a core's next access until an earlier one completes, which can be on the
      * other channel: it runs the single instance */
-    if (cutMode_ && !hostOnly_ && dimpl == "DDR5" && counts_.size() > 1 && counts_[0] == 2 && !(getenv("PIMID_REPLAY_SERIAL") && atoi(getenv("PIMID_REPLAY_SERIAL"))) && !clOn()) {
+    if (cutMode_ && !hostOnly_ && dimpl == "DDR5" && counts_.size() > 1 && counts_[0] == 2 && !(getenv("PIMID_REPLAY_SERIAL") && atoi(getenv("PIMID_REPLAY_SERIAL"))) && !clOn() && !zinfo->hierarchy.pumCommand) {
         YAML::Node one = YAML::Clone(config);
         one["MemorySystem"]["DRAM"]["org"]["channel"] = 1;
         uint64_t stride = 1;
@@ -531,7 +563,27 @@ uint64_t DramEpochReplay::composeAddr(uint32_t unit, uint32_t slot, uint64_t row
     std::vector<uint64_t> lv((size_t)rowIdx_, 0);
     for (int i = rowIdx_ - 1; i >= 1; i--) { const uint64_t c = (uint64_t)std::max(1, counts_[i]); lv[i] = flat % c; flat /= c; }
     for (int i = 1; i < rowIdx_; i++) addr = addr * (uint64_t)std::max(1, counts_[i]) + lv[i];
-    addr = addr * (uint64_t)std::max(1, counts_[rowIdx_]) + (row % (uint64_t)std::max(1, counts_[rowIdx_]));
+    uint64_t compRow = row;
+    static const bool unitLocalRows = []() {
+        const char* e = std::getenv("PIMID_PAGE_ROWS");
+        return !e || !e[0] || std::strcmp(e, "address") != 0;
+    }();
+    const uint32_t subCnt = std::max<uint32_t>(1, h.subarraysPerBank);
+    const uint64_t rps = std::max<uint64_t>(1, (uint64_t)std::max(1, counts_[rowIdx_]) / (uint64_t)subCnt);
+    if (!hostOnly_ && h.placementLevel == 0 && subCnt > 1 && unitLocalRows) {
+        /* (1.14.19) At SUBARRAY placement under touch_order/address_free, each
+         * unit is one subarray and row is that unit's local row; place it in
+         * the unit's own subarray of the bank in both serial and parallel so
+         * units of one bank do not alias onto subarray 0 and conflict on the
+         * bank's row buffer. */
+        const uint64_t sub = (uint64_t)std::max(0, pos.subarray) % (uint64_t)subCnt;
+        if (row >= rps && pimid::debugChecks()) {
+            subRowWrap_.fetch_add(1, std::memory_order_relaxed);
+            if (roiMarked_) subRowWrapRoi_.fetch_add(1, std::memory_order_relaxed);
+        }
+        compRow = sub * rps + (row % rps);
+    }
+    addr = addr * (uint64_t)std::max(1, counts_[rowIdx_]) + (compRow % (uint64_t)std::max(1, counts_[rowIdx_]));
     const uint64_t col = ((lineAddr << lineBits_) >> txBits_) % colCount_;
     addr = addr * colCount_ + col;
     if (chOut) *chOut = (uint32_t)ch;
@@ -858,9 +910,9 @@ uint32_t DramEpochReplay::hostAccess(uint32_t mi, uint64_t lineAddr, uint64_t cy
     return v;
 }
 
-uint32_t DramEpochReplay::serviceLatency(uint32_t mi, uint64_t curEpoch, bool write, bool pf) {
+uint32_t DramEpochReplay::serviceLatency(uint32_t mi, uint64_t curEpoch, bool write, bool pf, bool pum) {
     if (curEpoch == 0 || mi >= numMIs_) return 0;
-    const uint32_t sl = priceSlot(mi, write, pf);   // (1.12.189)
+    const uint32_t sl = priceSlot(mi, write, pf, pum);   // (1.12.189); (1.14.19): the PuM wait slot
     futex_lock(&lock_);
     /* every epoch below curEpoch is complete (the phase barrier that ended it
      * has passed for every core): replay the ones not replayed yet, in order. */
@@ -1002,6 +1054,7 @@ void DramEpochReplay::tickOnce() {
     sys_->tick();
     curTick_++;
     raw_.ticks++;
+    if (!pumJobs_.empty()) pumTick();   // (1.14.19): the per-bank PuM queues, on the controller's clock
     if (outstanding_ == 0 && waitingN_ == 0) raw_.idle++;   // row 28: a controller cycle with nothing in flight
     if (waitingN_ > 0) serveDoors();   // 1.12.18 (drain the lag)
     if (!rel_.empty()) serveRel();     // (1.12.189): the closed-loop replay's released records
@@ -1232,8 +1285,588 @@ void DramEpochReplay::tickTo(uint64_t tick) {
  * 3k-23k ROI requests shifted past the close). An epoch's measured service
  * latency is final when its last request completes (finalizeEpoch); until
  * then a reader gets the latest final value, as for an idle interface. */
+/* (1.14.19) The PuM command model's side of the replay.  A bank key packs the
+ * channel and the levels between the channel and the row: it is the composed
+ * address with the row and column fields divided out, so two requests with the
+ * same key target the same Ramulator bank (rank, bank group, bank). */
+uint64_t DramEpochReplay::pumKeyOf(uint64_t addr) const {
+    /* (1.14.19) the bank key: the composed address with every level below the
+     * bank (row, column and any level between) divided out.  A subarray is not
+     * in the composed address, so two units that are subarrays of one bank
+     * share this key. */
+    return (addr >> txBits_) / std::max<uint64_t>(1, pumLowCount_);
+}
+
+uint32_t DramEpochReplay::pumRowOf(uint64_t addr) const {
+    const uint64_t rows = (uint64_t)std::max(1, counts_[rowIdx_]);
+    const uint64_t cols = (uint64_t)std::max<uint64_t>(1, colCount_);
+    return (uint32_t)(((addr >> txBits_) / cols) % rows);
+}
+
+uint32_t DramEpochReplay::pumSubarrayOf(uint64_t addr) const {
+    /* (1.14.19) the subarray of a composed address: its row divided by the
+     * part's rows per subarray.  The boundary is pimid_pum_alloc's alignment
+     * (rows per subarray x the part's page), so one allocation's operands fall
+     * in one subarray. */
+    const uint32_t n = std::max<uint32_t>(1, pumSubarrays_);
+    const uint32_t s = (uint32_t)(pumRowOf(addr) / std::max<uint32_t>(1, pumRowsPerSub_));
+    return std::min<uint32_t>(s, n - 1);
+}
+
+uint32_t DramEpochReplay::pumSubarrayOfRow(uint64_t row) const {
+    const uint32_t n = std::max<uint32_t>(1, pumSubarrays_);
+    const uint32_t s = (uint32_t)(row / std::max<uint32_t>(1, pumRowsPerSub_));
+    return std::min<uint32_t>(s, n - 1);
+}
+
+void DramEpochReplay::notePumOperandSpan() {
+    futex_lock(&lock_);
+    pumOperandSpan_++;
+    futex_unlock(&lock_);
+}
+
+/* (1.14.19) The unit of PuM occupancy.  Serial: exactly the bank key, so every
+ * key in the replay is byte-for-byte what it was before this setting existed
+ * (pumJobs_, pumAfter_, pumOut_, Inflight::bank).  Parallel: the bank key
+ * combined with the subarray index, so operations and ordinary requests in
+ * different subarrays of one bank do not contend. */
+uint64_t DramEpochReplay::pumOccKey(uint64_t bankKey, uint32_t sub) const {
+    if (!pumParallel_) return bankKey;
+    return bankKey * (uint64_t)std::max<uint32_t>(1, pumSubarrays_) + sub;
+}
+
+uint64_t DramEpochReplay::pumOccOf(uint64_t addr) const {
+    if (!pumParallel_) return pumKeyOf(addr);
+    return pumOccKey(pumKeyOf(addr), pumSubarrayOf(addr));
+}
+
+void DramEpochReplay::pumConfigure(uint32_t /*nFAW*/, uint32_t /*nRRD*/, double tckNs) {
+    futex_lock(&lock_);
+    /* The activation window and tRRD live in the replayed controller, which
+     * reads them from the part record; the replay keeps only the DRAM clock
+     * for converting its waits to nanoseconds. */
+    pumTckNs_ = (tckNs > 0.0) ? tckNs : tckNs_;
+    pumCfg_ = true;
+    futex_unlock(&lock_);
+}
+
+uint64_t DramEpochReplay::pumClock() {
+    futex_lock(&lock_);
+    const uint64_t t = curTick_;
+    futex_unlock(&lock_);
+    return t;
+}
+
+std::string DramEpochReplay::pumWindowName() {
+    futex_lock(&lock_);
+    std::string s = sys_ ? sys_->pimid_pum_window_name() : std::string();
+    futex_unlock(&lock_);
+    return s;
+}
+
+/* (1.14.19) One PuM operation is one replay record.  The record carries the
+ * calling core and interface, its charge (the operation's uncontended command
+ * time plus the interface's measured PuM wait and any copy traffic), its
+ * stamp and epoch, and the primitive list with each primitive's DRAM-tick
+ * duration and weighted window tokens.  Nothing here advances the replay
+ * clock: the record joins pending_ like an ordinary record, and replayEpoch
+ * releases it in stamp order. */
+void DramEpochReplay::recordPum(uint64_t epoch, uint64_t stamp, uint32_t unit, uint32_t slot, uint64_t row,
+                                uint64_t lineAddr, uint32_t srcUnit, uint32_t srcSlot, uint64_t srcRow, uint64_t srcLine,
+                                uint32_t srcBUnit, uint32_t srcBSlot, uint64_t srcBRow, uint64_t srcBLine,
+                                uint32_t mi, uint32_t core, uint32_t chg, int mode,
+                                const std::vector<pimid::PumPhase>& phases,
+                                bool spanSet, uint32_t spanLo, uint32_t spanHi) {
+    futex_lock(&lock_);
+    /* (1.14.19) A PuM record whose epoch the cut has already folded is fed
+     * alone, now: its plan joins its bank's queue at the controller's clock
+     * while the operations still in flight are there, and no other record
+     * moves.  It is not an epoch replay: replaying the moved-to epoch fed the
+     * records other cores had already put there a second time, finalized its
+     * price from a partial set and counted its epochs twice.  The record's
+     * accounting still belongs to the epoch it is moved to, so it is added to
+     * that epoch's pend and to recFeed at once, exactly as a late ordinary
+     * record is counted when its epoch folds; the cut folds the epoch once and
+     * finalizes it once.  Nothing on this path ticks the controller: the
+     * record waits in its core's queue (clRelease) and is served by serveRel,
+     * or is fed at the current clock (feedWaiting) and, if its release is
+     * still ahead, queued for that tick (clQueue). */
+    bool feed_now = false;
+    if (cutMode_ && anyFolded_ && epoch <= lastFolded_) { epoch = lastFolded_ + 1; feed_now = true; late_++; }
+    uint32_t ch = 0;
+    /* (1.14.19) Under serial, compose the record address exactly as before
+     * subarray-parallel support so replayEpoch tie-breaking stays invariant. */
+    const uint64_t addr = pumParallel_
+        ? composeAddr(unit, slot, row, lineAddr >> lineBits_, &ch)
+        : composeAddr(unit, 0, 0, lineAddr, &ch);
+    uint32_t sch = ch, sbch = ch;
+    const uint64_t srcAddr = (pumParallel_ && srcLine)
+        ? composeAddr(srcUnit, srcSlot, srcRow, srcLine >> lineBits_, &sch) : 0;
+    const uint64_t srcBAddr = (pumParallel_ && srcBLine)
+        ? composeAddr(srcBUnit, srcBSlot, srcBRow, srcBLine >> lineBits_, &sbch) : 0;
+    PumJob j;
+    j.id = pumNextId_++;
+    j.stamp = stamp;
+    j.target = (uint64_t)((double)stamp * ticksPerCycle_);
+    if (cutMode_) j.target += roiTick0_;
+    j.epoch = epoch;
+    j.bankKey = pumKeyOf(addr);
+    j.key = pumOccOf(addr);
+    j.addr = addr;
+    j.sub = pumSubarrayOf(addr);
+    j.srcSub = (pumParallel_ && srcAddr) ? pumSubarrayOf(srcAddr) : j.sub;
+    bool hasLisa = false;
+    for (const auto& ph : phases) if (ph.kind == pimid::PUM_PRIM_LISA) { hasLisa = true; break; }
+    j.hasLisa = hasLisa;
+    j.subLo = j.subHi = j.sub;
+    if (pumParallel_ && hasLisa) {
+        if (spanSet) {
+            const uint32_t maxSub = std::max<uint32_t>(1, pumSubarrays_) - 1;
+            j.subLo = std::min(spanLo, maxSub);
+            j.subHi = std::max(j.subLo, std::min(spanHi, maxSub));
+        } else {
+            if (srcAddr && pumKeyOf(srcAddr) == j.bankKey) {
+                const uint32_t sa = pumSubarrayOf(srcAddr);
+                j.subLo = std::min(j.subLo, sa);
+                j.subHi = std::max(j.subHi, sa);
+            }
+            if (srcBAddr && pumKeyOf(srcBAddr) == j.bankKey) {
+                const uint32_t sb = pumSubarrayOf(srcBAddr);
+                j.subLo = std::min(j.subLo, sb);
+                j.subHi = std::max(j.subHi, sb);
+            }
+        }
+    }
+    j.mi = mi;
+    j.core = core;
+    j.chg = chg;
+    j.mode = mode;
+    j.unit = unit;
+    j.phases = phases;
+    Rec rc{};
+    rc.stamp = stamp; rc.addr = addr; rc.mi = mi; rc.wr = 0; rc.ch = ch;
+    rc.chg = chg; rc.core = core; rc.hold = 1; rc.pum = (uint32_t)j.id;
+    if (core < kRecCores && syncP_ && syncP_[core].exchange(0, std::memory_order_relaxed)) rc.sync = 1;
+    if (core < kRecCores && seqA_) {
+        rc.seq = ++seqA_[core];
+        if (roiMarked_ && stamp > maxS_[core]) maxS_[core] = stamp;
+    }
+    if (clOn() && roiMarked_ && core != ~0u && core < kRecCores) {
+        /* the same delay and refund bookkeeping an ordinary held record gets */
+        auto k = cl_.find(core);
+        if (k != cl_.end() && k->second.pendDly) {
+            rc.dly = (int32_t)std::max<int64_t>(INT32_MIN, std::min<int64_t>(k->second.pendDly, INT32_MAX));
+            k->second.pendDly -= rc.dly;
+        }
+        if (rc.hold && rc.chg) {
+            const int64_t av = pool_[core].load(std::memory_order_relaxed);
+            const uint32_t take = (uint32_t)std::min<int64_t>(av, (int64_t)rc.chg);
+            if (take) {
+                const double tu = (double)take / ovA_[core].load(std::memory_order_relaxed);
+                pool_[core].fetch_sub(take, std::memory_order_relaxed);
+                used_[core].fetch_add((int64_t)std::llround(tu * 1024.0), std::memory_order_relaxed);
+                rc.ref = take; rc.refT = (float)tu; recRefund_ += take;
+                if (k != cl_.end()) ledAdd(k->second, rc.seq, (double)std::llround(tu * 1024.0) / 1024.0);
+            }
+        }
+    }
+    pumRecs_[j.id] = std::move(j);
+    pumCell_ = true;
+    if (!feed_now) {
+        std::vector<Rec>& pv = pending_[epoch];
+        pv.push_back(rc);
+        if (pv.size() == 1) pendNe_.insert(epoch);
+    } else {
+        /* keep the moved-to epoch in the cut's path even when no other
+         * record lands in it, so its price is folded once at the cut */
+        if (pending_.find(epoch) == pending_.end()) pending_[epoch] = std::vector<Rec>();
+        EpochAcc& acc = acc_[epoch];
+        if (acc.sum.empty()) { acc.sum.assign(kPriceKinds * (size_t)numMIs_, 0); acc.cnt.assign(kPriceKinds * (size_t)numMIs_, 0); }
+        acc.pend += 1;
+        std::vector<Rec> one(1, rc);
+        recFeed(acc, one);
+        uint64_t target = (uint64_t)((double)rc.stamp * ticksPerCycle_);
+        if (cutMode_) target += roiTick0_;
+        const bool out = (closeArmed_ && target > closeTick_) || rc.tail;   // as replayEpoch
+        if (out) pastEndRecs_++;
+        Waiting w{rc, epoch, target, out, 0, 0, 0};
+        CoreCL* k = clCore(rc.core);
+        if (k) {   // closed loop: its core's queue, released as the core can issue it
+            k->fifo.push_back(w); clHeld_++;
+            if (rc.hold) k->live.insert(rc.seq);
+            clRelease(*k);
+            serveRel();
+        } else if (target <= curTick_) {   // open loop: released at the controller's clock, lateness carried
+            if (target < curTick_) { w.late = curTick_ - target; w.target = curTick_; }
+            w.id = nextId_++; w.feed = curTick_;
+            feedWaiting(w);
+        } else {
+            clQueue(w, target);   // its tick is still ahead: the clock serves it there
+        }
+    }
+    futex_unlock(&lock_);
+}
+
+uint32_t DramEpochReplay::pumWaitPrice(uint32_t mi, uint64_t epoch) {
+    /* (1.14.19) The same per-interface, per-kind one-epoch-lag price an
+     * ordinary access is charged by (serviceLatency), for the PuM wait slot;
+     * it reads the previous epoch, never this operation's own record. */
+    return serviceLatency(mi, epoch, false, false, true);
+}
+
+void DramEpochReplay::pumStats(uint64_t& ops, uint64_t& tokens, uint64_t& tfawWaits, uint64_t& bankWaits,
+                               uint64_t& trrdWaits, uint64_t& refreshWaits, uint64_t& pdWaits, uint64_t& preWaits,
+                               double& tfawWaitNs, double& bankWaitNs, double& trrdWaitNs,
+                               double& refreshWaitNs, double& pdWaitNs, double& preWaitNs, uint64_t& measCycles,
+                               uint64_t& chgCycles, uint64_t& lateN, uint64_t& lateT,
+                               uint64_t& pdEntries, uint64_t& pdExits, uint64_t& spanCycles) {
+    futex_lock(&lock_);
+    ops = pumOps_; tokens = pumTokens_; tfawWaits = pumTfawWaits_; bankWaits = pumBankWaits_;
+    trrdWaits = pumTrrdWaits_; refreshWaits = pumRefreshWaits_; pdWaits = pumPdWaits_; preWaits = pumPreWaits_;
+    const double tck = (pumTckNs_ > 0.0) ? pumTckNs_ : 1.0;
+    tfawWaitNs = pumTfawWaitTicks_ * tck; bankWaitNs = pumBankWaitTicks_ * tck;
+    trrdWaitNs = pumTrrdWaitTicks_ * tck; refreshWaitNs = pumRefreshWaitTicks_ * tck;
+    pdWaitNs = pumPdWaitTicks_ * tck;
+    preWaitNs = pumPreWaitTicks_ * tck;
+    measCycles = pumMeasCycles_; chgCycles = pumChgCycles_;
+    lateN = lateN_; lateT = lateT_;
+    pdEntries = pdExits = 0;
+    if (sys_) sys_->pimid_pum_pd(pdEntries, pdExits);
+    const double tpc = (ticksPerCycle_ > 0.0) ? ticksPerCycle_ : 1.0;
+    spanCycles = (pumSpanSet_ && pumLastDone_ > pumFirstRel_)
+                     ? (uint64_t)std::llround((double)(pumLastDone_ - pumFirstRel_) / tpc) : 0;
+    futex_unlock(&lock_);
+}
+
+/* (1.14.19) Release an ordinary record at its tick: a record to a bank a PuM
+ * operation owns waits in that bank's own queue, not in the channel door, so
+ * the other banks of the channel keep being served.  Its feed tick is kept, so
+ * its measured latency still starts when it first reached the replay. */
+void DramEpochReplay::feedWaiting(Waiting& w) {
+    if (w.r.pum) { pumEnqueue(w); return; }
+    if (pumCell_ && !par()) {
+        const uint64_t key = pumOccOf(w.r.addr);
+        const bool held = pumParallel_ ? (pumSpanCnt_.find(key) != pumSpanCnt_.end())
+                                       : (pumJobs_.find(key) != pumJobs_.end());
+        if (held) {
+            if (!w.feed) w.feed = curTick_;
+            pumAfter_[key].push_back(w);
+            return;
+        }
+    }
+    const uint32_t key = w.r.ch * 2u + (w.r.wr ? 1u : 0u);
+    std::deque<Waiting>& q = doors_[key];
+    if (!q.empty() || !acceptOne(w)) { q.push_back(w); waitingN_++; }
+}
+
+/* (1.14.19) A PuM record reached its tick: move its plan to its bank's PuM
+ * queue.  The queue is served by pumTick as the controller advances. */
+void DramEpochReplay::pumEnqueue(const Waiting& w) {
+    auto ri = pumRecs_.find(w.r.pum);
+    if (ri == pumRecs_.end()) return;
+    PumJob j = std::move(ri->second);
+    pumRecs_.erase(ri);
+    j.target = w.target;   /* its release tick (the core's shift included) */
+    j.out = w.out;
+    j.seq = w.r.seq;
+    j.late = w.late;       /* (1.14.19) settle its lateness as an ordinary record does */
+    j.headFrom = curTick_;
+    j.enqOrder = ++pumEnqSeq_;
+    /* (1.14.19) the PuM span starts at the first release tick. */
+    if (!pumSpanSet_ || j.target < pumFirstRel_) { pumFirstRel_ = j.target; pumSpanSet_ = true; }
+    if (pimid::debugChecks()) {
+        /* (1.14.19) records of one occupancy unit serialize: name the ones
+         * that overlap and are about to queue behind an earlier operation (the
+         * bank, or under pim.pe.pum.subarrays: parallel the subarray). */
+        auto q = pumJobs_.find(j.key);
+        if (q != pumJobs_.end() && !q->second.empty())
+            info("[pum] overlap id=%lu key=%lu release=%lu behind=%lu",
+                 (unsigned long)j.id, (unsigned long)j.key, (unsigned long)j.target,
+                 (unsigned long)q->second.back().id);
+        info("[pum] enqueue id=%lu key=%lu tick=%lu late=%lu",
+             (unsigned long)j.id, (unsigned long)j.key, (unsigned long)curTick_, (unsigned long)j.late);
+    }
+    if (pumParallel_) {
+        for (uint32_t v = j.subLo; v <= j.subHi; v++) pumSpanCnt_[pumOccKey(j.bankKey, v)]++;
+    }
+    pumJobs_[j.key].push_back(std::move(j));
+}
+
+/* (1.14.19) Run the per-bank PuM queues.  The head of a bank starts only when
+ * the bank's earlier accepted ordinary requests have completed; the primitive
+ * then enters the replayed controller through pimid_pum_try, which closes an
+ * open row and raises the bank node's ready clocks for the primitive's end.
+ * One primitive per visit; back-to-back primitives of one operation continue
+ * at the next tick (or at once when the previous end has passed). */
+void DramEpochReplay::pumTick() {
+    /* (1.14.19) each waiting tick is booked to the constraint that ends last
+     * (the controller's PumWaitCause); a primitive counts a cause once, its
+     * wait ticks every tick.  A job behind another on its bank is waiting for
+     * that bank every tick, so its queue wait is booked too, not only the
+     * front job's. */
+    auto book = [this](PumJob& j, uint32_t c) {
+        if (c == 0 || c >= kPumWaitCauses) return;
+        j.waitTicks[c]++;
+        const bool first = !(j.waitMask & (1u << c));
+        if (first) { j.waitMask |= (1u << c); j.waitN[c]++; }
+        /* the run totals are booked as they happen, so a job that a drain
+         * bound leaves unfinished still reports its cause */
+        switch (c) {
+            case kPumWaitWindow: pumTfawWaitTicks_++; if (first) pumTfawWaits_++; break;
+            case kPumWaitBank: pumBankWaitTicks_++; if (first) pumBankWaits_++; break;
+            case kPumWaitTrrd: pumTrrdWaitTicks_++; if (first) pumTrrdWaits_++; break;
+            case kPumWaitRefresh: pumRefreshWaitTicks_++; if (first) pumRefreshWaits_++; break;
+            case kPumWaitPd: pumPdWaitTicks_++; if (first) pumPdWaits_++; break;
+            case kPumWaitPre: pumPreWaitTicks_++; if (first) pumPreWaits_++; break;
+            default: break;
+        }
+    };
+    std::vector<uint64_t> keys;
+    keys.reserve(pumJobs_.size());
+    for (const auto& kv : pumJobs_) keys.push_back(kv.first);
+    if (pumParallel_ && keys.size() > 1) {
+        std::sort(keys.begin(), keys.end(), [this](uint64_t a, uint64_t b) {
+            const auto ia = pumJobs_.find(a), ib = pumJobs_.find(b);
+            const uint64_t oa = (ia != pumJobs_.end() && !ia->second.empty()) ? ia->second.front().enqOrder : ~0ull;
+            const uint64_t ob = (ib != pumJobs_.end() && !ib->second.empty()) ? ib->second.front().enqOrder : ~0ull;
+            return oa < ob;
+        });
+    }
+    for (uint64_t key : keys) {
+        auto fit = pumJobs_.find(key);
+        if (fit == pumJobs_.end()) continue;
+        for (size_t qi = 1; qi < fit->second.size(); qi++)   // (1.14.19) queued behind the head: a bank wait
+            book(fit->second[qi], kPumWaitBank);
+        bool again = true;
+        while (again && !fit->second.empty()) {
+            again = false;
+            PumJob& j = fit->second.front();
+            if (j.ph >= j.phases.size()) { pumDone(fit); break; }
+            if (j.left == 0) {
+                j.left = j.phases[j.ph].count;
+                j.dur = j.phases[j.ph].durTicks;
+                if (j.left == 0) { j.ph++; again = true; continue; }
+            }
+            if (j.inPrim) {
+                if (curTick_ >= j.primEnd) {
+                    j.inPrim = false;
+                    if (--j.left == 0) j.ph++;
+                    again = true;
+                }
+                continue;
+            }
+            if (pumParallel_ && !j.active) {
+                bool overlapAhead = false;
+                for (const auto& okv : pumJobs_) {
+                    for (const PumJob& oj : okv.second) {
+                        if (oj.id == j.id || oj.bankKey != j.bankKey) continue;
+                        if (oj.subHi < j.subLo || oj.subLo > j.subHi) continue;
+                        if (oj.active || oj.enqOrder < j.enqOrder) { overlapAhead = true; break; }
+                    }
+                    if (overlapAhead) break;
+                }
+                if (overlapAhead) {
+                    book(j, kPumWaitBank);
+                    continue;
+                }
+            }
+            uint32_t outCount = 0;
+            if (pumParallel_) {
+                for (uint32_t v = j.subLo; v <= j.subHi; v++) {
+                    auto po = pumOut_.find(pumOccKey(j.bankKey, v));
+                    if (po != pumOut_.end()) outCount += po->second;
+                }
+            } else {
+                auto po = pumOut_.find(key);
+                if (po != pumOut_.end()) outCount = po->second;
+            }
+            if (outCount > 0) {
+                if (pimid::debugChecks() && !(j.waitMask & (1u << 7))) {
+                    j.waitMask |= (1u << 7);
+                    info("[pum] bank wait id=%lu key=%lu out=%u tick=%lu",
+                         (unsigned long)j.id, (unsigned long)key, outCount, (unsigned long)curTick_);
+                    for (const auto& iv : inflight_) {
+                        bool match = (iv.second.bank == key);
+                        if (!match && pumParallel_) {
+                            for (uint32_t v = j.subLo; v <= j.subHi; v++)
+                                if (iv.second.bank == pumOccKey(j.bankKey, v)) { match = true; break; }
+                        }
+                        if (match)
+                            info("[pum] bank inflight id=%lu core=%u wr=%u remaining=%u issue=%lu",
+                                 (unsigned long)iv.first, iv.second.core, (unsigned)iv.second.wr,
+                                 iv.second.remaining, (unsigned long)iv.second.issueTick);
+                    }
+                }
+                book(j, kPumWaitBank);
+                continue;   /* the span's earlier requests first */
+            }
+            const pimid::PumPhase& ph = j.phases[j.ph];
+            const uint64_t tokens = (j.mode == 3) ? 0 : ph.tokensMilli;
+            uint64_t end = 0;
+            int cause = 0;
+            uint64_t cause_at = 0;
+            /* (1.14.19) a job whose primitives include LISA occupies every
+             * subarray of its span (covering dst, src_a and src_b) in the
+             * controller as well as in the replay. */
+            int subLo = -1, subHi = -1;
+            if (pumParallel_ && j.hasLisa) {
+                subLo = (int)j.subLo;
+                subHi = (int)j.subHi;
+            }
+            if (!sys_->pimid_pum_try(j.addr, (uint32_t)tokens, j.mode, j.dur, end, cause, cause_at, subLo, subHi)) {
+                if (cause == 0 && pimid::debugChecks() && !(j.waitMask & (1u << 8))) {
+                    j.waitMask |= (1u << 8);
+                    info("[pum] no-start id=%lu tick=%lu dur=%lu ph=%zu left=%lu phases=%zu",
+                         (unsigned long)j.id, (unsigned long)curTick_, (unsigned long)j.dur,
+                         j.ph, (unsigned long)j.left, j.phases.size());
+                }
+                book(j, (uint32_t)cause);
+                continue;
+            }
+            j.active = true;
+            if (pimid::debugChecks() && j.ph == 0 && j.primStart == 0)
+                info("[pum] start id=%lu key=%lu ph=%zu/%zu start=%lu end=%lu",
+                     (unsigned long)j.id, (unsigned long)key, j.ph, j.phases.size(),
+                     (unsigned long)curTick_, (unsigned long)end);
+            j.inPrim = true;
+            j.primStart = curTick_;
+            if (!j.prim0Set) { j.prim0 = curTick_; j.prim0Set = true; }   // (1.14.19) the first primitive's start, kept for the record line
+            j.primEnd = (uint64_t)end;
+            j.headFrom = (uint64_t)end;
+            j.waitMask = 0;   // the next primitive counts its own causes
+            pumTokens_ += tokens;
+            again = true;
+        }
+    }
+}
+
+/* (1.14.19) A PuM operation completed: its measured latency is the completion
+ * tick less the tick it was released, converted to its interface's cycles;
+ * measured - charged settles through recDone and the core's closed loop, as the
+ * PE's ordinary blocking accesses do.  The interface's PuM wait slot takes the
+ * part above the charge for the next epoch's price. */
+void DramEpochReplay::pumDone(std::map<uint64_t, std::deque<PumJob>>::iterator it) {
+    const uint64_t key = it->first;
+    PumJob j = std::move(it->second.front());
+    it->second.pop_front();
+    if (it->second.empty()) pumJobs_.erase(it);
+    if (pumParallel_) {
+        for (uint32_t v = j.subLo; v <= j.subHi; v++) {
+            const uint64_t sk = pumOccKey(j.bankKey, v);
+            auto si = pumSpanCnt_.find(sk);
+            if (si != pumSpanCnt_.end() && --si->second == 0) pumSpanCnt_.erase(si);
+        }
+    }
+    if (pimid::debugChecks()) info("[pum] done id=%lu key=%lu tick=%lu ops=%lu",
+                                   (unsigned long)j.id, (unsigned long)key, (unsigned long)curTick_, (unsigned long)pumOps_);
+    const double tpc = (j.mi < miTicksPerCycle_.size()) ? miTicksPerCycle_[j.mi] : ticksPerCycle_;
+    const uint64_t done = curTick_ + 1;
+    uint64_t meas = (done > j.target) ? (uint64_t)std::llround((double)(done - j.target) / tpc) : 1;
+    if (!meas) meas = 1;
+    if (done > pumLastDone_) pumLastDone_ = done;   // (1.14.19) the PuM span's end
+    if (pimid::debugChecks()) {
+        /* (1.14.19) one line per record gives its timeline and the bank it
+         * occupied: stamp on the core's clock, the release tick the replay
+         * gave it, the first primitive's start, its completion, and the
+         * charged and measured cycles. */
+        uint64_t k = pumKeyOf(j.addr);
+        int v[16] = {0};
+        for (int l = std::min(bankIdx_, 15); l >= 0; l--) {
+            const uint64_t c = (uint64_t)std::max(1, counts_[l]);
+            v[l] = (int)(k % c); k /= c;
+        }
+        int wl = sys_ ? sys_->pimid_pum_window_level() : -1;
+        uint64_t wu = pumKeyOf(j.addr), wdiv = 1;
+        for (int l = wl + 1; l <= bankIdx_; l++) wdiv *= (uint64_t)std::max(1, counts_[l]);
+        wu /= std::max<uint64_t>(1, wdiv);
+        if (pumParallel_ && j.hasLisa) {
+            info("[pum] record core=%u unit=%u stamp=%lu release=%lu first=%lu done=%lu chg=%u meas=%lu "
+                 "key=%lu channel=%d rank=%d bankgroup=%d bank=%d sub=%u span=%u..%u window_unit=%d",
+                 j.core, j.unit, (unsigned long)j.stamp, (unsigned long)j.target,
+                 (unsigned long)j.prim0, (unsigned long)done, j.chg, (unsigned long)meas,
+                 (unsigned long)j.key, v[0], (bankIdx_ >= 1) ? v[1] : 0,
+                 (bankIdx_ >= 2) ? v[2] : 0, (bankIdx_ >= 3) ? v[3] : 0, j.sub,
+                 j.subLo, j.subHi, (int)wu);
+        } else {
+            info("[pum] record core=%u unit=%u stamp=%lu release=%lu first=%lu done=%lu chg=%u meas=%lu "
+                 "key=%lu channel=%d rank=%d bankgroup=%d bank=%d sub=%u window_unit=%d",
+                 j.core, j.unit, (unsigned long)j.stamp, (unsigned long)j.target,
+                 (unsigned long)j.prim0, (unsigned long)done, j.chg, (unsigned long)meas,
+                 (unsigned long)j.key, v[0], (bankIdx_ >= 1) ? v[1] : 0,
+                 (bankIdx_ >= 2) ? v[2] : 0, (bankIdx_ >= 3) ? v[3] : 0, j.sub, (int)wu);
+        }
+    }
+    auto a = acc_.find(j.epoch);
+    if (a != acc_.end() && !j.out) {
+        const uint32_t slot = priceSlot(j.mi, false, false, true);
+        const uint32_t w = (meas > j.chg) ? (uint32_t)(meas - j.chg) : 0;
+        if (slot < a->second.sum.size()) { a->second.sum[slot] += w; a->second.cnt[slot] += 1; }
+        compNote(slot, w);
+    }
+    pumOps_++;
+    pumMeasCycles_ += meas;
+    pumChgCycles_ += j.chg;
+    /* the wait totals were booked by pumTick as each tick happened */
+    /* (1.14.19) a record released behind the clock settles its lateness as an
+     * ordinary blocking record does: measured + late/tpc, through recDone. */
+    const uint64_t lateCyc = (j.late && tpc > 0.0) ? (uint64_t)((double)j.late / tpc + 0.5) : 0;
+    recDone(a, j.core, j.mi, false, true, j.out, false, meas + lateCyc, j.chg, done, 0, j.seq);
+    if (clOn() && j.core != ~0u) {
+        auto k = cl_.find(j.core);
+        if (k != cl_.end()) {
+            if (k->second.out) k->second.out--;
+            liveDone(j.core, j.seq);
+            k->second.lastDoneT = done;
+            k->second.lastChgEndS = k->second.pendChgEndS;
+            if (!j.out && roiMarked_) { k->second.roiDoneT = done; k->second.roiChgEndS = k->second.pendChgEndS; }
+            clRelease(k->second);
+        }
+    }
+    if (a != acc_.end() && a->second.pend > 0 && --a->second.pend == 0 && a->second.fed) finalizeEpoch(j.epoch);
+    if (pumParallel_) {
+        for (uint32_t v = j.subLo; v <= j.subHi; v++) pumFlush(pumOccKey(j.bankKey, v));
+    } else {
+        pumFlush(key);
+    }
+}
+
+/* (1.14.19) The bank is free: release the ordinary records that arrived after
+ * its PuM operation, in their order, through the normal door path.  Their feed
+ * ticks are unchanged, so their measured latency includes the wait for the
+ * operation.  Another PuM operation queued for the same bank takes them again. */
+void DramEpochReplay::pumFlush(uint64_t key) {
+    auto pit = pumAfter_.find(key);
+    if (pit == pumAfter_.end()) return;
+    std::deque<Waiting> q = std::move(pit->second);
+    pumAfter_.erase(pit);
+    for (auto& w : q) feedWaiting(w);
+}
+
+uint64_t DramEpochReplay::pumHeldCount() const {
+    /* (1.14.19) count the primitives still to run, not only the jobs: a
+     * primitive's completion must show the drain progress, or a whole
+     * operation in flight looks idle for kDrainIdleBound ticks. */
+    uint64_t n = 0;
+    for (const auto& kv : pumJobs_) {
+        for (const PumJob& j : kv.second) {
+            uint64_t rem = 0;
+            if (j.ph < j.phases.size()) {
+                rem = j.left ? j.left : j.phases[j.ph].count;
+                for (size_t k = j.ph + 1; k < j.phases.size(); k++) rem += j.phases[k].count;
+            }
+            n += std::max<uint64_t>(1, rem);
+        }
+    }
+    for (const auto& kv : pumAfter_) n += kv.second.size();
+    return n;
+}
+
 bool DramEpochReplay::acceptOne(Waiting& w) {
     const Rec& r = w.r;
+    /* (1.14.19) the bank key of this record, so its completion releases the
+     * PuM operation waiting for the bank's earlier requests. */
+    uint64_t pKey = ~0ull;
+    if (pumCell_ && !par()) pKey = pumOccOf(r.addr);
     const uint64_t lineBytes = 1ull << lineBits_;
     const uint64_t step = lineBytes / burstsPerLine_;
     const int typeId = r.wr ? Ramulator::Request::Type::Write : Ramulator::Request::Type::Read;
@@ -1271,6 +1904,10 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
                 if (latCyc < hLatMin_) hLatMin_ = latCyc;
                 if (latCyc > hLatMax_) hLatMax_ = latCyc;
             } else raw_.lat += latCyc;
+            }
+            if (pumCell_ && f.bank != ~0ull) {   // (1.14.19): the bank's ordinary request completed
+                auto po = pumOut_.find(f.bank);
+                if (po != pumOut_.end() && po->second) po->second--;
             }
             outstanding_--;
             if (!f.out && roiMarked_) lastRoiDone_ = curTick_;   // (1.12.189)
@@ -1326,6 +1963,10 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             inflight_[w.id].dmab = r.dmab;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
             inflight_[w.id].pfg = w.pfg; inflight_[w.id].pfTag = r.pfTag; inflight_[w.id].pfr = r.pf != 0;
+            if (pumCell_ && !par()) {
+                inflight_[w.id].bank = pKey;
+                pumOut_[pKey]++;
+            }
             if (w.gated && r.wr) {   // (1.12.189): a store holds its core until the controller takes it into its write queue (posted)
                 Inflight& f = inflight_[w.id];
                 const double tpc = (r.mi < miTicksPerCycle_.size()) ? miTicksPerCycle_[r.mi] : ticksPerCycle_;
@@ -1341,7 +1982,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
                     if (a != acc_.end() && sl < a->second.sum.size()) { a->second.sum[sl] += latCyc; a->second.cnt[sl] += 1; }
                     compNote(sl, latCyc);
                 }
-                f.gated = false; f.hold = false; f.posted = true;   // its completion is neither noted nor releases the core again
+                f.gated = false; f.hold = false; f.posted = true;   // its completion is neither noted nor releases the core again; pumOut_ stays until DRAM WR issue (WR-3)
                 auto k = cl_.find(r.core);
                 if (k != cl_.end()) {
                     if (k->second.out) k->second.out--;
@@ -1573,7 +2214,19 @@ void DramEpochReplay::clRelease(CoreCL& k) {
              * (above) and its refunds bring its clock back: charged the wait as well, it paid the same time twice, the
              * senders' balances carried the charge to the receivers' arrivals, and their next accesses fell further
              * behind the clock. */
-            if (roiMarked_ && !h.out) { lateN_++; lateT_ += curTick_ - tgt; if (k.rt && h.r.hold && !k.ooo) h.late = curTick_ - tgt; }
+            if (roiMarked_ && !h.out) {
+                lateN_++; lateT_ += curTick_ - tgt;
+                if (k.rt && h.r.hold && !k.ooo) h.late = curTick_ - tgt;
+                if (pimid::debugChecks()) {
+                    const uint64_t raw = (h.r.core < zinfo->numCores && zinfo->cores[h.r.core])
+                                             ? zinfo->cores[h.r.core]->getCycles() : 0;
+                    info("[mem] late record: core=%u pum=%u wr=%u hold=%u stamp=%lu target=%lu now=%lu late=%lu "
+                         "raw=%lu shift=%.1f",
+                         h.r.core, (unsigned)h.r.pum, (unsigned)h.r.wr, (unsigned)h.r.hold,
+                         (unsigned long)h.r.stamp, (unsigned long)tgt, (unsigned long)curTick_,
+                         (unsigned long)(curTick_ - tgt), (unsigned long)raw, k.diff + k.refSeen - k.dlySeen);
+                }
+            }
             tgt = curTick_;
         }
         clShiftSum_ += (double)tgt - (double)h.target; clShiftN_++;
@@ -1604,9 +2257,7 @@ void DramEpochReplay::serveRel() {
         Waiting w = rel_.begin()->second;
         rel_.erase(rel_.begin());
         w.id = nextId_++; w.feed = curTick_;
-        const uint32_t key = w.r.ch * 2u + (w.r.wr ? 1u : 0u);
-        std::deque<Waiting>& q = doors_[key];
-        if (!q.empty() || !acceptOne(w)) { q.push_back(w); waitingN_++; }
+        feedWaiting(w);
     }
 }
 
@@ -2027,7 +2678,12 @@ void DramEpochReplay::runTo(uint64_t until) {
     if (roiMarked_ && !settled_ && realTime_) {
         feedAll();
         const double ut = (double)roiTick0_ + (double)until * ticksPerCycle_;
-        if (ut < 1.8e19) tickTo((uint64_t)ut);
+        if (ut < 1.8e19) {
+            if (pimid::debugChecks())
+                info("[mem] runTo: until=%lu ticks (%lu DRAM ticks), from %lu", (unsigned long)until,
+                     (unsigned long)(uint64_t)ut, (unsigned long)curTick_);
+            tickTo((uint64_t)ut);
+        }
     }
     futex_unlock(&lock_);
 }
@@ -2289,6 +2945,11 @@ void DramEpochReplay::recReport() {
 }
 
 void DramEpochReplay::finalizeEpoch(uint64_t epoch) {
+    /* (1.14.19) the debug checks' assertion: an epoch's price is finalized once */
+    if (pimid::debugChecks() && !dbgFinalized_.insert(epoch).second) {
+        dbgFinalTwice_++;
+        info("[pum] checks: epoch %lu finalized twice", (unsigned long)epoch);
+    }
     auto a = acc_.find(epoch);
     if (a == acc_.end()) return;
     recSettle(a->second);   // (1.12.189)
@@ -2320,7 +2981,7 @@ void DramEpochReplay::finalizeEpoch(uint64_t epoch) {
 static const uint64_t kDrainIdleBound = 50000000ull;
 void DramEpochReplay::drainAll() {
     if (par()) { drainAllPar(); return; }   // (1.12.144)
-    auto held = [this]() { return (uint64_t)outstanding_ + (uint64_t)waitingN_ + (uint64_t)rel_.size() + (uint64_t)clHeld_; };
+    auto held = [this]() { return (uint64_t)outstanding_ + (uint64_t)waitingN_ + (uint64_t)rel_.size() + (uint64_t)clHeld_ + pumHeldCount(); };
     const uint64_t held0 = held(), cap = std::max<uint64_t>(kDrainIdleBound, 4096ull * held0);
     uint64_t guard = 0, idle = 0, last = held0;
     while (held() > 0 && idle < kDrainIdleBound && guard < cap) {   // (1.12.189): + released / held; (1.12.278): progress bound
@@ -2342,6 +3003,11 @@ void DramEpochReplay::drainAll() {
 
 void DramEpochReplay::replayEpoch(uint64_t epoch) {
     if (par()) { replayEpochPar(epoch); return; }   // (1.12.144)
+    /* (1.14.19) the debug checks' assertion: an epoch is replayed once */
+    if (pimid::debugChecks() && !dbgReplayed_.insert(epoch).second) {
+        dbgReplayTwice_++;
+        info("[pum] checks: epoch %lu replayed twice", (unsigned long)epoch);
+    }
     armClose(false);   // 1.12.18: cut mode, once the run time's ROI end is known
     std::vector<Rec>& recs = pending_[epoch];
     std::sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) {
@@ -2398,9 +3064,7 @@ void DramEpochReplay::replayEpoch(uint64_t epoch) {
         if (out) pastEndRecs_++;
         tickTo(target);   // monotone: a stamp behind the clock arrives now
         Waiting w{r, epoch, target, out, 0, nextId_++, curTick_};   // (1.12.145): feed = now
-        const uint32_t key = r.ch * 2u + (r.wr ? 1u : 0u);
-        std::deque<Waiting>& q = doors_[key];
-        if (!q.empty() || !acceptOne(w)) { q.push_back(w); waitingN_++; }   // FIFO behind its queue's door
+        feedWaiting(w);
     }
     acc.fed = true; fedEp_.insert(epoch);
     if (acc.pend == 0) finalizeEpoch(epoch);
@@ -2697,6 +3361,11 @@ void DramEpochReplay::drainAllPar() {
 }
 
 void DramEpochReplay::replayEpochPar(uint64_t epoch) {
+    /* (1.14.19) the debug checks' assertion: an epoch is replayed once */
+    if (pimid::debugChecks() && !dbgReplayed_.insert(epoch).second) {
+        dbgReplayTwice_++;
+        info("[pum] checks: epoch %lu replayed twice", (unsigned long)epoch);
+    }
     armClose(false);
     std::vector<Rec>& recs = pending_[epoch];
     std::sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) {
@@ -2767,6 +3436,8 @@ void DramEpochReplay::markRoi() {
      * frozen pre-ROI epochs are on the old axis and must not be found, or
      * pruned instead of the new ones */
     frozen_.clear();
+    dbgReplayed_.clear();
+    dbgFinalized_.clear();
     if (maxS_) for (uint32_t k = 0; k < kRecCores; k++) maxS_[k] = 0;   // (1.12.216): ROI stamps only (settleMark)
     pcache_.clear();   // (1.12.145)
     winSum_.clear(); winCnt_.clear();   // (1.12.153)
@@ -2803,6 +3474,7 @@ void DramEpochReplay::markRoi() {
     basePriced_ = rawPriced_.load(); baseBoot_ = rawBoot_.load();
     baseHPriced_ = rawHPriced_.load(); baseHBoot_ = rawHBoot_.load();   // 1.12.18
     hLatMin_ = ~0ull; hLatMax_ = 0;
+    subRowWrapRoi_.store(0, std::memory_order_relaxed);
     /* (1.12.189): the reconciliation counts the ROI's accesses only; the replay is drained, no record is held */
     for (auto& ar : recSt_) for (RecStat& s : ar) s = RecStat();
     for (double& x : recCredit_) x = 0.0;
@@ -2842,6 +3514,73 @@ void DramEpochReplay::finalize() {
     /* replay whatever is still pending so the controller totals cover the window */
     while (!pending_.empty()) { uint64_t ep = pending_.begin()->first; replayEpoch(ep); pending_.erase(ep); pendNe_.erase(ep); }
     drainAll();   // 1.12.18 (drain the lag): every fed request served before the counters are read
+    /* (1.14.19) The PuM records complete here, after the ROI end: the per-run
+     * line with their charged and measured time and the replay's late-record
+     * count is printed now, once the drain has made them final. */
+    /* (1.14.19) the late-record counts of every run under the debug checks:
+     * the ordinary-only baselines and the non-PuM cells report the same
+     * quantity the PuM line does, without changing a normal run's output. */
+    if (pimid::debugChecks()) {
+        const double tck = (tckNs_ > 0.0) ? tckNs_ : 0.0;
+        info("[mem] %s: late records=%lu late_ticks=%lu late_ns=%.1f", name_.c_str(),
+             (unsigned long)lateN_, (unsigned long)lateT_, (double)lateT_ * tck);
+        info("[mem] %s: subarray row wraps=%lu (roi=%lu)", name_.c_str(),
+             (unsigned long)subRowWrap_.load(std::memory_order_relaxed),
+             (unsigned long)subRowWrapRoi_.load(std::memory_order_relaxed));
+        /* (1.14.19) the fix-1 assertion: no epoch replayed or finalized twice */
+        info("[pum] checks: epochs replayed twice=%lu finalized twice=%lu operands outside one subarray=%lu",
+             (unsigned long)dbgReplayTwice_, (unsigned long)dbgFinalTwice_, (unsigned long)pumOperandSpan_);
+        /* (1.14.19) the controller's checks: no two primitives overlap in one
+         * subarray, no refresh issues while a subarray it covers is held, no
+         * ordinary command reaches a held subarray; and the PREs a primitive
+         * issued to close an open row. */
+        uint64_t po = 0, ro = 0, oo = 0, pc = 0, stv = 0;
+        if (sys_ && sys_->pimid_pum_checks(po, ro, oo, pc, stv))
+            info("[pum] checks: subarray primitive overlaps=%lu refresh held=%lu ordinary held=%lu pum pres=%lu subarray timing violations=%lu",
+                 (unsigned long)po, (unsigned long)ro, (unsigned long)oo, (unsigned long)pc, (unsigned long)stv);
+        if (dbgReplayTwice_ || dbgFinalTwice_ || pumOperandSpan_ || po || ro || oo || stv) {
+            pumCheckFailed_ = true;
+            if (!pumCheckFailSaid_) {
+                pumCheckFailSaid_ = true;
+                info("[pum] CHECK FAILED (%s): epochs_replayed_twice=%lu finalized_twice=%lu "
+                     "operands_outside_one_subarray=%lu subarray_primitive_overlaps=%lu "
+                     "refresh_held=%lu ordinary_held=%lu subarray_timing_violations=%lu",
+                     name_.c_str(), (unsigned long)dbgReplayTwice_, (unsigned long)dbgFinalTwice_,
+                     (unsigned long)pumOperandSpan_, (unsigned long)po, (unsigned long)ro,
+                     (unsigned long)oo, (unsigned long)stv);
+            }
+        }
+    }
+    if (pumCell_ && !pumFinalSaid_ && (pumOps_ || !pumJobs_.empty() || !pumRecs_.empty())) {
+        pumFinalSaid_ = true;
+        const std::string wu = sys_ ? sys_->pimid_pum_window_name() : std::string();
+        uint64_t pend = 0, outs = 0;
+        for (const auto& kv : pumJobs_) pend += kv.second.size();
+        for (const auto& kv : pumOut_) outs += kv.second;
+        uint64_t refc = 0, refov = 0, gwin = 0, gtrrd = 0, pde = 0, pdx = 0;
+        if (sys_) { sys_->pimid_pum_refresh(refc, refov); sys_->pimid_pum_gate(gwin, gtrrd); sys_->pimid_pum_pd(pde, pdx); }
+        const double tck = (pumTckNs_ > 0.0) ? pumTckNs_ : 0.0;
+        const double tpc = (ticksPerCycle_ > 0.0) ? ticksPerCycle_ : 1.0;
+        const uint64_t span = (pumSpanSet_ && pumLastDone_ > pumFirstRel_)
+                                  ? (uint64_t)std::llround((double)(pumLastDone_ - pumFirstRel_) / tpc) : 0;
+        info("[pum] final ops=%lu tfaw_tokens=%.2f tfaw_waits=%lu tfaw_wait_ns=%.1f bank_waits=%lu bank_wait_ns=%.1f "
+             "trrd_waits=%lu trrd_wait_ns=%.1f refresh_waits=%lu refresh_wait_ns=%.1f pd_waits=%lu pd_wait_ns=%.1f "
+             "pre_waits=%lu pre_wait_ns=%.1f "
+             "refresh_cmds=%lu refresh_overlaps=%lu ord_act_win=%lu ord_act_trrd=%lu "
+             "charged_cycles=%lu measured_cycles=%lu pd_entries=%lu pd_exits=%lu pum_span=%lu "
+             "late_records=%lu late_ticks=%lu window_unit=%s pending_jobs=%lu bank_requests=%lu",
+             (unsigned long)pumOps_, (double)pumTokens_ / 1000.0, (unsigned long)pumTfawWaits_, pumTfawWaitTicks_ * tck,
+             (unsigned long)pumBankWaits_, pumBankWaitTicks_ * tck,
+             (unsigned long)pumTrrdWaits_, pumTrrdWaitTicks_ * tck,
+             (unsigned long)pumRefreshWaits_, pumRefreshWaitTicks_ * tck,
+             (unsigned long)pumPdWaits_, pumPdWaitTicks_ * tck,
+             (unsigned long)pumPreWaits_, pumPreWaitTicks_ * tck,
+             (unsigned long)refc, (unsigned long)refov, (unsigned long)gwin, (unsigned long)gtrrd,
+             (unsigned long)pumChgCycles_, (unsigned long)pumMeasCycles_,
+             (unsigned long)pde, (unsigned long)pdx, (unsigned long)span,
+             (unsigned long)lateN_, (unsigned long)lateT_, wu.empty() ? "-" : wu.c_str(),
+             (unsigned long)pend, (unsigned long)outs);
+    }
     /* 1.12.18: a host-only instance closes its window at
      * the current phase clock, as markRoi opens it there: a decoupled host
      * memory sits idle through a co-simulated kernel, and its replayed DRAM
@@ -3142,7 +3881,35 @@ bool DramEpochReplay::lastRecorded() const { return false; }
 void DramEpochReplay::markRoi() {}
 void DramEpochReplay::ctrlTotals(uint64_t&, uint64_t&, uint64_t&, uint64_t&) {}
 uint64_t DramEpochReplay::composeAddr(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t*, int) { return 0; }
-uint32_t DramEpochReplay::serviceLatency(uint32_t, uint64_t, bool, bool) { return 0; }
+uint32_t DramEpochReplay::serviceLatency(uint32_t, uint64_t, bool, bool, bool) { return 0; }
+void DramEpochReplay::pumConfigure(uint32_t, uint32_t, double) {}
+void DramEpochReplay::recordPum(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, int, const std::vector<pimid::PumPhase>&, bool, uint32_t, uint32_t) {}
+uint32_t DramEpochReplay::pumWaitPrice(uint32_t, uint64_t) { return 0; }
+uint64_t DramEpochReplay::pumClock() { return 0; }
+std::string DramEpochReplay::pumWindowName() { return std::string(); }
+void DramEpochReplay::pumStats(uint64_t& ops, uint64_t& tokens, uint64_t& tfawWaits, uint64_t& bankWaits,
+                               uint64_t& trrdWaits, uint64_t& refreshWaits, uint64_t& pdWaits, uint64_t& preWaits,
+                               double& tfawWaitNs, double& bankWaitNs, double& trrdWaitNs,
+                               double& refreshWaitNs, double& pdWaitNs, double& preWaitNs, uint64_t& measCycles,
+                               uint64_t& chgCycles, uint64_t& lateN, uint64_t& lateT,
+                               uint64_t& pdEntries, uint64_t& pdExits, uint64_t& spanCycles) {
+    ops = tokens = tfawWaits = bankWaits = trrdWaits = refreshWaits = pdWaits = preWaits = measCycles = chgCycles = lateN = lateT = 0;
+    tfawWaitNs = bankWaitNs = trrdWaitNs = refreshWaitNs = pdWaitNs = preWaitNs = 0.0;
+    pdEntries = pdExits = spanCycles = 0;
+}
+uint64_t DramEpochReplay::pumKeyOf(uint64_t) const { return 0; }
+uint64_t DramEpochReplay::pumOccOf(uint64_t) const { return 0; }
+uint64_t DramEpochReplay::pumOccKey(uint64_t, uint32_t) const { return 0; }
+uint32_t DramEpochReplay::pumSubarrayOf(uint64_t) const { return 0; }
+uint32_t DramEpochReplay::pumSubarrayOfRow(uint64_t) const { return 0; }
+void DramEpochReplay::notePumOperandSpan() {}
+uint32_t DramEpochReplay::pumRowOf(uint64_t) const { return 0; }
+void DramEpochReplay::feedWaiting(Waiting&) {}
+void DramEpochReplay::pumEnqueue(const Waiting&) {}
+void DramEpochReplay::pumTick() {}
+void DramEpochReplay::pumDone(std::map<uint64_t, std::deque<PumJob>>::iterator) {}
+void DramEpochReplay::pumFlush(uint64_t) {}
+uint64_t DramEpochReplay::pumHeldCount() const { return 0; }
 void DramEpochReplay::initStats(AggregateStat*) {}
 void DramEpochReplay::finalize() {}
 void DramEpochReplay::replayEpoch(uint64_t) {}

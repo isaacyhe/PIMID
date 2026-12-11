@@ -29,6 +29,14 @@
  * kernel-event totals of the guest CPUs, so a program can bracket one operation. */
 #define ZSIM_MAGIC_OP_SYS_MARK       (3099)
 
+/* (1.14.19) PuM: one bulk operation (the parameter block's address is in the second-argument register),
+ * and the brackets of the untimed fallback loop that produces the operation's data. */
+#define ZSIM_MAGIC_OP_PUM_OP        (3100)
+#define ZSIM_MAGIC_OP_PUM_EMU_BEGIN (3101)
+#define ZSIM_MAGIC_OP_PUM_EMU_END   (3102)
+#define ZSIM_MAGIC_OP_PUM_ALLOC     (3103)
+#define ZSIM_MAGIC_OP_PUM_INFO      (3104)
+
 #ifdef __x86_64__
 #define HOOKS_STR  "HOOKS"
 static inline void zsim_magic_op(uint64_t op) {
@@ -68,6 +76,76 @@ static inline void zsim_magic_op(uint64_t op) {
     //NOP
 }
 #endif
+
+/* (1.14.19) PuM markers.  zsim_pum_op passes the parameter block in the
+ * second-argument register (%rdx / t1 / x10); the alloc and info markers use
+ * the same register for their small guest block. */
+static inline void zsim_pum_op(void* params) {
+#if defined(__x86_64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"((uint64_t)ZSIM_MAGIC_OP_PUM_OP), "d"((uint64_t)(uintptr_t)params));
+    COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_OP), "r"((uint64_t)(uintptr_t)params)
+                         : "t0", "t1", "memory");
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_OP), "r"((uint64_t)(uintptr_t)params)
+                         : "x9", "x10", "memory");
+    COMPILER_BARRIER();
+#else
+    (void)params;
+#endif
+}
+static inline void zsim_pum_emu_begin(void) { zsim_magic_op(ZSIM_MAGIC_OP_PUM_EMU_BEGIN); }
+static inline void zsim_pum_emu_end(void) { zsim_magic_op(ZSIM_MAGIC_OP_PUM_EMU_END); }
+static inline void zsim_pum_alloc(void* p, uint64_t bytes) {
+    uint64_t block[2] = { (uint64_t)(uintptr_t)p, bytes };
+#if defined(__x86_64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"((uint64_t)ZSIM_MAGIC_OP_PUM_ALLOC), "d"((uint64_t)(uintptr_t)block));
+    COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_ALLOC), "r"((uint64_t)(uintptr_t)block)
+                         : "t0", "t1", "memory");
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_ALLOC), "r"((uint64_t)(uintptr_t)block)
+                         : "x9", "x10", "memory");
+    COMPILER_BARRIER();
+#else
+    (void)block;
+#endif
+}
+static inline void zsim_pum_info(void* info) {
+#if defined(__x86_64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("xchg %%rcx, %%rcx;" : : "c"((uint64_t)ZSIM_MAGIC_OP_PUM_INFO), "d"((uint64_t)(uintptr_t)info));
+    COMPILER_BARRIER();
+#elif defined(__riscv) && __riscv_xlen == 64
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mv t1, %1\n\tmv t0, %0\n\taddi x0, t0, 0"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_INFO), "r"((uint64_t)(uintptr_t)info)
+                         : "t0", "t1", "memory");
+    COMPILER_BARRIER();
+#elif defined(__aarch64__)
+    COMPILER_BARRIER();
+    __asm__ __volatile__("mov x10, %1\n\tmov x9, %0\n\thint #126"
+                         : : "r"((uint64_t)ZSIM_MAGIC_OP_PUM_INFO), "r"((uint64_t)(uintptr_t)info)
+                         : "x9", "x10", "memory");
+    COMPILER_BARRIER();
+#else
+    (void)info;
+#endif
+}
 
 /* The ROI markers print nothing. A print here runs on the core being measured: under
  * thread-MPI the region starts at the entry barrier's release and ends at the last rank's

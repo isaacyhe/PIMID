@@ -6,6 +6,57 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.19 -- Processing-using-memory: DRAM command sequences through the replayed controller
+
+A processing-using-memory (PuM) design point now prices an explicit bulk operation as the DRAM command sequence an
+in-array implementation issues: RowClone copies, Ambit bitwise operations and SIMDRAM vertical arithmetic. The part
+record times each sequence through the replayed memory controller. See `docs/pum.md`.
+- **Guest API.** `benchmarks/include/pimid_pum.h` is header-only and builds for x86-64, rv64 and AArch64.
+  - It provides `pimid_pum_alloc`, `pimid_pum_alloc_group` (which places a thread's operands in one subarray),
+    `pimid_pum_op` and `pimid_pum_transpose`.
+  - Operations: copy, init, the bitwise operations, add, sub, mul, compare, relu and transpose.
+  - New kernels: `vector_add_i32_pum` (serial, OpenMP, MPI), `stream_triad_i32_pum` (serial, OpenMP), `bfs_pum` and
+    `pum_micro`.
+- **Model selection.** `pim.pe.pum.model: auto | command | factor`.
+  - `auto` picks the command model on a PuM design point: DRAM, `alu_core`, `SUBARRAY` or `BANK` placement, and
+    `access_factor: 0`. Elsewhere it picks the factor model, so existing cells keep their charge.
+- **Timing.**
+  - Each primitive enters Ramulator's bank state and timing history, and refresh, power-down, tRRD and the activation
+    window apply to it.
+  - The window charges `1 + k(W-1)` tokens per primitive (k = 0.22, W wordlines), against one ledger shared with
+    ordinary ACTs.
+  - For sweeps, `pim.pe.pum.tfaw_mode` (`weighted`, `per_primitive`, `per_wordline`, `exempt`) and
+    `pim.pe.pum.tfaw_k`.
+  - Waits are reported by cause: refresh, power-down, row close, bank, tRRD and window.
+  - A PuM operation waits behind a queued refresh as an ordinary access does.
+- **Subarrays.** `pim.pe.pum.subarrays: serial | parallel`.
+  - `serial` (the default) makes the bank the unit of PuM occupancy.
+  - `parallel` models a part with per-subarray row-address latches (Kim et al., ISCA 2012):
+    - PuM in different subarrays of one bank overlaps;
+    - an ordinary access to another subarray proceeds and keeps its row open;
+    - PuM in the same subarray takes turns;
+    - each subarray keeps its own bank timing.
+- **Copies.** Operands outside `dst`'s subarray take a copy: a LISA movement within the bank when
+  `pim.pe.pum.lisa: true`, otherwise ordinary reads and writes through the controller.
+- **Energy.** Each primitive is priced from the part's activate-and-precharge energy, plus 22 % per extra wordline.
+  The `[pum]` table reports it; it is not part of `Total Power`.
+- **Rows at SUBARRAY placement.**
+  - Each unit's rows now lie in its own subarray of the bank, in both settings and for all traffic.
+  - Before, PEs in different subarrays of one bank were replayed onto the same row numbers and could hit each other's
+    open rows. Now they conflict on the bank's row buffer.
+  - This changes runs at `SUBARRAY` placement with two or more PEs in one bank, with or without PuM.
+- **Data impact.**
+  - Every gate cell equals 1.14.18: the node sweeps, the 15 small SE cells, the sampled cells, the image's SE and
+    Linux-guest reproduction cells, all x86-64, rv64 and AArch64 PE cells, and the two ISA examples. None of them
+    issues a PuM operation or puts two PEs in one bank at `SUBARRAY` placement;
+    `examples/placement_SUBARRAY.yaml` puts its four PEs in four banks and is unchanged.
+  - PuM operations are new, so no earlier result includes them.
+  - Runs with two or more PEs in one bank at `SUBARRAY` placement change, with or without PuM. Four `alu_core` PEs in
+    subarrays 0-3 of one HBM3 bank, running `vector_add_omp --size 65536` with ordinary loads and stores:
+    - run time 5,779,748 -> 7,373,203 cycles (+27.6 %);
+    - row hits 291,305 -> 259,419, row conflicts 101,741 -> 133,610, activates 102,150 -> 134,003;
+    - total power 0.1186 -> 0.1145 W.
+
 ## 1.14.18 -- Cortex-X925 divide and square-root latencies as measured on a GB10 system
 
 Dependent instruction chains on a Cortex-X925 r0p1 core of a GB10 system (user-mode cycle counter) measured FDIV.S 8,

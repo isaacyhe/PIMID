@@ -121,6 +121,7 @@ set(ZSIM_SIM_SRCS
     # Memory controllers ((1.12.147): the weave-timed ramulator_mem_ctrl.cpp is removed;
     # Ramulator2 times DRAM by epoch replay only)
     src/dram_epoch_replay.cpp   # 1.11.98
+    src/pum_model.cpp           # (1.14.19) the PuM command model
 
     # QEMU-specific replacements
     src/decoder_simple.cpp      # replaces decoder.cpp (no XED)
@@ -264,6 +265,7 @@ set(ZSIM_SIM_SRCS_TRACE
     # Memory controllers ((1.12.147): the weave-timed ramulator_mem_ctrl.cpp is removed;
     # Ramulator2 times DRAM by epoch replay only)
     src/dram_epoch_replay.cpp   # 1.11.98
+    src/pum_model.cpp           # (1.14.19) the PuM command model
 
     # Shared replacements (no Pin/XED)
     src/decoder_simple.cpp

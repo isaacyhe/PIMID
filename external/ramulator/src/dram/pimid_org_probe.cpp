@@ -27,4 +27,16 @@ LiveOrganization liveOrganization(IMemorySystem* sys) {
     return o;
 }
 
+int liveTiming(IMemorySystem* sys, const char* name) {
+    if (!sys) return -1;
+    try {
+        IDRAM* dram = sys->get_ifce<IDRAM>();
+        if (!dram) return -1;
+        if (!dram->m_timings.contains(name)) return -1;
+        return dram->m_timing_vals(name);
+    } catch (...) {
+        return -1;
+    }
+}
+
 }}

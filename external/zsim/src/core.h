@@ -169,6 +169,8 @@ inline uint32_t g_ffCpi = 2;
 
 class PEMemoryInterface;
 
+namespace pimid { struct PimidPumParams; }   // (1.14.19) the PuM parameter block
+
 class Core : public GlobAlloc {
     private:
         uint64_t lastUpdateCycles;
@@ -513,6 +515,9 @@ class Core : public GlobAlloc {
         /* (1.13.2) OS mode: the PE's own stack for this run of the PE, [lo, hi), as libpimid declares it at the PE's entry */
         virtual void spmClaimStack(uint64_t /*lo*/, uint64_t /*hi*/) {}
         virtual bool spmStackInSpm() const { return false; }   // (1.13.2): the PE's own stack lives in its scratchpad
+        /* (1.14.19) one PuM bulk operation: the core prices it on its own
+         * clock and returns 0, or -ENOTSUP / -EINVAL. */
+        virtual int pumOp(pimid::PimidPumParams* /*params*/) { return -2; }
         /* (1.13.2): how this element copies a message (pimid_mpi.cpp's transport, pim.pe.mpi_copy): 1 its message engine,
          * 2 its own copy loop (an element without an engine) */
         virtual uint32_t mpiCopyMode() const { return 2; }

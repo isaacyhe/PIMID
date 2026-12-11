@@ -406,6 +406,9 @@ public:
     double getRefreshPowerMW() const;        // per-unit refresh component only
     double getRefreshEnergyPerCommandNJ() const;   // 1.11.98: vdd x (IDD5 - IDD2N) x tRFC (+ VPP) per unit per REF command (1.12.18: IDD2N baseline)
     double getTckNs() const;                       // 1.11.98: the preset's clock period
+    /* (1.14.19): a timing parameter of the instantiated part in DRAM clocks,
+     * or -1 when the standard does not define it. */
+    int getTimingCycles(const std::string& name) const;
     /* 1.12.18: the energy of COUNTED controller commands,
      * computed by the energy model (pimid_energy.h); see there. */
     double getActivateEnergyNJ() const;                       // one ACT + its precharge, whole access

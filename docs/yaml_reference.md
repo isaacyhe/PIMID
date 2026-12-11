@@ -307,6 +307,37 @@ model maps; the per-entry override map accepts `latency`, `ports`,
 | `pim.pe.bit_serial` | bool | `false` | Datapath model. `false` = bit-parallel (operand width has no cycle cost). `true` = bit-serial PUM (compute cost proportional to `operand_width`). |
 | `pim.pe.operand_width` | int | `32` | Datapath width in bits, used by both halves of the model. Timing: with `bit_serial: true` compute cost scales linearly with width (a W-bit op = W bit-steps); with `bit_serial: false` it has no cycle cost. Power/area: always sizes the register files, queue entries and result buses. The power model quantises to 32-bit granularity, so a narrower element is priced as 32-bit and says so. |
 | `pim.pe.energy_factor` | double | `1.0` | Per-op energy scale factor (reporting only, does not affect timing). |
+| `pim.pe.pum.model` | string | `auto` | (1.14.19) PuM cost model: `auto` = `command` on a PuM design point (alu_core, SUBARRAY/BANK placement, `access_factor: 0.0`, DRAM), `factor` elsewhere; `command` forces the command model and is refused on a cell that is not a PuM design point; `factor` forces the factor model. See [pum.md](pum.md). |
+| `pim.pe.pum.lisa` | bool | `false` | (1.14.19) Use the LISA row-buffer-move copy path for misaligned operands or operands in another subarray of the same bank at any placement level (148.5 ns per 8 KB per hop, [L] Table 1 p.3); cross-bank operands and transpositions use the controller copy path. |
+| `pim.pe.pum.subarrays` | string | `serial` | (1.14.19) The unit of PuM occupancy: `serial` = the bank (subarrays of one bank serialize); `parallel` = the subarray (a part with per-subarray row-address latches, [K]): operations in different subarrays of one bank overlap, an ordinary access to another subarray proceeds while PuM runs, and one in the busy subarray waits. `parallel` is refused unless the command model is in effect. See [pum.md](pum.md). |
+| `pim.pe.pum.tfaw_mode` | string | `weighted` | (1.14.19) tFAW accounting of a PuM primitive: `weighted` = `1 + k*(W-1)` tokens, `per_primitive` = 1, `per_wordline` = W, `exempt` = none (sweep only). |
+| `pim.pe.pum.tfaw_k` | double | `0.22` | (1.14.19) k in the weighted tFAW token count: the extra activation per additional wordline, [A] Sec. 7 p.27. Accepted range 0..4. |
+| `pim.pe.pum.require_alloc` | bool | `true` | (1.14.19) Refuse a PuM operand outside an arena registered by `pimid_pum_alloc`. |
+| `pim.pe.pum.emu_max_insns` | int | `16000000` | (1.14.19) Bookkeeping limit for the untimed fallback window. |
+
+(1.14.19) With `model: command` a PuM operation is one replay record at the
+calling PE's stamp and epoch, released in stamp order. Under the default
+`subarrays: serial`, it is served from a per-bank PuM queue: a primitive waits
+for the bank's earlier accepted ordinary requests, ordinary requests to that
+bank that arrive later wait in a per-bank queue (not in a channel door), an open
+row is closed with one PRE, and the bank node's command-ready clocks are raised
+for the primitive's end while its first activation enters the node's timing
+history. Under `subarrays: parallel`, the occupancy unit is the subarray (or the
+subarray span of a LISA operation), with per-subarray controller holds and rank
+and bank-group timing only, leaving other subarrays and their open rows
+untouched. Other banks are unaffected apart from the window and tRRD. The
+activation ledger lives at
+the node the part's spec places nFAW at (rank, pseudo-channel or chip-rank
+under the chip split): an ordinary ACT enters 1.000 at the clock the
+controller issues it, a PuM primitive its weighted tokens, and neither side
+can push the four-token window past 4.000. tRRD spaces each side from the
+other at the spec's nRRD_S/nRRD_L. PuM operations from several PEs overlap
+when their banks differ and serialize on one bank or in one window. The
+calling PE is charged the uncontended command time plus the interface's
+measured PuM wait of the previous epoch; measured minus charged settles through
+the same closed loop as its ordinary blocking accesses. The untimed fallback
+window of `pimid_pum_op` is per thread, and the fallback's blocks are neither
+charged nor counted.
 | `pim.pe.lanes` | int | `1` | Datapath replication. `1` = scalar, `W` = W-wide. Sizes the arithmetic units, register file and result bus in the power/area model. It does not speed the element up on its own -- the timing model expresses width through `throughput_factor`, so set both. Declaring lanes without throughput_factor warns, since the result is an element that pays for W lanes and runs like one. |
 | `pim.pe.floating_point` | bool | `true` | Whether the element has a floating-point unit. Default true because three of the five kernels are FP32. Warns when false: this removes the unit from the power description only -- the timing model never sees an opcode, so it will not charge software emulation. Accurate for an integer kernel, not for a floating-point one. |
 | `pim.pe.imem_bytes` | int | `4096` | Size of the element's resident instruction memory. Spans a command-driven in-bank engine (hundreds of bytes) to a programmable near-bank one (kilobytes); minimum 64. This is the axis that decides which kernels fit on an element. |
@@ -2341,7 +2372,7 @@ fabric a DRAM device runs the tree.
 
 | Value | Hierarchy Level | Description |
 |-------|----------------|-------------|
-| `SUBARRAY` | L0 | PE one tier below the bank on a DRAM technology (the subarray); accepted as the legacy spelling on SRAM/NVM |
+| `SUBARRAY` | L0 | PE one tier below the bank on a DRAM technology (the subarray: each unit's rows lie in its own subarray of the bank, so units of one bank conflict on the bank's row buffer); accepted as the legacy spelling on SRAM/NVM |
 | `SUBBANK` | L0 | PE one tier below the bank on SRAM (CACTI subbank: the mats that form one data word). Refused on other families |
 | `MAT` | L0 | PE one tier below the bank on STT_MRAM/PCM/RERAM (NVSim mat). Refused on other families |
 | `BANK` | L1 | PE at bank level |
@@ -2517,6 +2548,41 @@ system:
           operand_width: 1            # 1-bit operands (cycles follow operand_width)
           energy_factor: 0.01         # Minimal switching energy
           placement: { level: SUBARRAY }
+        mc: { type: simple }
+      memory:
+        technology: HBM3
+      noc:
+        topology: H_TREE
+        model: analytical
+```
+
+### PuM command model design point (1.14.19)
+
+The same element with the command-level PuM model and its sweep keys. `auto`
+is the default; the block is shown to name every key.
+
+```yaml
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 128
+          frequency_mhz: 500
+          compute_factor: 50.0
+          access_factor: 0.0
+          throughput_factor: 256.0
+          bit_serial: true
+          operand_width: 1
+          energy_factor: 0.01
+          placement: { level: SUBARRAY }
+          pum:
+            model: auto            # auto | command | factor
+            lisa: false            # LISA copy path
+            tfaw_mode: weighted    # weighted | per_primitive | per_wordline | exempt
+            tfaw_k: 0.22
+            require_alloc: true
         mc: { type: simple }
       memory:
         technology: HBM3

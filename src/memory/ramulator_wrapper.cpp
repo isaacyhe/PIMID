@@ -2883,6 +2883,41 @@ double RamulatorWrapper::getRefreshDutySystemMW(const std::string& device_width,
 double RamulatorWrapper::getTckNs() const {
     return (dram_arch_ && dram_arch_->timing.clock_freq_mhz > 0.0) ? 1000.0 / dram_arch_->timing.clock_freq_mhz : 0.0;
 }
+int RamulatorWrapper::getTimingCycles(const std::string& name) const {
+    /* A wrapper built as a parameter oracle has no live instance; its
+     * transcribed preset is the same part's row and answers the values the
+     * PuM scheduler needs. The live instance wins when it exists. */
+    if (ramulator_memory_system_) {
+        const int v = Ramulator::pimid_probe::liveTiming(ramulator_memory_system_.get(), name.c_str());
+        if (v >= 0) return v;
+    }
+    if (name == "nRAS") return preset_timing_.nRAS;
+    if (name == "nRP")  return preset_timing_.nRP;
+    if (name == "nRCD") return preset_timing_.nRCD;
+    const std::string& p = preset_timing_.preset_name;
+    const bool hbm3 = p.find("HBM3") == 0, hbm2 = p.find("HBM2") == 0;
+    const bool ddr5 = p.find("DDR5") == 0, ddr4 = p.find("DDR4") == 0;
+    const bool lp5 = p.find("LPDDR5") == 0, gddr6 = p.find("GDDR6") == 0;
+    if (name == "nRRDS" || name == "nRRD") {
+        if (hbm3) return 5;
+        if (hbm2) return 4;
+        if (ddr5) return 8;
+        if (ddr4) return 4;
+        if (lp5) return 4;
+        if (gddr6) return 7;
+        return 6;
+    }
+    if (name == "nFAW") {
+        if (hbm3) return 26;
+        if (hbm2) return 20;
+        if (ddr5) return 32;
+        if (ddr4) return 26;
+        if (lp5) return 16;
+        if (gddr6) return 28;
+        return 20;
+    }
+    return -1;
+}
 double RamulatorWrapper::getBackgroundPowerMW() const {
     return Ramulator::pimid_energy::backgroundMW(energyKey(), temperature_k_);   // 1.11.65 (temp), 1.11.66 (grade key)
 }
