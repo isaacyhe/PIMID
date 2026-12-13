@@ -1,0 +1,30 @@
+# (1.14.20) Compute-unit class model preset (pim.pe.compute_unit.model: class).
+#
+# The cost, in cycles, of ONE PASS of each instruction class on the compute unit. A V-bit vector
+# operation on a W-bit unit (W = pim.pe.operand_width x pim.pe.lanes) takes ceil(V / W) passes of its
+# class's cost; a scalar operation takes one pass. The block's total is then scaled by
+# pim.pe.compute_factor / pim.pe.throughput_factor, as the uniform cost is.
+#
+# unit: one cycle per pass for every class. This is not a published unit's table. It is the uniform
+# cost's own rule (one cycle per instruction) written per class, so `model: class` with this preset
+# differs from `model: uniform` only through the width rule above: a unit narrower than an instruction's
+# vector width takes more passes for it.
+#
+# No per-class cycle count of a published processing-in-memory compute unit (Samsung HBM-PIM / FIMDRAM,
+# SK hynix AiM, UPMEM) is cited in this repository (docs/sources.md), so no preset for them is
+# shipped. A study of one of them states its own table with `pim.pe.compute_unit.cycles`, or adds a file
+# of this shape beside this one and names it with `pim.pe.compute_unit.preset`.
+record: unit
+cycles:
+  int_alu: 1
+  int_mul: 1
+  int_div: 1
+  fp_add: 1
+  fp_mul: 1
+  fp_fma: 1
+  fp_div: 1
+  shuffle: 1
+  convert: 1
+  move: 1
+  branch: 1
+  other: 1

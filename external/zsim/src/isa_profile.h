@@ -70,6 +70,54 @@ static inline uint8_t padOf(uint8_t cls, bool acc = false) {
 static inline uint8_t padClass(uint8_t pad) { return (uint8_t)(pad & kClassMask); }
 static inline bool padAcc(uint8_t pad) { return (pad & kAccFlag) != 0; }
 
+/* (1.14.20) The explicit x86-64 fences, flushes and microcoded state
+ * instructions of the 0F AE group, carried in DynUop::fkind. 0 is no kind:
+ * the lock-prefixed or atomic fence keeps the behaviour of the earlier
+ * releases. The kinds before FK_PRICED each have a residual cost in the
+ * profile (`fence_cycles`); LDMXCSR and STMXCSR are plain loads and stores
+ * and are kinds only for the debug census. */
+enum FenceKind {
+    FK_NONE = 0, FK_LFENCE, FK_MFENCE, FK_SFENCE, FK_CLFLUSH, FK_CLFLUSHOPT,
+    FK_CLWB, FK_XSAVE, FK_XRSTOR,
+    FK_PRICED,
+    FK_LDMXCSR = FK_PRICED, FK_STMXCSR,
+    FK_COUNT
+};
+
+/* Lower-case names (the profile's `fence_cycles` keys and the census print),
+ * indexed by FenceKind. */
+static const char* const kFenceNames[FK_COUNT] = {
+    "", "lfence", "mfence", "sfence", "clflush", "clflushopt", "clwb", "xsave", "xrstor",
+    "ldmxcsr", "stmxcsr"
+};
+
+/* The wire name of a kind's residual cost: FC_<UPPER CASE NAME>. */
+static inline int fenceKindOfWire(const char* name) {
+    if (strncmp(name, "FC_", 3) != 0) return 0;
+    for (int k = 1; k < FK_PRICED; k++) {
+        const char* n = kFenceNames[k];
+        const char* w = name + 3;
+        size_t i = 0;
+        for (; n[i] && w[i]; i++) if ((char)(n[i] - 'a' + 'A') != w[i]) break;
+        if (!n[i] && !w[i]) return k;
+    }
+    return 0;
+}
+
+/* (1.14.20) The PIMID_DEBUG_CHECKS census of the explicit fences and
+ * flushes: instructions decoded (once per translated block) and micro-ops
+ * executed by a core model, per kind. The counters are plain process-wide
+ * counts (one definition for the whole library) and are printed only under
+ * PIMID_DEBUG_CHECKS. `locked` counts the lock-prefixed atomic fences, which
+ * are not a kind. */
+struct FenceCensus {
+    uint64_t decoded[FK_COUNT];
+    uint64_t executed[FK_COUNT];
+    uint64_t locked;
+};
+inline FenceCensus g_fenceCensus;
+static inline void fenceCount(uint64_t& c) { __atomic_fetch_add(&c, 1, __ATOMIC_RELAXED); }
+
 /* One core model's table. Entries are indexed by Class; 0 is unused.
  * (1.14.16) The port mask is 32 bits: the Cortex-X925's 23 issue pipelines
  * are p0..p22. (1.14.17) Golden Cove names p0..p11, Skymont p0..p29. */
@@ -85,6 +133,10 @@ struct Model {
     /* (1.14.17) The model's documented micro-op rules (the FUSE item). */
     bool microFusion;
     bool macroFusion;
+    /* (1.14.20) The residual cost of an explicit fence, flush or microcoded
+     * state instruction, per FenceKind: cycles beyond what the pipeline
+     * mechanics of the core model produce (the FC_ items). 0 = none. */
+    uint16_t fenceCycles[FK_PRICED];
 
     void clear() {
         memset(lat, 0, sizeof(lat));
@@ -94,6 +146,7 @@ struct Model {
         memset(present, 0, sizeof(present));
         microFusion = false;
         macroFusion = false;
+        memset(fenceCycles, 0, sizeof(fenceCycles));
     }
 
     /* The shipped x86-64 table (external/zsim/src/x86_decoder.h classInfo,
@@ -167,6 +220,16 @@ struct Model {
                 p = comma ? comma + 1 : p + n;
                 continue;
             }
+            if (const int fk = fenceKindOfWire(name)) {
+                /* (1.14.20) The residual cost of a fence kind, in cycles; the
+                 * other four fields are zero. */
+                if (!sextra) { snprintf(err, errLen, "%s item lacks its cycles field", name); return false; }
+                const long cyc = strtol(sextra, nullptr, 0);
+                if (cyc < 0 || cyc > 65535) { snprintf(err, errLen, "%s cycles outside 0..65535", name); return false; }
+                fenceCycles[fk] = (uint16_t)cyc;
+                p = comma ? comma + 1 : p + n;
+                continue;
+            }
             if (sextra) { snprintf(err, errLen, "class '%s' has an extra field", name); return false; }
             int cls = -1;
             for (int c = 1; c < COUNT; c++) if (strcmp(name, kClassNames[c]) == 0) { cls = c; break; }
@@ -198,13 +261,18 @@ struct Model {
  * move every core's heap layout for the x86-64 runs too, which must not
  * change. A core of a type reads its table here; init.cpp parses the group's
  * `isaProfile` key into it before the first core of that type is built. */
-static inline Model& inOrderModel() {
+/* (1.14.20) The two accessors have external linkage (`inline`, not `static inline`): a `static inline` function is a
+ * separate function with its own function-local table in every translation unit that includes this header. The core
+ * parsed the profile into its own unit's table, while the decoder (x86_decoder.h, in the plugin's unit) read the plugin
+ * unit's table, which nothing parses, so its micro_fusion and macro_fusion always read false. With one definition for
+ * the library the decoder and the cores read the one table the core parsed. */
+inline Model& inOrderModel() {
     static Model m;
     static bool once = false;
     if (!once) { m.x86Defaults(); once = true; }
     return m;
 }
-static inline Model& oooModel() {
+inline Model& oooModel() {
     static Model m;
     static bool once = false;
     if (!once) { m.x86Defaults(); once = true; }

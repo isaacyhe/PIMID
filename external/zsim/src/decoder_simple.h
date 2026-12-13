@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <cstddef>
 #include "zsim_types.h"
+#include "compute_unit.h"   // (1.14.20)
 
 // Minimal uop types (needed by core.h / BblInfo)
 enum UopType : uint8_t {UOP_GENERAL, UOP_LOAD, UOP_STORE, UOP_STORE_ADDR, UOP_FENCE};
@@ -44,6 +45,12 @@ struct DynUop {
      * front end; the execution halves still occupy their ports. The byte
      * comes from the struct's tail padding, so sizeof(DynUop) stays 24. */
     uint8_t fuse;
+    /* (1.14.20) The kind of an explicit x86-64 fence, flush or microcoded
+     * state instruction (isaprofile::FenceKind: LFENCE, MFENCE, SFENCE,
+     * CLFLUSH, CLFLUSHOPT, CLWB, the XSAVE and XRSTOR families); 0 for every
+     * other micro-op, the lock-prefixed fence included. The byte is the
+     * struct's last tail padding, so sizeof(DynUop) stays 24. */
+    uint8_t fkind;
 
     void clear() {
         rs[0] = rs[1] = rs[2] = 0;
@@ -55,8 +62,11 @@ struct DynUop {
         extraSlots = 0;
         pad = 0;
         fuse = 0;
+        fkind = 0;
     }
 };
+
+static_assert(sizeof(DynUop) == 24, "(1.14.20) DynUop must keep its 24-byte layout");
 
 /* (1.14.17) DynUop::fuse bits. FUSE_STORE_UNFUSED marks a store whose
  * address and data micro-ops are not micro-fused (the documented
@@ -151,6 +161,17 @@ extern const char* const kFpCensusNames[FP_CENSUS_CATS];
 extern const char* const kIntCensusNames[INT_CENSUS_CATS];
 
 struct BblInfo;  // defined in core.h
+
+/* (1.14.20) The compute unit class model's census of a decoded block: its
+ * instruction count by class and operand width (compute_unit.h), kept outside
+ * BblInfo (which must keep its 24-byte layout) in a table keyed by the block.
+ * The table is filled only when a core group asks for the class model
+ * (cuDecodeEnable, called by init.cpp), so a run without it decodes, allocates
+ * and reads exactly what it did before. */
+void cuDecodeEnable();
+bool cuDecodeEnabled();
+void cuCensusAdd(const BblInfo* b, const cuclass::Census& c);
+const cuclass::Census* cuCensusFind(const BblInfo* b);   /* nullptr: the block has none */
 
 // Temporary register offsets (same formulas as decoder.h)
 #define MAX_INSTR_LOADS 4

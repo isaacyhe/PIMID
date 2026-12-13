@@ -2308,6 +2308,8 @@ struct ZSimParsedOutput {
     uint64_t pemi_rd = 0, pemi_wr = 0, replay_rd = 0, replay_wr = 0;
     DqData dq;   // every interface group's line data (the device-scope pricing reads this)
     bool pemi_present = false, replay_rw_present = false;
+    uint64_t pum_rd = 0, pum_wr = 0;   // (1.14.20) the PuM traffic lines in the replay's window (dramReplay pumReads / pumWrites)
+    uint64_t roi_win = 0; bool roi_win_known = false;   // (1.14.20) dramReplay roiWindow: 0 = the replay had no ROI window
     bool ctrlRowMeasured() const { return (ctrl_row_hits + ctrl_row_misses + ctrl_row_conflicts) > 0; }
     double rowMissFraction() const {
         /* 1.11.98: the replayed controller's row behaviour when
@@ -3304,6 +3306,9 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
                 else if (pemi_scope && key == "wr")         { out.pemi_wr += val; out.pemi_present = true; }
                 else if (dev_replay_scope && key == "reads")  { out.replay_rd += val; out.replay_rw_present = true; }
                 else if (dev_replay_scope && key == "writes") { out.replay_wr += val; out.replay_rw_present = true; }
+                else if (dev_replay_scope && key == "pumReads")  { out.pum_rd += val; }   // (1.14.20)
+                else if (dev_replay_scope && key == "pumWrites") { out.pum_wr += val; }   // (1.14.20)
+                else if (dev_replay_scope && key == "roiWindow") { out.roi_win = val; out.roi_win_known = true; }   // (1.14.20)
                 if (key == "rd") { out.mem_rd += val; if (cgrp) cgrp->mem_rd += val; }
                 else if (key == "wr") { out.mem_wr += val; if (cgrp) cgrp->mem_wr += val; }
             }
@@ -3352,13 +3357,28 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
      * the requests outside the ROI). A difference used to come from
      * non-atomic interface counters shared by several PEs; it is WARNED, never
      * substituted (the energy stays on the interface counts). */
-    if (out.pemi_present && out.replay_rw_present) {
-        if (out.pemi_rd != out.replay_rd || out.pemi_wr != out.replay_wr)
+    if (out.pemi_present && out.replay_rw_present && out.roi_win_known && out.roi_win == 0) {
+        /* (1.14.20) the replay reports the ROI window only, and this run never opened one (no roi_begin): nothing to compare */
+        std::cout << "[mem] PE-MI rd/wr " << out.pemi_rd << "/" << out.pemi_wr
+                  << ": no ROI window in the replay, not compared [1.14.20]" << std::endl;
+    } else if (out.pemi_present && out.replay_rw_present) {
+        /* (1.14.20) the replay also counts the PuM engine's copy and transposition lines (dramReplay pumReads / pumWrites):
+         * they are not PE-MI requests. The check compares the PE-MI counts with the replayed counts less those lines, which
+         * are printed separately. With no PuM traffic the lines are the 1.12.18 ones. */
+        const long long rp_rd = (long long)out.replay_rd - (long long)out.pum_rd;
+        const long long rp_wr = (long long)out.replay_wr - (long long)out.pum_wr;
+        const std::string pumNote = (out.pum_rd || out.pum_wr)
+            ? " less " + std::to_string(out.pum_rd) + "/" + std::to_string(out.pum_wr) + " PuM" : std::string();
+        if ((long long)out.pemi_rd != rp_rd || (long long)out.pemi_wr != rp_wr)
             std::cout << "[mem] WARNING: PE-MI rd/wr " << out.pemi_rd << "/" << out.pemi_wr
-                      << " != replayed reads/writes " << out.replay_rd << "/" << out.replay_wr
+                      << " != replayed reads/writes " << out.replay_rd << "/" << out.replay_wr << pumNote
                       << " (the DRAM energy is priced on the PE-MI counts; replayed minus PE-MI = "
-                      << ((long long)out.replay_rd - (long long)out.pemi_rd) << " rd, "
-                      << ((long long)out.replay_wr - (long long)out.pemi_wr) << " wr) [1.12.18]" << std::endl;
+                      << (rp_rd - (long long)out.pemi_rd) << " rd, "
+                      << (rp_wr - (long long)out.pemi_wr) << " wr) [1.12.18]" << std::endl;
+        else if (out.pum_rd || out.pum_wr)
+            std::cout << "[mem] PE-MI rd/wr " << out.pemi_rd << "/" << out.pemi_wr
+                      << " == replayed reads/writes less " << out.pum_rd << "/" << out.pum_wr
+                      << " PuM (checked) [1.14.20]" << std::endl;
         else
             std::cout << "[mem] PE-MI rd/wr " << out.pemi_rd << "/" << out.pemi_wr
                       << " == replayed reads/writes (checked) [1.12.18]" << std::endl;
@@ -3506,6 +3526,22 @@ static double yamlDouble(const YAML::Node& n, double def, const std::string& pat
     std::exit(2);
 }
 
+/* (1.14.20) pim.pe.compute_unit: a refusal, and the check that the run's PE instruction set is the one the class
+ * model is built on (the class and width of an instruction come from the x86-64 decoder). The PE ISA may still
+ * change after the key is read (PIMID_PE_ISA), so the zsim configuration writer checks it again. */
+[[noreturn]] static void cuFatal(const std::string& what) {
+    std::cerr << "[config] FATAL: " << what << std::endl;
+    std::exit(2);
+}
+
+/* The class model is built on the x86-64 decoder's instruction classes. The PE ISA may still be changed after the
+ * key is read (PIMID_PE_ISA), so the zsim configuration writer checks it again. */
+static void cuRequireX86(const std::string& isa, const std::string& who) {
+    if (isa != "x86_64")
+        cuFatal(who + ".model: class needs the x86_64 PE instruction set (the class and width of an instruction come from "
+                      "its x86-64 decoder); this run's is " + isa + ". Use model: uniform.");
+}
+
 static bool yamlBool(const YAML::Node& n, bool def, const std::string& path) {
     if (!n.IsDefined()) return def;
     if (n.IsScalar()) {
@@ -3628,6 +3664,7 @@ static const char* kSchemaPaths[] = {
     "pim.pe.isa_profile.in_order", "pim.pe.isa_profile.ooo", "pim.pe.issue_width", "pim.pe.lanes",
     "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
     "pim.pe.pum.model", "pim.pe.pum.lisa", "pim.pe.pum.subarrays", "pim.pe.pum.tfaw_mode", "pim.pe.pum.tfaw_k", "pim.pe.pum.require_alloc", "pim.pe.pum.emu_max_insns",   // (1.14.19)
+    "pim.pe.compute_unit.model", "pim.pe.compute_unit.preset",   // (1.14.20); pim.pe.compute_unit.cycles is a free map (class names checked where read)
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
     "power.models.clock_network", "power.models.dram_activates_counted", "power.models.dram_bank_open_measured", "power.models.dram_dbi", "power.models.dram_data_pattern", "power.models.dram_refresh_counted", "power.models.mc_command_ops",
@@ -3721,6 +3758,7 @@ static const char* kSchemaPaths[] = {
     "workload.args", "workload.binary", "workload.env", "workload.mpi_image_data", "workload.mpi_ranks", "workload.mpich_path", "workload.type",
 };
 static const char* kSchemaFreeMaps[] = { "workload.env", "power.mcpat_overrides", "pim.mapping.map", "pim.mc.groups", "pim.pe.isa_profile",
+                                         "pim.pe.compute_unit.cycles",   // (1.14.20): its class names are checked where it is read
                                          "simulation.pim_runtime.barrier_table", "simulation.pim_runtime.reduction_table",   // 1.12.18
                                          "system.hosts[].workload.env", "system.devices[].workload.env", "system.memories[].workload.env",
                                          "system.hosts[].os_config.event_cycles" };   // 1.13.2: its classes are checked where it is read
@@ -4173,6 +4211,15 @@ struct UnifiedConfig {
     int    alu_operand_width;      // operand bit-width (default 32)
     double alu_energy_factor;      // per-op energy scale for reporting (default 1.0)
     bool   alu_bit_serial = false; // bit-serial datapath (false = parallel; default)
+    /* (1.14.20) pim.pe.compute_unit: the compute unit's cost model. `uniform` (the default) is the cost above;
+     * `class` costs each instruction by its class and operand vector width (docs/cores.md). The preset (a file
+     * under params/compute_unit/) and the per-class overrides are resolved into cu_spec, the wire form zsim
+     * reads; empty = uniform. cu_width_bits = operand_width x lanes. */
+    std::string cu_model = "uniform";
+    std::string cu_preset;
+    std::map<std::string, double> cu_cycles;
+    std::string cu_spec;
+    uint32_t cu_width_bits = 0;
     /* (1.14.19) pim.pe.pum.*: the PuM model selection and its sweep knobs. */
     std::string pum_model = "auto";            /* auto | command | factor */
     bool   pum_lisa = false;                   /* LISA inter-subarray copy path */
@@ -4209,6 +4256,8 @@ struct UnifiedConfig {
      * core model and class name. */
     std::string isa_profile_file;
     std::map<std::string, pimid::params::IsaClassRecord> isa_profile_in_order, isa_profile_ooo;
+    /* (1.14.20) pim.pe.isa_profile.<model>.fence_cycles: the per-kind residual fence costs the run sets. */
+    std::map<std::string, int> isa_fence_in_order, isa_fence_ooo;
 
     // System configuration
     int frequency_mhz;
@@ -4887,6 +4936,8 @@ struct UnifiedConfig {
          * (a 32x per-op cycle difference at operand_width: 32) and an
          * in-order PE kept the hardcoded dual issue. */
         bool alu_bit_serial = false;
+        std::string cu_spec;               // (1.14.20) pim.pe.compute_unit, resolved ("" = uniform)
+        uint32_t cu_width_bits = 0;
         int  inorder_issue_width = 2;
         /* 1.12.1: this node's in-order branch predictor
          * (devices[].pim.pe.branch_predictor / hosts[].branch_predictor),
@@ -6040,6 +6091,8 @@ static int applyIsaProfile(UnifiedConfig& config) {
     if (!merge(g_isa_rec.in_order, config.isa_profile_in_order, "in_order") ||
         !merge(g_isa_rec.ooo, config.isa_profile_ooo, "ooo"))
         return 1;
+    for (const auto& kv : config.isa_fence_in_order) g_isa_rec.in_order.fence_cycles[kv.first] = kv.second;   // (1.14.20)
+    for (const auto& kv : config.isa_fence_ooo) g_isa_rec.ooo.fence_cycles[kv.first] = kv.second;
     /* An x86-64 run has never printed this line; keep its output unchanged so
      * a cell's log stays comparable with the release check's. (1.14.17: the
      * x86-64 table is read like the other ISAs'.) */
@@ -11074,6 +11127,8 @@ static UnifiedConfig::SystemNode runConfigDeviceNode(const UnifiedConfig& config
     dev.alu_throughput_factor = config.alu_throughput_factor;
     dev.alu_operand_width = config.alu_operand_width;
     dev.alu_energy_factor = config.alu_energy_factor;
+    dev.cu_spec = config.cu_spec;                  // (1.14.20)
+    dev.cu_width_bits = config.cu_width_bits;
     /* 1.12.1 (B5): the in-order element's shape. Through
      * 1.12.0 the synthesized node kept the SystemNode default issue width 2,
      * so under scope: cosim the device group was emitted issueWidth = 2 and
@@ -21770,6 +21825,11 @@ public:
             cfg << std::defaultfloat;
             cfg << "            operandWidth = " << config_.alu_operand_width << ";\n";
             cfg << "            bitSerial = " << (config_.alu_bit_serial ? "true" : "false") << ";\n";
+            if (!config_.cu_spec.empty()) {   // (1.14.20) the class compute-unit model; nothing is emitted for the uniform cost
+                cuRequireX86(config_.pe_isa, "pim.pe.compute_unit");
+                cfg << "            computeUnit = \"" << config_.cu_spec << "\";\n";
+                cfg << "            computeUnitWidth = " << config_.cu_width_bits << ";\n";
+            }
             pimid::StreamFormatGuard fmt_guard_14385(cfg);  // 1.12.15: restores at the end of this block
             cfg << std::fixed << std::setprecision(2);
             cfg << "            energyFactor = " << alu_factor_text(config_.alu_energy_factor) << ";\n";
@@ -22860,6 +22920,11 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
              * emitted since the key existed. Without it a bit-serial element
              * was co-simulated as a parallel one. */
             cfg << "            bitSerial = " << (node.alu_bit_serial ? "true" : "false") << ";\n";
+            if (!node.cu_spec.empty()) {   // (1.14.20) the class compute-unit model; nothing is emitted for the uniform cost
+                cuRequireX86(node.pe_isa, node.name + " pim.pe.compute_unit");
+                cfg << "            computeUnit = \"" << node.cu_spec << "\";\n";
+                cfg << "            computeUnitWidth = " << node.cu_width_bits << ";\n";
+            }
             pimid::StreamFormatGuard fmt_guard_15136(cfg);  // 1.12.15: restores at the end of this block
             cfg << std::fixed << std::setprecision(2);
             cfg << "            energyFactor = " << alu_factor_text(node.alu_energy_factor) << ";\n";
@@ -23856,6 +23921,86 @@ struct DeviceParseScope {
     std::string* cache_dir = nullptr;    // the run's cache.dir (top level only)
 };
 
+/* (1.14.20) pim.pe.compute_unit: the compute unit's cost model.
+ *   model   uniform (the default): every instruction costs compute_factor / throughput_factor cycles.
+ *           class: each instruction costs passes x cycles-per-pass of its class, passes = ceil(V / W) for a
+ *           V-bit vector operation on a W-bit unit, 1 for a scalar one (docs/cores.md).
+ *   preset  a file under params/compute_unit/ (default: unit, one cycle per pass for every class).
+ *   cycles  per-class overrides of the preset, by class name.
+ * The unit's width W is pim.pe.operand_width x pim.pe.lanes: the same two keys that size the datapath in the
+ * power and area model, so the timing and the power description cannot disagree about it. */
+static int parseComputeUnitKey(const YAML::Node& n, UnifiedConfig& config, const std::string& path) {
+    if (!n.IsMap()) {
+        std::cerr << "Error: " << path << " is a map: model, preset, cycles.\n";
+        return 1;
+    }
+    for (const auto& kv : n) {
+        const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string("<not a word>");
+        if (k != "model" && k != "preset" && k != "cycles") {
+            std::cerr << "Error: " << path << "." << k << " is not a compute-unit key (model, preset, cycles).\n";
+            return 1;
+        }
+    }
+    config.cu_model = yamlString(n["model"], config.cu_model, path + ".model");
+    if (config.cu_model != "uniform" && config.cu_model != "class")
+        refuseEnum(path + ".model", config.cu_model, "uniform, class", "run the uniform cost");
+    config.cu_preset = yamlString(n["preset"], config.cu_preset, path + ".preset");
+    if (n["cycles"]) {
+        if (!n["cycles"].IsMap()) {
+            std::cerr << "Error: " << path << ".cycles is a map from a class name to the cycles of one pass.\n";
+            return 1;
+        }
+        for (const auto& kv : n["cycles"]) {
+            const std::string c = kv.first.IsScalar() ? kv.first.Scalar() : std::string("<not a word>");
+            config.cu_cycles[c] = yamlDouble(kv.second, 0.0, path + ".cycles." + c);
+        }
+    }
+    return 0;
+}
+
+/* Resolve the model: with `class`, load the preset, lay the overrides over it and state the wire form; refuse a
+ * description the model cannot run. Called after every pim.pe key of the block is read. */
+static int resolveComputeUnit(UnifiedConfig& config, const std::string& pfx) {
+    config.cu_spec.clear();
+    config.cu_width_bits = 0;
+    const std::string k = pfx + "pim.pe.compute_unit";
+    if (config.cu_model == "uniform") {
+        if (!config.cu_preset.empty() || !config.cu_cycles.empty())
+            cuFatal(k + ".preset / .cycles describe the class model, and " + k + ".model is uniform (the default). "
+                    "Set " + k + ".model: class, or drop them.");
+        return 0;
+    }
+    if (config.pe_type != "alu_core")
+        cuFatal(k + ".model: class prices the compute unit (pim.pe.type alu_core); this PE is " + config.pe_type +
+                ", which has its own timing model.");
+    cuRequireX86(config.pe_isa, k);
+    if (config.alu_bit_serial)
+        cuFatal(k + ".model: class and " + pfx + "pim.pe.bit_serial: true are two ways to scale an operation with its width "
+                "(passes in space, bit steps in time); use one.");
+    pimid::params::ComputeUnitRecord rec;
+    std::string err;
+    const std::string preset = config.cu_preset.empty() ? std::string("unit") : config.cu_preset;
+    if (!pimid::params::loadComputeUnitPreset(preset, rec, err)) cuFatal(k + ".preset: " + err);
+    for (const auto& kv : config.cu_cycles) {
+        if (!rec.cycles.count(kv.first))
+            cuFatal(k + ".cycles." + kv.first + " is not a class. The classes are int_alu, int_mul, int_div, fp_add, fp_mul, "
+                    "fp_fma, fp_div, shuffle, convert, move, branch and other.");
+        if (!(kv.second >= 0.0 && kv.second <= 1.0e6))
+            cuFatal(k + ".cycles." + kv.first + " = " + std::to_string(kv.second) + " is outside 0..1000000 cycles.");
+        rec.cycles[kv.first] = kv.second;
+    }
+    const long long w = static_cast<long long>(config.alu_operand_width) * static_cast<long long>(config.pe_lanes);
+    if (w < 1 || w > 65536)
+        cuFatal(k + ": the unit width is pim.pe.operand_width x pim.pe.lanes = " + std::to_string(w) + " bits, outside 1..65536.");
+    config.cu_spec = pimid::params::renderComputeUnitCycles(rec.cycles);
+    config.cu_width_bits = static_cast<uint32_t>(w);
+    std::cout << "  [config] " << k << ": class model, preset " << preset << " (" << rec.file << "), unit width "
+              << config.cu_width_bits << " bits (operand_width " << config.alu_operand_width << " x lanes "
+              << config.pe_lanes << ")" << (config.cu_cycles.empty() ? "" : ", with the cycles overrides given")
+              << "; cycles per pass: " << config.cu_spec << std::endl;
+    return 0;
+}
+
 /* (1.14.16) pim.pe.isa_profile: a whole profile file (a scalar, or the map's
  * `file:`) and/or single class entries for the in-order and the out-of-order
  * core model. Field values given here replace the base entry's; absent fields
@@ -23899,6 +24044,7 @@ static int isaProfilePorts(const YAML::Node& n, uint32_t& mask, const std::strin
 
 static int parseIsaProfileModel(const YAML::Node& n, const std::string& model,
                                 std::map<std::string, pimid::params::IsaClassRecord>& out,
+                                std::map<std::string, int>& fenceOut,
                                 const std::string& pfx) {
     if (!n || !n.IsMap()) {
         std::cerr << "Error: " << pfx << " must be a map of class entries" << std::endl;
@@ -23907,6 +24053,29 @@ static int parseIsaProfileModel(const YAML::Node& n, const std::string& model,
     const auto& names = pimid::params::isaProfileClassNames();
     for (const auto& kv : n) {
         const std::string cls = kv.first.as<std::string>();
+        if (cls == "fence_cycles") {
+            /* (1.14.20) the residual cost of each fence kind (docs/cores.md), cycles */
+            if (!kv.second.IsMap()) {
+                std::cerr << "Error: " << pfx << ".fence_cycles must be a map of fence kinds" << std::endl;
+                return 1;
+            }
+            const auto& kinds = pimid::params::isaFenceKindNames();
+            for (const auto& f : kv.second) {
+                const std::string k = f.first.as<std::string>();
+                if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) {
+                    std::cerr << "Error: " << pfx << ".fence_cycles." << k << " is not a fence kind (lfence, mfence, sfence, "
+                              << "clflush, clflushopt, clwb, xsave, xrstor)" << std::endl;
+                    return 1;
+                }
+                const int c = yamlInt(f.second, -1, pfx + ".fence_cycles." + k);
+                if (c < 0 || c > 65535) {
+                    std::cerr << "Error: " << pfx << ".fence_cycles." << k << " is outside 0..65535" << std::endl;
+                    return 1;
+                }
+                fenceOut[k] = c;
+            }
+            continue;
+        }
         if (std::find(names.begin(), names.end(), cls) == names.end()) {
             std::cerr << "Error: " << pfx << "." << cls << " is not a profile class ("
                       << "see docs/cores.md)" << std::endl;
@@ -23957,8 +24126,8 @@ static int parseIsaProfileKey(const YAML::Node& n, UnifiedConfig& config, const 
         }
     }
     if (n["file"]) config.isa_profile_file = n["file"].as<std::string>();
-    if (n["in_order"] && parseIsaProfileModel(n["in_order"], "in_order", config.isa_profile_in_order, pfx + ".in_order") != 0) return 1;
-    if (n["ooo"] && parseIsaProfileModel(n["ooo"], "ooo", config.isa_profile_ooo, pfx + ".ooo") != 0) return 1;
+    if (n["in_order"] && parseIsaProfileModel(n["in_order"], "in_order", config.isa_profile_in_order, config.isa_fence_in_order, pfx + ".in_order") != 0) return 1;
+    if (n["ooo"] && parseIsaProfileModel(n["ooo"], "ooo", config.isa_profile_ooo, config.isa_fence_ooo, pfx + ".ooo") != 0) return 1;
     return 0;
 }
 
@@ -24243,7 +24412,14 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
              * deliberately (a wide datapath the code fails to use), so
              * this warns rather than refuses -- but silently is exactly
              * how the previous defects happened. */
-            if (config.pe_lanes > 1 && config.alu_throughput_factor <= 1.0) {
+            /* (1.14.20) the compute unit's cost model, once every key it depends on (type, ISA, lanes, operand
+             * width, bit_serial) is read. With the class model the lanes widen the unit (operand_width x lanes
+             * bits per pass), so the warning below, which is about the uniform cost, does not apply. */
+            if (root["pim"]["pe"]["compute_unit"] &&
+                parseComputeUnitKey(root["pim"]["pe"]["compute_unit"], config, sc.pfx + "pim.pe.compute_unit") != 0)
+                return 1;
+            if (resolveComputeUnit(config, sc.pfx) != 0) return 1;
+            if (config.pe_lanes > 1 && config.alu_throughput_factor <= 1.0 && config.cu_spec.empty()) {
                 std::cerr << "[config] WARNING: " << sc.pfx << "pim.pe.lanes=" << config.pe_lanes
                           << " widens the POWER description (one arithmetic unit "
                           << "and register file per lane) but throughput_factor is "
@@ -25470,7 +25646,8 @@ static bool nodePathPerNode(const std::string& c) {
         "cache.l1d_ways", "cache.l1i_ways", "cache.l2_ways", "cache.l3_ways",
         "cache.l1d_banks", "cache.l1i_banks", "cache.l2_banks", "cache.l3_banks",
         "cache.l1d_latency_ns", "cache.l1i_latency_ns", "cache.l2_latency_ns", "cache.l3_latency_ns" };
-    return kPerNode.count(c) > 0 || c.compare(0, 9, "workload.") == 0;
+    return kPerNode.count(c) > 0 || c.compare(0, 9, "workload.") == 0 ||
+           c.compare(0, 20, "pim.pe.compute_unit.") == 0;   // (1.14.20): model, preset, cycles.<class>
 }
 
 /* 1.11.107: every leaf a YAML map gives, by canonical path, with its text
@@ -28281,6 +28458,8 @@ int main(int argc, char** argv) {
                             node.pe_isa = dev->pe_isa;                      // (1.14.14): the run-wide PE ISA
                             node.pe_fp_emul_cycles = dev->pe_fp_emul_cycles;
                             node.alu_bit_serial = dev->alu_bit_serial;      // 1.11.56 (B054)
+                            node.cu_spec = dev->cu_spec;                    // (1.14.20)
+                            node.cu_width_bits = dev->cu_width_bits;
                             node.inorder_issue_width = dev->inorder_issue_width;
                             node.inorder_branch_predictor = dev->inorder_branch_predictor;        // 1.12.1: per node
                             node.inorder_branch_predictor_src = dev->inorder_branch_predictor_src;

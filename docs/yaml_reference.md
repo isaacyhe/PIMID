@@ -297,6 +297,24 @@ The `micro_fusion`/`macro_fusion` keys are properties of the profile file's
 model maps; the per-entry override map accepts `latency`, `ports`,
 `occupancy` and `acc` only.
 
+(1.14.20) An x86-64 model map also holds `fence_cycles`, the residual cost in
+cycles (0..65535, default 0) of each explicit fence, flush or microcoded state
+instruction beyond what the core model's own waits produce: `lfence`, `mfence`,
+`sfence`, `clflush`, `clflushopt`, `clwb`, `xsave` (XSAVE, XSAVEOPT, FXSAVE) and
+`xrstor` (XRSTOR, FXRSTOR). A run sets single kinds in the same map as the
+class entries:
+
+```yaml
+pim:
+  pe:
+    isa_profile:
+      ooo:
+        fence_cycles: {mfence: 33}
+```
+
+What each core model does with the kinds is in
+[cores.md](cores.md#x86-64-fences-flushes-and-the-0f-ae-group).
+
 **ALU Scaling Factors** (only meaningful for `alu_core`):
 
 | Key | Type | Default | Description |
@@ -305,8 +323,11 @@ model maps; the per-entry override map accepts `latency`, `ports`,
 | `pim.pe.access_factor` | double | `1.0` | Cycles per load/store. `0.0` = free local access (PUM). |
 | `pim.pe.throughput_factor` | double | `1.0` | Parallelism divider on instruction count. |
 | `pim.pe.bit_serial` | bool | `false` | Datapath model. `false` = bit-parallel (operand width has no cycle cost). `true` = bit-serial PUM (compute cost proportional to `operand_width`). |
-| `pim.pe.operand_width` | int | `32` | Datapath width in bits, used by both halves of the model. Timing: with `bit_serial: true` compute cost scales linearly with width (a W-bit op = W bit-steps); with `bit_serial: false` it has no cycle cost. Power/area: always sizes the register files, queue entries and result buses. The power model quantises to 32-bit granularity, so a narrower element is priced as 32-bit and says so. |
+| `pim.pe.operand_width` | int | `32` | Datapath width in bits, used by both halves of the model. Timing: with `bit_serial: true` compute cost scales linearly with width (a W-bit op = W bit-steps); with `bit_serial: false` it has no cycle cost, except under `pim.pe.compute_unit.model: class` (1.14.20), where the unit is `operand_width x lanes` bits wide and a vector operation wider than that takes several passes. Power/area: always sizes the register files, queue entries and result buses. The power model quantises to 32-bit granularity, so a narrower element is priced as 32-bit and says so. |
 | `pim.pe.energy_factor` | double | `1.0` | Per-op energy scale factor (reporting only, does not affect timing). |
+| `pim.pe.compute_unit.model` | string | `uniform` | (1.14.20) The compute unit's cost model. `uniform`: every instruction costs `compute_factor / throughput_factor` cycles. `class`: each instruction costs `passes x cycles` of its class (`int_alu`, `int_mul`, `int_div`, `fp_add`, `fp_mul`, `fp_fma`, `fp_div`, `shuffle`, `convert`, `move`, `branch`, `other`), a V-bit vector operation taking `ceil(V / W)` passes on a W-bit unit and a scalar one pass; W = `pim.pe.operand_width x pim.pe.lanes`. Needs `pim.pe.type: alu_core`, `pim.pe.isa: x86_64` and `bit_serial: false`. See [cores.md](cores.md#class-aware-cost-pimpecompute_unit-11421). |
+| `pim.pe.compute_unit.preset` | string | `unit` | (1.14.20) The per-class cycles per pass: a file under `params/compute_unit/` (without `.yaml`). `unit` costs every class at one cycle (not a published unit); no published unit's table is shipped ([sources.md](sources.md#compute-unit-class-model-11421)). Refused without `model: class`. |
+| `pim.pe.compute_unit.cycles.<class>` | double | the preset's | (1.14.20) Overrides one class's cycles per pass (0 to 1000000), by class name; an unknown class is refused. Refused without `model: class`. |
 | `pim.pe.pum.model` | string | `auto` | (1.14.19) PuM cost model: `auto` = `command` on a PuM design point (alu_core, SUBARRAY/BANK placement, `access_factor: 0.0`, DRAM), `factor` elsewhere; `command` forces the command model and is refused on a cell that is not a PuM design point; `factor` forces the factor model. See [pum.md](pum.md). |
 | `pim.pe.pum.lisa` | bool | `false` | (1.14.19) Use the LISA row-buffer-move copy path for misaligned operands or operands in another subarray of the same bank at any placement level (148.5 ns per 8 KB per hop, [L] Table 1 p.3); cross-bank operands and transpositions use the controller copy path. |
 | `pim.pe.pum.subarrays` | string | `serial` | (1.14.19) The unit of PuM occupancy: `serial` = the bank (subarrays of one bank serialize); `parallel` = the subarray (a part with per-subarray row-address latches, [K]): operations in different subarrays of one bank overlap, an ordinary access to another subarray proceeds while PuM runs, and one in the busy subarray waits. `parallel` is refused unless the command model is in effect. See [pum.md](pum.md). |
@@ -338,7 +359,7 @@ measured PuM wait of the previous epoch; measured minus charged settles through
 the same closed loop as its ordinary blocking accesses. The untimed fallback
 window of `pimid_pum_op` is per thread, and the fallback's blocks are neither
 charged nor counted.
-| `pim.pe.lanes` | int | `1` | Datapath replication. `1` = scalar, `W` = W-wide. Sizes the arithmetic units, register file and result bus in the power/area model. It does not speed the element up on its own -- the timing model expresses width through `throughput_factor`, so set both. Declaring lanes without throughput_factor warns, since the result is an element that pays for W lanes and runs like one. |
+| `pim.pe.lanes` | int | `1` | Datapath replication. `1` = scalar, `W` = W-wide. Sizes the arithmetic units, register file and result bus in the power/area model. It does not speed the element up on its own under the uniform cost -- that timing model expresses width through `throughput_factor`, so set both (under `pim.pe.compute_unit.model: class`, 1.14.20, `lanes` widens the unit's passes and `throughput_factor` is left at 1). Declaring lanes without throughput_factor warns, since the result is an element that pays for W lanes and runs like one. |
 | `pim.pe.floating_point` | bool | `true` | Whether the element has a floating-point unit. Default true because three of the five kernels are FP32. Warns when false: this removes the unit from the power description only -- the timing model never sees an opcode, so it will not charge software emulation. Accurate for an integer kernel, not for a floating-point one. |
 | `pim.pe.imem_bytes` | int | `4096` | Size of the element's resident instruction memory. Spans a command-driven in-bank engine (hundreds of bytes) to a programmable near-bank one (kilobytes); minimum 64. This is the axis that decides which kernels fit on an element. |
 | `pim.pe.spm_bytes` | int | `8192` | Size of the compute unit's data scratchpad (since 1.12.18; 8192 since 1.13.2, 4096 before: the default stack share of `spm_stack_bytes` and the kernel's 4096 bytes of earlier releases): a private RAM beside the datapath that the kernel fills and drains a block at a time, as UPMEM's WRAM (64 KB) or an HBM-PIM register file. A power of two of at least 128 bytes (16 rows of its 64-bit word; CACTI builds no array below 16 rows), or `0` for none; anything else is refused. Its access time and energy come from CACTI at the PE's logic node (a plain RAM with a 64-bit word: no tags, no miss path). It belongs to the compute unit (`alu_core`); giving it to an in-order or out-of-order PE, which has an L1 data cache instead, is refused. Nothing enters it by itself -- see [the scratchpad section of benchmarks.md](benchmarks.md#the-pe-scratchpad). |
@@ -925,7 +946,7 @@ the first MPI barrier), the timing models are as if nothing had run before the r
 | DRAM (every replayed host and device controller: DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3) | The requests made before the region are served first; then every open bank is closed with an untimed precharge-all, so the region starts with every row buffer closed and every queue empty. |
 | Memory controllers, PE memory interfaces (every memory technology, SRAM and the non-volatile ones included), host fabric | No queued or booked work (bus and bank bookings, the PE write buffer), no open-row register set, and no measured load: the first accesses are priced at the zero-load latency. |
 | Network | Its records made before the region are replayed first; its measured latencies are then cleared, so the region's first epoch is priced at the zero-load latency. |
-| Core pipelines | SE mode: the instructions in flight at `roi_begin` (a few dozen) stay in the pipeline. OS mode: empty, as the cores have not run before the region. This is the one difference between the two modes' cold start. |
+| Core pipelines | Empty in both modes. OS mode's cores have not run before the region. In SE mode the instructions in flight at `roi_begin` of an out-of-order or an in-order core (the reorder buffer, the load and store queues, the issue window, the results still pending, the execution ports' booking, and the last block, which waits for its addresses) are squashed untimed at the core's current cycle: the clock does not move and nothing is charged to the region, and the run log prints one `[roi] cold start ... pipeline emptied` line for each core that held any. A memory response still due stays with the memory hierarchy; an in-order core's next access does not start before it. With `simulation.pre_roi: fast` nothing was simulated before the region, and a core holds no instruction. The ALU core blocks on each access and holds nothing in flight. |
 
 Not reset, because they are not state the timing models learned from the program: the memory's and the scratchpads'
 contents (the program's data), page placement and the page tables, the clocks, and the DRAM refresh schedule (it

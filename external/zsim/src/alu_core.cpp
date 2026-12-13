@@ -43,6 +43,64 @@ std::atomic<uint8_t> g_peCutHold[MAX_THREADS];   // (1.12.188): the cut hold (co
 
 // ALU Core: Pure computational core with optional PE memory interface
 
+/* (1.14.20) The class-aware compute cost. One state per core of a group that asks for it; the
+ * core carries a pointer only, so a core of the default (uniform) cost is the object it was. */
+static const uint32_t kCuEnts = 512;     /* direct-mapped cache of priced blocks, by block address */
+struct ALUCuEnt {
+    const BblInfo* b;                    /* nullptr: empty */
+    double cost;                         /* the block's cycles before compute_factor / throughput_factor */
+    uint32_t extra;                      /* passes beyond one that the block's vector operations take */
+    uint32_t unc;                        /* instructions priced without a class (see cuBlockCost) */
+    uint16_t ins[cuclass::NCLASS];       /* the block's instructions by class */
+};
+struct ALUCuState {
+    cuclass::Model model;
+    uint64_t ins[cuclass::NCLASS];       /* retired instructions by class, whole run */
+    uint64_t extra, unc;
+    uint64_t roiIns[cuclass::NCLASS];    /* the totals at roi_begin */
+    uint64_t roiExtra, roiUnc;
+    ALUCuEnt ent[kCuEnts];
+};
+
+void ALUCore::setComputeUnit(const char* spec, uint32_t widthBits) {
+    ALUCuState* s = gm_calloc<ALUCuState>();
+    char err[160];
+    if (bitSerial) panic("%s: the class compute-unit model and a bit-serial datapath are two ways to scale an operation with its width; use one", name.c_str());
+    if (!s->model.parse(spec, widthBits, err, sizeof(err))) panic("%s: computeUnit: %s", name.c_str(), err);
+    cu_ = s;
+    info("ALU Core '%s': compute unit class model, %u-bit unit", name.c_str(), widthBits);
+}
+
+void ALUCore::cuMarkRoi() {
+    ALUCuState* s = cu_;
+    for (int k = 0; k < cuclass::NCLASS; k++) s->roiIns[k] = s->ins[k];
+    s->roiExtra = s->extra; s->roiUnc = s->unc;
+}
+
+/* Price block `b` (once per core and block; the result is cached). A block that carries a class
+ * census (a decoded x86-64 block) costs the sum over its instructions of passes x cycles per pass
+ * (compute_unit.h). A block without one -- an injected timing charge, whose "instructions" are
+ * cycles, or a block the decoder did not take (more than 1024 instructions) -- costs one cycle per
+ * instruction, as the uniform cost does, and is counted in cuUncounted. */
+double ALUCore::cuBlockCost(const BblInfo* b) {
+    ALUCuState* s = cu_;
+    ALUCuEnt& e = s->ent[((uintptr_t)b >> 4) & (kCuEnts - 1)];
+    if (unlikely(e.b != b)) {
+        const cuclass::Census* c = b->synth ? nullptr : cuCensusFind(b);
+        memset(&e, 0, sizeof(e));
+        e.b = b;
+        if (c) {
+            e.cost = s->model.blockCost(*c, e.ins, &e.extra);
+        } else {
+            e.cost = (double)b->instrs;
+            e.unc = b->instrs;
+        }
+    }
+    for (int k = 0; k < cuclass::NCLASS; k++) s->ins[k] += e.ins[k];
+    s->extra += e.extra; s->unc += e.unc;
+    return e.cost;
+}
+
 ALUCore::ALUCore(g_string& _name, double _computeFactor, double _accessFactor,
                  double _throughputFactor, int _operandWidth, double _energyFactor,
                  PEMemoryInterface* mi, uint32_t srcId, bool _bitSerial)
@@ -92,6 +150,29 @@ void ALUCore::initStats(AggregateStat* parentStat) {
     auto instrsStat = makeLambdaStat(xi);
     instrsStat->init("instrs", "Simulated instructions");
     coreStat->append(instrsStat);
+
+    /* (1.14.20) the class compute-unit model: instructions by class, the extra passes wide
+     * operations took on this unit, and the instructions priced without a class. */
+    if (cu_) {
+        static const char* const kCuIns[cuclass::NCLASS] = {
+            "cuInstrsIntAlu", "cuInstrsIntMul", "cuInstrsIntDiv", "cuInstrsFpAdd", "cuInstrsFpMul",
+            "cuInstrsFpFma", "cuInstrsFpDiv", "cuInstrsShuffle", "cuInstrsConvert", "cuInstrsMove",
+            "cuInstrsBranch", "cuInstrsOther"};
+        for (int k = 0; k < cuclass::NCLASS; k++) {
+            auto fk = [this, k]() -> uint64_t { return cu_->ins[k] - cu_->roiIns[k]; };
+            auto sk = makeLambdaStat(fk);
+            sk->init(kCuIns[k], "Instructions of this compute-unit class (ROI; class model)");
+            coreStat->append(sk);
+        }
+        auto fe = [this]() -> uint64_t { return cu_->extra - cu_->roiExtra; };
+        auto se = makeLambdaStat(fe);
+        se->init("cuExtraPasses", "Passes beyond one that vector operations took on this unit's width (ROI; class model)");
+        coreStat->append(se);
+        auto fu = [this]() -> uint64_t { return cu_->unc - cu_->roiUnc; };
+        auto su = makeLambdaStat(fu);
+        su->init("cuUncounted", "Instructions priced at one cycle without a class: injected charges and blocks the decoder did not take (ROI; class model)");
+        coreStat->append(su);
+    }
 
     /* 1.12.18: the scratchpad's ROI activity (zero on a PE without one). */
     if (spmCap_) {
@@ -255,6 +336,10 @@ inline void ALUCore::bbl(BblInfo* bblInfo) {
     // operand width, W-bit op = W single-bit steps); bit-parallel (default) charges
     // one step regardless of width, like a full-width ALU. So bit_serial = false
     // leaves compute cost independent of operand_width (backward-compatible).
+    if (unlikely(cu_ != nullptr)) {   // (1.14.20) the class-aware cost replaces the uniform one below
+        curCycle += chargeCompute(cuBlockCost(bblInfo) * computeFactor / throughputFactor);
+        return;
+    }
     uint64_t steps = bitSerial ? (uint64_t)std::max(operandWidth, 1) : 1ull;
     /* 1.11.94: carry the fraction across blocks
      * (chargeCompute in alu_core.h) instead of truncating per block. On the
@@ -691,6 +776,7 @@ int ALUCore::pumOp(pimid::PimidPumParams* p) {
             const uint32_t v = zinfo->dramReplay->serviceLatency(mi_->mcIdOf(), epoch, write);
             zinfo->dramReplay->record(epoch, stamp, unit, slot, row, a >> lineBits, write,
                                       mi_->mcIdOf(), v, false, srcId_, true);
+            zinfo->dramReplay->notePumTraffic(write);   // (1.14.20): the PE-MI check's PuM part
             zinfo->dramReplay->notePriced(v > 0);
             cyc += v ? v : 1;
         }

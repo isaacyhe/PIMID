@@ -165,6 +165,7 @@ class DramEpochReplay {
     static void setRepThrottle(bool on);
     static void repStringLine(bool on);
     void noteSync(uint32_t core);   // (1.12.189): a message-passing wait just placed the core's clock
+    void notePumTraffic(bool write);   // (1.14.20): one PuM copy/transposition line through this replay (counted in the statistics window)
     void record(uint64_t epoch, uint64_t stamp, uint32_t unit, uint32_t slot, uint64_t row,
                 uint64_t lineAddr, bool isWrite, uint32_t mi, uint32_t charged = 0, bool tail = false, uint32_t core = ~0u, bool holds = true);   // (1.12.153): charged = the latency the access was priced at (0: bootstrap); (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail; (1.12.189): core = the core that issued it, holds = it waits for the access (not a writeback)
 
@@ -798,6 +799,9 @@ class DramEpochReplay {
     Counter profActivates_;   // 1.12.18: ACT commands the replayed controller issued (ROI)
     // exported (ROI window)
     Counter profRequests_, profEpochs_, profReads_, profWrites_;
+    Counter profPumReads_, profPumWrites_;   // (1.14.20) the PuM traffic lines in the window
+    Counter profRoiWin_;   // (1.14.20) 1 = the statistics window opened at roi_begin
+    std::atomic<uint64_t> pumRd_{0}, pumWr_{0};   // (1.14.20)
     Counter profLatSum_;                 // sum of measured latencies (core cycles)
     Counter profUnserved_;               // requests still in flight at the drain bound
     Counter profRowHits_, profRowMisses_, profRowConflicts_, profRefreshes_;

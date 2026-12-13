@@ -381,7 +381,47 @@ class InOrderCore : public Core {
 
         // Virtual type check for use without RTTI (Pin 4.x requires -fno-rtti)
         InOrderCore* asInOrderCore() override { return this; }
-        void coldReset() override { branchPred.coldReset(); indirPred.coldReset(); }   // Core::coldReset
+        /* Core::coldReset, the region's cold start: the predictors as built, and (1.14.20) the pipeline empty at the core's
+         * current cycle, as an OS-mode core, which has not run before the region, starts. coldReset only asks; the core's
+         * own thread empties the pipeline at the start of its next block (coldEmpty, called from bblAndRecord), as
+         * another core's thread may be running (thread-MPI ranks). */
+        void coldReset() override {
+            branchPred.coldReset(); indirPred.coldReset();
+            coldEmptyPending_.store(true, std::memory_order_relaxed);
+        }
+        std::atomic<bool> coldEmptyPending_{false};
+        /* (1.14.20) The instructions in flight at the region's start are squashed untimed: every result's ready cycle, the
+         * execution ports' booking, the issue slots, the newest completion and the held block (with its loads, stores and
+         * pending branch) are cleared to what a core that has not run holds. The clock does not move, and nothing of it is
+         * charged to the region by a later scheduler-boundary drain. memRespCycle stays: it is the weave recorder's serial
+         * cursor, the response cycle of the last access the recorder holds, and the next recorded access cannot start
+         * before it (CoreRecorder::recordAccess); maxOutstanding keeps covering it. */
+        void coldEmpty() {
+            coldEmptyPending_.store(false, std::memory_order_relaxed);
+            const uint64_t now = curCycle;
+            uint32_t nReg = 0, nPort = 0;
+            uint64_t last = maxOutstanding;
+            for (uint32_t i = 1; i < MAX_REGISTERS; i++) if (regScoreboard[i] > now) { nReg++; if (regScoreboard[i] > last) last = regScoreboard[i]; }
+            for (uint32_t i = 0; i < NUM_PORTS; i++) if (portFreeCycle[i] > now) nPort++;
+            const bool held = (prevBbl != nullptr);
+            if (nReg || nPort || last > now || held)
+                info("[roi] cold start (simulation.roi_start: cold): %s's pipeline emptied at cycle %lu, the clock unchanged: %u results in flight and "
+                     "%u execution ports busy%s, the last completion due %lu cycles ahead, squashed untimed; its last memory response, %lu cycles "
+                     "ahead, stays with the memory system [1.14.20]",
+                     name.c_str(), (unsigned long)now, nReg, nPort, held ? ", its last block held" : "",
+                     (unsigned long)(last > now ? last - now : 0), (unsigned long)(memRespCycle > now ? memRespCycle - now : 0));
+            for (uint32_t i = 0; i < MAX_REGISTERS; i++) { regScoreboard[i] = 0; regProducerClass[i] = 0; }
+            for (uint32_t i = 0; i < NUM_PORTS; i++) portFreeCycle[i] = 0;
+            slotsUsed = 0;
+            slotCycle = 0;
+            maxOutstanding = memRespCycle > now ? memRespCycle : 0;
+            prevBbl = nullptr;
+            loads = stores = 0;
+            branchPc = 0;
+            branchTarget = 0;
+            indirMispredPend = false;
+            directResteerPend = false;
+        }
         /* Core::warmBranch: the predictors' updates of branch() and ctrlFlow(), nothing counted or charged */
         void warmBranch(uint32_t kind, uint64_t pc, uint64_t target, uint64_t retAddr) override {
             if (staticNotTaken) return;   // branchPredictor none: no prediction structure

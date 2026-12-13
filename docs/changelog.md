@@ -6,6 +6,62 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.20 -- Core fidelity: x86 fences and the 0F AE group, micro-fusion restored, the cold-start drain, the thread-MPI ROI start, and a compute-unit width option
+
+Out-of-order and in-order PE timing is corrected in several places. Some default results move; the moves are listed
+below each item and in the data impact at the end.
+- **x86 fences and the `0F AE` group.** LFENCE serialises dispatch, MFENCE is a full fence and SFENCE a store fence.
+  This holds on the out-of-order and in-order cores. Further decodes in the same group:
+  - CLFLUSH, CLFLUSHOPT and CLWB decode as store-like flushes.
+  - (F)XSAVE and (F)XRSTOR decode as microcoded operations.
+  - LDMXCSR and STMXCSR decode as one load or one store.
+  - Before, every form of the group fell to an approximate vector operation.
+  - A per-core-model `fence_cycles` field in `params/isa/x86_64.yaml` (0 by default) adds a residual cost per fence
+    kind. A run can set it with `pim.pe.isa_profile.<model>.fence_cycles.<kind>`.
+  - A fence census prints under `PIMID_DEBUG_CHECKS`.
+  - The shipped benchmarks contain no fences, so their SE-mode results are unchanged.
+- **Micro- and macro-fusion restored.** The ISA timing profile had two copies, one per translation unit, and the
+  decoder read the copy nobody parsed. As a result, the decode compression added in 1.14.17 never applied:
+  **out-of-order results of 1.14.17 to 1.14.19 were computed without micro- and macro-fusion.** There is now one table.
+  - Out-of-order cells move by -9.6 % to +1.6 % (the largest on a detailed pre-ROI OpenMP cell).
+  - In-order and ALU cells are unchanged.
+- **Blocks with more than 256 memory accesses.** The cores read addresses past the 256 a block records. Those accesses
+  are now untimed and counted as mismatches. No shipped benchmark has such a block.
+- **The cold-start drain.** With `simulation.pre_roi: detailed`, the out-of-order and in-order cores carried
+  instructions in flight across the cold ROI start: ROB, queues, issue window and the held block. They are now emptied
+  at the current cycle, without advancing time, as in OS mode. The default `fast` mode and warm runs are unchanged.
+  In-order `detailed` OpenMP cells move by +2.7 % and +5.2 % (the held block is no longer carried into the ROI).
+- **Thread-MPI.**
+  - **ROI start per rank.** Each rank's ROI now starts after its entry barrier, as the kernels' markers and the 1.12.199
+    design define it. A statement was inside a comment, and the runtime's query operation started the ROI too early.
+    The barrier's charge no longer counts in the ROI. The exit side is unchanged.
+  - **Decode cursor.** The out-of-order decode cursor now moves with the clock where the clock jumps: after a parked
+    rank resumes, after a synthetic block (a barrier's charge), and after a soft-float charge.
+  - **Data impact.** At the test sizes, MPI cells move by -24.9 % to +3.0 %: in-order cells -24.9 % to -0.6 %, ALU cells
+    -7.3 % to +3.0 %, out-of-order cells -15.8 % to +2.4 %. A soft-float `detailed` cell is a sensitive point (-2.7 %
+    to +16.8 % across emulation costs). The moves shrink to within 3 % at 16 times the size, and small MPI cells' own
+    sensitivity to the ROI's position on the phase grid is up to 21.6 %. OpenMP `fast` cells and co-simulation MPI
+    cells are unchanged. Moved cells repeat exactly.
+- **Compute-unit width (an option).** `pim.pe.compute_unit: {model: uniform | class, preset, cycles}`.
+  - Under `class` the ALU core costs each instruction by class and vector width: ceil(V/W) passes, with
+    W = operand_width x lanes.
+  - The per-class cycles come from `params/compute_unit/` (`unit.yaml`: 1 per pass).
+  - No published per-class preset ships.
+  - `uniform` (the default) is unchanged.
+  - The decoder gains its own entries for `pmaddubsw` (a vector multiply) and `vcvtph2ps` (a convert).
+- **Memory-interface count check.**
+  - `power_sanity.py` reads the model's exact `[mem] PE-MI rd/wr` check.
+  - The check leaves out the replayed traffic the PuM model issues itself, which made the 1.14.19 PuM runs warn
+    falsely.
+  - A run without an ROI window is not compared.
+
+**Data impact (measured by the release check against 1.14.19).** Unchanged: the 26 technology-sweep cells, the 15 small SE cells (serial, OpenMP and MPI on DDR5), every serial and
+OpenMP ISA cell on x86-64, rv64 and AArch64, and the reproduction set's host and technology cells. Moved: the release
+check's thread-MPI ISA cells with `detailed` pre-ROI timing on all three ISAs by -0.7 % to -15.1 % (ALU -9.5 % to -15.1 %, in-order -4.4 % to
+-12.2 %, out-of-order -0.7 % to -8.5 %), and the reproduction set's small MPI device cell by -36.0 % (a run of
+23,221 cycles). OS-mode cells move by -0.2 % to +8.2 % (host OpenMP +8.2 %, two-node NUMA +0.7 %, PE OpenMP -0.2 %)
+and still repeat exactly under timing jitter. Every reproduction-set check passes.
+
 ## 1.14.19 -- Processing-using-memory: DRAM command sequences through the replayed controller
 
 A processing-using-memory (PuM) design point now prices an explicit bulk operation as the DRAM command sequence an

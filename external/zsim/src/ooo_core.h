@@ -27,6 +27,7 @@
 #define OOO_CORE_H_
 
 #include <algorithm>
+#include <atomic>
 #include <queue>
 #include <string>
 #include "core.h"
@@ -228,6 +229,16 @@ class WindowStructure {
             occupancy = 0;
         }
 
+        /* (1.14.20) The cold start's empty window: no micro-op is scheduled in any cycle, as built. The clock is the
+         * caller's and does not move. */
+        void clear() {
+            for (uint32_t i = 0; i < H; i++) { curWin[i].set(0, 0); nextWin[i].set(0, 0); }
+            ubWin.clear();
+            occupancy = 0;
+            curPos = 0;
+        }
+        uint32_t occupied() const { return occupancy; }   // (1.14.20) micro-ops scheduled in the cycles still ahead
+
 
         void schedule(uint64_t& curCycle, uint64_t& schedCycle, uint32_t portMask, uint32_t extraSlots = 0) {
             if (!extraSlots) {
@@ -410,6 +421,27 @@ class ReorderBuffer {
             return buf[idx];
         }
 
+        /* (1.14.20) The retirement cycle of the entry allocated last. Entries retire in order, so every earlier
+         * entry has retired by then (a fence waits for it). */
+        inline uint64_t lastRetireCycle() const { return curRetireCycle; }
+
+        /* (1.14.20) No entry is freed before cycle c: the next allocation of any slot waits for c (a store fence:
+         * a later store takes a store-queue entry only after the fence). */
+        inline void holdUntil(uint64_t c) {
+            for (uint32_t i = 0; i < sz; i++) if (buf[i] < c) buf[i] = c;
+        }
+
+        /* (1.14.20) The cold start's empty buffer: no entry holds a retirement and the retire cursor is as built.
+         * entriesAfter / latest report what it held (the entries retiring after a cycle, the latest retirement). */
+        void clear() {
+            for (uint32_t i = 0; i < SZ; i++) buf[i] = 0;
+            idx = 0;
+            curRetireCycle = 0;
+            curCycleRetires = 1;
+        }
+        uint32_t entriesAfter(uint64_t now) const { uint32_t n = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) n++; return n; }
+        uint64_t latest() const { uint64_t m = curRetireCycle; for (uint32_t i = 0; i < sz; i++) if (buf[i] > m) m = buf[i]; return m; }
+
         inline void markRetire(uint64_t minRetireCycle) {
             if (minRetireCycle <= curRetireCycle) {  // retire with bundle
                 if (curCycleRetires == W) {
@@ -454,6 +486,11 @@ class CycleQueue {
             return buf[idx];
         }
 
+        /* (1.14.20) The cold start's empty queue (see ReorderBuffer::clear) */
+        void clear() { for (uint32_t i = 0; i < SZ; i++) buf[i] = 0; idx = 0; }
+        uint32_t entriesAfter(uint64_t now) const { uint32_t n = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) n++; return n; }
+        uint64_t latest() const { uint64_t m = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > m) m = buf[i]; return m; }
+
         inline void markLeave(uint64_t leaveCycle) {
             //assert(buf[idx] <= leaveCycle);
             buf[idx++] = leaveCycle;
@@ -462,6 +499,10 @@ class CycleQueue {
 };
 
 struct BblInfo;
+
+/* (1.14.20) The ooo table as this translation unit's core code reads it (the debug check compares it with the
+ * decoder's). */
+const isaprofile::Model& oooCoreProfile();
 
 class OOOCore : public Core {
     private:
@@ -490,6 +531,11 @@ class OOOCore : public Core {
         uint8_t regProducerClass[MAX_REGISTERS];
 
         BblInfo* prevBbl;
+
+        /* (1.14.20) The region's cold start asked for an empty pipeline (coldReset): the core's own thread empties it at
+         * the start of its next block (drainPipeline), so no other thread writes the pipeline's structures. */
+        std::atomic<bool> drainPending_{false};
+        void drainPipeline();
 
         //Record load and store addresses
         Address loadAddrs[256];
@@ -796,7 +842,12 @@ class OOOCore : public Core {
 
         // Virtual type check for use without RTTI (Pin 4.x requires -fno-rtti)
         OOOCore* asOOOCore() override { return this; }
-        void coldReset() override { branchPred.coldReset(); indirPred.coldReset(); }
+        /* The region's cold start: the predictors as built, and (1.14.20) the pipeline empty at the core's current cycle --
+         * what an OS-mode core, which has not run before the region, starts with (drainPipeline, ooo_core.cpp). */
+        void coldReset() override {
+            branchPred.coldReset(); indirPred.coldReset();
+            drainPending_.store(true, std::memory_order_relaxed);
+        }
         void warmBranch(uint32_t kind, uint64_t pc, uint64_t target, uint64_t retAddr) override {
             switch (kind) {
                 case CF_COND_NT: case CF_COND_T: branchPred.predict(pc, kind == CF_COND_T); break;

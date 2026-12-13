@@ -82,6 +82,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "x86_decoder.h"  // minimal x86-64 decoder -> DynUops for the real OOO path
 #include "riscv_decoder.h"   // (1.14.14) rv64 decoder -> the same DynUops and class census
 #include "aarch64_decoder.h" // (1.14.15) AArch64 decoder -> the same DynUops and class census
+#include "x86_cu_class.h"   // (1.14.20) x86-64 instruction classes of the compute unit class model
 #include "pe_isa.h"          // (1.14.14) per-ISA register names and guest syscall numbers
 #include "sys_mode.h"     // system mode: a guest kernel runs under qemu-system
 #include "det_sched.h"    // system mode: the deterministic schedule of the untimed phase
@@ -3153,6 +3154,41 @@ uint32_t TakeBarrier(uint32_t tid, uint32_t cid) {
     return newCid;
 }
 
+/* (1.14.20) PIMID_DEBUG_CHECKS only: the census of the explicit x86-64 fences and flushes of the 0F AE group:
+ * instructions decoded (once per translated block) and micro-ops a core model executed, per kind, and the
+ * lock-prefixed or atomic fences decoded (the path of the earlier releases, not a kind). A run with none prints
+ * zeros; a normal run prints nothing. */
+static void dumpFenceCensus() {
+    if (!pimid::debugChecks() || !peIsX86()) return;
+    const isaprofile::FenceCensus& c = isaprofile::g_fenceCensus;
+    std::string dec, exe;
+    for (int k = 1; k < isaprofile::FK_COUNT; k++) {
+        dec += std::string(k > 1 ? " " : "") + isaprofile::kFenceNames[k] + " " + std::to_string(c.decoded[k]);
+        if (k < isaprofile::FK_PRICED) exe += std::string(k > 1 ? " " : "") + isaprofile::kFenceNames[k] + " " + std::to_string(c.executed[k]);
+    }
+    info("[fence census] decoded: %s; executed by a core model: %s; lock-prefixed or atomic fences decoded: %lu",
+         dec.c_str(), exe.c_str(), (unsigned long)c.locked);
+}
+
+/* (1.14.20) PIMID_DEBUG_CHECKS only. (1) x86-64: the out-of-order table the decoder reads (its decode-width compression
+ * rests on the table's micro_fusion and macro_fusion) against the one the out-of-order core parsed: one table, or two. (2)
+ * the accesses of a block that did not fit the 256 entries a decoded core records, per kind; for an x86-64 run the line
+ * is always printed. */
+static void dumpProfileChecks() {
+    if (!pimid::debugChecks()) return;
+    if (peIsX86()) {
+        const isaprofile::Model& d = isaprofile::oooModel();
+        const isaprofile::Model& c = oooCoreProfile();
+        info("[isa profile] the decoder reads the ooo table at %p: micro_fusion %d macro_fusion %d; the ooo core's table is at %p: "
+             "micro_fusion %d macro_fusion %d; %s", (const void*)&d, (int)d.microFusion, (int)d.macroFusion, (const void*)&c,
+             (int)c.microFusion, (int)c.macroFusion, (&d == &c) ? "one table" : "two tables");
+    }
+    if (peIsX86() || g_accessOverflow[0] || g_accessOverflow[1])
+        info("[access bound] accesses past the 256 recorded per block: loads %lu in %lu block executions, stores %lu in %lu",
+             (unsigned long)g_accessOverflow[0], (unsigned long)g_accessOverflowBlocks[0],
+             (unsigned long)g_accessOverflow[1], (unsigned long)g_accessOverflowBlocks[1]);
+}
+
 /* Dump the dynamic opcode profile for instructions that fell to the generic/
  * approx uop path (PIMID_OOO_DUMP). Prints the top signatures by execution
  * count so decoder coverage can be prioritized empirically. */
@@ -3516,6 +3552,8 @@ static void dumpTerminationStats() {
     }
 
     dumpGapHistograms();   // 1.11.40: measurement only
+    dumpFenceCensus();     // (1.14.20) PIMID_DEBUG_CHECKS only
+    dumpProfileChecks();   // (1.14.20) PIMID_DEBUG_CHECKS only
 
     if (zinfo->garnetNetwork) {
         /* 1.11.92 (F11): the records of the phase after the last drain were
@@ -3935,6 +3973,13 @@ static BblInfo* getOrCreateBblInfo(uint64_t tbAddr, uint32_t numInsns, uint32_t 
             g_tbApproxCache[tbAddr] = std::make_pair(arr, (uint32_t)keys.size());
         } else {
             bbl = x86dec::createDecodedBblInfo(tbAddr, bytesBuf, lenBuf, n, tbBytes);
+        }
+        /* (1.14.20) the compute unit class model: when a core group asks for it, count the
+         * block's instructions by class and operand width (x86_cu_class.h) for the cores to price. */
+        if (cuDecodeEnabled() && g_peIsa == peisa::ISA_X86_64) {
+            cuclass::Census cen;
+            x86cu::classifyBlock(bytesBuf, lenBuf, n, cen);
+            cuCensusAdd(bbl, cen);
         }
     } else {
         bbl = createSimpleBblInfo(numInsns, tbBytes);
@@ -6330,7 +6375,8 @@ static void insn_exec_cb_body(unsigned int vcpu_index, void *userdata) {
     /* (1.14.19) the PuM fallback loop's blocks are not charged when the
      * command model owns the operation: the marker prices the command list. */
     if (!(pimid::pumEngine().emuActive() && zinfo->hierarchy.pumCommand))
-        fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address    if (unlikely(roiStartAfter)) rankRoiStart(tid);
+        fPtrs[tid].bblPtr(tid, g_sysMode ? tud->tbPhys : tud->tbAddr, tud->bblInfo);   // system mode: the fetch at the guest-physical address
+    if (unlikely(roiStartAfter)) rankRoiStart(tid);   // (1.14.20) the rank's ROI starts once its core has timed the entry barrier's charge (see g_rankRoiStart)
     if (g_detQ && g_detOrder && detActive() && tid < MAX_THREADS) {   // (1.12.123): the turn ends after kDetTurnCycles
         const uint32_t cid = cids[tid];
         if (cid < zinfo->numCores && zinfo->cores[cid] && fPtrs[tid].bblPtr != JoinBbl) {
@@ -6743,7 +6789,10 @@ static void mpiTransportOp(uint64_t op, uint32_t tid) {
 
 static void handleMpiMagicOp(uint64_t op, uint32_t tid) {
     if (tid >= MAX_THREADS) return;
-    rankRoiFallback(tid);   // (1.12.199): see g_rankRoiStart
+    /* (1.14.20) The query of where the rank runs (the barrier's shim asks it between the barrier op and the barrier
+     * primitive's event) is no later operation of the rank: it must not start the rank's ROI before the primitive's
+     * charge, which g_rankRoiStart keeps outside it. */
+    if (op != ZSIM_MAGIC_OP_MPI_QUERY) rankRoiFallback(tid);   // (1.12.199): see g_rankRoiStart
     /* 1.12.18 (2026-10-24, MPI checksums): after the ROI (stats written, the
      * program running to its exit) the MPI timing ops price nothing. The
      * post-ROI checksum reduce of gemv/spmv/stencil/triad/vadd otherwise drove

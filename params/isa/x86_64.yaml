@@ -75,6 +75,16 @@
 # 1. Skymont XGMOV takes the slower direction (5 cycles). The Golden Cove
 # conversion class takes the slower CVTSI2SD direction (7); CVTSD2SI is 5.
 #
+# Fences (1.14.20). An explicit LFENCE, MFENCE, SFENCE, CLFLUSH, CLFLUSHOPT, CLWB, XSAVE/FXSAVE/XSAVEOPT or
+# XRSTOR/FXRSTOR (the 0F AE group) is priced by the waits the core model itself produces. LFENCE holds every later
+# micro-op until all earlier ones have completed; MFENCE holds later loads and stores until the earlier loads have
+# returned and the store queue has drained; SFENCE holds later stores until the earlier stores are written; a flush is
+# a store-like micro-op that takes a store-queue entry; XSAVE and XRSTOR are one store or load plus a microcoded
+# micro-op that holds the issue stage. `fence_cycles` is the cost of each kind beyond those waits, in cycles per
+# instruction (0..65535); a kind that is not listed costs 0 beyond them. Every value below is 0: no table cited in
+# this file states a value for these instructions, and a number is not assumed. A run sets one with
+# pim.pe.isa_profile.<model>.fence_cycles.<kind> (docs/cores.md).
+#
 # Measurements. The 1.14.17 microbenchmark run on a Sapphire Rapids system
 # (RDTSC, calibrated against a dependent 1-cycle integer-add chain) checks
 # every Golden Cove row the kernel classes use; docs/cores.md lists the
@@ -86,6 +96,7 @@ isa: x86_64
 in_order:
   micro_fusion: false
   macro_fusion: false
+  fence_cycles: {lfence: 0, mfence: 0, sfence: 0, clflush: 0, clflushopt: 0, clwb: 0, xsave: 0, xrstor: 0}
   ALU:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
   MOV:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
   LEA:       {latency: 1,  ports: [p0, p1, p2, p3, p4, p5, p6, p7]}
@@ -123,6 +134,7 @@ in_order:
 ooo:
   micro_fusion: true
   macro_fusion: true
+  fence_cycles: {lfence: 0, mfence: 0, sfence: 0, clflush: 0, clflushopt: 0, clwb: 0, xsave: 0, xrstor: 0}
   ALU:       {latency: 1,  ports: [p0, p1, p5, p6, p11]}
   MOV:       {latency: 0,  ports: [p0, p1, p5, p6, p11]}
   LEA:       {latency: 1,  ports: [p0, p1, p5, p6, p11]}

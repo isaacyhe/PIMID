@@ -327,15 +327,73 @@ void OOOCore::contextSwitch(int32_t gid) {
 }
 
 
+const isaprofile::Model& oooCoreProfile() { return isaprofile::oooModel(); }
+
 InstrFuncPtrs OOOCore::GetFuncPtrs() {return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};}
+
+/* (1.14.20) The region's cold start (simulation.roi_start: cold) empties the pipeline at the core's current cycle, so the
+ * region begins on the same pipeline in both modes: OS mode's cores have not run before the region, and SE mode's, with
+ * simulation.pre_roi: detailed, held the instructions still in flight at the ROI begin (with pre_roi: fast nothing was
+ * simulated before the region, and only a branch left pending by the last block is dropped).
+ *
+ * This model keeps its in-flight work as completion cycles in the future of the issue clock: the reorder buffer's
+ * retirements, the load and store queues' and the L1D fill buffers' entries, the micro-ops scheduled in the issue window,
+ * each register's result cycle, the store-to-load forwarding entries and the last stores' commit cycles, the issue queue
+ * and the decode cursor, and the last block, which is held until its addresses arrive (prevBbl) with its pending branch.
+ * They are cleared to what a core that has not run holds. The instructions in flight are squashed, not retired: they are
+ * not timed (the held block would be timed against the caches the cold start has just emptied), and the clock, the phase
+ * end, the counters (their ROI base is the same cycle) and the weave recorder do not move, so nothing is charged as ROI
+ * cycles. The decode cursor is pulled back to where a fetch started now reaches decode; one that trails it (a front end
+ * running ahead of the issue clock) is left as it is: a wait no longer leaves it behind, as join() moves the cursor with
+ * the clock of a core parked by thread-MPI. The branch predictors are reset by coldReset as before, and the caches by
+ * theirs; the memory requests the hierarchy and the recorder already hold stay with them.
+ *
+ * coldReset only asks (drainPending_); the core's own thread empties the pipeline at the start of its next block, as
+ * another core's thread may be running (thread-MPI ranks) and must not have its pipeline written. */
+void OOOCore::drainPipeline() {
+    drainPending_.store(false, std::memory_order_relaxed);
+    const uint64_t now = curCycle, emptyDecode = curCycle + DECODE_STAGE;   // emptyDecode: where a fetch started now reaches decode
+    const uint32_t nRob = rob.entriesAfter(now), nLq = loadQueue.entriesAfter(now), nSq = storeQueue.entriesAfter(now);
+    const uint32_t nFb = fillBuffers.entriesAfter(now), nIw = insWindow.occupied();
+    uint32_t nReg = 0;
+    uint64_t last = std::max(std::max(rob.latest(), loadQueue.latest()), std::max(storeQueue.latest(), fillBuffers.latest()));
+    last = std::max(last, std::max(lastStoreCommitCycle, lastStoreAddrCommitCycle));
+    for (uint32_t i = 1; i < MAX_REGISTERS; i++) if (regScoreboard[i] > now) { nReg++; if (regScoreboard[i] > last) last = regScoreboard[i]; }
+    const uint64_t decodeAhead = decodeCycle > emptyDecode ? decodeCycle - emptyDecode : 0;
+    const bool held = (prevBbl != nullptr);
+    if (nRob || nLq || nSq || nFb || nIw || nReg || decodeAhead || held)
+        info("[roi] cold start (simulation.roi_start: cold): %s's pipeline emptied at cycle %lu, the clock unchanged: %u reorder-buffer, "
+             "%u load-queue, %u store-queue, %u issue-window entries, %u fill buffers and %u results in flight%s, the last due %lu cycles "
+             "ahead, the decode cursor %lu cycles ahead; squashed untimed [1.14.20]",
+             name.c_str(), (unsigned long)now, nRob, nLq, nSq, nIw, nFb, nReg, held ? " and its last block held" : "",
+             (unsigned long)(last > now ? last - now : 0), (unsigned long)decodeAhead);
+
+    rob.clear(); loadQueue.clear(); storeQueue.clear(); fillBuffers.clear(); uopQueue.clear(); insWindow.clear();
+    repFills.clear(); repCursor = 0;
+    for (uint32_t i = 0; i < MAX_REGISTERS; i++) { regScoreboard[i] = 0; regProducerClass[i] = 0; }
+    lastStoreCommitCycle = 0;
+    lastStoreAddrCommitCycle = 0;
+    for (uint32_t i = 0; i < FWD_ENTRIES; i++) fwdArray[i].set((Address)(-1L), 0);
+    memset(tlbWalkerFree, 0, sizeof(tlbWalkerFree));
+    if (tlbNotes) { memset(tlbLat, 0, sizeof(tlbLat)); tlbNotes = 0; }
+    curCycleRFReads = 0;
+    curCycleIssuedUops = 0;
+    if (decodeCycle > emptyDecode) decodeCycle = emptyDecode;   // the front end empty: the next block's fetch starts now
+    prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
+    loads = stores = 0;
+    branchPc = 0;
+    indirMispredPending = false;
+}
 
 inline void OOOCore::load(Address addr) {
     if (loads < 256) loadAddrs[loads] = addr;
+    else accessOverflow(0, loads);
     loads++;
 }
 
 void OOOCore::store(Address addr) {
     if (stores < 256) storeAddrs[stores] = addr;
+    else accessOverflow(1, stores);
     stores++;
 }
 
@@ -343,11 +401,13 @@ void OOOCore::store(Address addr) {
 // Predication is rare enough that we don't need to model it perfectly to be accurate (i.e. the uops still execute, retire, etc), but this is needed for correctness.
 void OOOCore::predFalseLoad() {
     if (loads < 256) loadAddrs[loads] = -1L;
+    else accessOverflow(0, loads);
     loads++;
 }
 
 void OOOCore::predFalseStore() {
     if (stores < 256) storeAddrs[stores] = -1L;
+    else accessOverflow(1, stores);
     stores++;
 }
 
@@ -368,6 +428,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         loads = stores = 0;
         return;
     }
+    if (unlikely(drainPending_.load(std::memory_order_relaxed))) drainPipeline();   // (1.14.20) the region's cold start: the pipeline empty at this cycle
     if (!prevBbl) {
         // This is the 1st BBL since scheduled, nothing to simulate
         prevBbl = bblInfo;
@@ -508,7 +569,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             uint64_t dispatchCycle = MAX(cOps, MAX(c2, c3) + (DISPATCH_STAGE - ISSUE_STAGE));
 
             insWindow.schedule(curCycle, dispatchCycle, portMask, uopSlots);
-            if (profUop && uop->type == UOP_STORE && prof.present[isaprofile::STORE_DATA]) {
+            if (profUop && uop->type == UOP_STORE && !uop->fkind && prof.present[isaprofile::STORE_DATA]) {
                 /* (1.14.16) A Cortex-X925 store MOP is split into a store
                  * address and a store data micro-op (guide 3.9, p. 20); the
                  * decoded memory access stays one UOP_STORE, and this second
@@ -561,9 +622,15 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         // loads beyond the decoded uops) is drained after the
                         // loop so memory traffic/NoC stay accounted.
                         Address addr;
-                        if (loadIdx < loads) { addr = loadAddrs[loadIdx++]; }
+                        if (loadIdx < loads) {
+                            /* (1.14.20) only the first 256 accesses of a block are recorded (load()); one past them
+                             * has no address, like an access the runtime did not deliver */
+                            if (likely(loadIdx < 256)) addr = loadAddrs[loadIdx];
+                            else { addr = (Address)-1L; memMismatchLoads++; }
+                            loadIdx++;
+                        }
                         else { addr = (Address)-1L; memMismatchLoads++; }
-                        if (unlikely(tlbNotes) && loadIdx && tlbLat[0][loadIdx - 1]) dispatchCycle = tlbMissStart(0, loadIdx - 1, dispatchCycle);   // system mode: its TLB miss
+                        if (unlikely(tlbNotes) && loadIdx && loadIdx <= 256 && tlbLat[0][loadIdx - 1]) dispatchCycle = tlbMissStart(0, loadIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
                         if (addr != ((Address)-1L)) {
                             const uint64_t rc0 = l1d->replaceCount();
@@ -599,11 +666,29 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         }
                         dispatchCycle = MAX(lastStoreAddrCommitCycle+1, dispatchCycle);
 
+                        if (unlikely(uop->fkind)) {
+                            /* (1.14.20) CLFLUSH, CLFLUSHOPT, CLWB: store-like. The flush takes a store-queue entry
+                             * and completes after its own latency and the profile's residual cost; the translator
+                             * reports no memory access for it, so it consumes no delivered address and the cache is
+                             * not accessed. A later fence waits for it through the store queue. */
+                            const uint8_t fk = uop->fkind;
+                            isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[fk]);
+                            const uint64_t flushDone = dispatchCycle + uopLat + prof.fenceCycles[fk];
+                            commitCycle = storesDrainAfterRetire ? dispatchCycle + 1 : flushDone;
+                            lastStoreCommitCycle = MAX(lastStoreCommitCycle, flushDone);
+                            storeQueue.markRetire(flushDone);
+                            break;
+                        }
+
                         // Tolerant consumption (see UOP_LOAD note above).
                         Address addr;
-                        if (storeIdx < stores) { addr = storeAddrs[storeIdx++]; }
+                        if (storeIdx < stores) {
+                            if (likely(storeIdx < 256)) addr = storeAddrs[storeIdx];   // (1.14.20) as for loads
+                            else { addr = (Address)-1L; memMismatchStores++; }
+                            storeIdx++;
+                        }
                         else { addr = (Address)-1L; memMismatchStores++; }
-                        if (unlikely(tlbNotes) && storeIdx && tlbLat[1][storeIdx - 1]) dispatchCycle = tlbMissStart(1, storeIdx - 1, dispatchCycle);   // system mode: its TLB miss
+                        if (unlikely(tlbNotes) && storeIdx && storeIdx <= 256 && tlbLat[1][storeIdx - 1]) dispatchCycle = tlbMissStart(1, storeIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
                         if (addr != ((Address)-1L)) {
                             const uint64_t rc0 = l1d->replaceCount();
@@ -634,8 +719,55 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 
                 default:
                     assert((UopType) uop->type == UOP_FENCE);
-                    commitCycle = dispatchCycle + uopLat;
-                    lastStoreAddrCommitCycle = MAX(commitCycle, MAX(lastStoreAddrCommitCycle, lastStoreCommitCycle + uopLat));
+                    if (likely(!uop->fkind)) {
+                        /* lock-prefixed or atomic fence (unchanged) */
+                        commitCycle = dispatchCycle + uopLat;
+                        lastStoreAddrCommitCycle = MAX(commitCycle, MAX(lastStoreAddrCommitCycle, lastStoreCommitCycle + uopLat));
+                    } else {
+                        /* (1.14.20) An explicit x86 fence or a microcoded state instruction. `res` is the profile's
+                         * residual cost of the kind: cycles beyond what the waits below produce. */
+                        const uint8_t fk = uop->fkind;
+                        const uint64_t res = prof.fenceCycles[fk];
+                        isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[fk]);
+                        switch (fk) {
+                            case isaprofile::FK_LFENCE: {
+                                /* dispatch-serialising: it completes once every earlier micro-op has (the last
+                                 * in-order retirement of the ROB), and no later micro-op dispatches before then;
+                                 * memory ordering is not touched */
+                                const uint64_t done = MAX(dispatchCycle + uopLat, rob.lastRetireCycle()) + res;
+                                commitCycle = done;
+                                const uint64_t resume = done > (DISPATCH_STAGE - ISSUE_STAGE) ? done - (DISPATCH_STAGE - ISSUE_STAGE) : 0;
+                                if (resume > decodeCycle) decodeCycle = resume;
+                                break;
+                            }
+                            case isaprofile::FK_MFENCE: {
+                                /* a full memory fence: it completes once every earlier load has returned and every
+                                 * earlier store has been written (the store queue drained); later loads and stores
+                                 * dispatch after it, other micro-ops are not held */
+                                const uint64_t mem = MAX(MAX(loadQueue.lastRetireCycle(), storeQueue.lastRetireCycle()), lastStoreCommitCycle);
+                                const uint64_t done = MAX(dispatchCycle + uopLat, mem) + res;
+                                commitCycle = done;
+                                lastStoreAddrCommitCycle = MAX(lastStoreAddrCommitCycle, done);
+                                break;
+                            }
+                            case isaprofile::FK_SFENCE: {
+                                /* a store fence: it completes once every earlier store has been written; a later
+                                 * store takes a store-queue entry only after it, later loads are not held */
+                                const uint64_t st = MAX(storeQueue.lastRetireCycle(), lastStoreCommitCycle);
+                                const uint64_t done = MAX(dispatchCycle + uopLat, st) + res;
+                                commitCycle = done;
+                                storeQueue.holdUntil(done);
+                                break;
+                            }
+                            default: {
+                                /* XSAVE and XRSTOR families: a microcoded sequence. Its own completion is the
+                                 * class latency; the sequence holds the issue stage for the residual cost */
+                                commitCycle = dispatchCycle + uopLat;
+                                if (res && curCycle + res > decodeCycle) decodeCycle = curCycle + res;
+                                break;
+                            }
+                        }
+                    }
             }
 
             rob.markRetire(commitCycle);
@@ -665,7 +797,8 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         bool repBbl = (bbl->repInstrs > 0);
         uint64_t drainCycle = MAX(lastCommitCycle, curCycle);
         while (loadIdx < loads) {
-            Address a = loadAddrs[loadIdx++];
+            const Address a = likely(loadIdx < 256) ? loadAddrs[loadIdx] : (Address)-1L;   // (1.14.20) past 256: no address
+            loadIdx++;
             if (repBbl) repDrainedLoads++; else memMismatchLoads++;
             if (a != (Address)-1L) {
                 const uint64_t dc = (unlikely(tlbNotes) && tlbLat[0][loadIdx - 1]) ? tlbMissStart(0, loadIdx - 1, drainCycle) : drainCycle;   // system mode
@@ -679,7 +812,8 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             }
         }
         while (storeIdx < stores) {
-            Address a = storeAddrs[storeIdx++];
+            const Address a = likely(storeIdx < 256) ? storeAddrs[storeIdx] : (Address)-1L;   // (1.14.20)
+            storeIdx++;
             if (repBbl) repDrainedStores++; else memMismatchStores++;
             if (a != (Address)-1L) {
                 const uint64_t dc = (unlikely(tlbNotes) && tlbLat[1][storeIdx - 1]) ? tlbMissStart(1, storeIdx - 1, drainCycle) : drainCycle;   // system mode
@@ -727,6 +861,10 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         // never applied it, so under QEMU (no decoded uops) curCycle stayed
         // frozen at ~0 and the core reported "cycles: 0" with nonzero instrs.
         // Applying it implements the stated 1-CPI + memory-latency model.
+        /* (1.14.20) The decode cursor moves with the clock, as advance() and join() move it: an injected charge (a barrier's
+         * latency) or a block run at 1 CPI leaves the front end where the clock leaves it, not behind it, so the
+         * instruction-fetch latency of what the core runs next is not hidden by the charge. */
+        decodeCycle += lastCommitCycle - curCycle;
         curCycle = lastCommitCycle;
         syntheticBbls++;
         syntheticInstrs += bblInstrs;   // 1.9.33: these are injected CYCLES, not instructions
@@ -748,6 +886,9 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
      * BBL attribution applies to this the same way it applies to the mix --
      * one finding, not two.) */
     if (!coreHasFpu_ && coreFpEmulCycles_ && retiredBbl->nFp) {
+        /* (1.14.20) the decode cursor moves with the clock (see the synthetic block above): the emulation's instructions
+         * are not hidden behind a front end the charge left behind */
+        decodeCycle += (uint64_t)retiredBbl->nFp * coreFpEmulCycles_;
         curCycle += (uint64_t)retiredBbl->nFp * coreFpEmulCycles_;
     }
     uops += bbl->uops - fusedRetired;   // (1.14.17) a fused pair retires one micro-op
@@ -920,8 +1061,13 @@ void OOOCore::join() {
         // (retiring the in-flight uops) before jumping, and is byte-identical
         // to the old raw jump when the window is genuinely empty (occupancy==0).
         // Draining is bounded by the 1024-cycle window horizon, not the delta.
-        if (pimidCommParked) insWindow.longAdvance(curCycle, targetCycle);
-        else advance(targetCycle);
+        if (pimidCommParked) {
+            // (1.14.20) The decode cursor moves with the clock, as advance() moves it: a parked core resumes with its
+            // front end at the clock it resumes at, not behind it (a cursor left behind hides the instruction-fetch
+            // latency of everything the core runs after the wait).
+            decodeCycle += targetCycle - curCycle;
+            insWindow.longAdvance(curCycle, targetCycle);
+        } else advance(targetCycle);
     }
     phaseEndCycle = pimidDevClock ? pimidHostToDev(zinfo->globPhaseCycles + zinfo->phaseLength)   // (1.12.288): core.h; (1.14.0): exact
                                   : zinfo->globPhaseCycles + zinfo->phaseLength;

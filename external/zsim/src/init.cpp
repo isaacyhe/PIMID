@@ -2267,6 +2267,11 @@ static void InitSystem(Config& config) {
                 if (mpiCopy == 1 && (!spmBytes || spmMode != 1))
                     panic("%s: the message engine is the scratchpad's DMA engine, and this PE has none (spmBytes %lu, staging %u)",
                           group, (unsigned long)spmBytes, spmMode);
+                /* (1.14.20) pim.pe.compute_unit.model: class (main.cpp states both keys, and only for that model): the
+                 * per-class cycle table and the unit's width in bits. Absent = the uniform cost, as before. */
+                const char* cuSpec = config.get<const char*>(prefix + "computeUnit", "");
+                const uint32_t cuWidth = config.get<uint32_t>(prefix + "computeUnitWidth", 0);
+                if (cuSpec[0]) cuDecodeEnable();
                 for (uint32_t j = 0; j < cores; j++) {
                     stringstream ss;
                     ss << group << "-" << j;
@@ -2310,6 +2315,7 @@ static void InitSystem(Config& config) {
                     acore->setFpuCapability(grpHasFpu, grpFpEmul);   // 1.11.43 (E23)
                     acore->setScratchpad(spmBytes, spmMode, spmLatency, spmStack, spmStackB);   // 1.12.18
                     acore->setMpiCopy(mpiCopy);   // (1.13.2)
+                    if (cuSpec[0]) acore->setComputeUnit(cuSpec, cuWidth);   // (1.14.20)
                     Core* core = acore;
                     coreMap[group].push_back(core);
                     coreIdx++;

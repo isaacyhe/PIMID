@@ -475,6 +475,12 @@ void DramEpochReplay::initStats(AggregateStat* parentStat) {
     profEpochs_.init("epochs", "Epochs replayed"); s->append(&profEpochs_);
     profReads_.init("reads", "Replayed reads"); s->append(&profReads_);
     profWrites_.init("writes", "Replayed writes"); s->append(&profWrites_);
+    /* (1.14.20) the PuM traffic counters are dumped only by a command-model PuM cell, so a non-PuM run's dump is unchanged */
+    if (pumCell_) {
+        profPumReads_.init("pumReads", "PuM copy/transposition lines replayed in the statistics window (not PE-MI requests; 1.14.20)"); s->append(&profPumReads_);
+        profPumWrites_.init("pumWrites", "PuM copy/transposition writes replayed in the statistics window (1.14.20)"); s->append(&profPumWrites_);
+        profRoiWin_.init("roiWindow", "1 = the statistics window opened at roi_begin, 0 = no ROI (the counters above are not a window; 1.14.20)"); s->append(&profRoiWin_);
+    }
     profLatSum_.init("latencySum", "Sum of measured request latencies (core cycles; mean = latencySum / requests)"); s->append(&profLatSum_);
     profUnserved_.init("unserved", "Requests still in flight at the drain bound (should be 0)"); s->append(&profUnserved_);
     profRowHits_.init("ctrlRowHits", "Controller row hits (Ramulator2 totals over the replayed run; 1.12.18: the device interfaces only when host interfaces joined, see hostRow*)"); s->append(&profRowHits_);
@@ -2080,6 +2086,12 @@ uint32_t DramEpochReplay::partialMean(uint64_t e, uint32_t mi, uint64_t* nOut) {
 /* ---- (1.12.189): the closed-loop replay and the reconciliation (see reconcileAtBarrier in the header) ---- */
 
 bool DramEpochReplay::clOn() const { return cutMode_; }
+
+/* (1.14.20) a PuM copy or transposition line, counted in the window the replay's reads and writes are counted in */
+void DramEpochReplay::notePumTraffic(bool write) {
+    if (!roiMarked_ || zinfo->terminationConditionMet) return;
+    (write ? pumWr_ : pumRd_).fetch_add(1, std::memory_order_relaxed);
+}
 
 void DramEpochReplay::noteSync(uint32_t core) {
     if (core < kRecCores && syncP_) syncP_[core].store(1, std::memory_order_relaxed);
@@ -3749,6 +3761,8 @@ void DramEpochReplay::finalize() {
     profRequests_.set(raw_.req - base_.req);
     profReads_.set(raw_.rd - base_.rd);
     profWrites_.set(raw_.wr - base_.wr);
+    profPumReads_.set(pumRd_.load()); profPumWrites_.set(pumWr_.load());   // (1.14.20)
+    profRoiWin_.set(roiMarked_ ? 1 : 0);   // (1.14.20)
     profLatSum_.set(raw_.lat - base_.lat);
     profEpochs_.set(raw_.epochs - base_.epochs);
     profUnserved_.set(raw_.unserved - base_.unserved);
@@ -3852,6 +3866,7 @@ void DramEpochReplay::record(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, u
 void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>&) {}
 void DramEpochReplay::dmaBurst(bool) {}
 void DramEpochReplay::noteSync(uint32_t) {}
+void DramEpochReplay::notePumTraffic(bool) {}
 int64_t DramEpochReplay::reconcileCore(uint32_t, uint64_t) { return 0; }
 DramEpochReplay::SetMark DramEpochReplay::settleMark(uint32_t, uint64_t) { return SetMark(); }   // (1.12.216)
 void DramEpochReplay::settleOrigin(uint32_t) {}

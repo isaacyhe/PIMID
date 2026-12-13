@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <mutex>
+#include <unordered_map>   // (1.14.20)
 
 /* 1.12.18: the FP-operation census table (decoder_simple.h). Chunks
  * of 4096 records, never moved or freed, so a reader holding an index needs no
@@ -60,6 +61,29 @@ uint32_t fpCensusAdd(const FpOpCensus& c) {
 }
 const FpOpCensus& fpCensusAt(uint32_t idx) {
     return g_fpcChunks[idx >> kFpcChunkBits][idx & (kFpcChunk - 1)];
+}
+
+/* (1.14.20) The compute unit class model's per-block census (decoder_simple.h). A plain
+ * mutex-guarded map: it is written when a block is first decoded and read once
+ * per (core, block) when a core prices the block, never per execution, and it
+ * does not exist unless a core group asked for the class model. */
+namespace {
+bool g_cuDecode = false;
+std::mutex g_cuMu;
+std::unordered_map<const BblInfo*, cuclass::Census>* g_cuMap = nullptr;
+}
+void cuDecodeEnable() { std::lock_guard<std::mutex> lk(g_cuMu); g_cuDecode = true; }
+bool cuDecodeEnabled() { return g_cuDecode; }
+void cuCensusAdd(const BblInfo* b, const cuclass::Census& c) {
+    std::lock_guard<std::mutex> lk(g_cuMu);
+    if (!g_cuMap) g_cuMap = new std::unordered_map<const BblInfo*, cuclass::Census>();
+    (*g_cuMap)[b] = c;
+}
+const cuclass::Census* cuCensusFind(const BblInfo* b) {
+    std::lock_guard<std::mutex> lk(g_cuMu);
+    if (!g_cuMap) return nullptr;
+    auto it = g_cuMap->find(b);
+    return it == g_cuMap->end() ? nullptr : &it->second;   // map nodes never move
 }
 
 BblInfo* createSimpleBblInfo(uint32_t instrs, uint32_t bytes, bool synth) {

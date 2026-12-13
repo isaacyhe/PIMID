@@ -19,6 +19,7 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <cctype>
 #include <vector>
 #include <dirent.h>
 
@@ -1176,6 +1177,29 @@ bool loadIsaModel(const YAML::Node& n, IsaModelRecord& out, const std::string& f
             if (cls == "micro_fusion") out.micro_fusion = v; else out.macro_fusion = v;
             continue;
         }
+        if (cls == "fence_cycles") {
+            /* (1.14.20) A model-level table of residual fence costs, not a class entry. */
+            if (!kv.second.IsMap()) { error = "isa profile " + file + ": " + model + ".fence_cycles is not a map"; return false; }
+            for (const auto& f : kv.second) {
+                const std::string k = f.first.as<std::string>();
+                const auto& kinds = isaFenceKindNames();
+                if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) {
+                    error = "isa profile " + file + ": " + model + ".fence_cycles." + k +
+                            " is not a fence kind (lfence, mfence, sfence, clflush, clflushopt, clwb, xsave, xrstor)";
+                    return false;
+                }
+                int c = 0;
+                try { c = f.second.as<int>(); } catch (...) {
+                    error = "isa profile " + file + ": " + model + ".fence_cycles." + k + " is not an integer"; return false;
+                }
+                if (c < 0 || c > 65535) {
+                    error = "isa profile " + file + ": " + model + ".fence_cycles." + k + " " + std::to_string(c) + " outside 0..65535";
+                    return false;
+                }
+                out.fence_cycles[k] = c;
+            }
+            continue;
+        }
         int id = 0;
         if (!isaClassId(cls, id)) { error = "isa profile " + file + ": unknown class '" + cls + "' in " + model; return false; }
         const YAML::Node e = kv.second;
@@ -1225,6 +1249,11 @@ bool loadIsaModel(const YAML::Node& n, IsaModelRecord& out, const std::string& f
 
 }  // namespace
 
+const std::vector<std::string>& isaFenceKindNames() {
+    static const std::vector<std::string> v = {"lfence", "mfence", "sfence", "clflush", "clflushopt", "clwb", "xsave", "xrstor"};
+    return v;
+}
+
 const std::vector<std::string>& isaProfileClassNames() {
     static std::vector<std::string> v;
     if (v.empty()) for (int i = 1; i < kIsaClassCount; i++) v.push_back(kIsaClassNames[i]);
@@ -1262,11 +1291,85 @@ bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileR
     return true;
 }
 
+const std::vector<std::string>& computeUnitClassNames() {
+    static const std::vector<std::string> v = {"int_alu", "int_mul", "int_div", "fp_add", "fp_mul", "fp_fma",
+                                               "fp_div", "shuffle", "convert", "move", "branch", "other"};
+    return v;
+}
+
+bool loadComputeUnitPreset(const std::string& name, ComputeUnitRecord& out, std::string& error) {
+    out = ComputeUnitRecord();
+    if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
+        error = "compute-unit preset '" + name + "' is not a file name under params/compute_unit/";
+        return false;
+    }
+    out.file = paramsDir() + "/compute_unit/" + name;
+    if (out.file.size() < 5 || out.file.substr(out.file.size() - 5) != ".yaml") out.file += ".yaml";
+    std::ifstream probe(out.file);
+    if (!probe.good()) {
+        error = "compute-unit preset " + out.file + " is missing. The presets are the files under params/compute_unit/; "
+                "set PIMID_PARAMS to the directory that holds them, or run from the tree that built this binary.";
+        return false;
+    }
+    YAML::Node n;
+    try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
+        error = "compute-unit preset " + out.file + ": " + e.what(); return false;
+    }
+    if (!n["cycles"] || !n["cycles"].IsMap()) { error = "compute-unit preset " + out.file + " lacks the 'cycles' map"; return false; }
+    if (n["record"]) out.record = n["record"].as<std::string>("");
+    const auto& names = computeUnitClassNames();
+    for (const auto& kv : n["cycles"]) {
+        const std::string c = kv.first.as<std::string>("");
+        if (std::find(names.begin(), names.end(), c) == names.end()) {
+            error = "compute-unit preset " + out.file + ": '" + c + "' is not a class (int_alu, int_mul, int_div, fp_add, "
+                    "fp_mul, fp_fma, fp_div, shuffle, convert, move, branch, other)";
+            return false;
+        }
+    }
+    for (const auto& c : names) {
+        const YAML::Node v = n["cycles"][c];
+        if (!v) { error = "compute-unit preset " + out.file + ": class '" + c + "' has no cycles"; return false; }
+        double x = 0.0;
+        try { x = v.as<double>(); } catch (...) {
+            error = "compute-unit preset " + out.file + ": class '" + c + "' cycles is not a number"; return false;
+        }
+        if (!(x >= 0.0 && x <= 1.0e6)) {
+            error = "compute-unit preset " + out.file + ": class '" + c + "' cycles " + fmt(x) + " outside 0..1000000";
+            return false;
+        }
+        out.cycles[c] = x;
+    }
+    return true;
+}
+
+std::string renderComputeUnitCycles(const std::map<std::string, double>& cycles) {
+    std::ostringstream o;
+    o.precision(12);
+    bool first = true;
+    for (const auto& c : computeUnitClassNames()) {
+        auto it = cycles.find(c);
+        if (it == cycles.end()) continue;
+        if (!first) o << ',';
+        first = false;
+        o << c << ':' << it->second;
+    }
+    return o.str();
+}
+
 std::string renderIsaProfile(const IsaProfileRecord& rec, bool in_order) {
     const IsaModelRecord& m = in_order ? rec.in_order : rec.ooo;
     std::ostringstream o;
     /* (1.14.17) The model's micro-op rules travel with the table. */
     o << "FUSE:0:0:0:0:" << ((m.micro_fusion ? 1 : 0) | (m.macro_fusion ? 2 : 0));
+    /* (1.14.20) The residual fence costs travel with the table; a kind at 0 is not sent, so a profile that prices no
+     * fence emits the same text as before. */
+    for (const auto& k : isaFenceKindNames()) {
+        auto it = m.fence_cycles.find(k);
+        if (it == m.fence_cycles.end() || it->second <= 0) continue;
+        std::string up = k;
+        for (auto& ch : up) ch = (char)std::toupper((unsigned char)ch);
+        o << ",FC_" << up << ":0:0:0:0:" << it->second;
+    }
     bool first = false;
     for (int i = 1; i < kIsaClassCount; i++) {
         auto it = m.classes.find(kIsaClassNames[i]);

@@ -206,6 +206,18 @@ file's comments and in [cores.md](cores.md#per-isa-micro-op-profiles).
   FP divide 14.0 with one per 4 cycles, integer multiply 3.0, integer divide 15 (inside the document's 14-18), all
   within one cycle of Intel's values, so no value needed a measured override.
 
+## Compute unit class model (1.14.20)
+
+Per-class costs of the compute unit's class model (`pim.pe.compute_unit`, [cores.md](cores.md#class-aware-cost-pimpecompute_unit-11421)).
+
+| Quantity | Value in use | Source | Consumed at |
+|---|---|---|---|
+| Per-class cycles of a published processing-in-memory compute unit (Samsung HBM-PIM / FIMDRAM, SK hynix AiM, UPMEM) | **not sourced: no preset is shipped.** The repository cites these units for their clock (UPMEM DPU 500 MHz, Hot Chips 31; FIMDRAM 300 MHz, ISSCC 2021 25.4), their silicon area (FIMDRAM about 1.5 mm^2 per PCU, ISSCC 2021 25.4), their scratchpad (UPMEM WRAM, 64 KB) and UPMEM's measured synchronisation primitives (PrIM, Gomez-Luna et al., arXiv:2105.03814); none of these is the cost of an instruction class | the rows above and in the DRAM-process compute section; a study of one of these units gives its table with `pim.pe.compute_unit.cycles` | `params/compute_unit/` |
+| Default preset `unit` | 1 cycle per pass for every class | the uniform cost's own rule (one cycle per instruction, `compute_factor` and `throughput_factor`, [cores.md](cores.md#compute-unit-scaling-factors)); not a published unit | `params/compute_unit/unit.yaml` |
+| Pass rule | a V-bit vector operation on a W-bit unit takes ceil(V / W) passes; a scalar operation one; W = `operand_width x lanes` | the rule of this model (the compute unit's width changes timing); no published number | `external/zsim/src/compute_unit.h`, `external/zsim/src/alu_core.cpp` |
+| Operand vector width of an x86-64 instruction | 128 bit, or 256 bit with VEX.L; the F3/F2 forms of the SSE arithmetic opcodes and the scalar FMA forms are scalar | Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 2: instruction set reference (the VEX.128 and VEX.256 forms of each instruction; VEX.L and VEX.pp in the VEX encoding section) and the opcode maps (Appendix A) | `external/zsim/src/x86_cu_class.h` |
+| `pmaddubsw` and `vcvtph2ps` encodings | PMADDUBSW 66 0F 38 04 /r and VEX.128 / VEX.256 .66.0F38 04 /r; VCVTPH2PS VEX.128 / VEX.256 .66.0F38.W0 13 /r | Intel SDM Volume 2, the PMADDUBSW and VCVTPH2PS pages | `external/zsim/src/x86_decoder.h` (`decodeOne`, map 0F 38) |
+
 ## Tools' own models (integrated components)
 
 See the README component table: the seven vendored tools plus three

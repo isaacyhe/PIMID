@@ -43,6 +43,7 @@
 #include "pad.h"
 
 class PEMemoryInterface;  // forward declaration
+struct ALUCuState;          // (1.14.20) the class-aware cost model's state (alu_core.cpp)
 
 class ALUCore : public Core {
     private:
@@ -92,6 +93,13 @@ class ALUCore : public Core {
         int    operandWidth;       // operand bit-width (default 32)
         double energyFactor;       // per-op energy scale for reporting (default 1.0)
         bool   bitSerial;          // true = bit-serial (compute cost ~ operandWidth); false = parallel (default)
+
+        /* (1.14.20) The class-aware compute cost (pim.pe.compute_unit.model: class): nullptr = the
+         * uniform cost above (every run that does not ask for it), else the per-class cycle table,
+         * the unit's width and a small cache of the blocks priced so far (alu_core.cpp). */
+        ALUCuState* cu_ = nullptr;
+        double cuBlockCost(const BblInfo* b);
+        void cuMarkRoi();
 
         // PE memory interface (nullptr = simple model only, no hierarchy)
         PEMemoryInterface* mi_;
@@ -182,6 +190,9 @@ class ALUCore : public Core {
                 double _throughputFactor = 1.0, int _operandWidth = 32, double _energyFactor = 1.0,
                 PEMemoryInterface* mi = nullptr, uint32_t srcId = 0, bool _bitSerial = false);
         void initStats(AggregateStat* parentStat);
+        /* (1.14.20) Price the blocks by instruction class and operand vector width on a unit
+         * `widthBits` wide (compute_unit.h); `spec` is the class table's wire form. */
+        void setComputeUnit(const char* spec, uint32_t widthBits);
 
         uint64_t getInstrs() const {return instrs;}
         uint64_t getPhaseCycles() const;
@@ -222,6 +233,7 @@ class ALUCore : public Core {
         // Snapshot current counters as the ROI baseline (called on roi_begin).
         void markRoiBegin() override {
             roiBaseInstrs = instrs; roiBaseCycle = curCycle; mixMarkRoi();
+            if (cu_) cuMarkRoi();                                              // (1.14.20)
             roiSyncSkip_ = syncSkip_; roiWakeSyncs_ = wakeSyncs_;              // 1.12.18 (sync to waker)
             roiSpmReads_ = spmReads_; roiSpmWrites_ = spmWrites_;            // 1.12.18
             roiDmaOps_ = dmaOps_; roiDmaLines_ = dmaLines_; roiDmaCycles_ = dmaCycles_;

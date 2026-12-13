@@ -309,11 +309,13 @@ void InOrderCore::leave() {
 
 void InOrderCore::loadAndRecord(Address addr) {
     if (loads < 256) loadAddrs[loads] = addr;
+    else accessOverflow(0, loads);
     loads++;
 }
 
 void InOrderCore::storeAndRecord(Address addr) {
     if (stores < 256) storeAddrs[stores] = addr;
+    else accessOverflow(1, stores);
     stores++;
 }
 
@@ -419,6 +421,11 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
                                 MAX(regScoreboard[uop->rs[1]], r2Ready));
         uint64_t iss = curCycle;
         if (srcReady > iss) { depStalls += (srcReady - iss); iss = srcReady; }
+        /* (1.14.20) LFENCE: nothing issues before every earlier micro-op has completed; the wait for their results
+         * is a dependence stall. */
+        if (unlikely(uop->fkind == isaprofile::FK_LFENCE) && maxOutstanding > iss) {
+            depStalls += (maxOutstanding - iss); iss = maxOutstanding;
+        }
 
         // --- Issue width: at most issueWidth independent uops per cycle.
         // slotsUsed counts uops issued at cycle slotCycle; slotCycle carries
@@ -451,7 +458,13 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
         uint64_t done;
         if (uop->type == UOP_LOAD) {
             Address addr;
-            if (loadIdx < loads) addr = loadAddrs[loadIdx++];
+            if (loadIdx < loads) {
+                /* (1.14.20) only the first 256 accesses of a block are recorded (loadAndRecord); one past them has no
+                 * address, like an access the runtime did not deliver */
+                if (likely(loadIdx < 256)) addr = loadAddrs[loadIdx];
+                else { addr = (Address)-1L; memMismatchLoads++; }
+                loadIdx++;
+            }
             else { addr = (Address)-1L; memMismatchLoads++; }
             if (addr != (Address)-1L) {
                 uint64_t startCycle = MAX(iss, memRespCycle);
@@ -466,9 +479,21 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
             } else {
                 done = iss;   // predicated / mismatched -> 0-cycle
             }
+        } else if (uop->type == UOP_STORE && unlikely(uop->fkind)) {
+            /* (1.14.20) CLFLUSH, CLFLUSHOPT, CLWB: a store-like operation of the in-order memory pipeline. The
+             * translator reports no memory access for it, so it consumes no delivered address and the cache is not
+             * accessed; it occupies the pipeline for its latency and the profile's residual cost. */
+            isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[uop->fkind]);
+            const uint64_t startCycle = MAX(iss, memRespCycle);
+            done = startCycle + lat + prof.fenceCycles[uop->fkind];
+            memRespCycle = done;
         } else if (uop->type == UOP_STORE) {
             Address addr;
-            if (storeIdx < stores) addr = storeAddrs[storeIdx++];
+            if (storeIdx < stores) {
+                if (likely(storeIdx < 256)) addr = storeAddrs[storeIdx];   // (1.14.20) as for loads
+                else { addr = (Address)-1L; memMismatchStores++; }
+                storeIdx++;
+            }
             else { addr = (Address)-1L; memMismatchStores++; }
             if (addr != (Address)-1L) {
                 uint64_t startCycle = MAX(iss, memRespCycle);
@@ -483,6 +508,26 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
             // UOP_GENERAL / UOP_STORE_ADDR / UOP_FENCE: fixed FU latency
             // (the profile's for a profiled micro-op).
             done = iss + lat;
+            if (unlikely(uop->fkind)) {
+                /* (1.14.20) An explicit x86 fence or a microcoded state instruction; res is the profile's residual
+                 * cost of the kind. The core has one in-order memory pipeline (each access starts after the
+                 * previous response, memRespCycle): MFENCE and SFENCE complete once that pipeline is empty and
+                 * later accesses start after them. LFENCE already waited for the earlier micro-ops at issue, and
+                 * nothing issues after it until it has completed. XSAVE and XRSTOR hold the issue stage for the
+                 * residual cost. */
+                const uint8_t fk = uop->fkind;
+                const uint64_t res = prof.fenceCycles[fk];
+                isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[fk]);
+                if (fk == isaprofile::FK_LFENCE) {
+                    done = iss + lat + res;
+                    curCycle = done;
+                } else if (fk == isaprofile::FK_MFENCE || fk == isaprofile::FK_SFENCE) {
+                    done = MAX(iss + lat, memRespCycle) + res;
+                    memRespCycle = done;
+                } else {
+                    curCycle = iss + res;
+                }
+            }
         }
 
         // --- Scoreboard: destination registers become ready at `done` ---
@@ -501,7 +546,8 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     // Either way they go through the cache so DRAM/NoC traffic stays accounted.
     bool repBbl = (db->repInstrs > 0);
     while (loadIdx < loads) {
-        Address a = loadAddrs[loadIdx++];
+        const Address a = likely(loadIdx < 256) ? loadAddrs[loadIdx] : (Address)-1L;   // (1.14.20) past 256: no address
+        loadIdx++;
         if (repBbl) repDrainedLoads++; else memMismatchLoads++;
         if (a != (Address)-1L) {
             uint64_t startCycle = MAX(lastDone, memRespCycle);
@@ -512,7 +558,8 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
         }
     }
     while (storeIdx < stores) {
-        Address a = storeAddrs[storeIdx++];
+        const Address a = likely(storeIdx < 256) ? storeAddrs[storeIdx] : (Address)-1L;   // (1.14.20)
+        storeIdx++;
         if (repBbl) repDrainedStores++; else memMismatchStores++;
         if (a != (Address)-1L) {
             uint64_t startCycle = MAX(lastDone, memRespCycle);
@@ -546,6 +593,7 @@ void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
         indirMispredPend = false;
         return;
     }
+    if (unlikely(coldEmptyPending_.load(std::memory_order_relaxed))) coldEmpty();   // (1.14.20) the region's cold start: the pipeline empty at this cycle
 
     // Deferred decoded path: simulate the PREVIOUS BBL now that its memory
     // addresses have all been buffered (mem_cb fires between BBL callbacks).

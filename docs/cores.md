@@ -41,7 +41,9 @@ scaled cost, so it does not distinguish a
 floating-point operation from an integer one. What it does model -- and what its
 knobs describe -- is the cost of an operation and the cost of reaching data: the
 memory-interface path, locality, and the in-memory network. Use it for
-memory-bound kernels, which is what it is for.
+memory-bound kernels, which is what it is for. (1.14.20) `pim.pe.compute_unit.model: class`
+is the other cost: it prices each instruction by its class and operand vector width, so
+the unit's width changes timing ([Class-aware cost](#class-aware-cost-pimpecompute_unit-11421)).
 
 That boundary is deliberate and worth stating in any write-up: the memory side of
 an element is modelled in detail, the compute side crudely. Processing in memory
@@ -427,6 +429,10 @@ byte for byte when a run selects it.
 - Skymont is an out-of-order core; its timings execute on PIMID's
   in-order scoreboard, which is the run's core model, not Skymont's
   scheduler.
+- (1.14.20) `vcvtph2ps` (VEX 0F 38 13) and `pmaddubsw` / `vpmaddubsw` (0F 38 04) have decoder entries of
+  their own; before, both fell to the approximate vector-ALU entry. `vcvtph2ps` is a conversion (profile class
+  CONVERT, counted with the FP instructions); `pmaddubsw` is a packed-integer multiply (VECMUL, as `pmaddwd`,
+  counted in `mixMul`, not `mixFp`). No kernel under `benchmarks/pim_kernels/` contains either instruction.
 - Load-to-use, store forwarding, bank conflicts and the memory hierarchy
   are the cache model's, not the profile's. The LOAD/STORE rows carry the
   pipeline port only.
@@ -634,6 +640,59 @@ guide's 12, 8 and 12; FDIVS is the guide's 8, which the measurement
 matched, as did the one-per-cycle FP divide throughput. The guide's accumulator
 sentences are quoted in `params/isa/aarch64.yaml`.
 
+### x86-64 fences, flushes and the 0F AE group
+
+(1.14.20) The x86-64 decoder decodes the `0F AE` opcode group by ModRM.reg and ModRM.mod. Before, every form of the
+group fell to the decoder's generic vector-ALU fallback (a vector ALU micro-op, and a load for a memory operand), so a
+fence cost one cycle and gave no ordering. Now:
+
+| Encoding | Instruction | Micro-ops |
+|----------|-------------|-----------|
+| `0F AE /5`, mod 3 | LFENCE | one fence micro-op |
+| `0F AE /6`, mod 3 | MFENCE | one fence micro-op |
+| `0F AE /7`, mod 3 | SFENCE | one fence micro-op |
+| `0F AE /7`, memory | CLFLUSH | one store-like micro-op |
+| `66 0F AE /7`, memory | CLFLUSHOPT | one store-like micro-op |
+| `66 0F AE /6`, memory | CLWB | one store-like micro-op |
+| `0F AE /0`, `/4`, `/6`, memory (also `REX.W`) | FXSAVE, XSAVE, XSAVEOPT | one microcoded micro-op |
+| `0F AE /1`, `/5`, memory (also `REX.W`) | FXRSTOR, XRSTOR | one microcoded micro-op |
+| `0F AE /2`, memory (also VEX) | LDMXCSR | one load |
+| `0F AE /3`, memory (also VEX) | STMXCSR | one store |
+
+The register form of `/5` is LFENCE and the memory form XRSTOR; the decoder tells them apart by ModRM.mod. The
+F3, F2 and 66 forms of the group (RDFSBASE, WRFSBASE, UMONITOR, UMWAIT, TPAUSE, INCSSP, PTWRITE, CLRSSBSY) and the
+`0F C7` XSAVEC, XSAVES and XRSTORS keep the generic decode. A lock-prefixed or atomic instruction keeps the
+serialising fence micro-op of the earlier releases.
+
+What each core model does with the kinds:
+
+| Kind | Out-of-order core | In-order core | ALU core |
+|------|-------------------|---------------|----------|
+| LFENCE | Completes when every earlier micro-op has (the last in-order retirement of the reorder buffer); no later micro-op dispatches before then. Memory ordering is not touched. | It issues once every earlier micro-op has completed, and nothing after it issues before it has. | One instruction. |
+| MFENCE | Completes when every earlier load has returned and every earlier store has been written (the store queue drained); later loads and stores dispatch after it; other micro-ops are not held. | Completes when the in-order memory pipeline is empty; later accesses start after it. | One instruction. |
+| SFENCE | Completes when every earlier store has been written; a later store takes a store-queue entry only after it; later loads are not held. | As MFENCE: the core has one in-order memory pipeline. | One instruction. |
+| CLFLUSH, CLFLUSHOPT, CLWB | A store-like micro-op: it takes a store-queue entry and completes after its own latency and its residual cost, so a later MFENCE or SFENCE waits for it. | A store-like operation of the memory pipeline. | One instruction. |
+| XSAVE, FXSAVE, XSAVEOPT, XRSTOR, FXRSTOR | One microcoded micro-op that holds the issue stage for the residual cost. | The same, in order. | One instruction. |
+| LDMXCSR, STMXCSR | One load or store. | One load or store. | One instruction and one access. |
+
+A flush is a store-like micro-op that consumes no delivered address: QEMU translates CLFLUSH, CLFLUSHOPT and CLWB to
+a no-operation with no memory access, so the plugin receives no address for it and the cache model does not see the
+line. The flush occupies a store-queue entry and its residual cost; it does not write, invalidate or write back a
+line. XSAVE, XRSTOR and their FX forms are likewise reported without any access (QEMU's helper writes and reads the
+area), so the area is not charged to the cache model and the instruction has no load or store micro-op; a decoded
+load or store would find no address on every execution. The ALU core reads only a block's instruction count and its
+accesses, so a fence costs the one instruction it is and has no residual cost.
+
+`fence_cycles` is the residual cost of each kind beyond what those waits produce, in cycles per instruction, in the
+`in_order` and `ooo` tables of `params/isa/x86_64.yaml` (`lfence`, `mfence`, `sfence`, `clflush`, `clflushopt`, `clwb`,
+`xsave`, `xrstor`; 0..65535; a kind that is not listed costs 0). A run sets it with
+`pim.pe.isa_profile.<model>.fence_cycles.<kind>`. The shipped values are all 0: no source cited in
+[sources.md](sources.md) states a value for these instructions, and none is assumed.
+
+`PIMID_DEBUG_CHECKS=1` prints one `[fence census]` line at the end of an x86-64 run: the explicit fences and flushes
+decoded (once per translated block) and executed by a core model, per kind, and the atomic fences of the earlier
+path.
+
 ### Micro-op rules and what the model cannot express
 
 The decoders turn the reference cores' micro-op rules into micro-ops where
@@ -803,6 +862,80 @@ compute cost:
   ~32x a single-bit op; `operand_width: 1` is the bit-serial primitive). Use this
   to model processing-using-memory (PUM) datapaths; `compute_factor` sets the
   per-bit-step cost.
+
+### Class-aware cost: `pim.pe.compute_unit` (1.14.20)
+
+The cost above is uniform: every instruction costs `compute_factor / throughput_factor` cycles, so a 256-bit
+vector multiply costs what an integer add costs and the width of the datapath never changes a run time.
+`pim.pe.compute_unit.model: class` costs each instruction by its class and the width of its operands instead:
+
+```yaml
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          operand_width: 128             # the unit is operand_width x lanes bits wide
+          compute_unit:
+            model: class                 # uniform (the default) | class
+            preset: unit                 # a file under params/compute_unit/ (default: unit)
+            cycles: {int_mul: 3, fp_fma: 4}   # per-class overrides of the preset (cycles per pass)
+```
+
+- **The cost of a block** is `compute_factor / throughput_factor x` the sum over its instructions of
+  `passes x cycles[class]`; `cycles[class]` is the cost of one pass of the unit through an instruction of that
+  class. Everything else in the cost (the carried fraction, the soft-float charge, the memory cost) is as in the
+  uniform cost.
+- **Passes.** A V-bit vector operation on a W-bit unit takes `ceil(V / W)` passes; a scalar operation takes one.
+  W is `pim.pe.operand_width x pim.pe.lanes`: the two keys that already size the datapath in the power and area
+  model, so the timing and the power description cannot disagree about the width (a second width key would let
+  them, as `element_bits` did). A 256-bit operation takes two passes on a 128-bit unit, one on a 256-bit unit and
+  eight on the default 32-bit unit. With this model `lanes` therefore speeds the unit up by itself (the
+  warning about `lanes` without `throughput_factor` does not apply); leave `throughput_factor` at 1 unless it is
+  meant as a further, uniform divider.
+- **V** is the operation's vector width: 128 or 256 bits (the SSE and AVX register width; VEX.L). The scalar
+  forms of SSE and AVX operations (`addss`, `cvtsi2ss`, `vfmadd231ss`, `movd`, `roundss`, ...) and every
+  general-purpose-register instruction are scalar. There is no 512-bit width: the decoder does not read EVEX.
+- **The classes** (the names in `cycles` and in `params/compute_unit/*.yaml`):
+
+  | Class | Instructions |
+  |---|---|
+  | `int_alu` | integer add, subtract, logic, compare, shift, `lea`, `cmov`, `setcc`; packed-integer add, compare, min/max, logic, shift, blend |
+  | `int_mul` | `imul`, `mul`, `pdep`, `pext`; packed-integer multiply (`pmullw`, `pmuludq`, `pmaddwd`, `pmaddubsw`, `pmulld`, `pmulhrsw`) |
+  | `int_div` | `div`, `idiv` |
+  | `fp_add` | add, subtract, min, max, compare, round, horizontal add, x87 |
+  | `fp_mul` | multiply |
+  | `fp_fma` | fused multiply-add and multiply-subtract, `dpps`, `dppd` |
+  | `fp_div` | divide, square root |
+  | `shuffle` | unpack and pack, `pshufd`, `pshufb`, `shufps`, `palignr`, the `vperm` forms, `vinsert`, `vextract`, `pinsr`, `pextr`, broadcast from a register |
+  | `convert` | `cvt*` (integer and floating point, single and double), `vcvtph2ps`, `vcvtps2ph`, `pmovsx`, `pmovzx` |
+  | `move` | `mov`, `movaps`, `movups`, `movdqa`, `movdqu`, `movd`, `movq`, `push`, `pop`, string moves, broadcast from memory |
+  | `branch` | `jcc`, `jmp`, `call`, `ret` |
+  | `other` | `nop`, fences, and every instruction the decoder does not classify |
+
+  The classes are the compute unit's own, not the micro-op profile's (a shuffle and a packed-integer add share the
+  `VECALU` profile class and are costed apart here). The mapping is `external/zsim/src/x86_cu_class.h`; an
+  instruction form the decoder does not recognise is `other`, or `int_alu` when it is a vector instruction.
+- **What is priced.** The instruction's compute cost. A load or a store still pays `access_factor` and the
+  memory or scratchpad path on top, as under the uniform cost (a `movaps` load is one `move` plus its access).
+  Injected timing charges (barrier, launch) and blocks the decoder did not take (more than 1024 instructions)
+  are priced at one cycle per instruction, as under the uniform cost.
+- **Presets.** `params/compute_unit/unit.yaml` (the default) costs every class at one cycle per pass: it is the
+  uniform cost's own rule written per class, so `model: class` with it differs from `model: uniform` only through
+  the width rule. It is not a published unit. No per-class cycle count of a published processing-in-memory
+  compute unit (HBM-PIM / FIMDRAM, AiM, UPMEM) is cited in this repository ([sources.md](sources.md#compute-unit-class-model-11421)),
+  so no preset for them is shipped: state a unit's table with `cycles`, or add a file of the shape of `unit.yaml`
+  beside it and name it with `preset`.
+- **Refused.** `model: class` needs `pim.pe.type: alu_core` and `pim.pe.isa: x86_64` (the classes come from the
+  x86-64 decoder) and refuses `bit_serial: true` (a bit-serial unit scales an operation with its width in time,
+  the class model in passes). `preset` and `cycles` without `model: class`, a class name that does not exist and
+  a negative cost are refused.
+- **Output.** The run prints a `[config]` line with the resolved width and table. Each compute-unit core
+  reports `cuInstrs<Class>` (its instructions by class), `cuExtraPasses` (the passes beyond one that wide
+  operations took) and `cuUncounted` (instructions priced without a class), all ROI-relative.
+- **At the default nothing changes.** `model: uniform` emits nothing to the simulator, builds no table, adds no
+  statistic and decodes as before; the run is bit-identical to a build without the key.
 
 ## Memory-level parallelism (MLP)
 

@@ -76,6 +76,17 @@ struct BblInfo {
  */
 static_assert(sizeof(BblInfo) == 24, "1.12.18: BblInfo must keep its 24-byte layout (bug 1b packing)");
 
+/* (1.14.20) The decoded cores record the addresses of a block's loads and stores in two arrays of 256 entries and
+ * count every access past them (OOOCore::load, InOrderCore::loadAndRecord, ...). The census counts the accesses that
+ * did not fit and the block executions that had any (process-wide plain counts, one definition for the library;
+ * printed under PIMID_DEBUG_CHECKS only). [0] loads, [1] stores. */
+inline uint64_t g_accessOverflow[2];
+inline uint64_t g_accessOverflowBlocks[2];
+static inline void accessOverflow(int kind, uint32_t idx) {
+    __atomic_fetch_add(&g_accessOverflow[kind], 1, __ATOMIC_RELAXED);
+    if (idx == 256) __atomic_fetch_add(&g_accessOverflowBlocks[kind], 1, __ATOMIC_RELAXED);
+}
+
 struct InstrFuncPtrs {  // NOLINT(whitespace)
     void (*loadPtr)(THREADID, ADDRINT);
     void (*storePtr)(THREADID, ADDRINT);

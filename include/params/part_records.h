@@ -374,6 +374,10 @@ struct IsaModelRecord {
      * default false: a profile that does not state the rule does not get it. */
     bool micro_fusion = false;
     bool macro_fusion = false;
+    /* (1.14.20) The residual cost of an explicit x86-64 fence, flush or microcoded state instruction, by kind
+     * (isaFenceKindNames()): cycles beyond what the core model's own waits for the kind produce. A kind that is
+     * absent costs 0 beyond them. */
+    std::map<std::string, int> fence_cycles;
 };
 struct IsaProfileRecord {
     std::string file, isa;
@@ -382,6 +386,9 @@ struct IsaProfileRecord {
 /* The profile class names, in the order the emitter uses (the zsim parser
  * accepts them by name; this order is documentation and table order). */
 const std::vector<std::string>& isaProfileClassNames();
+/* (1.14.20) The kinds of explicit fence, flush and microcoded state instruction that a profile's `fence_cycles` prices:
+ * lfence, mfence, sfence, clflush, clflushopt, clwb, xsave (XSAVE, XSAVEOPT, FXSAVE), xrstor (XRSTOR, FXRSTOR). */
+const std::vector<std::string>& isaFenceKindNames();
 /* Loads params/isa/<isa>.yaml (or `file`, a name under params/isa/) and
  * validates every entry against the class and port names. */
 bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileRecord& out, std::string& error);
@@ -389,6 +396,21 @@ bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileR
  * every class the profile lists; a class it omits takes the model's GENERIC
  * entry. */
 std::string renderIsaProfile(const IsaProfileRecord& rec, bool in_order);
+
+/* (1.14.20) The compute unit's class-model presets (params/compute_unit/<name>.yaml): the cost, in cycles, of one
+ * pass of each instruction class (pim.pe.compute_unit.model: class; docs/cores.md). A V-bit vector operation on a
+ * W-bit unit takes ceil(V / W) passes of its class's cost; a scalar operation takes one. A preset names every class. */
+struct ComputeUnitRecord {
+    std::string file, record;
+    std::map<std::string, double> cycles;   // class name -> cycles per pass
+};
+/* The class names, in the order the wire form lists them (the zsim parser takes them by name). */
+const std::vector<std::string>& computeUnitClassNames();
+/* Loads params/compute_unit/<name>.yaml (PIMID_PARAMS honoured; `name` is a file stem, no path). False + error on a
+ * missing file, a missing, unknown or non-numeric class, or a cost outside 0..1000000. */
+bool loadComputeUnitPreset(const std::string& name, ComputeUnitRecord& out, std::string& error);
+/* The wire form PIMID emits to zsim: name:cycles for every class, in the class order. */
+std::string renderComputeUnitCycles(const std::map<std::string, double>& cycles);
 
 /* The host-device link's load/store record (params/link/load_store.yaml): for every link class, the latency a host
  * load or store of one line in the device's memory adds over the same access to the host's own memory -- the link's

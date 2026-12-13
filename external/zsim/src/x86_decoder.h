@@ -125,7 +125,11 @@ struct Decoded {
     bool     rmIsSrc,  rmIsDst;
     bool     readsFlags, writesFlags;
     bool     approx;
-    bool     fence;        /* lock-prefixed / atomic / explicit fence -> serialize */
+    bool     fence;        /* lock-prefixed / atomic fence -> serialize (the 1.12 path) */
+    /* (1.14.20) isaprofile::FenceKind of an explicit 0F AE instruction
+     * (LFENCE, MFENCE, SFENCE, CLFLUSH, CLFLUSHOPT, CLWB, the XSAVE and XRSTOR
+     * families, LDMXCSR, STMXCSR); 0 for every other instruction. */
+    uint8_t  fenceKind;
     /* (1.14.17) instruction-form markers for the profile class and the x86
      * micro-op rules. */
     bool     sqrt;         /* 0F 51 sqrtss/sqrtsd/sqrtps/sqrtpd */
@@ -177,7 +181,8 @@ static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
                            uint16_t rs1, uint16_t rd0, uint16_t rd1,
                            uint16_t lat, uint8_t port, uint8_t extraSlots,
                            uint32_t decCycle, uint16_t rs2 = SB_NONE,
-                           uint8_t pcls = 0, uint8_t fuse = 0, bool acc = false) {
+                           uint8_t pcls = 0, uint8_t fuse = 0, bool acc = false,
+                           uint8_t fkind = 0) {
     DynUop u; u.clear();
     /* (1.14.14) rs2 is the third source; SB_NONE (0) for every uop except an
      * x86 FMA, whose VEX.vvvv operand the caller passes here. */
@@ -192,7 +197,67 @@ static inline void pushUop(std::vector<DynUop>& v, UopType type, uint16_t rs0,
      * and the micro-op-rule mark. Class 0 keeps the inline values. */
     u.pad = pcls ? isaprofile::padOf(pcls, acc) : 0;
     u.fuse = fuse;
+    u.fkind = fkind;   /* (1.14.20) */
     v.push_back(u);
+}
+
+/* (1.14.20) The 0F AE group, by ModRM.reg (ext) and ModRM.mod:
+ *
+ *   mod  prefix  ext  instruction            decoded as
+ *   mem  none    0    FXSAVE                  one microcoded micro-op (XSAVE kind)
+ *   mem  none    1    FXRSTOR                 one microcoded micro-op (XRSTOR kind)
+ *   mem  none    2    LDMXCSR (VEX: VLDMXCSR) one load
+ *   mem  none    3    STMXCSR (VEX: VSTMXCSR) one store
+ *   mem  none    4    XSAVE                   one microcoded micro-op (XSAVE kind)
+ *   mem  none    5    XRSTOR                  one microcoded micro-op (XRSTOR kind)
+ *   mem  none    6    XSAVEOPT                one microcoded micro-op (XSAVE kind)
+ *   mem  none    7    CLFLUSH                 store-like flush
+ *   mem  66      6    CLWB                    store-like flush
+ *   mem  66      7    CLFLUSHOPT              store-like flush
+ *   reg  none    5    LFENCE                  dispatch-serialising fence
+ *   reg  none    6    MFENCE                  full memory fence
+ *   reg  none    7    SFENCE                  store fence
+ *
+ * Every other encoding of the group (the F3 forms RDFSBASE, RDGSBASE, WRFSBASE,
+ * WRGSBASE, INCSSP, UMONITOR, CLRSSBSY, PTWRITE, the F2 and 66 forms UMWAIT and
+ * TPAUSE, the register forms of /0../4) is not decoded here and keeps the
+ * generic decode. The mod=3 test is what keeps LFENCE (0F AE E8) apart from
+ * XRSTOR (0F AE /5 with a memory operand). Returns true when it decoded. */
+static inline bool decodeGroupAE(Decoded& d, bool vex, bool p66, bool pF2, bool pF3,
+                                 bool memOperand, int ext) {
+    uint8_t kind = 0;
+    MemRole mem = MEM_NONE;
+    if (vex) {
+        if (memOperand && !p66 && !pF2 && !pF3) {
+            if (ext == 2) { kind = isaprofile::FK_LDMXCSR; mem = MEM_LOAD; }
+            else if (ext == 3) { kind = isaprofile::FK_STMXCSR; mem = MEM_STORE; }
+        }
+    } else if (pF2 || pF3) {
+        /* RDFSBASE, UMONITOR, UMWAIT, PTWRITE and the other prefixed forms */
+    } else if (!memOperand) {
+        if (!p66) {
+            if (ext == 5) kind = isaprofile::FK_LFENCE;
+            else if (ext == 6) kind = isaprofile::FK_MFENCE;
+            else if (ext == 7) kind = isaprofile::FK_SFENCE;
+        }
+    } else if (p66) {
+        if (ext == 6) kind = isaprofile::FK_CLWB;
+        else if (ext == 7) kind = isaprofile::FK_CLFLUSHOPT;
+    } else {
+        switch (ext) {
+            case 0: case 4: case 6: kind = isaprofile::FK_XSAVE; mem = MEM_STORE; break;
+            case 1: case 5:         kind = isaprofile::FK_XRSTOR; mem = MEM_LOAD; break;
+            case 2:                 kind = isaprofile::FK_LDMXCSR; mem = MEM_LOAD; break;
+            case 3:                 kind = isaprofile::FK_STMXCSR; mem = MEM_STORE; break;
+            case 7:                 kind = isaprofile::FK_CLFLUSH; break;
+            default: break;
+        }
+    }
+    if (!kind) return false;
+    d.cls = C_NOP;               /* an integer-side instruction for the mix census */
+    d.fenceKind = kind;
+    d.mem = mem;                 /* the flushes and the fences touch no delivered access */
+    return true;
 }
 
 /* ==================================================================== *
@@ -577,6 +642,8 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
     }
 
     if (map == 0x0F) {
+        /* (1.14.20) the 0F AE group: fences, flushes, XSAVE/XRSTOR, LDMXCSR/STMXCSR */
+        if (op == 0xAE && decodeGroupAE(d, vex, p66, pF2, pF3, memOperand, reg & 7)) return hasModrm;
         /* SSE / two-byte forms. Pick register file: most of these are vector. */
         switch (op) {
             case 0x10: case 0x28: case 0x6F:  /* movss/sd/ups/upd, movaps/apd, movdqa/u : RM */
@@ -864,6 +931,23 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
             return hasModrm;
         }
         setRegIds(RF_VEC, RF_VEC);
+        if (op == 0x04) {                 /* (1.14.20) pmaddubsw / vpmaddubsw: packed-integer multiply-add.
+                                           * An integer multiply on the vector multiplier, as pmaddwd (0F F5):
+                                           * it fell to the approximate vector ALU entry below before. */
+            d.cls = C_FMUL; d.vecInt = true;
+            d.regIsDst = true; d.rmIsSrc = true;
+            d.regIsSrc = !vex;            /* legacy: the destination is also a source; VEX: vvvv is */
+            if (vex && !d.vvvvId) d.vvvvId = xmmId(vvvv);
+            if (memOperand) d.mem = MEM_LOAD;
+            return hasModrm;
+        }
+        if (op == 0x13 && vex) {          /* (1.14.20) vcvtph2ps (F16C): packed half -> single, a conversion
+                                           * (profileClass CONVERT); it fell to the approximate vector ALU
+                                           * entry below before. The result is VEX.L wide. */
+            d.cls = C_VECALU; d.regIsDst = true; d.rmIsSrc = true;
+            if (memOperand) d.mem = MEM_LOAD;
+            return hasModrm;
+        }
         if (op >= 0x96 && op <= 0xBF) {   /* vfmadd/vfmsub family (VEX) */
             d.cls = C_FMA;
             /* (1.14.14) every FMA reads VEX.vvvv; xmm0 is encoded by a vvvv
@@ -965,6 +1049,7 @@ static inline bool isVecShift(const Decoded& d) {
 }
 
 static inline bool isConvert(const Decoded& d) {
+    if (d.dbgMapIdx == 2) return d.dbgOp == 0x13;   /* (1.14.20) vcvtph2ps */
     if (d.dbgMapIdx != 1) return false;
     switch (d.dbgOp) {
         case 0x2A: case 0x2C: case 0x2D:       /* cvtsi2ss/sd, cvtss/sd2si */
@@ -1067,6 +1152,46 @@ static inline bool macroFuses(const Decoded& first, const Decoded& second) {
     return cond == 4 || cond == 5 || cond >= 0x0C;   /* INC/DEC */
 }
 
+/* (1.14.20) The micro-ops of a decoded 0F AE instruction (decodeGroupAE).
+ * A fence is one UOP_FENCE carrying its kind; the cores give each kind its
+ * ordering (ooo_core.cpp, in_order_core.cpp). A flush (CLFLUSH, CLFLUSHOPT,
+ * CLWB) is one store-like micro-op that takes a store-queue entry but consumes
+ * no delivered access: the translator reports no memory access for it, so the
+ * block's load and store counts do not include it. XSAVE and XRSTOR (and the
+ * FX forms) are one microcoded micro-op of their kind and no load or store:
+ * the translator reports no access for them either (a decoded load or store
+ * would find no address on every execution), so the area is not charged to the
+ * cache model. LDMXCSR and STMXCSR are one load and one store, which the
+ * translator does report. */
+static inline void emitFenceUops(const Decoded& d, std::vector<DynUop>& v,
+                                 uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
+    const uint8_t k = d.fenceKind;
+    switch (k) {
+        case isaprofile::FK_LFENCE: case isaprofile::FK_MFENCE: case isaprofile::FK_SFENCE:
+            pushUop(v, UOP_FENCE, SB_NONE, SB_NONE, SB_NONE, SB_NONE,
+                    1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::FENCE, 0, false, k);
+            break;
+        case isaprofile::FK_CLFLUSH: case isaprofile::FK_CLFLUSHOPT: case isaprofile::FK_CLWB:
+            pushUop(v, UOP_STORE, d.baseId, d.indexId, SB_NONE, SB_NONE,
+                    0, PORTS_STORE, 0, decCycle, SB_NONE, isaprofile::STORE, 0, false, k);
+            break;
+        case isaprofile::FK_XSAVE: case isaprofile::FK_XRSTOR:
+            pushUop(v, UOP_FENCE, d.baseId, d.indexId, SB_NONE, SB_NONE,
+                    1, PORTS_ALU, 0, decCycle, SB_NONE, isaprofile::FENCE, 0, false, k);
+            break;
+        case isaprofile::FK_LDMXCSR:
+            pushUop(v, UOP_LOAD, d.baseId, d.indexId, SB_NONE, SB_NONE,
+                    0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD);
+            loads++;
+            break;
+        default:   /* FK_STMXCSR */
+            pushUop(v, UOP_STORE, SB_NONE, d.baseId, SB_NONE, SB_NONE,
+                    0, PORTS_STORE, 0, decCycle, SB_NONE, isaprofile::STORE);
+            stores++;
+            break;
+    }
+}
+
 /* ==================================================================== *
  *  Emit uops for one decoded instruction into `v`.
  *  li/si: running load/store temp indices reset per instruction.
@@ -1075,6 +1200,7 @@ static inline bool macroFuses(const Decoded& first, const Decoded& second) {
  * ==================================================================== */
 static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                             uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
+    if (d.fenceKind) { emitFenceUops(d, v, decCycle, loads, stores); return; }   /* (1.14.20) */
     ClassInfo ci = classInfo(d.cls);
     const uint8_t pcls = profileClass(d);
     const uint16_t LT = REG_LOAD_TEMP;    /* per-instruction load temp */
@@ -1308,6 +1434,10 @@ static inline BblInfo* createDecodedBblInfo(uint64_t bblAddr,
     for (uint32_t k = 0; k < nInsns; k++) {
         Decoded d;
         decodeOne(insnBytes[k], insnLens[k], d);
+        /* (1.14.20) the debug census: explicit fences and flushes decoded (printed under
+         * PIMID_DEBUG_CHECKS only) */
+        if (d.fenceKind) isaprofile::fenceCount(isaprofile::g_fenceCensus.decoded[d.fenceKind]);
+        if (d.fence) isaprofile::fenceCount(isaprofile::g_fenceCensus.locked);
         uint32_t loads = 0, stores = 0;
         uint32_t decCycle = emitted / decWidth;
         const uint32_t nBefore = (uint32_t)uops.size();
