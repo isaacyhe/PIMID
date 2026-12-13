@@ -355,7 +355,17 @@ struct GlobSimInfo {
          * bank_level, bank_group_level, column_commands and activate_commands, the lists comma-joined; init.cpp) */
         char dramBpBankLevel[32], dramBpBankGroupLevel[32], dramBpColumnCmds[256], dramBpActivateCmds[128];
         char dramTraceInfo[384] = {};       // (1.14.21): simulation.dram_trace_out: the part, organisation and timing preset for the trace's header
+        char dramBurstTiming[32] = {};      // (1.14.22): the part record's network.burst_timing, the timing of one data burst (nBL; LPDDR5 nBL16)
         char dramBusAttachLevel[32] = {};   // (1.14.21): with buses, the level a CHIP / RANK / CHANNEL element owns ("" = none)
+        /* (1.14.22): what one PE request costs at a chip and which timing rules the PEs and the host keep (src/main.cpp
+         * memTechRules, pim.mc.*). dramChipInternalBits: the bits one column access moves between a bank and its element
+         * (0 = the chip's own, device width x burst length); dramBpOwnCycle: the part record's bank_parallel.own_column_cycle,
+         * "level:from,from>to,to" entries joined by ';' (empty: none); the Lift / Full / Ddr5Only flags restore the earlier
+         * behaviour of each rule (pim.mc.bank_parallel.bank_column_cycle: lift, pim.mc.chip_bus_timing: full,
+         * pim.mc.host_data_bus: ddr5). */
+        char dramBpOwnCycle[512] = {};
+        bool dramBankColCycleLift = false, dramChipBusFull = false, dramHostBusDdr5Only = false;
+        uint32_t dramChipInternalBits = 0;
         /* (1.12.281): workload.mpi_image_data per_rank (message-passing runs): a thread-MPI rank's accesses to the program's
          * own data go to its own element's memory (GlobSimInfo::imgLo, PEMemoryInterface::addrToUnit) */
         bool mpiImageDataPerRank = false;

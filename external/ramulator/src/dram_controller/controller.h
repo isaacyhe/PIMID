@@ -82,6 +82,8 @@ class IDRAMController : public Clocked<IDRAMController> {
     /* PIMID (1.12.169): the host data bus at bank-parallel placements -- the host column commands that took it and the
      * burst clocks it carried */
     virtual void pimid_hdb_totals(uint64_t& /*cmds*/, uint64_t& /*burstClocks*/) const {}
+    /* PIMID (1.14.22): the column-command spacing probe (generic_dram_controller.cpp pimid_col_probe), merged over controllers */
+    virtual void pimid_col_probe(std::array<int64_t, 8>& /*v*/) const {}
     /* PIMID 1.12.20: precharge power-down -- unit-cycles spent in power-down (an open interval counted to now),
      * the power-down units this controller holds, and the power-down exits (each cost tXP) */
     virtual void pimid_pd_totals(uint64_t& /*pdUnitCycles*/, uint64_t& /*units*/, uint64_t& /*exits*/) const {}

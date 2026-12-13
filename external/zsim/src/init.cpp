@@ -840,6 +840,12 @@ static void InitSystem(Config& config) {
             put(h.dramBpActivateCmds, sizeof(h.dramBpActivateCmds), config.get<const char*>("sys.hierarchy.dramBankParActivateCmds", "ACT"), "dramBankParActivateCmds");
             put(h.dramBusAttachLevel, sizeof(h.dramBusAttachLevel), config.get<const char*>("sys.hierarchy.dramBusAttachLevel", ""), "dramBusAttachLevel");
             put(h.dramTraceInfo, sizeof(h.dramTraceInfo), config.get<const char*>("sys.hierarchy.dramTraceInfo", ""), "dramTraceInfo");
+            put(h.dramBurstTiming, sizeof(h.dramBurstTiming), config.get<const char*>("sys.hierarchy.dramBurstTiming", "nBL"), "dramBurstTiming");   // (1.14.22)
+            put(h.dramBpOwnCycle, sizeof(h.dramBpOwnCycle), config.get<const char*>("sys.hierarchy.dramBankParOwnCycle", ""), "dramBankParOwnCycle");   // (1.14.22)
+            h.dramBankColCycleLift = config.get<bool>("sys.hierarchy.dramBankColCycleLift", false);
+            h.dramChipBusFull = config.get<bool>("sys.hierarchy.dramChipBusFull", false);
+            h.dramHostBusDdr5Only = config.get<bool>("sys.hierarchy.dramHostBusDdr5Only", false);
+            h.dramChipInternalBits = config.get<uint32_t>("sys.hierarchy.dramChipInternalBits", 0);
         }
         zinfo->hierarchy.mpiImageDataPerRank = config.get<bool>("sys.hierarchy.mpiImageDataPerRank", false);   // (1.12.281)
         zinfo->hierarchy.dramActivationWindowFromYaml = config.get<bool>("sys.hierarchy.dramActivationWindowFromYaml", false);

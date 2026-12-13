@@ -3810,8 +3810,8 @@ static const char* kSchemaPaths[] = {
     "noc.levels.<level>.frequency_ghz", "noc.levels.<level>.input_buffer_depth", "noc.levels.<level>.latency_cycles", "noc.levels.<level>.link_width_bits", "noc.levels.<level>.model",
     "noc.levels.<level>.output_buffer_depth", "noc.levels.<level>.router_bypass", "noc.levels.<level>.router_latency", "noc.levels.<level>.router_pipeline", "noc.levels.<level>.topology",
     "noc.levels.<level>.virtual_channels_per_vn", "noc.levels.<level>.virtual_networks",
-    "pim.mapping.map", "pim.mapping.mem_orgs_per_pe", "pim.mapping.mode", "pim.mapping.pes_per_mem_org", "pim.mc.activation_window", "pim.mc.bandwidth_mbs", "pim.mc.bank_parallel.channel_is_device", "pim.mc.clock_gear", "pim.mc.epoch_replay",
-    "pim.mc.groups", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
+    "pim.mapping.map", "pim.mapping.mem_orgs_per_pe", "pim.mapping.mode", "pim.mapping.pes_per_mem_org", "pim.mc.activation_window", "pim.mc.bandwidth_mbs", "pim.mc.bank_parallel.activate_commands", "pim.mc.bank_parallel.bank_column_cycle", "pim.mc.bank_parallel.channel_is_device", "pim.mc.bank_parallel.column_commands", "pim.mc.chip_bus_timing", "pim.mc.chip_internal_width_bits", "pim.mc.clock_gear", "pim.mc.epoch_replay",   // (1.14.22): bank_column_cycle, chip_bus_timing, chip_internal_width_bits
+    "pim.mc.groups", "pim.mc.host_data_bus", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
     "pim.pe.access_factor", "pim.pe.arch_fp_regs", "pim.pe.arch_int_regs", "pim.pe.bit_serial", "pim.pe.branch_predictor", "pim.pe.compute_factor", "pim.pe.core_type", "pim.pe.count", "pim.pe.element_bits",
     "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.isa_profile", "pim.pe.isa_profile.file",
     "pim.pe.isa_profile.in_order", "pim.pe.isa_profile.ooo", "pim.pe.issue_width", "pim.pe.lanes",
@@ -4675,6 +4675,20 @@ struct UnifiedConfig {
      * record) */
     std::string mc_channel_is_device = "auto";
     std::string mc_activation_window = "auto";
+    /* (1.14.22): what one PE request at a chip costs, and which timing rules a chip's PEs and the host keep (src/main.cpp
+     * memTechRules; dram_epoch_replay.cpp). pim.mc.chip_internal_width_bits: the bits one column access moves between a bank and
+     * its element (0 = the chip's own: device width x burst length; a wider value is a design with a wider internal datapath);
+     * pim.mc.bank_parallel.bank_column_cycle auto|lift: keep (auto) or lift the column cycle of the element's own bank (the part
+     * record's bank_parallel.own_column_cycle); pim.mc.chip_bus_timing auto|full: at CHIP placement the chips of one rank pay
+     * no rank switch or channel bus for PE traffic (auto), or the whole table (full); pim.mc.host_data_bus auto|ddr5: the host's
+     * data bus, turnaround and rank switch at BANK and BANK_GROUP placement on every standard (auto) or on DDR5 only (ddr5). */
+    int mc_chip_internal_bits = 0;
+    std::string mc_bank_column_cycle = "auto", mc_chip_bus_timing = "auto", mc_host_data_bus = "auto";
+    /* (1.14.22): pim.mc.bank_parallel.column_commands / activate_commands: the run's own lists of the commands whose constraints
+     * the bank-parallel controller lifts above the element (unset or auto = the part record's bank_parallel lists; set = the
+     * run's list, comma-joined, [] lifts none) */
+    bool mc_column_cmds_set = false, mc_activate_cmds_set = false;
+    std::string mc_column_cmds, mc_activate_cmds;
     int pes_per_mc = 1;                     // PEs sharing each MI (0 = host MC mode)
     bool pes_per_mc_user_set = false;       // true when user explicitly set pes_per_mc
     int pe_mc_local_latency = -1;           // -1 = auto from technology
@@ -7494,13 +7508,14 @@ static void resolveBusLevels(UnifiedConfig& config, const std::string& tech) {
     const pimid::params::DramPartRecord& rec = pimid::params::dramPartRecord(tech);
     if (config.noc_levels_from_part && !rec.has_network_levels) {
         std::cerr << "[config] FATAL: noc.levels_from_part: the part record " << rec.file << " has no network.levels block, so it names"
-                     " no shared buses for " << tech << " (the shipped records that carry one: DDR5, HBM3)" << std::endl;
+                     " no shared buses for " << tech << " (a record names them in its network: block, levels and attachment, as the"
+                     " records of the technologies that carry buses do) [(1.14.22)]" << std::endl;
         std::exit(2);
     }
     const int pe = config.pe_hierarchy_level;
-    if (pe <= 2 && rec.bank_parallel_column_commands.empty()) {
-        std::cerr << "[config] FATAL: shared buses on " << tech << ": its part record " << rec.file << " lifts no column command above the"
-                     " element (bank_parallel.column_commands is empty), so the replayed controller keeps the column rules the buses would"
+    if (pe <= 2 && (config.mc_column_cmds_set ? config.mc_column_cmds.empty() : rec.bank_parallel_column_commands.empty())) {
+        std::cerr << "[config] FATAL: shared buses on " << tech << ": " << (config.mc_column_cmds_set ? std::string("the run's") : "its part record " + rec.file + "'s")
+                  << " bank_parallel.column_commands lifts no column command above the element (the list is empty), so the replayed controller keeps the column rules the buses would"
                      " carry and they would be counted twice" << std::endl;
         std::exit(2);
     }
@@ -8572,6 +8587,12 @@ struct MemTechRules {
     /* (1.14.0): the bank-parallel controller's names, from the part record (bank_parallel.*; part_records.h): the
      * levels, and the column and activate commands comma-joined */
     std::string bankLevel = "bank", bankGroupLevel = "bankgroup", columnCmds, activateCmds;
+    /* (1.14.22): the column cycle of one bank (bank_parallel.own_column_cycle) as the replay reads it, "level:from,from>to,to"
+     * entries joined by ';' (empty: none kept, or pim.mc.bank_parallel.bank_column_cycle: lift), and where it came from */
+    std::string ownCycle;
+    bool ownCycleLift = false;
+    size_t ownCycleEntries = 0;
+    bool columnFromYaml = false, activateFromYaml = false;   // (1.14.22): the lists came from the run's YAML
 };
 static MemTechRules memTechRules(const UnifiedConfig& config) {
     MemTechRules m;
@@ -8587,6 +8608,18 @@ static MemTechRules memTechRules(const UnifiedConfig& config) {
     m.bankGroupLevel = rec.bank_parallel_bank_group_level;
     for (const std::string& c : rec.bank_parallel_column_commands) m.columnCmds += (m.columnCmds.empty() ? "" : ",") + c;
     for (const std::string& c : rec.bank_parallel_activate_commands) m.activateCmds += (m.activateCmds.empty() ? "" : ",") + c;
+    if (config.mc_column_cmds_set) { m.columnCmds = config.mc_column_cmds; m.columnFromYaml = true; }   // (1.14.22)
+    if (config.mc_activate_cmds_set) { m.activateCmds = config.mc_activate_cmds; m.activateFromYaml = true; }
+    m.ownCycleLift = (config.mc_bank_column_cycle == "lift");   // (1.14.22)
+    m.ownCycleEntries = rec.bank_parallel_own_column_cycle.size();
+    if (!m.ownCycleLift)
+        for (const auto& e : rec.bank_parallel_own_column_cycle) {
+            std::string s = e.ramulator_level + ":";
+            for (size_t i = 0; i < e.from.size(); ++i) s += (i ? "," : "") + e.from[i];
+            s += ">";
+            for (size_t i = 0; i < e.to.size(); ++i) s += (i ? "," : "") + e.to[i];
+            m.ownCycle += (m.ownCycle.empty() ? "" : ";") + s;
+        }
     return m;
 }
 /* (1.12.282): how a host page no element has placed is laid over the shared array (pe_memory_interface.h hostTarget): the
@@ -10895,11 +10928,51 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             out << "        dramBankParBankGroupLevel = \"" << mr.bankGroupLevel << "\";\n";
             out << "        dramBankParColumnCmds = \"" << mr.columnCmds << "\";\n";
             out << "        dramBankParActivateCmds = \"" << mr.activateCmds << "\";\n";
+            if (pimid::params::hasDramPartRecord(config.memory_tech))   // (1.14.22): the record's network.burst_timing (LPDDR5: nBL16)
+                out << "        dramBurstTiming = \"" << pimid::params::dramPartRecord(config.memory_tech).network_burst_timing << "\";\n";
             std::cout << "  [config] pim.mc.bank_parallel.channel_is_device: " << (mr.channelIsDevice ? "true" : "false")
                       << (mr.channelFromYaml ? " (the run's YAML)" : " (the " + config.memory_tech + " part record, " + mr.record + ")")
                       << "; pim.mc.activation_window: " << (mr.windowOn ? "enforce" : "off")
                       << (mr.windowFromYaml ? " (the run's YAML)" : " (the " + config.memory_tech + " part record, " + mr.record + ")")
                       << " [(1.12.276)]" << std::endl;
+            if (mr.columnFromYaml || mr.activateFromYaml)   // (1.14.22)
+                std::cout << "  [config] pim.mc.bank_parallel.column_commands: [" << mr.columnCmds << "]"
+                          << (mr.columnFromYaml ? " (the run's YAML)" : " (the " + config.memory_tech + " part record, " + mr.record + ")")
+                          << "; activate_commands: [" << mr.activateCmds << "]"
+                          << (mr.activateFromYaml ? " (the run's YAML)" : " (the " + config.memory_tech + " part record, " + mr.record + ")")
+                          << " [(1.14.22)]" << std::endl;
+            /* (1.14.22): what one PE request costs at a chip and which timing rules the PEs and the host keep. Every key is
+             * emitted; a [config] line is printed only where the key acts (a run it does not reach prints nothing new). */
+            out << "        dramBankParOwnCycle = \"" << mr.ownCycle << "\";\n";
+            out << "        dramBankColCycleLift = " << (mr.ownCycleLift ? "true" : "false") << ";\n";
+            out << "        dramChipInternalBits = " << config.mc_chip_internal_bits << ";\n";
+            out << "        dramChipBusFull = " << (config.mc_chip_bus_timing == "full" ? "true" : "false") << ";\n";
+            out << "        dramHostBusDdr5Only = " << (config.mc_host_data_bus == "ddr5" ? "true" : "false") << ";\n";
+            {
+                const int plv = config.pe_hierarchy_level;
+                if (plv >= 0 && plv <= 1)
+                    std::cout << "  [config] pim.mc.bank_parallel.bank_column_cycle: "
+                              << (mr.ownCycleLift ? "lift (the run's YAML): the bank's own column cycle is lifted with the rest of the column rules above the element"
+                                  : mr.ownCycleEntries ? "auto: an element that owns a bank keeps its own bank's column cycle, " + std::to_string(mr.ownCycleEntries) +
+                                    " rule(s) of the " + config.memory_tech + " part record's bank_parallel.own_column_cycle (" + mr.record + ")"
+                                  : "auto: the " + config.memory_tech + " part record lists no own column cycle (" + mr.record + ")")
+                              << " [(1.14.22)]" << std::endl;
+                if (plv >= 0 && plv <= 3 && dramPeChipSplit(config, config.memory_tech) > 1)
+                    std::cout << "  [config] pim.mc.chip_internal_width_bits: "
+                              << (config.mc_chip_internal_bits > 0 ? std::to_string(config.mc_chip_internal_bits) + " (the run's YAML: a wider internal datapath than the chip's own)"
+                                                                    : std::string("auto (the chip's own width: device width x burst length, read from the replayed organisation)"))
+                              << " [(1.14.22)]" << std::endl;
+                if (plv == 3 && dramPeChipSplit(config, config.memory_tech) > 1)
+                    std::cout << "  [config] pim.mc.chip_bus_timing: " << (config.mc_chip_bus_timing == "full"
+                                  ? "full (the run's YAML): PE traffic between the chips of one rank pays the rank switch and the channel data bus"
+                                  : "auto: PE traffic between the chips of one rank pays neither the rank switch nor the channel data bus; traffic between ranks keeps both")
+                              << " [(1.14.22)]" << std::endl;
+                if (plv >= 0 && plv <= 2 && !mr.columnCmds.empty())
+                    std::cout << "  [config] pim.mc.host_data_bus: " << (config.mc_host_data_bus == "ddr5"
+                                  ? "ddr5 (the run's YAML): the host's data bus, turnaround and rank switch hold on DDR5 only"
+                                  : "auto: the host's data bus, turnaround and rank switch hold on " + config.memory_tech + " as the unfiltered timing table gives them")
+                              << " [(1.14.22)]" << std::endl;
+            }
         }
         std::cout << "  [mem] device DRAM controller: " << (replay_on ? (mpi_workload
                                                                             ? "Ramulator2 EPOCH REPLAY, message passing (1.12.17): every interface's requests replayed per epoch on each rank's ROI-relative clock, epochs final at the consistent cut, the measured service latency two epochs back priced"
@@ -25355,10 +25428,56 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
             config.mc_epoch_replay = yamlBool(mc["epoch_replay"], config.mc_epoch_replay, sc.pfx + "pim.mc.epoch_replay");   // 1.11.98 (4c)
             /* (1.12.276): the technology's timing rules (auto = the part record) */
             const YAML::Node mcbp = mc["bank_parallel"];
-            if (mcbp && mcbp.IsMap())
+            if (mcbp && mcbp.IsMap()) {
                 config.mc_channel_is_device = yamlString(mcbp["channel_is_device"], config.mc_channel_is_device,
                                                          sc.pfx + "pim.mc.bank_parallel.channel_is_device");
+                config.mc_bank_column_cycle = yamlString(mcbp["bank_column_cycle"], config.mc_bank_column_cycle,
+                                                         sc.pfx + "pim.mc.bank_parallel.bank_column_cycle");   // (1.14.22)
+                for (int k = 0; k < 2; ++k) {   // (1.14.22): the run's own command lists (auto = the part record's)
+                    const char* key = k ? "activate_commands" : "column_commands";
+                    const YAML::Node v = mcbp[key];
+                    if (!v) continue;
+                    bool& set = k ? config.mc_activate_cmds_set : config.mc_column_cmds_set;
+                    std::string& out = k ? config.mc_activate_cmds : config.mc_column_cmds;
+                    if (v.IsScalar() && v.as<std::string>() == "auto") { set = false; out.clear(); continue; }
+                    if (!v.IsSequence()) {
+                        std::cerr << "Error: " << sc.pfx << "pim.mc.bank_parallel." << key << ": auto (the part record's bank_parallel."
+                                  << key << ") or a list of the standard's command names ([] lifts none)." << std::endl;
+                        return 1;
+                    }
+                    set = true; out.clear();
+                    for (const auto& c : v) out += (out.empty() ? "" : ",") + c.as<std::string>();
+                }
+            }
             config.mc_activation_window = yamlString(mc["activation_window"], config.mc_activation_window, sc.pfx + "pim.mc.activation_window");
+            /* (1.14.22): what one PE request costs at a chip, and the timing rules chips and host keep (UnifiedConfig) */
+            config.mc_chip_internal_bits = yamlInt(mc["chip_internal_width_bits"], config.mc_chip_internal_bits, sc.pfx + "pim.mc.chip_internal_width_bits");
+            config.mc_chip_bus_timing = yamlString(mc["chip_bus_timing"], config.mc_chip_bus_timing, sc.pfx + "pim.mc.chip_bus_timing");
+            config.mc_host_data_bus = yamlString(mc["host_data_bus"], config.mc_host_data_bus, sc.pfx + "pim.mc.host_data_bus");
+            if (config.mc_bank_column_cycle != "auto" && config.mc_bank_column_cycle != "lift") {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.bank_parallel.bank_column_cycle = '" << config.mc_bank_column_cycle
+                          << "'; one of auto (the part record's own_column_cycle: an element that owns a bank keeps the column cycle"
+                             " of its own bank) or lift (lifts it, as before 1.14.22)." << std::endl;
+                return 1;
+            }
+            if (config.mc_chip_bus_timing != "auto" && config.mc_chip_bus_timing != "full") {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.chip_bus_timing = '" << config.mc_chip_bus_timing
+                          << "'; one of auto (at CHIP placement the chips of one rank pay no rank switch and no channel data bus for"
+                             " processing-element traffic) or full (the whole timing table, as before 1.14.22)." << std::endl;
+                return 1;
+            }
+            if (config.mc_host_data_bus != "auto" && config.mc_host_data_bus != "ddr5") {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.host_data_bus = '" << config.mc_host_data_bus
+                          << "'; one of auto (at BANK and BANK_GROUP placement the host's data bus, turnaround and rank switch hold on"
+                             " every standard) or ddr5 (on DDR5 only, as before 1.14.22)." << std::endl;
+                return 1;
+            }
+            if (config.mc_chip_internal_bits < 0 || (config.mc_chip_internal_bits > 0 &&
+                (config.mc_chip_internal_bits < 8 || (config.mc_chip_internal_bits & (config.mc_chip_internal_bits - 1)) != 0))) {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.chip_internal_width_bits = " << config.mc_chip_internal_bits
+                          << "; 0 (the chip's own width: device width x burst length) or a power of two of at least 8 bits." << std::endl;
+                return 1;
+            }
             if (config.mc_channel_is_device != "auto" && config.mc_channel_is_device != "true" && config.mc_channel_is_device != "false") {
                 std::cerr << "Error: " << sc.pfx << "pim.mc.bank_parallel.channel_is_device = '" << config.mc_channel_is_device
                           << "'; one of auto (the technology's part record), true (the channel is the device: at BANK and"
@@ -26938,6 +27057,12 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         config.mc_epoch_replay = d.mc_epoch_replay;
         config.mc_channel_is_device = d.mc_channel_is_device;   // (1.12.276)
         config.mc_activation_window = d.mc_activation_window;
+        config.mc_chip_internal_bits = d.mc_chip_internal_bits;   // (1.14.22)
+        config.mc_bank_column_cycle = d.mc_bank_column_cycle;
+        config.mc_column_cmds_set = d.mc_column_cmds_set; config.mc_column_cmds = d.mc_column_cmds;   // (1.14.22)
+        config.mc_activate_cmds_set = d.mc_activate_cmds_set; config.mc_activate_cmds = d.mc_activate_cmds;
+        config.mc_chip_bus_timing = d.mc_chip_bus_timing;
+        config.mc_host_data_bus = d.mc_host_data_bus;
         config.pes_per_mc_user_set = d.pes_per_mc_user_set;
         config.pe_mc_local_latency = d.pe_mc_local_latency;
         config.pe_mc_bandwidth_mbs = d.pe_mc_bandwidth_mbs;

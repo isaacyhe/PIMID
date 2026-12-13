@@ -228,6 +228,9 @@ struct DRAMNodeBase : public IDRAMNode {
             continue; 
           }
           if (skip_window && t.window > 1) continue;
+          /* (1.14.22) a sibling rule the replay marked as not binding inside a group of siblings (the chips of one DIMM
+           * rank, each a Ramulator rank: they share no rank switch) skips the siblings of the target's own group */
+          if (t.pimid_group > 1 && m_node_id / t.pimid_group == addr_vec[m_level] / t.pimid_group) continue;
 
           // update earliest schedulable time of every command
           Clk_t future = clk + t.val;

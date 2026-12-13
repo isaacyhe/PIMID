@@ -25,9 +25,23 @@ bank_parallel:
   # (1.14.1): the bank-parallel controller's names in the replayed standard (Ramulator2's level and command names)
   bank_level: bank            # the level a BANK placement's element owns
   bank_group_level: bankgroup # the level a BANK_GROUP placement's element owns
-  column_commands: []          # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier; none listed: LPDDR5's column commands are RD16, WR16, RD16A and WR16A, and its PEs keep the channel's and the rank's bus constraints
-  activate_commands: []        # the activates whose channel command-bus occupancy it lifts; none listed (LPDDR5 activates in two steps, ACT-1 and ACT-2)
+  # (1.14.22): LPDDR5's own command names, which Ramulator2's LPDDR5 table uses (LPDDR5.cpp m_commands); the record listed none
+  # until 1.14.22, so a PE at BANK or BANK_GROUP placement kept the channel's, the rank's (and at BANK the bank group's) column rules.
+  column_commands: [RD16, WR16, RD16A, WR16A]  # (1.14.22) the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier: LPDDR5's read and write bursts, with and without auto-precharge. The rows lifted are the table's own (LPDDR5.cpp): the data bus (nBL16, channel), tCCD_S, the read-to-write and write-to-read turnarounds and the rank switch (nCS, rank) and tCCD_L with its turnarounds (bank group; a BANK_GROUP placement keeps this level). The WCK synchronisation commands CASRD and CASWR have no timing row and are not listed
+  # (1.14.22): ACTIVATE is two commands, ACT-1 then ACT-2 (JESD209-5C 7.3.1; ACT-2 within tAAD of ACT-1, Table 201 Note 4). Both are commands the controller sends, so both are named. The row timings measured at ACT-2 (tRRD, tFAW, tRCD, tRAS, tRC; Figures 94 and 97) are rank and bank rules, not the shared bus, and stay at every placement. LPDDR5.cpp's channel level holds only the nBL16 data-bus rows and no command-bus row after an activate (DDR5.cpp and HBM3.cpp do), so this list lifts no constraint today; it takes effect if such a row is added
+  activate_commands: [ACT-1, ACT-2]  # (1.14.22) the activates whose channel command-bus occupancy it lifts: both steps of LPDDR5's two-command activate
+  # the column cycle of one bank (see ddr4.yaml): the same-bank-group column-to-column rules a PE that owns a bank keeps
+  # between its own column commands; different banks of a group, the chip I/O and the channel bus are lifted
+  own_column_cycle:
+    - { ramulator_level: bankgroup, from: [RD16, RD16A], to: [RD16, RD16A], source: "JESD209-5C: tCCD_L, CAS to CAS in the same bank group, read to read (LPDDR5.cpp nCCDL)" }
+    - { ramulator_level: bankgroup, from: [WR16, WR16A], to: [WR16, WR16A], source: "JESD209-5C: tCCD_L, CAS to CAS in the same bank group, write to write (LPDDR5.cpp nCCDL)" }
+    - { ramulator_level: bankgroup, from: [WR16, WR16A], to: [RD16, RD16A], source: "JESD209-5C Table 340: write to read in the same bank group, WL + BL/n_max + tWTR_L (LPDDR5.cpp nCWL + 2 nBL16 + nWTRL)" }
 activation_window: enforce   # JESD209-5B tFAW: at most four ACTs in one tFAW window, per rank (Ramulator2 nFAW); off lifts the window (a design that widens it)
+# (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only when the
+# run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from the Ramulator
+# timing preset named by timing_preset above (the standard's own table); ramulator_level names the level of that table whose
+# column-to-column constraints (read-read, write-write, read-write and write-read spacing) the bus carries. (1.14.22): bank_parallel.column_commands lists LPDDR5's four column commands, so the replayed controller lifts these rules above the element and a run with buses at BANK or BANK_GROUP placement is accepted (it was refused while the list was empty); the buses carry them once.
+# attachment: the standard's level an element placed at that tier owns (the controller keeps it and below).
 network:
   read_command: RD16
   write_command: WR16

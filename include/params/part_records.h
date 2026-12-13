@@ -181,6 +181,15 @@ struct DramPartRecord {
      * command-bus occupancy it lifts. An empty list lifts nothing of that kind. */
     std::string bank_parallel_bank_level = "bank", bank_parallel_bank_group_level = "bankgroup";
     std::vector<std::string> bank_parallel_column_commands, bank_parallel_activate_commands;
+    /* (1.14.22): the column cycle of one bank (required, under bank_parallel: own_column_cycle, a list; [] keeps none). A
+     * processing element that owns a bank (BANK placement, or below) bypasses the shared bank-group I/O between different banks
+     * of a group, the chip I/O and the channel bus, but not the column cycle of its own bank: two column commands of one
+     * bank are spaced by the standard's same-bank-group column-to-column rules (read-read and write-write tCCD_L, write-to-read
+     * tWTR_L). Each entry names a rule of the replayed standard's timing table: ramulator_level (the level that table holds it at),
+     * from and to (the preceding and the following column commands) and source (the standard's section). The replay keeps
+     * each such rule between the commands of one bank and lifts it between different banks, as it lifts the rest. */
+    struct OwnCycleRec { std::string ramulator_level; std::vector<std::string> from, to; std::string source; };
+    std::vector<OwnCycleRec> bank_parallel_own_column_cycle;
     /* (1.12.282): how a host page no element has placed is laid over the shared array when the device is the host's
      * memory (required; memory.controller.host_interleave_bytes overrides): 4096 = page by page on one unit; a power of
      * two from 64 to 2048 = chunks of that size over the bank groups first, then the banks, ranks and channels. */

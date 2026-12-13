@@ -113,6 +113,11 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
       for (auto controller : m_controllers) controller->pimid_hdb_totals(cmds, burstClocks);
       return true;
     }
+    bool pimid_col_probe(std::array<int64_t, 8>& v) override {   // PIMID (1.14.22): the column-command probe
+      v = {0, 0, 0, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, 0};
+      for (auto controller : m_controllers) controller->pimid_col_probe(v);
+      return true;
+    }
     bool pimid_pd_totals(uint64_t& pdUnitCycles, uint64_t& units, uint64_t& exits) override {   // PIMID 1.12.19
       pdUnitCycles = units = exits = 0;
       for (auto controller : m_controllers) controller->pimid_pd_totals(pdUnitCycles, units, exits);

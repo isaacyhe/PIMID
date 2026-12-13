@@ -750,8 +750,10 @@ line). The bus wait joins the M/D/1 term, so it is divided by the access window 
 SUBARRAY, BANK and BANK_GROUP the controller already lifts the column rules above the element. With buses on, the same is done
 at CHIP, RANK and CHANNEL: it keeps the level the part record's `network.attachment` names and below, and does not enforce the
 column rules above it, nor the rank-to-rank switch at that level (the controller's own scheduling is unchanged). A technology
-whose record lifts no column command (LPDDR5: `bank_parallel.column_commands: []`) or names no attachment level for the
-placement is refused with buses, because they would be counted twice.
+whose record lifts no column command (an empty `bank_parallel.column_commands`) or names no attachment level for the
+placement is refused with buses, because they would be counted twice. Every shipped record lists its column commands:
+LPDDR5's does since (1.14.22) (RD16, WR16, RD16A, WR16A), so LPDDR5 is accepted with buses; its burst is the record's
+`network.burst_timing` (`nBL16`).
 
 **Report.** With buses on the end-of-run block has one line per level, both models: messages by direction (read data, write
 data, control), busy cycles (data transfer) and the utilisation of the busiest bus and the mean of the active ones, the

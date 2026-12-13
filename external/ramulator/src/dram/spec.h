@@ -53,6 +53,9 @@ struct TimingConsEntry {
   int window = 1;
   /// Whether this timing constraint is affecting siblings in the same level.
   bool sibling = false;
+  /// PIMID (1.14.22): a sibling constraint that does not bind between two siblings of one group of this many consecutive
+  /// nodes (the chips a DIMM rank holds, each one a Ramulator rank: no rank switch inside the group). 0: binds every sibling.
+  int pimid_group = 0;
 
   TimingConsEntry(int cmd, int val, int window = 1, bool sibling = false):
   cmd(cmd), val(val), window(window), sibling(sibling) {

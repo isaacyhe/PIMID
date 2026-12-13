@@ -238,8 +238,27 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     }
     /* (1.12.169): a host column command crosses the DIMM data bus, which the bank-parallel controller does not model for the PEs
      * (their data stays in the chip). DDR5 only: the standard whose DIMM sub-channel bus the host baselines and co-sim hosts share. */
-    hostDataBus_ = bankPar && dimpl == "DDR5";
-    if (hostDataBus_) config["MemorySystem"]["Controller"]["pimid_host_data_bus"] = true;
+    /* (1.14.22): EVERY STANDARD, not DDR5 only. A host column command at a bank-parallel placement crosses the same bus on every
+     * standard (a DIMM channel, a GDDR6 channel, an HBM pseudo-channel), and the bank-parallel controller lifts the column rules
+     * above the PE's tier from the timing table the host's commands go through too: without this the host had no data bus,
+     * turnaround or rank switch on DDR3, DDR4, GDDR6, HBM2 and HBM3 (the changelog's "the other standards keep their timing" was
+     * wrong). The part record's column commands name what the bus carries; a standard whose record lifts none (LPDDR5: its
+     * PEs keep the whole table, so the host does too) needs nothing. pim.mc.host_data_bus: ddr5 restores DDR5 only. */
+    {
+        const std::string hostCols = zinfo->hierarchy.dramBpColumnCmds;
+        hostDataBus_ = bankPar && (zinfo->hierarchy.dramHostBusDdr5Only ? dimpl == "DDR5" : !hostCols.empty());
+        if (hostDataBus_) {
+            config["MemorySystem"]["Controller"]["pimid_host_data_bus"] = true;
+            config["MemorySystem"]["Controller"]["pimid_host_data_bus_cmds"] = hostCols;
+            config["MemorySystem"]["Controller"]["pimid_host_data_bus_burst"] = std::string(zinfo->hierarchy.dramBurstTiming);
+        }
+        /* the bound probe (a record of the column commands' spacing; no timing change) for a PE placement below the rank tier */
+        colProbe_ = !hostOnly_ && plv <= 3 && !hostCols.empty();
+        if (colProbe_) {
+            config["MemorySystem"]["Controller"]["pimid_col_probe"] = true;
+            config["MemorySystem"]["Controller"]["pimid_host_data_bus_cmds"] = hostCols;
+        }
+    }
     fe_  = Ramulator::Factory::create_frontend(config);
     sys_ = Ramulator::Factory::create_memory_system(config);
     fe_->connect_memory_system(sys_);
@@ -261,6 +280,36 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         colCount_ = (uint64_t)std::max(1, counts_[colIdx_] / prefetch);
         const uint32_t txBytes = (uint32_t)std::max(1, prefetch * d->m_channel_width / 8);
         while ((1u << txBits_) < txBytes) txBits_++;
+        /* (1.14.22): ONE CHIP'S COLUMN ACCESS. The replayed column is the rank's (txBytes: the chips of a rank in lock step); a
+         * PE at a chip split reaches one chip, whose column access moves device width x burst length (JESD79-4C 4.x: x8, BL8 =
+         * 64 bits = 8 B; JESD79-5B: x8, BL16 = 16 B, x4 = 8 B), read here from the replayed organisation (dq, the standard's
+         * burst length), never a literal. pim.mc.chip_internal_width_bits widens it for a design with a wider internal datapath. A
+         * PE line then costs ceil(line / column) column commands to that chip's bank (peBursts_). */
+        peBursts_ = burstsPerLine_;
+        if (chipSplit_) {
+            const auto& H = zinfo->hierarchy;
+            const uint32_t dq = (uint32_t)std::max(1, d->m_organization.dq);
+            const uint32_t natural = (uint32_t)std::max(1, d->m_internal_prefetch_size) * dq / 8;   // device width x burst length, in bytes
+            if (natural == 0 || natural * chips_ != txBytes)
+                panic("DramEpochReplay %s: one chip's column access (%u DQ x burst length %d = %u B) times the %u chips of a rank is not the replayed rank's "
+                      "column of %u B: the chip split cannot size a PE's column commands", name, dq, d->m_internal_prefetch_size, natural, chips_, txBytes);
+            uint32_t colB = natural;
+            chipColSrc_ = "the chip's organisation: device width x burst length";
+            if (H.dramChipInternalBits > 0) {
+                if (H.dramChipInternalBits < natural * 8)
+                    panic("DramEpochReplay %s: pim.mc.chip_internal_width_bits = %u is narrower than one column access of this chip (%u DQ x burst length %d = %u bits): "
+                          "a chip cannot deliver less per column access", name, H.dramChipInternalBits, dq, d->m_internal_prefetch_size, natural * 8);
+                colB = H.dramChipInternalBits / 8;
+                chipColSrc_ = "pim.mc.chip_internal_width_bits (a wider internal datapath than the chip's own)";
+            }
+            chipNaturalBytes_ = natural;
+            chipColBytes_ = colB;
+            const uint32_t lineBytes = 1u << lineBits_;
+            peBursts_ = std::max(1u, (lineBytes + colB - 1) / colB);
+            while ((1u << peColBits_) < colB) peColBits_++;
+            peStep_ = (uint64_t)std::max(1u, colB / natural) << txBits_;
+            peRowCols_ = std::max<uint64_t>(1, colCount_ * natural / colB);
+        }
         pumLowCount_ = 1;
         for (int l = bankIdx_ + 1; l < colIdx_; l++) pumLowCount_ *= (uint64_t)std::max(1, counts_[l]);
         pumLowCount_ *= colCount_;
@@ -326,10 +375,56 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
             const std::vector<int> col = cmdIds(colList, "column_commands"), acts = cmdIds(actList, "activate_commands");
             auto isCol = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
             auto isAct = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
+            /* (1.14.22): THE COLUMN CYCLE OF ONE BANK. An element that owns a bank (placement SUBARRAY or BANK) bypasses the shared
+             * bank-group I/O between different banks, the chip I/O and the channel bus -- not the column cycle of its own bank: the
+             * same-bank-group rules of the standard (read-read and write-write tCCD_L, write-to-read tWTR_L; JESD79-4C, JESD79-5B,
+             * JESD238B.01, JESD250D) space two column commands of ONE bank. The part record lists them
+             * (bank_parallel.own_column_cycle: level, from, to); each is moved from the level above the bank, where the table
+             * holds it for the whole group and the lift below removes it, to the bank's own node, which it constrains alone.
+             * pim.mc.bank_parallel.bank_column_cycle: lift keeps the earlier lift of all of them. */
+            struct OwnCyc { int lv; std::vector<int> from, to; };
+            std::vector<OwnCyc> own;
+            if (plv <= 1 && !H.dramBankColCycleLift && H.dramBpOwnCycle[0] != 0) {
+                std::stringstream es(H.dramBpOwnCycle); std::string ent;
+                while (std::getline(es, ent, ';')) {
+                    if (ent.empty()) continue;
+                    const size_t c1 = ent.find(':'), g1 = ent.find('>');
+                    if (c1 == std::string::npos || g1 == std::string::npos || g1 < c1)
+                        panic("DramEpochReplay %s: sys.hierarchy.dramBankParOwnCycle entry '%s' is not level:from,from>to,to", name, ent.c_str());
+                    OwnCyc o;
+                    o.lv = levelId(ent.substr(0, c1), "own_column_cycle.ramulator_level");
+                    o.from = cmdIds(ent.substr(c1 + 1, g1 - c1 - 1), "own_column_cycle.from");
+                    o.to = cmdIds(ent.substr(g1 + 1), "own_column_cycle.to");
+                    own.push_back(o);
+                }
+            }
+            auto addOwn = [own, bankLv](Ramulator::IDRAM* dd) -> uint64_t {
+                uint64_t n = 0;
+                for (const OwnCyc& o : own) {
+                    if (o.lv >= bankLv) continue;   // the bank's own level and below stay as the table has them
+                    for (int pc : o.from) {
+                        const std::vector<Ramulator::TimingConsEntry> src = dd->m_timing_cons[o.lv][pc];   // a copy: the bank's list grows below
+                        for (const auto& t : src) {
+                            if (t.sibling || t.window > 1 || std::find(o.to.begin(), o.to.end(), t.cmd) == o.to.end()) continue;
+                            auto& dst = dd->m_timing_cons[bankLv][pc];
+                            /* the nodes' issue history is sized at construction from the rules each command had then: a command
+                             * with none at the bank's level has no history to hold the rule */
+                            if (dst.empty())
+                                panic("DramEpochReplay: the bank's node keeps no issue history for command %d (no rule of the standard's table starts at it "
+                                      "there), so the own column cycle cannot be moved to it", pc);
+                            bool dup = false;
+                            for (const auto& e : dst) if (e.cmd == t.cmd && e.val == t.val && !e.sibling && e.window == 1) dup = true;
+                            if (!dup) { dst.push_back(Ramulator::TimingConsEntry(t.cmd, t.val, 1, false)); n++; }
+                        }
+                    }
+                }
+                return n;
+            };
             uint64_t removed = 0, kept = 0;
-            stripCons_ = [keepLv, acts, col, chanBus, busStrip](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
+            stripCons_ = [keepLv, acts, col, chanBus, busStrip, addOwn](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
                 auto isC = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
                 auto isA = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
+                addOwn(dd);   // (1.14.22): before the lift below removes the levels above the bank
                 for (int l = 0; l < keepLv; l++)
                     for (int pc = 0; pc < (int)dd->m_timing_cons[l].size(); pc++) {
                         auto& v = dd->m_timing_cons[l][pc];
@@ -345,6 +440,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                         v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) { return t.sibling && isC(pc) && isC(t.cmd); }), v.end());
                     }
             };
+            const uint64_t ownMoved = addOwn(d);   // (1.14.22): before the lift below removes the levels above the bank
             for (int l = 0; l < keepLv; l++) {
                 for (int pc = 0; pc < (int)d->m_timing_cons[l].size(); pc++) {
                     auto& v = d->m_timing_cons[l][pc];
@@ -367,12 +463,87 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                 }
             info("[mem] %s: PE placement tier %u is below the channel: bank-parallel controller, %lu bus constraint(s) above the %s tier removed, %lu kept (activation limits, refresh, precharge-all) [1.12.17]",
                  name, plv, (unsigned long)removed, busStrip ? zinfo->hierarchy.dramBusAttachLevel : (plv == 2 ? "bank-group" : "bank"), (unsigned long)kept);
+            if (!own.empty()) {   // (1.14.22): what each bank keeps of its own column cycle, from the table (the bank-level copies; clocks)
+                std::string kept1;
+                for (const OwnCyc& o : own) {
+                    if (o.lv >= bankLv) continue;
+                    for (int pc : o.from) {
+                        int lastCmd = -1, lastVal = -1;
+                        for (const auto& t : d->m_timing_cons[bankLv][pc])
+                            if (!t.sibling && std::find(o.to.begin(), o.to.end(), t.cmd) != o.to.end() && !(t.cmd == lastCmd && t.val == lastVal)) {
+                                kept1 += (kept1.empty() ? "" : ", ") + std::string(d->m_commands(pc)) + ">" + std::string(d->m_commands(t.cmd)) + "=" + std::to_string(t.val);
+                                lastCmd = t.cmd; lastVal = t.val;
+                            }
+                    }
+                }
+                info("[mem] %s: the column cycle of one bank is kept (pim.mc.bank_parallel.bank_column_cycle, the part record's bank_parallel.own_column_cycle): "
+                     "%lu rule(s) of the standard's same-group column spacing moved from the tier above the bank to each bank's own node (%s DRAM clocks); "
+                     "between different banks they are lifted with the rest [(1.14.22)]", name, (unsigned long)ownMoved, kept1.c_str());
+            }
             if (!chanBus)
                 info("[mem] %s: the channel is the device (bank_parallel.channel_is_device: true, %s), so the bank-parallel controller "
                      "keeps its ACT-to-ACT (tRRD, tFAW), precharge-all and refresh timing at the channel level and lifts only the "
                      "column-to-column constraints there [(1.12.274), (1.12.276)]", name,
                      zinfo->hierarchy.dramChannelIsDeviceFromYaml ? "the run's YAML, pim.mc.bank_parallel.channel_is_device"
                                                                   : "the technology's part record");
+        }
+        /* (1.14.22): CHIP PLACEMENT. Each chip of a DIMM rank is its own Ramulator rank here (the chip split), so the table's
+         * rank-to-rank switch (the DQS preamble and turnaround, tRTRS / nCS: JESD79-4C, JESD79-5B) and the channel's data-bus
+         * occupancy (one burst of nBL clocks) bind two PE requests that go to two chips of ONE physical rank, which share no bus
+         * for PE-local traffic: each PE drives its own chip's banks through the chip's own I/O, and the DQ pins carry
+         * nothing. Both are lifted between chips of one rank (the sibling rule skips a group of chips_ ranks:
+         * TimingConsEntry::pimid_group) and kept between ranks: the channel-level burst rule becomes a rank-level sibling
+         * rule, which the group skip leaves binding across ranks. A chip's own rules (tCCD_S/L, turnaround, tFAW) stay. The host's
+         * lock-step accesses are one rank on the bus, so the same skip takes the switch off them inside their rank, and
+         * their burst occupancy is held by the rank-level spacing (tCCD_S = the burst) and the burst rule across ranks.
+         * Not under the in-memory network's buses (busStrip: its boundary rule does this) and not with
+         * pim.mc.chip_bus_timing: full. The DDR5 channel's two-cycle command bus is left as it is. */
+        const bool chipStrip = !hostOnly_ && chipSplit_ && plv == 3 && !busStrip && !zinfo->hierarchy.dramChipBusFull;
+        if (chipStrip) {
+            const char* bt = zinfo->hierarchy.dramBurstTiming;   // (1.14.22): the part record's network.burst_timing (was fixed to nBL)
+            if (!d->m_levels.contains("rank") || !d->m_timings.contains(bt))
+                panic("DramEpochReplay %s: CHIP placement with a chip split needs a rank level and the burst timing %s in the %s standard", name, bt, dimpl.c_str());
+            const int rankLv = d->m_levels("rank"), burst = d->m_timing_vals(bt);
+            std::vector<int> colv;
+            {
+                std::stringstream ss(zinfo->hierarchy.dramBpColumnCmds); std::string n;
+                while (std::getline(ss, n, ',')) {
+                    if (n.empty()) continue;
+                    if (!d->m_commands.contains(n)) panic("DramEpochReplay %s: the part record's bank_parallel.column_commands names '%s', which the %s standard does not have", name, n.c_str(), dimpl.c_str());
+                    colv.push_back(d->m_commands(n));
+                }
+            }
+            const int grp = (int)chips_;
+            auto chipFn = [colv, rankLv, burst, grp](Ramulator::IDRAM* dd) -> std::pair<uint64_t, uint64_t> {
+                auto isC = [&colv](int c) { return std::find(colv.begin(), colv.end(), c) != colv.end(); };
+                uint64_t bus = 0, sw = 0;
+                for (int pc = 0; pc < (int)dd->m_timing_cons[rankLv].size(); pc++)   // the rank switch: skipped inside one rank's chips
+                    if (isC(pc))
+                        for (auto& t : dd->m_timing_cons[rankLv][pc])
+                            if (t.sibling && isC(t.cmd) && t.pimid_group == 0) { t.pimid_group = grp; sw++; }
+                for (int pc = 0; pc < (int)dd->m_timing_cons[0].size(); pc++) {   // the channel's burst occupancy: now a rank-to-rank rule
+                    if (!isC(pc)) continue;
+                    auto& v = dd->m_timing_cons[0][pc];
+                    std::vector<Ramulator::TimingConsEntry> moved;
+                    v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) {
+                        if (!t.sibling && t.window <= 1 && isC(t.cmd) && t.val == burst) { moved.push_back(t); return true; }
+                        return false;
+                    }), v.end());
+                    for (const auto& t : moved) {
+                        Ramulator::TimingConsEntry e(t.cmd, t.val, 1, true);
+                        e.pimid_group = grp;
+                        dd->m_timing_cons[rankLv][pc].push_back(e);
+                        bus++;
+                    }
+                }
+                return std::make_pair(bus, sw);
+            };
+            const auto cnt = chipFn(d);
+            auto prevCs = stripCons_;
+            stripCons_ = [prevCs, chipFn](Ramulator::IDRAM* dd) { if (prevCs) prevCs(dd); chipFn(dd); };
+            info("[mem] %s: CHIP placement: PE traffic between the %u chips of one rank pays no rank switch (%lu rule(s) skip a chip's own rank) and no channel data-bus "
+                 "occupancy (%lu rule(s) moved to the rank-to-rank spacing, which keeps binding between ranks); a chip's own rules stay "
+                 "(pim.mc.chip_bus_timing: full restores the whole table) [(1.14.22)]", name, chips_, (unsigned long)cnt.second, (unsigned long)cnt.first);
         }
         /* (1.12.276): the four-activate window off by configuration (the part record's activation_window, or the run's
          * pim.mc.activation_window: off): every window constraint (window > 1: nFAW) is removed, here and in the channel
@@ -412,8 +583,14 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         const uint64_t pimidBanks = (uint64_t)std::max(1u, zinfo->hierarchy.bgPerChip) * (uint64_t)std::max(1u, zinfo->hierarchy.banksPerBG)
                                   * (foldedChannels_ ? 1ull : (uint64_t)std::max(1u, zinfo->hierarchy.ranksPerChannel))
                                   * ((!foldedChannels_ && zinfo->hierarchy.placementLevel <= 3) ? (uint64_t)std::max(1u, zinfo->hierarchy.chipsPerRank) : 1ull);
-        info("[mem] %s: replay organisation %s, %d channel(s), %lu banks per channel (PIMID hierarchy: %lu), ChRaBaRoCo, %u B per column access%s",
-             name, dimpl.c_str(), counts_[0], (unsigned long)banksPerChannel_, (unsigned long)pimidBanks, 1u << txBits_,
+        /* (1.14.22): at a chip split the column access a PE sees is one chip's (chipColBytes_), and the line says so; the rank's own
+         * column (the host's, in lock step) follows */
+        char chipNote[512] = "";
+        if (chipSplit_)
+            snprintf(chipNote, sizeof(chipNote), " per chip (one chip's column access, %s; a host request moves the rank's %u B across its %u chips in lock step; "
+                     "a %u-B PE line costs %u column command(s) to its chip's bank) [(1.14.22)]", chipColSrc_, 1u << txBits_, chips_, 1u << lineBits_, peBursts_);
+        info("[mem] %s: replay organisation %s, %d channel(s), %lu banks per channel (PIMID hierarchy: %lu), ChRaBaRoCo, %u B per column access%s%s",
+             name, dimpl.c_str(), counts_[0], (unsigned long)banksPerChannel_, (unsigned long)pimidBanks, chipSplit_ ? chipColBytes_ : (1u << txBits_), chipNote,
              (pimidBanks != banksPerChannel_) ? " -- MISMATCH: bank indices wrap modulo the Ramulator count" : "");
         {   /* (1.14.21): simulation.dram_trace_out */
             const char* tp = getenv("PIMID_DRAM_TRACE_OUT");
@@ -556,8 +733,12 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         }
         info("[mem] %s: the two channels are replayed on two host threads, one Ramulator2 instance each [(1.12.144): host speed]", name);
     }
-    info("[mem] %s: DRAM epoch replay armed: Ramulator2 from %s, tCK %.4f ns = %.4f DRAM cycles per core cycle, %u interfaces, %u column commands per line [1.11.98]",
-         name, configFile.c_str(), tck, ticksPerCycle_, numMIs_, burstsPerLine_);
+    {   /* (1.14.22): at a chip split a PE line costs the chip's column commands (the rank's count is the host's) */
+        char peNote[96] = "";
+        if (chipSplit_) snprintf(peNote, sizeof(peNote), " (the host's; a PE line costs %u at its chip)", peBursts_);
+        info("[mem] %s: DRAM epoch replay armed: Ramulator2 from %s, tCK %.4f ns = %.4f DRAM cycles per core cycle, %u interfaces, %u column commands per line%s [1.11.98]",
+             name, configFile.c_str(), tck, ticksPerCycle_, numMIs_, burstsPerLine_, peNote);
+    }
 }
 
 /* (1.14.21): the request is done: its row, with the coordinates the controller decoded and the tick it completed */
@@ -741,7 +922,7 @@ void DramEpochReplay::initStats(AggregateStat* parentStat) {
     parentStat->append(s);
 }
 
-uint64_t DramEpochReplay::composeAddr(uint32_t unit, uint32_t slot, uint64_t row, uint64_t lineAddr, uint32_t* chOut, int chipSel) {
+uint64_t DramEpochReplay::composeAddr(uint32_t unit, uint32_t slot, uint64_t row, uint64_t lineAddr, uint32_t* chOut, int chipSel, bool peCol) {
     const auto& h = zinfo->hierarchy;
     const HierPos pos = unitToHierPos(unit, h.placementLevel, h.subarraysPerBank, h.banksPerBG,
                                       h.bgPerChip, h.chipsPerRank, h.ranksPerChannel);
@@ -792,7 +973,13 @@ uint64_t DramEpochReplay::composeAddr(uint32_t unit, uint32_t slot, uint64_t row
         compRow = sub * rps + (row % rps);
     }
     addr = addr * (uint64_t)std::max(1, counts_[rowIdx_]) + (compRow % (uint64_t)std::max(1, counts_[rowIdx_]));
-    const uint64_t col = ((lineAddr << lineBits_) >> txBits_) % colCount_;
+    /* (1.14.22): a PE line at a chip split is peBursts_ column commands of ONE chip, each peColBits_ wide: its first column is the
+     * line's place in the chip's row (the row holds peRowCols_ of them, the line starting on a multiple of peBursts_), and the
+     * replayed column index is that times the chip columns one PE column command spans (peStep_ >> txBits_). With one command
+     * per line (peBursts_ 1: outside a chip split, or an internal path as wide as the line) the column is the rank's, as before. */
+    const bool peChipCol = peCol && chipSplit_ && peBursts_ > 1;
+    const uint64_t col = peChipCol ? ((((lineAddr << lineBits_) >> peColBits_) % peRowCols_) * (peStep_ >> txBits_))
+                                   : (((lineAddr << lineBits_) >> txBits_) % colCount_);
     addr = addr * colCount_ + col;
     if (chOut) *chOut = (uint32_t)ch;
     return addr << txBits_;
@@ -805,7 +992,7 @@ void DramEpochReplay::record(uint64_t epoch, uint64_t stamp, uint32_t unit, uint
     t_lastOk = false;   // (1.12.189)
     if (zinfo->terminationConditionMet) return;
     uint32_t ch = 0;
-    const uint64_t addr = composeAddr(unit, slot, row, lineAddr, &ch);
+    const uint64_t addr = composeAddr(unit, slot, row, lineAddr, &ch, -1, true);   // (1.14.22): a PE record: the chip's column granule
     t_recChg = charged;   // (1.12.153)
     t_recTail = tail;     // (1.12.181)
     t_recCore = core; t_recHold = holds ? 1 : 0;   // (1.12.189): the core, whether it waits for the access
@@ -2097,9 +2284,10 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
     uint64_t pKey = ~0ull;
     if (pumCell_ && !par()) pKey = pumOccOf(r.addr);
     const uint64_t lineBytes = 1ull << lineBits_;
-    const uint64_t step = lineBytes / burstsPerLine_;
+    const uint32_t nb = burstsOf(r.mi);   // (1.14.22): a PE line at a chip split costs the chip's column commands, a host line the rank's
+    const uint64_t step = (chipSplit_ && !isHostMi(r.mi)) ? peStep_ : lineBytes / burstsPerLine_;
     const int typeId = r.wr ? Ramulator::Request::Type::Write : Ramulator::Request::Type::Read;
-    for (; w.b < burstsPerLine_; ++w.b) {
+    for (; w.b < nb; ++w.b) {
         const uint64_t id = w.id;
         auto cb = [this, id](Ramulator::Request& rq) {
             auto it = inflight_.find(id);
@@ -2195,7 +2383,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
              * door (its stamp, or later when the replay clock already stood past it). A request that waited
              * at a full queue's door was waiting for this controller; its latency used to start only when it
              * entered the queue, so the wait was charged to no core. */
-            inflight_[w.id] = Inflight{burstsPerLine_, std::min<uint64_t>(w.feed, curTick_), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, w.gated, r.ref};
+            inflight_[w.id] = Inflight{nb, std::min<uint64_t>(w.feed, curTick_), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, w.gated, r.ref};
             inflight_[w.id].fence = r.fence;   // (1.13.2)
             inflight_[w.id].dmab = r.dmab;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
@@ -3381,9 +3569,10 @@ void DramEpochReplay::chanTakeSnap(Chan& K, ChanSnap& s) const {
 bool DramEpochReplay::chanAccept(Chan& K, Waiting& w) {
     const Rec& r = w.r;
     const uint64_t lineBytes = 1ull << lineBits_;
-    const uint64_t step = lineBytes / burstsPerLine_;
+    const uint32_t nb = burstsOf(r.mi);   // (1.14.22): as acceptOne
+    const uint64_t step = (chipSplit_ && !isHostMi(r.mi)) ? peStep_ : lineBytes / burstsPerLine_;
     const int typeId = r.wr ? Ramulator::Request::Type::Write : Ramulator::Request::Type::Read;
-    for (; w.b < burstsPerLine_; ++w.b) {
+    for (; w.b < nb; ++w.b) {
         const uint64_t id = w.id;
         Chan* Kp = &K;
         auto cb = [this, Kp, id](Ramulator::Request&) {
@@ -3411,7 +3600,7 @@ bool DramEpochReplay::chanAccept(Chan& K, Waiting& w) {
                                              (isHostMi(r.mi) ? 1 : 0) + (w.out ? 2 : 0) + (r.shadow ? 3 : 0), cb))
             return false;
         if (w.b == 0) {
-            K.inflight[w.id] = Inflight{burstsPerLine_, std::min<uint64_t>(w.feed, K.curTick), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, false, r.ref};   // (1.12.145): from the door
+            K.inflight[w.id] = Inflight{nb, std::min<uint64_t>(w.feed, K.curTick), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, false, r.ref};   // (1.12.145): from the door
             K.outstanding++;
             if (K.curTick > w.target) {
                 const uint64_t dd = K.curTick - w.target;
@@ -3884,8 +4073,9 @@ void DramEpochReplay::finalize() {
         } else got = sys_ && sys_->pimid_hdb_totals(hc, hb);
         if (got) {
             hdbReported_ = true;
-            info("[mem] %s: host data bus (bank-parallel placement; JEDEC JESD79-5 burst length BL/2 clocks per column access of a channel, "
-                 "either direction; PE data stays in the chip and does not use it): host column commands %lu, burst clocks %lu (cumulative, every window)",
+            info("[mem] %s: host data bus (bank-parallel placement; the standard's burst occupancy, nBL clocks per column access of a channel "
+                 "(an HBM pseudo-channel: its own bus), either direction, with its same-group spacing, turnaround and rank switch; PE data stays in the chip "
+                 "and does not use it): host column commands %lu, burst clocks %lu (cumulative, every window)",
                  name_.c_str(), (unsigned long)hc, (unsigned long)hb);
         }
     }
@@ -3900,6 +4090,30 @@ void DramEpochReplay::finalize() {
             info("[mem] %s: chip split x%u, host requests in lock step: host commands on the DIMM CA bus %lu, of them ACTs %lu (TIMING: one rank-wide ACT each); "
                  "host chip ACTs beyond chip 0 %lu (ENERGY: every chip's ACT is in hostActivates); host candidate-cycles held by the DIMM CA bus %lu (cumulative, every window)",
                  name_.c_str(), chips_, (unsigned long)cc, (unsigned long)ca, (unsigned long)sa, (unsigned long)cw);
+        }
+    }
+    if (colProbe_) {   /* (1.14.22): the bound probe: the spacing of the PE column commands of each bank and each chip */
+        std::array<int64_t, 8> v = {0, 0, 0, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, 0};
+        bool got = false;
+        if (par()) {
+            for (Chan& K : chans_) {
+                std::array<int64_t, 8> w = {0, 0, 0, INT64_MAX, INT64_MAX, INT64_MAX, INT64_MAX, 0};
+                if (!K.sys->pimid_col_probe(w)) continue;
+                v[0] += w[0]; v[1] += w[1]; v[2] = std::max(v[2], w[2]); v[7] += w[7];
+                for (int i = 3; i <= 6; i++) v[i] = std::min(v[i], w[i]);
+                got = true;
+            }
+        } else got = sys_ && sys_->pimid_col_probe(v);
+        if (got && v[0] > 0 && v[0] != probeLast_) {
+            probeLast_ = v[0];
+            const double colB = (double)(chipSplit_ ? chipColBytes_ : (1u << txBits_));
+            auto gbs = [&](int64_t clocks, int64_t cmds) { return (clocks > 0 && clocks < INT64_MAX) ? colB * (double)cmds / ((double)clocks * tckNs_) : 0.0; };
+            info("[mem] %s: PE column commands (the physical-bound probe, cumulative over the replay, inside and outside the ROI): %ld on %ld bank(s), at most %ld on one bank; "
+                 "one bank: smallest gap between two column commands %ld DRAM clocks, smallest span of 16 consecutive ones %ld clocks; one %s unit (%ld in use): smallest gap %ld, "
+                 "span of 16 %ld clocks; one column command moves %.0f B => peak sustained of one bank %.3f GB/s, of one %s unit %.3f GB/s (tCK %.4f ns) [(1.14.22)]",
+                 name_.c_str(), (long)v[0], (long)v[1], (long)v[2], (long)(v[3] == INT64_MAX ? 0 : v[3]), (long)(v[4] == INT64_MAX ? 0 : v[4]),
+                 chipSplit_ ? "chip" : "rank/pseudo-channel/channel", (long)v[7], (long)(v[5] == INT64_MAX ? 0 : v[5]), (long)(v[6] == INT64_MAX ? 0 : v[6]),
+                 colB, gbs(v[4], 15), chipSplit_ ? "chip" : "rank/pseudo-channel/channel", gbs(v[6], 15), tckNs_);
         }
     }
     if (!winReported_) {   /* (1.12.273): the activation window (tFAW) at the replayed ACTs */
@@ -4134,7 +4348,7 @@ uint32_t DramEpochReplay::chargeLast(uint32_t lat, bool, uint32_t) { return lat;
 bool DramEpochReplay::lastRecorded() const { return false; }
 void DramEpochReplay::markRoi() {}
 void DramEpochReplay::ctrlTotals(uint64_t&, uint64_t&, uint64_t&, uint64_t&) {}
-uint64_t DramEpochReplay::composeAddr(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t*, int) { return 0; }
+uint64_t DramEpochReplay::composeAddr(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t*, int, bool) { return 0; }
 uint32_t DramEpochReplay::serviceLatency(uint32_t, uint64_t, bool, bool, bool) { return 0; }
 void DramEpochReplay::pumConfigure(uint32_t, uint32_t, double) {}
 void DramEpochReplay::recordPum(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, int, const std::vector<pimid::PumPhase>&, bool, uint32_t, uint32_t) {}

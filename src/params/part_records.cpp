@@ -154,6 +154,36 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
                     error = "part record " + path + ": bank_parallel: command name '" + c + "' is empty or holds a comma, a space or a quote";
                     return false;
                 }
+        /* (1.14.22): the column cycle of one bank (required; part_records.h): a sequence of {ramulator_level, from, to, source},
+         * the column-to-column rules of the standard that a processing element owning one bank keeps between its own column
+         * commands. An empty list keeps none (the part's column constraints above the element's tier are all lifted). */
+        const YAML::Node oc = bp["own_column_cycle"];
+        if (!oc || !oc.IsSequence()) {
+            error = "part record " + path + ": required field 'bank_parallel.own_column_cycle' (a list; [] keeps none) is missing or not a list";
+            return false;
+        }
+        for (const auto& e : oc) {
+            DramPartRecord::OwnCycleRec rec;
+            std::string err;
+            if (!e.IsMap() || !need(e, "ramulator_level", rec.ramulator_level, err) || !need(e, "from", rec.from, err) ||
+                !need(e, "to", rec.to, err) || !need(e, "source", rec.source, err) || rec.ramulator_level.empty() || rec.from.empty() ||
+                rec.to.empty() || rec.source.empty()) {
+                error = "part record " + path + ": bank_parallel.own_column_cycle: each entry needs ramulator_level, from, to and source"
+                        " (all non-empty)" + (err.empty() ? std::string() : " (" + err + ")");
+                return false;
+            }
+            for (const auto* v : {&rec.from, &rec.to})
+                for (const std::string& c : *v)
+                    if (c.empty() || c.find_first_of(",;>: \t\"") != std::string::npos) {
+                        error = "part record " + path + ": bank_parallel.own_column_cycle: command name '" + c + "' is empty or holds a separator";
+                        return false;
+                    }
+            if (rec.ramulator_level.find_first_of(",;>: \t\"") != std::string::npos) {
+                error = "part record " + path + ": bank_parallel.own_column_cycle: level name '" + rec.ramulator_level + "' holds a separator";
+                return false;
+            }
+            r.bank_parallel_own_column_cycle.push_back(rec);
+        }
     }
     /* (1.14.21): the in-memory network's shared buses (optional; see DramPartRecord::NetworkLevelRec) */
     if (n["network"]) {

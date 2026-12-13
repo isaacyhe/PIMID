@@ -6,6 +6,7 @@
 #include <iterator>
 #include <tuple>
 #include <algorithm>
+#include <sstream>   // (1.14.22): the replay's column command list
 #include "dram_controller/controller.h"
 #include "memory_system/memory_system.h"
 
@@ -58,7 +59,13 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     bool m_pimid_hdb = false;
     int  m_hdb_burst = 0;                  // clocks one burst holds the bus
     std::vector<char> m_hdb_col;           // by command: a column command
-    Clk_t m_hdb_free = 0;                  // the first clock the bus takes the next host burst
+    /* (1.14.22): one bus per node of the level that holds the data-bus rule (m_hdb_buslv: the channel, or an HBM
+     * pseudo-channel, whose bus is its own), the first clock each takes the next host burst. Before, one free clock for the
+     * controller: two pseudo-channels of one channel shared it. */
+    std::vector<Clk_t> m_hdb_freeu;
+    int m_hdb_buslv = 0;
+    std::string m_hdb_burst_name = "nBL";   // (1.14.22): the part record's network.burst_timing (LPDDR5 nBL16)
+    std::string m_hdb_cmds_csv = "RD,WR,RDA,WRA";   // (1.14.22): the part record's column commands (bank_parallel.column_commands)
     uint64_t s_hdb_cmds = 0;
     /* PIMID (1.12.173): the rest of the host column-to-column spacing of the standard (JEDEC JESD79-5, the timing table
      * captured before the replay filters it): same-bank-group column spacing, the read/write and write/read turnaround
@@ -69,6 +76,32 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     std::vector<int> m_hdb_radix;                                 // node count per level
     std::vector<std::vector<std::vector<Clk_t>>> m_hdb_last;      // [level][command][node]: last host issue clock
     int m_hdb_top = -1;
+    /* PIMID (1.14.22): the column-command spacing probe, for the physical-bound check of the PE traffic. Per bank and per rank
+     * (a DDR chip): the commands, the smallest gap between two consecutive column commands, and the smallest span of 16
+     * consecutive ones (the sustained peak). The probe reads and writes nothing the timing reads. */
+    struct CpUnit { Clk_t last = -1, gap = INT64_MAX, span = INT64_MAX; uint64_t n = 0; Clk_t ring[16] = {}; };
+    bool m_pimid_colprobe = false;
+    int m_cp_rank_lv = 0;
+    std::vector<char> m_cp_col;
+    std::vector<int> m_cp_radix;
+    std::vector<CpUnit> m_cp_bank, m_cp_rank;
+    static void cp_hit(CpUnit& u, Clk_t now) {
+      if (u.last >= 0 && now - u.last < u.gap) u.gap = now - u.last;
+      u.ring[u.n & 15] = now;
+      if (u.n >= 15) { const Clk_t sp = now - u.ring[(u.n + 1) & 15]; if (sp < u.span) u.span = sp; }   // the oldest of the 16 held
+      u.n++; u.last = now;
+    }
+    void cp_note(const Request& r, int cmd) {
+      if (!m_pimid_colprobe || (r.source_id == 1 || r.source_id == 3) || cmd < 0 || cmd >= (int)m_cp_col.size() || !m_cp_col[cmd]) return;
+      size_t f = 0, fr = 0;
+      for (int l = 0; l <= (int)m_cp_radix.size() - 1; l++) {
+        if (r.addr_vec[l] < 0) return;
+        f = f * (size_t)m_cp_radix[l] + (size_t)r.addr_vec[l];
+        if (l == m_cp_rank_lv) fr = f;
+      }
+      if (f < m_cp_bank.size()) cp_hit(m_cp_bank[f], m_clk);
+      if (fr < m_cp_rank.size()) cp_hit(m_cp_rank[fr], m_clk);
+    }
     int hdb_node(int l, const AddrVec_t& a) const {
       int id = 0;
       for (int k = 1; k <= l; k++) {
@@ -109,7 +142,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     /* the first clock the host data bus takes command cmd of r (-1: the bus does not bind it) */
     Clk_t hdb_ready_at(const Request& r, int cmd) const {
       if (!hdb_host(r, cmd)) return (Clk_t)-1;
-      Clk_t t = m_hdb_free;
+      const int bn = hdb_node(m_hdb_buslv, r.addr_vec);   // (1.14.22): this request's bus
+      Clk_t t = (bn >= 0 && bn < (int)m_hdb_freeu.size()) ? m_hdb_freeu[bn] : 0;
       for (const auto& e : m_hdb_cons[cmd]) {
         const auto& last = m_hdb_last[e.lvl][e.prev];
         const int n = hdb_node(e.lvl, r.addr_vec);
@@ -1059,6 +1093,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       m_wr_low_watermark =  param<float>("wr_low_watermark").desc("Threshold for switching back to read mode.").default_val(0.2f);
       m_wr_high_watermark = param<float>("wr_high_watermark").desc("Threshold for switching to write mode.").default_val(0.8f);
       m_pimid_hdb = param<bool>("pimid_host_data_bus").desc("PIMID (1.12.169): host column commands obey the shared data bus (bank-parallel mode).").default_val(false);
+      m_hdb_cmds_csv = param<std::string>("pimid_host_data_bus_cmds").desc("PIMID (1.14.22): the standard's column commands the host data bus carries (comma-joined).").default_val(std::string("RD,WR,RDA,WRA"));
+      m_hdb_burst_name = param<std::string>("pimid_host_data_bus_burst").desc("PIMID (1.14.22): the timing of one data burst in the standard's table (the part record's network.burst_timing).").default_val(std::string("nBL"));
+      m_pimid_colprobe = param<bool>("pimid_col_probe").desc("PIMID (1.14.22): record the spacing of the PE column commands of each bank and each rank (a bound check; no timing change).").default_val(false);
       m_pimid_bank_parallel = param<bool>("pimid_bank_parallel").desc("PIMID: one command per bank per cycle, no shared bus (processing elements below the channel tier).").default_val(false);
 
       m_pimid_pd = param<bool>("pimid_power_down").desc("PIMID 1.12.20: precharge power-down after an idle timer, tXP exit.").default_val(false);
@@ -1123,11 +1160,19 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         m_pimid_lockstep_chips = m_pimid_ls;
       } else m_pimid_ls = 1;
       if (m_pimid_hdb) {   /* PIMID (1.12.169): the host data bus -- one burst of nBL clocks per host column command */
-        if (!m_pimid_bank_parallel || !m_dram->m_timings.contains("nBL") || !m_dram->m_commands.contains("RD") || !m_dram->m_commands.contains("WR"))
-          throw std::runtime_error("pimid_host_data_bus: needs the bank-parallel controller and a DRAM with RD, WR and nBL");
-        m_hdb_burst = m_dram->m_timing_vals("nBL");
+        if (!m_pimid_bank_parallel || !m_dram->m_timings.contains(m_hdb_burst_name))
+          throw std::runtime_error("pimid_host_data_bus: needs the bank-parallel controller and the burst timing " + m_hdb_burst_name + " in the DRAM's table");
+        m_hdb_burst = m_dram->m_timing_vals(m_hdb_burst_name);   // (1.14.22): the record's burst timing (was fixed to nBL)
         m_hdb_col.assign(m_dram->m_commands.size(), 0);
-        for (const char* n : {"RD", "WR", "RDA", "WRA"}) if (m_dram->m_commands.contains(n)) m_hdb_col[m_dram->m_commands(n)] = 1;
+        {   /* (1.14.22): the column commands the replay names (the part record's bank_parallel.column_commands); were fixed to RD, WR, RDA, WRA */
+          std::stringstream ss(m_hdb_cmds_csv); std::string n; int found = 0;
+          while (std::getline(ss, n, ',')) {
+            if (n.empty()) continue;
+            if (!m_dram->m_commands.contains(n)) throw std::runtime_error("pimid_host_data_bus: the DRAM has no command " + n);
+            m_hdb_col[m_dram->m_commands(n)] = 1; found++;
+          }
+          if (!found) throw std::runtime_error("pimid_host_data_bus: no column command named");
+        }
         const int ncmd = (int)m_dram->m_commands.size();
         m_hdb_cons.assign(ncmd, {});
         m_hdb_radix.assign(m_bank_addr_idx + 1, 1);
@@ -1150,6 +1195,36 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             }
           }
         }
+        /* (1.14.22): the bus unit. The data bus is held by the nodes of the shallowest level whose table states the burst
+         * occupancy of a column command after the same command (read after read: nBL; DDR3, DDR4, DDR5, GDDR6 the channel,
+         * HBM the pseudo-channel, which has pins of its own). Every unit takes the next host burst when its own bus is free. */
+        m_hdb_buslv = 0;
+        for (int l = 0; l < m_bank_addr_idx && l < (int)m_dram->m_timing_cons.size(); l++) {
+          bool hit = false;
+          for (int pc = 0; pc < ncmd && pc < (int)m_dram->m_timing_cons[l].size() && !hit; pc++) {
+            if (!m_hdb_col[pc]) continue;
+            for (const auto& t : m_dram->m_timing_cons[l][pc])
+              if (t.cmd == pc && !t.sibling && t.window <= 1 && t.val == m_hdb_burst) { hit = true; break; }
+          }
+          if (hit) { m_hdb_buslv = l; break; }
+        }
+        { int nodes = 1; for (int k = 1; k <= m_hdb_buslv; k++) nodes *= m_hdb_radix[k]; m_hdb_freeu.assign((size_t)nodes, (Clk_t)0); }
+      }
+      if (m_pimid_colprobe) {   /* (1.14.22): the PE column-command spacing probe: the bank and the rank (chip) of each column command */
+        const int ncmd = (int)m_dram->m_commands.size();
+        m_cp_col.assign(ncmd, 0);
+        std::stringstream ss(m_hdb_cmds_csv); std::string n;
+        while (std::getline(ss, n, ',')) if (!n.empty() && m_dram->m_commands.contains(n)) m_cp_col[m_dram->m_commands(n)] = 1;
+        /* the second unit: the rank (a DDR chip is a rank), else the pseudo-channel, else the channel */
+        m_cp_rank_lv = m_dram->m_levels.contains("rank") ? m_dram->m_levels("rank")
+                     : m_dram->m_levels.contains("pseudochannel") ? m_dram->m_levels("pseudochannel") : 0;
+        m_cp_radix.clear(); size_t nb = 1, nr = 1;
+        for (int l = 0; l <= m_bank_addr_idx; l++) {
+          const int c = std::max(1, m_dram->m_organization.count[l]);
+          m_cp_radix.push_back(c); nb *= (size_t)c;
+          if (l <= m_cp_rank_lv) nr *= (size_t)c;
+        }
+        m_cp_bank.assign(nb, CpUnit()); m_cp_rank.assign(nr, CpUnit());
       }
       if (m_pimid_host_ca) {   /* PIMID 1.12.18: CA occupancy per command, from the still-unfiltered channel level */
         const int ncmd = (int)m_dram->m_commands.size();
@@ -1323,6 +1398,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           update_request_stats(req_it);
         }
         pimid_choose_autoprecharge(req_it);   // PIMID 1.12.18
+        cp_note(*req_it, req_it->command);   // (1.14.22): the bound probe
         pd_issued(req_it->addr_vec);   // PIMID 1.12.19
         if (m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19)
           s_pum_ref_cmds++;
@@ -1831,8 +1907,10 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         m_pimid_ca_free = m_clk + m_pimid_ca_occ[req_it->command];
         s_pimid_ca_cmds++; if (m_dram->m_command_meta(req_it->command).is_opening) s_pimid_ca_acts++;   // (1.12.151): one CA slot per rank-wide command
       }
+      cp_note(*req_it, req_it->command);   // (1.14.22): the bound probe
       if (hdb_host(*req_it, req_it->command)) {
-        m_hdb_free = m_clk + m_hdb_burst; s_hdb_cmds++;
+        { const int bn = hdb_node(m_hdb_buslv, req_it->addr_vec); if (bn >= 0 && bn < (int)m_hdb_freeu.size()) m_hdb_freeu[bn] = m_clk + m_hdb_burst; }   // (1.14.22): the request's own bus
+        s_hdb_cmds++;
         for (int l = 0; l <= m_hdb_top; l++) {
           auto& v = m_hdb_last[l][req_it->command];
           if (v.empty()) continue;
@@ -2098,6 +2176,22 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     }
     void pimid_hdb_totals(uint64_t& cmds, uint64_t& burstClocks) const override {   // PIMID (1.12.169): the host data bus
       cmds += s_hdb_cmds; burstClocks += s_hdb_cmds * (uint64_t)m_hdb_burst;
+    }
+    /* (1.14.22): the column-command probe: v[0] commands, v[1] banks used, v[2] the most commands of one bank, v[3] smallest
+     * gap and v[4] smallest 16-command span of one bank, v[5], v[6] the same per rank (chip), v[7] ranks used; the
+     * smallest values take the minimum over controllers, the others add (v[2] the maximum) */
+    void pimid_col_probe(std::array<int64_t, 8>& v) const override {
+      if (!m_pimid_colprobe) return;
+      for (const CpUnit& u : m_cp_bank) if (u.n) {
+        v[0] += (int64_t)u.n; v[1]++; if ((int64_t)u.n > v[2]) v[2] = (int64_t)u.n;
+        if (u.gap < v[3]) v[3] = u.gap;
+        if (u.span < v[4]) v[4] = u.span;
+      }
+      for (const CpUnit& u : m_cp_rank) if (u.n) {
+        v[7]++;
+        if (u.gap < v[5]) v[5] = u.gap;
+        if (u.span < v[6]) v[6] = u.span;
+      }
     }
     void pimid_chip_totals(uint64_t& shadowActs, uint64_t& caWaits, uint64_t& caCmds, uint64_t& caActs) const override {   // PIMID 1.12.18; (1.12.151): CA slots
       shadowActs += s_pimid_shadow_acts; caWaits += s_pimid_ca_waits; caCmds += s_pimid_ca_cmds; caActs += s_pimid_ca_acts;

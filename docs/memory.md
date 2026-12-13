@@ -132,19 +132,39 @@ ROI, keep the settling at message-passing entry. With `PIMID_SETTLE_DIAG=1` (sin
 core measured, since its previous one, for the accesses it waited for (a DMA transfer and a flush's wait included): a
 ratio above 1 would move the rank later than its accesses took, a wait counted twice.
 
-**DDR5 host commands at bank-parallel placements (1.12.169, 1.12.173).** At `BANK` and
+**Host commands at bank-parallel placements (1.12.169, 1.12.173; every standard since 1.14.22).** At `BANK` and
 `BANK_GROUP` placement the replayed controller is bank-parallel: a PE's data stays inside its
 chip, so the controller lifts the column-to-column constraints above the PE's tier. The host's
 requests (a host baseline, or the host of a co-simulation) go through the same controller, and
-on DDR5 they keep the standard's timing (JEDEC JESD79-5). A host column command holds its
-sub-channel's data bus for BL/2 clocks (nBL = 8 tCK for BL16), and between host column commands
-the controller keeps the same-bank-group column spacing (tCCD_L, tCCD_L_WR), the read/write
+they keep the standard's timing on every standard whose part record lifts column commands
+(`bank_parallel.column_commands`: DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3; since 1.14.22, before it
+DDR5 alone). A host column command holds its channel's data bus for the standard's burst
+(the part record's `network.burst_timing`: nBL, BL/2 clocks, 8 tCK for DDR5 BL16; LPDDR5 nBL16; JESD79-4C,
+JESD79-5B, JESD209-5C, JESD250D, JESD235D, JESD238B.01), in either
+direction. The bus is the channel's, or an HBM pseudo-channel's, which has pins of its own (two
+pseudo-channels of one channel do not share a bus). Between host column commands the controller keeps
+the same-bank-group column spacing (tCCD_L, and on DDR5 tCCD_L_WR), the read/write
 turnaround (tWTR_S/L and the tCCD_S composites) and the rank switch; the chips of a lock-step
 rank count as one rank. Host reads and writes are batched as a controller batches them: write
 mode starts when more than 32 host writes are held in a 48-entry per-channel write queue
 (Chatterjee et al., HPCA 2012, Table 1) or no host read is held, and ends when fewer than 16
-are held while a host read waits. A PE's commands neither wait for the bus nor occupy it; the
-other standards keep their timing.
+are held while a host read waits. A PE's commands neither wait for the bus nor occupy it.
+LPDDR5's record lifts no column command (its PEs keep the whole table, and so does the host), so
+nothing is added there. `pim.mc.host_data_bus: ddr5` restores the earlier scope (DDR5 only).
+
+**What a PE request costs at a chip, and the column cycle of its bank (1.14.22).** A column access of
+one chip moves device width x burst length: DDR4 x8 BL8 = 8 B, DDR5 x8 BL16 = 16 B, DDR5 x4 BL16 = 8 B (an HBM pseudo-channel
+moves 32 B, a GDDR6 x16 channel 32 B, an LPDDR5 x16 channel 32 B: one chip per replayed channel, so the replayed column
+already is the chip's). At a chip split (`SUBARRAY`, `BANK`, `BANK_GROUP` and `CHIP` placement on DDR3, DDR4, DDR5, where each chip of a rank is its own replayed rank) a PE's
+64-byte request goes to one chip's bank and costs `ceil(64 / chip column)` column commands to it: 8 on DDR4 x8, 4 on
+DDR5 x8, 8 on DDR5 x4; a host request is still one rank-wide column command in lock step. Only `pim.mc.chip_internal_width_bits` widens
+the chip's column (a design with a wider internal datapath), and the run prints the value used and its source. A PE that owns a bank
+(`SUBARRAY` and `BANK` placement) bypasses the shared bank-group I/O between different banks, the chip's I/O and the channel
+bus, but a bank's own commands keep the same-bank-group column spacing of the standard (read-read and write-write tCCD_L, write-to-read
+tWTR_L; the part record's `bank_parallel.own_column_cycle` lists the rules), so one bank cannot deliver more than the column bytes of its chip per tCCD_L.
+`pim.mc.bank_parallel.bank_column_cycle: lift` restores the earlier lift. At `CHIP` placement PE traffic between the chips of one physical
+rank pays neither the rank switch (nCS, tRTRS) nor the channel's data-bus occupancy, since the PEs do not use the DQ pins; both still bind between ranks.
+`pim.mc.chip_bus_timing: full` restores the whole table.
 
 **Activation window (tFAW) in the replay ((1.12.273)).** The replay holds JEDEC's four-activate window (Ramulator2's
 nFAW) where the standard places it: per rank on DDR3, DDR4, DDR5 and LPDDR5 (per chip with the chip split), per
@@ -169,9 +189,16 @@ constraint and the warning and the activation-window line say so; a decoupled ho
 The record also names what the bank-parallel controller lifts, in the replayed standard's own words ((1.14.1)):
 `bank_parallel.bank_level` and `bank_group_level` (the levels a BANK and a BANK_GROUP placement's element owns; `none`
 for DDR3, which has no bank groups), `column_commands` and `activate_commands`. A name the standard does not have stops
-the run at its start. LPDDR5's record lists no commands (its column commands are RD16, WR16, RD16A and WR16A, and it
-activates in two steps), so its elements at BANK and BANK_GROUP placement keep the channel's and the rank's bus
-constraints.
+the run at its start. LPDDR5's record names its own commands: `column_commands` lists RD16, WR16, RD16A and WR16A, and
+`activate_commands` ACT-1 and ACT-2, the two commands of its activate. Above the element the controller then lifts the
+table's own rows: the data bus (nBL16, channel), tCCD_S, the read-to-write and write-to-read turnarounds and the rank
+switch (nCS, rank), and tCCD_L with its turnarounds (bank group; a BANK_GROUP element keeps this level). The activates
+lift nothing until the LPDDR5 table gets a channel-level command-bus row after an activate (its channel level holds only
+the data-bus rows; the DDR5 and HBM3 tables have such a row); tRRD, tFAW and the row timings, measured at ACT-2, stay at
+every placement. Since 1.14.22 the record also lists the column cycle a bank keeps, `bank_parallel.own_column_cycle`
+(required; `[]` keeps none): each entry is a rule of the standard's timing table (`ramulator_level`, `from`, `to` and its
+`source`) that the replay moves to the bank's own node, so that a PE that owns a bank is held to it between its own column
+commands and lifted from it between different banks.
 
 **A memory of type Ramulator is a replayed controller too (1.12.147).** With
 `pim.placement.level: HOST_MC` the elements share the host memory controller,

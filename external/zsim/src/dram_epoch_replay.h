@@ -582,12 +582,26 @@ class DramEpochReplay {
     /* 1.11.98 (queueing at the target bank): the Ramulator2
      * address whose ChRaBaRoCo decode is exactly (channel, the levels between
      * channel and row, row, column) of the request's target bank. */
-    uint64_t composeAddr(uint32_t unit, uint32_t slot, uint64_t row, uint64_t lineAddr, uint32_t* chOut, int chipSel = -1);
+    uint64_t composeAddr(uint32_t unit, uint32_t slot, uint64_t row, uint64_t lineAddr, uint32_t* chOut, int chipSel = -1, bool peCol = false);   // (1.14.22): peCol = a PE record's column (one chip's column granule)
     /* 1.12.18: PE placement at or below the CHIP tier on a rank-level DRAM whose
      * chips are not folded into channels: every chip is its own Ramulator rank (own banks, rows, tRRD/tFAW);
      * a host request is replayed once per chip (lock step). */
     bool chipSplit_ = false;
     uint32_t chips_ = 1, hostRowSlots_ = 1, nextGrp_ = 0;
+    /* (1.14.22): ONE CHIP'S COLUMN ACCESS. At a chip split a PE request goes to one chip's bank, and a chip's column access moves
+     * device width x burst length (DDR4 x8 BL8 = 8 B; DDR5 x8 BL16 = 16 B, x4 8 B), not the rank's 64 B the replayed
+     * organisation's column holds: a PE line costs peBursts_ column commands (burstsOf), each peStep_ apart in the replayed
+     * address (one chip column); a host request stays rank-wide (burstsPerLine_). Outside a chip split peBursts_ =
+     * burstsPerLine_ (HBM, GDDR6 and LPDDR5 have one chip per replayed channel: their column already is the chip's). */
+    uint32_t chipColBytes_ = 0;      // bytes one column access of one chip moves (0: no chip split)
+    uint32_t chipNaturalBytes_ = 0;  // the same at the chip's own width (device width x burst length)
+    const char* chipColSrc_ = "";    // where chipColBytes_ came from, for the run's report
+    uint32_t peBursts_ = 1;          // column commands one PE line costs
+    uint64_t peStep_ = 0;            // replayed-address step between the column commands of one PE line
+    uint32_t peColBits_ = 0;         // log2(bytes one PE column command moves)
+    uint64_t peRowCols_ = 1;         // PE column commands in one row of a chip
+    uint32_t burstsOf(uint32_t mi) const { return (chipSplit_ && !isHostMi(mi)) ? peBursts_ : burstsPerLine_; }
+    bool colProbe_ = false; int64_t probeLast_ = -1;   // (1.14.22): the column-spacing probe and the command count of its last report line
     bool chipReported_ = false;
     bool winReported_ = false;
     bool winOff_ = false;   // (1.12.276): the activation window removed by configuration (activation_window: off)   // (1.12.273): the activation-window (tFAW) report line

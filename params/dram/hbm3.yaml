@@ -27,6 +27,15 @@ bank_parallel:
   bank_group_level: bankgroup # the level a BANK_GROUP placement's element owns
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier
   activate_commands: [ACT]     # the activates whose channel command-bus occupancy it lifts
+  # (1.14.22) the column cycle of one bank: what a processing element that owns a bank keeps between its OWN column commands. Each entry is
+  # one of the standard's same-group column-to-column rules (the replayed timing table holds it at ramulator_level; from and to are the
+  # preceding and the following commands). The replay keeps it between the commands of ONE bank and lifts it between different banks
+  # (the shared bank-group I/O), as it lifts every other column rule above the element's tier. pim.mc.bank_parallel.bank_column_cycle: off
+  # restores the earlier lift of all of them. [] keeps none.
+  own_column_cycle:
+    - { ramulator_level: bankgroup, from: [RD, RDA], to: [RD, RDA], source: "JESD238B.01 Table 93: tCCD_L, CAS to CAS in the same bank group, read to read (HBM3.cpp nCCDL)" }
+    - { ramulator_level: bankgroup, from: [WR, WRA], to: [WR, WRA], source: "JESD238B.01 Table 93: tCCD_L, CAS to CAS in the same bank group, write to write (HBM3.cpp nCCDL)" }
+    - { ramulator_level: bankgroup, from: [WR, WRA], to: [RD, RDA], source: "JESD238B.01 Table 93: tWTR_L, write to read in the same bank group, counted from the end of the write burst (HBM3.cpp nCWL + nBL + nWTRL)" }
 activation_window: enforce   # JESD238B tFAW: at most four ACTs in one tFAW window, per pseudo-channel (Ramulator2 nFAW); off lifts the window (a design that widens it)
 # (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only
 # when the run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from

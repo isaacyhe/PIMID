@@ -6,6 +6,64 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.22 -- A PE pays the column accesses of its own chip; a bank keeps its own column cycle; LPDDR5 at bank-parallel placements
+
+A PE placed at or below a chip now pays for the data its chip can deliver, which moves the results of `SUBARRAY`,
+`BANK`, `BANK_GROUP` and `CHIP` placements on DDR3, DDR4 and DDR5, and of `BANK` placements on every standard. Each
+change has a key whose old value restores the earlier behaviour. With the keys at their old values, the results are
+the same as 1.14.21's.
+- **A PE request costs the column accesses of its chip** (`pim.mc.chip_internal_width_bits`, default `0`).
+  - At a chip-split placement each chip of a rank is its own rank, and one column access moves the chip's own width
+    (device width x burst length, from the replayed organisation). A 64-byte PE request costs 8 column commands on
+    DDR4 x8, 4 on DDR5 x8 and 8 on DDR5 x4.
+  - A larger power of two models a wider internal datapath; `512` makes a 64-byte request one command, as before. A
+    value below the chip's own width, or one that is not a power of two of at least 8, is refused.
+  - A host request stays rank-wide. HBM, GDDR6 and LPDDR5 have one chip per replayed channel, so the key has no effect
+    there. The replay's `B per column access` line prints the value in force and its source.
+- **A bank keeps its own column cycle** (`pim.mc.bank_parallel.bank_column_cycle`, default `auto`).
+  - A PE that owns a bank (`SUBARRAY` or `BANK` placement) is held to the standard's same-bank-group column rules
+    between its own column commands: read-to-read and write-to-write tCCD_L, and write-to-read tWTR_L. The part record
+    lists them (`bank_parallel.own_column_cycle`, required).
+  - Different banks of a group, the chip's I/O and the channel bus stay lifted. `lift` lifts the bank's own rules too,
+    as before (a bank then takes a column command every clock).
+- **CHIP placement: no rank switch between the chips of one rank** (`pim.mc.chip_bus_timing`, default `auto`).
+  - On DDR3, DDR4 and DDR5, PE traffic between the chips of one physical rank pays neither the rank switch (nCS,
+    tRTRS) nor the channel's data-bus occupancy: each PE drives its own chip through the chip's I/O.
+  - The rank switch and the burst occupancy still bind between ranks, and a chip's own rules stay. `full` applies the
+    whole timing table, as before.
+- **The host's data bus on every standard** (`pim.mc.host_data_bus`, default `auto`).
+  - At `BANK` and `BANK_GROUP` placement, a host's accesses to the shared array keep the data bus, the same-group
+    column spacing, the turnaround and the rank switch on every standard whose part record lifts column commands
+    (DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3).
+  - Before, only DDR5 kept them, and the other standards gave the host no data bus; `ddr5` restores that. The host's
+    burst is the part record's `network.burst_timing`.
+- **LPDDR5 at `BANK` and `BANK_GROUP` placement.**
+  - Its part record names its column commands (RD16, WR16, RD16A, WR16A) and its two activate commands (ACT-1,
+    ACT-2). Above the element, the controller now lifts LPDDR5's data bus, tCCD_S, turnarounds and rank switch, as on
+    the other standards.
+  - A bank keeps tCCD_L and the same-group write-to-read spacing (JESD209-5C).
+  - LPDDR5 is accepted with shared buses (`noc.levels_from_part`), with its burst `nBL16`.
+  - The host data bus and the CHIP-placement rank rule read the burst timing the part record names
+    (`network.burst_timing`), not a fixed `nBL`.
+  - `pim.mc.bank_parallel.column_commands` and `activate_commands` (default `auto`, the part record's lists) set the
+    lists from the run's YAML. `column_commands: []`, `activate_commands: []` with `bank_column_cycle: lift` restore
+    LPDDR5's earlier timing.
+- **A bound probe** records the spacing of PE column commands per bank and per rank at placements below the rank
+  (a check; it changes no timing).
+
+**Data impact (measured by the release check against 1.14.21).** Of the 80 sweep cells (three device tables), the ten
+`BANK` placement cells of each table move (+4.86 %, +4.86 % and +3.58 %, with power -0.57 %, -0.57 % and -0.43 %);
+the PCM and SRAM cells are unchanged. The 15 small DDR5 cells move -0.60 % to +43.08 % (median +5.08 %), bfs most
+(serial +20.0 %, OpenMP +30.3 %, MPI +43.1 %); their power moves by 0.02 % or less. Eight of the nine sampled cells
+move +1.55 % to +4.60 %, with power -0.01 % to -2.08 %; the HBM3 MPI stream-triad cell is within 0.001 %. The 33 ISA
+cells and the two ISA examples keep their checksums (exit code 0, no unknown opcodes) and move +6.7 % to +45.2 %:
+ALU-core cells +6.7 % to +14.5 %, in-order +6.9 % to +15.2 %, out-of-order +19.7 % to +45.2 %, with power -0.1 %
+to -6.4 %. In the reproduction set the PCM cell is unchanged and the other nine SE simulation cells move +7.4 %
+to +44.3 % (power +0.002 % to -8.2 %). Two of the three OS-mode cells (host OpenMP, two-node NUMA) are unchanged. The
+OS-mode PE OpenMP cell's run time falls 12.5 % (412411 to 360713 cycles), while its eight PEs' busy cycles rise 4.4 %
+to 5.7 % and the latest core's own ROI end 1.4 %: its guest threads interleave differently (33 lock acquires in the
+ROI instead of 68). Its jitter repeats equal its base run.
+
 ## 1.14.21 -- Shared DRAM buses as an option, load-based network pricing, PE address translation, PuM inference, and external per-component area and power
 
 The detailed network now prices an access from the measured load by default, which moves detailed-network results
@@ -5119,7 +5177,10 @@ is not.
   scheduler is unchanged: a host column command the bus cannot take is simply not ready. The change adds the burst
   occupancy only; the read/write turnaround and the rank switch of the standard's timing table are not added at
   these placements. It applies to DDR5 only; the other standards, and every run without a PE below the channel
-  tier, keep their timing.
+  tier, keep their timing. (Corrected in 1.14.22: that last statement was wrong. On the other standards the bank-parallel
+  controller lifted the same column rules from the host's commands, so a host there had no data bus, turnaround or rank
+  switch at BANK and BANK_GROUP placement, not "their timing". The host data bus holds on every standard whose part record
+  lifts column commands since 1.14.22.)
 - **Report.** One line per replay: the host column commands that took the bus and the burst clocks they carried.
 - **Impact (DDR5 host baselines, run time).** One core: +0.06% to +0.34%. Four cores: OpenMP stream_triad +6.8%,
   gemv +2.0%, bfs +0.1%; MPI stream_triad +10.5%, gemv +1.1%, bfs +1.4%. Sixteen cores: OpenMP stream_triad +17.8%,
