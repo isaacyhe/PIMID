@@ -224,6 +224,17 @@ struct GlobSimInfo {
         uint32_t localPathRouterCycles = 1;   // (1.12.258): a router stage on that path
         uint32_t localPathLinkCycles = 1;     // (1.12.258): a link between two routers on that path
         uint32_t localPathShared = 0;    // (1.12.259): garnet_bus: the group's bus carries requests and replies on one medium
+        /* (1.14.21): the DRAM's shared buses (noc.levels_from_part / noc.levels.<level>.kind), the analytical model's
+         * calendars: busMask bit l = the tree's level l is a bus; busGap / busSwGap [level][previous kind][next kind]
+         * (0 read, 1 write): the start-to-start spacing of two bursts on the bus, and when they come from different
+         * ranks, in device cycles; busLanes: independent copies of the bus (pseudo-channels). 0 = no buses (the default). */
+        uint32_t busMask = 0;
+        uint32_t busFlitBits = 128;
+        uint32_t busGap[7][2][2] = {};
+        uint32_t busSwGap[7][2][2] = {};
+        uint32_t busLanes[7] = {1, 1, 1, 1, 1, 1, 1};
+        uint32_t busOcc[7] = {1, 1, 1, 1, 1, 1, 1};   // one data burst's time on the bus (the record's nBL x tCK), in 1/busFine device cycle
+        uint32_t busFine = 1;   // (1.14.21) the calendar's time unit: busGap, busSwGap and busOcc are in 1/busFine of a device cycle, so a spacing of 2.5 cycles stays 2.5
         uint32_t channelsPerSystem = 1;  // >1 for multi-device (L6)
         // TEMP (pre-arXiv): number of independent DRAM channels that serve memory
         // requests in PARALLEL (HBM3=16, HBM2=8, DDR/LPDDR/GDDR=1). Used as the
@@ -343,6 +354,8 @@ struct GlobSimInfo {
         /* (1.14.0): the bank-parallel controller's names in the replayed standard, from the part record (bank_parallel.*:
          * bank_level, bank_group_level, column_commands and activate_commands, the lists comma-joined; init.cpp) */
         char dramBpBankLevel[32], dramBpBankGroupLevel[32], dramBpColumnCmds[256], dramBpActivateCmds[128];
+        char dramTraceInfo[384] = {};       // (1.14.21): simulation.dram_trace_out: the part, organisation and timing preset for the trace's header
+        char dramBusAttachLevel[32] = {};   // (1.14.21): with buses, the level a CHIP / RANK / CHANNEL element owns ("" = none)
         /* (1.12.281): workload.mpi_image_data per_rank (message-passing runs): a thread-MPI rank's accesses to the program's
          * own data go to its own element's memory (GlobSimInfo::imgLo, PEMemoryInterface::addrToUnit) */
         bool mpiImageDataPerRank = false;

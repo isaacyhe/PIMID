@@ -27,5 +27,13 @@ LiveOrganization liveOrganization(IMemorySystem* sys);
 /* (1.14.19): one timing parameter of the instantiated part in DRAM clocks, or
  * -1 when the part does not define it. Never throws. */
 int liveTiming(IMemorySystem* sys, const char* name);
+/* (1.14.21): the largest start-to-start spacing, in DRAM clocks, that the standard's timing table imposes at one
+ * level between a command `prec` and a following command `foll` (sibling = the constraint that reaches the other
+ * nodes of that level, as the rank-to-rank switch does). 0 when the level holds no such constraint, -1 when the
+ * level or a command is not the standard's. Never throws. */
+int columnGap(IMemorySystem* sys, const char* level, const char* prec, const char* foll, bool sibling);
+/* (1.14.21): how many nodes the standard's organisation puts in one parent at a level (1 where the level does not
+ * exist or holds one). Never throws. */
+int levelCount(IMemorySystem* sys, const char* level);
 }}
 #endif

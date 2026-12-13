@@ -409,6 +409,28 @@ public:
     /* (1.14.19): a timing parameter of the instantiated part in DRAM clocks,
      * or -1 when the standard does not define it. */
     int getTimingCycles(const std::string& name) const;
+    /* (1.14.21): the column-to-column rules one shared bus of the part carries, read from the standard's own timing
+     * table (the part record's timing_preset), in DRAM clocks. gap[a][b]: the least start-to-start spacing of a
+     * burst of kind b (0 read, 1 write) after one of kind a on the same bus, from the constraints of the standard's
+     * level `level`; swgap[a][b]: the same when the two bursts come from different nodes of `switch_level` (the
+     * rank-to-rank switch); lanes: independent copies of the bus (the nodes of `lanes_level` in one parent);
+     * burst_ck: the data burst's length in clocks (nBL); tck_ps: the clock; width_bits: the channel's data width.
+     * valid = false when the standard has no such level. */
+    struct BusTimingCk {
+        bool valid = false;
+        int gap[2][2] = {{0, 0}, {0, 0}};      // spacing of two data bursts, in ck: [previous kind][next kind], 0 read 1 write
+        int swgap[2][2] = {{0, 0}, {0, 0}};    // the same when the two bursts come from different nodes of switch_level (ranks)
+        int cmdgap[2][2] = {{0, 0}, {0, 0}};   // the standard's table as it is: command to command
+        int cmdswgap[2][2] = {{0, 0}, {0, 0}};
+        int lanes = 1;
+        int burst_ck = 0;
+        int tck_ps = 0;
+        int width_bits = 0;
+        int cl = 0, cwl = 0, cs = 0;           // the part's live nCL, nCWL, nCS (0: the standard does not define it)
+    };
+    BusTimingCk getBusTiming(const std::string& level, const std::string& switch_level, const std::string& lanes_level,
+                             const std::string& read_cmd, const std::string& write_cmd, const std::string& burst_timing,
+                             const std::string& turnaround_level) const;
     /* 1.12.18: the energy of COUNTED controller commands,
      * computed by the energy model (pimid_energy.h); see there. */
     double getActivateEnergyNJ() const;                       // one ACT + its precharge, whole access

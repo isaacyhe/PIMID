@@ -13,6 +13,7 @@
 #include "core.h"
 #include "pe_memory_interface.h"   // 1.12.18: the interfaces' stamp, epoch and cut helpers, reused for the host
 #include <algorithm>
+#include <cstdio>
 #include <sstream>   // (1.14.0): the part record's command lists
 #include <cmath>
 #include <cstdlib>
@@ -30,6 +31,12 @@
 #include <deque>
 #include <map>
 #include <unordered_map>
+#if defined(__has_include)
+#if __has_include(<zlib.h>)
+#include <zlib.h>   // (1.14.21): simulation.dram_trace_out ending in .gz is written compressed (libz comes with the HDF5 link)
+#define PIMID_TRACE_GZ 1
+#endif
+#endif
 
 /* (1.12.153): the host core of the host access being recorded, and the charge of the device access being recorded */
 static thread_local uint32_t t_recSrc = ~0u;
@@ -107,6 +114,40 @@ void DramEpochReplay::repStringLine(bool on) { t_recRepLine = on; }
 
 #ifdef _WITH_RAMULATOR_
 
+#ifdef PIMID_TRACE_GZ
+namespace {
+/* (1.14.21): a stdio stream over a gzip file, so the trace's fprintf calls stay as they are. The text is collected and written as
+ * whole gzip members (RFC 1952: members concatenate; zcat, gzip -dc and python's gzip read them as one stream) every 4 MB and at
+ * every statistics dump, so the file is complete and valid whenever the process ends -- zsim exits without running destructors. */
+struct TraceGz {
+    std::string path, buf;
+    void flushBlock() {
+        if (buf.empty()) return;
+        gzFile f = gzopen(path.c_str(), "ab6");
+        if (f) { gzwrite(f, buf.data(), (unsigned)buf.size()); gzclose(f); }
+        buf.clear();
+    }
+};
+ssize_t traceGzWrite(void* c, const char* b, size_t n) {
+    TraceGz* g = (TraceGz*)c;
+    g->buf.append(b, n);
+    if (g->buf.size() >= (4u << 20)) g->flushBlock();
+    return (ssize_t)n;
+}
+int traceGzClose(void* c) { TraceGz* g = (TraceGz*)c; g->flushBlock(); delete g; return 0; }
+FILE* openTraceGz(const char* path, void** cookie) {
+    FILE* t = fopen(path, "wb");   // created empty; the members are appended
+    if (!t) return nullptr;
+    fclose(t);
+    TraceGz* g = new TraceGz();
+    g->path = path;
+    *cookie = g;
+    cookie_io_functions_t io = {nullptr, traceGzWrite, nullptr, traceGzClose};
+    return fopencookie(g, "w", io);
+}
+}  // namespace
+#endif
+
 DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFreqHz,
                                  uint32_t numInterfaces, uint32_t burstsPerLine, uint32_t lineBits,
                                  const char* name, bool hostOnly, uint32_t hostChannels)
@@ -169,6 +210,11 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
      * (no shared command or data bus); see the constraint filter below. */
     const uint32_t plv = zinfo->hierarchy.placementLevel;
     const bool bankPar = !hostOnly_ && (plv <= 2);   // 1.12.18: never for the host memory
+    /* (1.14.21): the boundary rule at CHIP, RANK and CHANNEL, with the in-memory network's buses on: the controller keeps
+     * the level the element owns (the part record's network.attachment) and below, and the column rules of the levels
+     * above it, and the rank-to-rank switch at its own level, are the buses' (a controller that is not bank-parallel
+     * otherwise: its scheduling is unchanged). */
+    const bool busStrip = !hostOnly_ && plv > 2 && plv <= 5 && zinfo->hierarchy.busMask != 0 && zinfo->hierarchy.dramBusAttachLevel[0] != 0;
     if (zinfo->hierarchy.dramPowerDown) {   /* 1.12.20: precharge power-down in the controller (every instance) */
         config["MemorySystem"]["Controller"]["pimid_power_down"] = true;
         config["MemorySystem"]["Controller"]["pimid_pd_idle_clocks"] = (int)zinfo->hierarchy.dramPdIdleClocks;
@@ -226,7 +272,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                                                          (uint64_t)std::max<uint32_t>(1, pumSubarrays_)));
         banksPerChannel_ = 1;
         for (int i = 1; i < rowIdx_; i++) banksPerChannel_ *= (uint64_t)std::max(1, counts_[i]);
-        if (bankPar) {
+        if (bankPar || busStrip) {
             /* 1.12.17: remove the bus constraints a PE below the channel tier does
              * not cross. Above the PE's tier (the bank for SUBARRAY/BANK, the bank
              * group for BANK_GROUP): every column-to-column constraint (data bus
@@ -253,6 +299,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
             const int bgLv = (bgName != "none" && (bpSet || plv == 2)) ? levelId(bgName, "bank_group_level") : -1;
             int keepLv = bankLv;
             if (plv == 2 && bgLv >= 0 && bgLv < bankLv) keepLv = bgLv;
+            if (busStrip) keepLv = levelId(zinfo->hierarchy.dramBusAttachLevel, "network.attachment");   // (1.14.21)
             /* (1.12.274): the channel-level rule below lifts the channel's shared command bus. Where the channel is the
              * device (GDDR6: channel, bank group, bank) the device's own timing (ACT-to-ACT, precharge-all, refresh) sits
              * at the channel level, so there only the column-to-column (data bus) constraints are lifted, as at every
@@ -280,7 +327,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
             auto isCol = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
             auto isAct = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
             uint64_t removed = 0, kept = 0;
-            stripCons_ = [keepLv, acts, col, chanBus](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
+            stripCons_ = [keepLv, acts, col, chanBus, busStrip](Ramulator::IDRAM* dd) {   // (1.12.144): the same filter for the channel instances
                 auto isC = [&col](int c) { return std::find(col.begin(), col.end(), c) != col.end(); };
                 auto isA = [&acts](int c) { return std::find(acts.begin(), acts.end(), c) != acts.end(); };
                 for (int l = 0; l < keepLv; l++)
@@ -291,6 +338,11 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                             if (chanBus && l == 0 && (isA(pc) || isC(pc))) return true;   // (1.12.274): not where the channel is the device
                             return false;
                         }), v.end());
+                    }
+                if (busStrip)   // (1.14.21): the switch between the element's own units is on no bus
+                    for (int pc = 0; pc < (int)dd->m_timing_cons[keepLv].size(); pc++) {
+                        auto& v = dd->m_timing_cons[keepLv][pc];
+                        v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) { return t.sibling && isC(pc) && isC(t.cmd); }), v.end());
                     }
             };
             for (int l = 0; l < keepLv; l++) {
@@ -306,8 +358,15 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                     kept += v.size();
                 }
             }
+            if (busStrip)   // (1.14.21): the rank-to-rank switch at the element's own level goes too
+                for (int pc = 0; pc < (int)d->m_timing_cons[keepLv].size(); pc++) {
+                    auto& v = d->m_timing_cons[keepLv][pc];
+                    const size_t before = v.size();
+                    v.erase(std::remove_if(v.begin(), v.end(), [&](const Ramulator::TimingConsEntry& t) { return t.sibling && isCol(pc) && isCol(t.cmd); }), v.end());
+                    removed += before - v.size();
+                }
             info("[mem] %s: PE placement tier %u is below the channel: bank-parallel controller, %lu bus constraint(s) above the %s tier removed, %lu kept (activation limits, refresh, precharge-all) [1.12.17]",
-                 name, plv, (unsigned long)removed, plv == 2 ? "bank-group" : "bank", (unsigned long)kept);
+                 name, plv, (unsigned long)removed, busStrip ? zinfo->hierarchy.dramBusAttachLevel : (plv == 2 ? "bank-group" : "bank"), (unsigned long)kept);
             if (!chanBus)
                 info("[mem] %s: the channel is the device (bank_parallel.channel_is_device: true, %s), so the bank-parallel controller "
                      "keeps its ACT-to-ACT (tRRD, tFAW), precharge-all and refresh timing at the channel level and lifts only the "
@@ -356,6 +415,101 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         info("[mem] %s: replay organisation %s, %d channel(s), %lu banks per channel (PIMID hierarchy: %lu), ChRaBaRoCo, %u B per column access%s",
              name, dimpl.c_str(), counts_[0], (unsigned long)banksPerChannel_, (unsigned long)pimidBanks, 1u << txBits_,
              (pimidBanks != banksPerChannel_) ? " -- MISMATCH: bank indices wrap modulo the Ramulator count" : "");
+        {   /* (1.14.21): simulation.dram_trace_out */
+            const char* tp = getenv("PIMID_DRAM_TRACE_OUT");
+            Ramulator::IDRAM* td = sys_->get_ifce<Ramulator::IDRAM>();
+            if (tp && tp[0] && td) {
+                const size_t tpl = strlen(tp);
+                const bool gz = tpl > 3 && strcmp(tp + tpl - 3, ".gz") == 0;
+                traceGz_ = gz;
+#ifdef PIMID_TRACE_GZ
+                traceF_ = gz ? openTraceGz(tp, &traceGzCookie_) : fopen(tp, "w");
+#else
+                if (gz) panic("DramEpochReplay %s: simulation.dram_trace_out %s ends in .gz but the build has no zlib", name, tp);
+                traceF_ = fopen(tp, "w");
+#endif
+                if (!traceF_) panic("DramEpochReplay %s: cannot open simulation.dram_trace_out %s", name, tp);
+                const int tckps = td->m_timing_vals("tCK_ps");
+                traceTckNs_ = tckps / 1000.0;
+                static const char* nm[6] = {"channel", "rank", "bankgroup", "bank", "row", "column"};
+                for (int k = 0; k < 6; ++k) trLv_[k] = td->m_levels.contains(nm[k]) ? (int)td->m_levels(nm[k]) : -1;
+                if (trLv_[1] < 0 && td->m_levels.contains("pseudochannel")) trLv_[1] = (int)td->m_levels("pseudochannel");
+                const char* cm = getenv("PIMID_DRAM_TRACE_COMMIT");
+                fprintf(traceF_, "# pimid DRAM request trace: one row per request as it enters the memory controller (after the network)\n");
+                fprintf(traceF_, "# part: %s\n", zinfo->hierarchy.dramTraceInfo[0] ? zinfo->hierarchy.dramTraceInfo : dimpl.c_str());
+                fprintf(traceF_, "# standard: %s; timing preset and speed grade: see the part line; tCK = %d ps\n", dimpl.c_str(), tckps);
+                fprintf(traceF_, "# address mapping: %s (the controller's decode of the physical address)\n", config["MemorySystem"]["AddrMapper"]["impl"].as<std::string>("").c_str());
+                fprintf(traceF_, "# t_ck: ticks of the replayed memory system's command clock (tCK), counted from the start of the replay; t_ns = t_ck x tCK\n");
+                fprintf(traceF_, "# refresh: all-bank (the controller's REFab, per rank)\n");
+                fprintf(traceF_, "# coordinates: ch, rank (HBM: pseudo-channel), bg, bank, row, col as the controller decodes them; -1: the standard has no such level; "
+                                 "at a placement at or below the chip the rank column counts one entity per chip of every physical rank (see part.json, physical.rank_coordinate); "
+                                 "col is a burst index (the device column divided by the prefetch size)\n");
+                fprintf(traceF_, "# src: the issuing PE (core id), or h<core> for a host request; seq: order of entry into the controller; roi: 1 inside the ROI\n");
+#ifdef PIMID_VERSION
+                fprintf(traceF_, "# pimid version %s", PIMID_VERSION);
+#else
+                fprintf(traceF_, "# pimid version unrecorded");
+#endif
+                fprintf(traceF_, "; commit %s\n", (cm && cm[0]) ? cm : "unrecorded (simulation.dram_trace_commit)");
+                {   // the controller and the buses, as the run has them
+                    const YAML::Node ctl = config["MemorySystem"]["Controller"];
+                    fprintf(traceF_, "# controller: %s; scheduler %s; row policy %s; refresh manager %s\n", ctl["impl"].as<std::string>("?").c_str(),
+                            ctl["Scheduler"]["impl"].as<std::string>("?").c_str(), ctl["RowPolicy"]["impl"].as<std::string>("none").c_str(),
+                            ctl["RefreshManager"]["impl"].as<std::string>("?").c_str());
+                    {   /* the controller's own numbers (the live object), not the defaults of its source */
+                        const std::string ci = sys_->pimid_controller_info();
+                        fprintf(traceF_, "# controller (live): %s\n", ci.empty() ? "this controller does not report its sizes" : ci.c_str());
+                    }
+                    fprintf(traceF_, "# queues: a request that finds its read or write buffer full waits at the door, in arrival order per channel and direction (the buffer sizes are on the controller line above)\n");
+                    fprintf(traceF_, "# write drain: write mode starts when the write buffer holds more than high x its size, or when no read waits, and ends below low x its size while a read waits (the thresholds are on the controller line above)\n");
+                    fprintf(traceF_, "# times: t_inject_ns = the request's stamp on the PE side, t_ctrl_ns = the tick it entered the controller (after the door queue), "
+                                     "t_done_ns = the controller completed it, t_done_pe_ns = the data back at the PE (stamp + the latency the PE was charged, network and bus waits included; -1 = not noted); "
+                                     "PIMID prices the network legs outside the controller replay, so t_ctrl - t_inject is the door-queue wait only\n");
+                    if (zinfo->hierarchy.busMask)
+                        fprintf(traceF_, "# buses: a bus level does NOT serve strictly first-come-first-served, in either model. Detailed: BusArbiter grants one flit per cycle "
+                                         "round-robin over its input ports (and over the virtual channels of a port); the first flit of a burst is held until the column, turnaround and "
+                                         "rank-switch spacing allows it, and another port's burst that is allowed goes first. Analytical: the calendar books each burst in the earliest slot "
+                                         "at or after its arrival that keeps the spacing to both neighbours, so a burst can fill a hole before one booked earlier; one phase's bursts are "
+                                         "booked in the order (arrival, element, count). Every bus has one lane, except the HBM pseudo-channel lanes (one per pseudo-channel). "
+                                         "The memory controller itself (see scheduler above) also reorders\n");
+                    else fprintf(traceF_, "# buses: off (every level a router)\n");
+                }
+                {   /* part.json beside the trace: the organisation and every timing of the part this run replays, read from the live part */
+                    std::string dir(tp);
+                    const size_t sl = dir.rfind('/');
+                    dir = (sl == std::string::npos) ? std::string(".") : dir.substr(0, sl);
+                    FILE* pj = fopen((dir + "/part.json").c_str(), "w");
+                    if (pj) {
+                        fprintf(pj, "{\n  \"standard\": \"%s\",\n  \"part\": \"%s\",\n  \"tCK_ps\": %d,\n", dimpl.c_str(),
+                                zinfo->hierarchy.dramTraceInfo[0] ? zinfo->hierarchy.dramTraceInfo : "", tckps);
+                        fprintf(pj, "  \"address_mapping\": \"%s\",\n", config["MemorySystem"]["AddrMapper"]["impl"].as<std::string>("").c_str());
+                        fprintf(pj, "  \"org\": {\n    \"levels\": {");
+                        for (int i = 0; i < (int)counts_.size(); ++i)
+                            fprintf(pj, "%s\"%s\": %d", i ? ", " : "", std::string(td->m_levels(i)).c_str(), counts_[i]);
+                        fprintf(pj, "},\n    \"device_width_bits\": %d,\n    \"channel_width_bits\": %d,\n    \"devices_per_rank\": %d,\n    \"burst_length_beats\": %d,\n    \"bytes_per_column_access\": %u\n  },\n",
+                                (int)td->m_organization.dq, (int)td->m_channel_width, (td->m_organization.dq > 0) ? (int)td->m_channel_width / (int)td->m_organization.dq : 0,
+                                (int)td->m_internal_prefetch_size, 1u << txBits_);
+                        fprintf(pj, "  \"physical\": {\"ranks_per_channel\": %u, \"chips_per_rank\": %u, \"placement_level\": %d, "
+                                    "\"rank_coordinate\": \"%s\"},\n",
+                                (unsigned)zinfo->hierarchy.ranksPerChannel, (unsigned)zinfo->hierarchy.chipsPerRank, (int)zinfo->hierarchy.placementLevel,
+                                (!foldedChannels_ && zinfo->hierarchy.placementLevel <= 3)
+                                    ? "the replay keeps every chip's banks as their own state (1.12.18): the rank coordinate and org.levels.rank count one entity per chip of every physical rank (ranks_per_channel x chips_per_rank), not the JEDEC ranks"
+                                    : "the physical rank");
+                        fprintf(pj, "  \"col\": {\"is\": \"burst index (device column / prefetch size): one value per column access\", \"device_columns\": %d, \"burst_columns\": %llu},\n",
+                                counts_[colIdx_], (unsigned long long)colCount_);
+                        fprintf(pj, "  \"timings_ck\": {");
+                        for (int i = 0; i < (int)td->m_timings.size(); ++i) {
+                            const std::string tn = std::string(td->m_timings(i));
+                            fprintf(pj, "%s\"%s\": %d", i ? ", " : "", tn.c_str(), (int)td->m_timing_vals(tn.c_str()));
+                        }
+                        fprintf(pj, "},\n  \"refresh\": \"all-bank\"\n}\n");
+                        fclose(pj);
+                    }
+                }
+                fprintf(traceF_, "t_inject_ns,t_ctrl_ns,t_ck,op,addr,ch,rank,bg,bank,row,col,src,seq,t_done_ns,t_done_pe_ns,roi\n");
+                fflush(traceF_);
+            }
+        }
         if (chipSplit_)
             info("[mem] %s: 1.12.18: PE placement at the chip tier or below -- each of the %u chips of a rank is its own Ramulator rank "
                  "(own bank state, rows, tRRD/tFAW; PE commands from the in-chip controller, no DIMM CA bus); a host request is replayed on all %u chips in "
@@ -406,7 +560,55 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
          name, configFile.c_str(), tck, ticksPerCycle_, numMIs_, burstsPerLine_);
 }
 
-DramEpochReplay::~DramEpochReplay() {}
+/* (1.14.21): the request is done: its row, with the coordinates the controller decoded and the tick it completed */
+void DramEpochReplay::traceDone(uint64_t id, uint64_t doneTick) {
+    auto ti = traceOpen_.find(id);
+    if (ti == traceOpen_.end()) return;
+    const TraceRow& t = ti->second;
+    char who[24];
+    if (t.host) snprintf(who, sizeof(who), "h%u", t.src); else snprintf(who, sizeof(who), "%u", t.src);
+    /* the PE-observed latency of this access (its cycles), when the PE interface has noted it: the data is back at the PE at the
+     * request's stamp plus that; -1 when it was not noted (it is noted when the access returns, before the controller completes) */
+    double peNs = -1.0;
+    {
+        std::lock_guard<std::mutex> g(tracePeMx_);
+        auto pe = tracePe_.find(((uint64_t)t.core << 40) | (t.pseq & ((1ull << 40) - 1)));
+        if (pe != tracePe_.end() && t.pseq) {
+            const double tpc = (t.mi < miTicksPerCycle_.size()) ? miTicksPerCycle_[t.mi] : ticksPerCycle_;
+            peNs = ((double)t.injTick + (double)pe->second * tpc) * traceTckNs_;
+            tracePe_.erase(pe);
+        }
+    }
+    char line[384];
+    snprintf(line, sizeof(line), "%.3f,%.3f,%llu,%c,0x%llx,%d,%d,%d,%d,%d,%d,%s,%llu,%.3f,%.3f,%d\n", t.injTick * traceTckNs_, t.tick * traceTckNs_, (unsigned long long)t.tick,
+            t.wr ? 'W' : 'R', (unsigned long long)t.addr, t.c[0], t.c[1], t.c[2], t.c[3], t.c[4], t.c[5], who, (unsigned long long)t.seq,
+            doneTick * traceTckNs_, peNs, t.roi ? 1 : 0);
+    /* the rows are written in the order the requests entered the controller (seq): a row waits here for the ones before it */
+    traceDoneRows_[t.seq] = line;
+    while (!traceDoneRows_.empty() && traceDoneRows_.begin()->first == traceNext_) {
+        fputs(traceDoneRows_.begin()->second.c_str(), traceF_);
+        traceDoneRows_.erase(traceDoneRows_.begin());
+        ++traceNext_;
+    }
+    if (!traceGz_) fflush(traceF_);   // plain file: every row is on disk at once; compressed: at the dump
+    traceRows_++; if (t.roi) traceRoiRows_++;
+    traceOpen_.erase(ti);
+}
+
+/* (1.14.21): the trace's rows so far reach the file: at every statistics dump, after the controller drained */
+void DramEpochReplay::traceFlush() {
+    if (!traceF_) return;
+    for (auto& kv : traceDoneRows_) { fputs(kv.second.c_str(), traceF_); traceNext_ = kv.first + 1; }   // rows behind a request still in flight
+    traceDoneRows_.clear();
+    fprintf(traceF_, "# rows %llu, inside the ROI %llu, still in flight %zu (written at a statistics dump; the last such line is the total)\n",
+            (unsigned long long)traceRows_, (unsigned long long)traceRoiRows_, traceOpen_.size());
+    fflush(traceF_);
+#ifdef PIMID_TRACE_GZ
+    if (traceGzCookie_) ((TraceGz*)traceGzCookie_)->flushBlock();
+#endif
+}
+
+DramEpochReplay::~DramEpochReplay() { if (traceF_) { fprintf(traceF_, "# rows %llu, inside the ROI %llu, still in flight %zu\n", (unsigned long long)traceRows_, (unsigned long long)traceRoiRows_, traceOpen_.size()); fclose(traceF_); } }
 
 uint32_t DramEpochReplay::addHostInterface(uint64_t hostFreqHz) {
     /* 1.12.18: see the header. The interface's latency is
@@ -613,6 +815,13 @@ void DramEpochReplay::record(uint64_t epoch, uint64_t stamp, uint32_t unit, uint
     t_recCore = ~0u; t_recHold = 0;
 }
 
+static thread_local uint64_t t_lastSeqV = 0;   // (1.14.21): the sequence the thread's last record got (the request trace's key)
+uint64_t DramEpochReplay::lastSeq() const { return t_lastSeqV; }
+void DramEpochReplay::tracePe(uint32_t core, uint64_t seq, uint64_t latCycles) {
+    std::lock_guard<std::mutex> g(tracePeMx_);
+    if (tracePe_.size() < 4000000) tracePe_[((uint64_t)core << 40) | (seq & ((1ull << 40) - 1))] = latCycles;
+}
+
 void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, uint32_t ch, bool isWrite, uint32_t mi, uint8_t shadow, uint32_t grp) {
     futex_lock(&lock_);
     /* 1.12.17 cut mode: a record for an epoch the cut has already folded (a
@@ -642,7 +851,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
     }
     if (rc.core < kRecCores && syncP_ && syncP_[rc.core].exchange(0, std::memory_order_relaxed)) rc.sync = 1;   // (1.12.189)
     if (rc.core < kRecCores && seqA_) {   // (1.12.216): see settleMark
-        rc.seq = ++seqA_[rc.core];
+        rc.seq = ++seqA_[rc.core]; t_lastSeqV = rc.seq;
         if (roiMarked_ && stamp > maxS_[rc.core]) maxS_[rc.core] = stamp;
     }
     if (clOn() && roiMarked_ && rc.core != ~0u && rc.core < kRecCores) {
@@ -984,18 +1193,23 @@ uint32_t DramEpochReplay::serviceLatencyCut(uint32_t mi, uint64_t epoch, uint64_
     const bool newerFed = fedE != ~0ull && (it == carried_.begin() || std::prev(it)->first < fedE);
     uint64_t e0 = ~0ull, n0 = 0;   // (1.12.153): the epoch read and its request count, for the price window
     uint64_t nPart = 0;
-    if (newerFed && (v = partialMean(fedE, sl, &nPart)) > 0) {
+    GarnetNetwork* gnf = zinfo->garnetNetwork;   // (load pricing) an epoch the network found overloaded is not priced from: its queueing is the flood's backlog
+    auto flooded = [&](uint64_t ee) { return gnf && gnf->epochOverloaded(ee); };
+    if (newerFed && !flooded(fedE) && (v = partialMean(fedE, sl, &nPart)) > 0) {
         partial_++;
         if (fedE != r) stale_++;
         e0 = fedE;
         n0 = nPart;   // the requests the partial mean is over (its completed and its aged ones)
     } else if (it != carried_.begin()) {
         --it;
-        if (it->first != r) stale_++;
-        if (sl < it->second.size()) v = it->second[sl];
-        e0 = it->first;
-        auto w = winCnt_.find(e0);
-        n0 = (w != winCnt_.end() && sl < w->second.size()) ? w->second[sl] : 0;
+        while (flooded(it->first) && it != carried_.begin()) --it;   // the newest epoch within capacity
+        if (!flooded(it->first)) {
+            if (it->first != r) stale_++;
+            if (sl < it->second.size()) v = it->second[sl];
+            e0 = it->first;
+            auto w = winCnt_.find(e0);
+            n0 = (w != winCnt_.end() && sl < w->second.size()) ? w->second[sl] : 0;
+        }
     }
     /* (1.12.153): the price window -- the request-weighted mean over the epoch read and the
      * priceWindow() - 1 finalized epochs before it (an interface idle in the epoch read weighs its carried value
@@ -1007,6 +1221,7 @@ uint32_t DramEpochReplay::serviceLatencyCut(uint32_t mi, uint64_t epoch, uint64_
         uint32_t k = 1;
         for (auto w = winSum_.lower_bound(e0); w != winSum_.begin() && k < W; k++) {
             --w;
+            if (flooded(w->first)) continue;
             auto wc = winCnt_.find(w->first);
             if (sl < w->second.size() && wc != winCnt_.end()) {
                 s += (double)w->second[sl]; c += (double)wc->second[sl];
@@ -1015,7 +1230,15 @@ uint32_t DramEpochReplay::serviceLatencyCut(uint32_t mi, uint64_t epoch, uint64_
         v = std::max<uint32_t>(1, (uint32_t)(s / c + 0.5));   // (1.12.189): see partialMean
     }
     /* (1.12.189): the closed loop -- see compBin_ */
+    const uint32_t vBeforeCl = v;
     if (v == 0 && clOn() && roiMarked_ && sl < compBin_.size()) v = compBin_[sl].last;
+    {   // debug-only (PIMID_DEBUG_CHECKS): the first priced reads of each early epoch, the source of their price
+        static const bool dbgP = (getenv("PIMID_DEBUG_CHECKS") != nullptr);
+        static std::map<uint64_t, int> shownP;
+        if (dbgP && epoch <= 60 && shownP[epoch]++ < 2)
+            fprintf(stderr, "DRAMPRICE epoch %llu read r %llu e0 %lld price %u (%s) slot %u\n", (unsigned long long)epoch, (unsigned long long)r,
+                    e0 == ~0ull ? -1ll : (long long)e0, v, vBeforeCl ? "epoch mean" : (v ? "closed-loop last completion" : "none: the analytical bootstrap"), sl);
+    }
     while (carried_.size() > 1 && carried_.begin()->first + 16 < r && std::next(carried_.begin())->first <= r)
             carried_.erase(carried_.begin());
     futex_unlock(&lock_);
@@ -1878,11 +2101,19 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
     const int typeId = r.wr ? Ramulator::Request::Type::Write : Ramulator::Request::Type::Read;
     for (; w.b < burstsPerLine_; ++w.b) {
         const uint64_t id = w.id;
-        auto cb = [this, id](Ramulator::Request&) {
+        auto cb = [this, id](Ramulator::Request& rq) {
             auto it = inflight_.find(id);
             if (it == inflight_.end()) return;
             Inflight& f = it->second;
+            if (traceF_) {   // (1.14.21): the coordinates of the request's first burst
+                auto ti = traceOpen_.find(id);
+                if (ti != traceOpen_.end() && !ti->second.have) {
+                    ti->second.have = true;
+                    for (int k = 0; k < 6; ++k) if (trLv_[k] >= 0 && trLv_[k] < (int)rq.addr_vec.size()) ti->second.c[k] = rq.addr_vec[(size_t)trLv_[k]];
+                }
+            }
             if (f.remaining > 1) { f.remaining--; return; }
+            if (traceF_) traceDone(id, curTick_ + 1);   // (1.14.21)
             const uint64_t lat = (curTick_ + 1 > f.issueTick) ? (curTick_ + 1 - f.issueTick) : 1;
             /* 1.12.18: in the interface's own cycles (a host interface: host cycles) */
             const double tpc = (f.mi < miTicksPerCycle_.size()) ? miTicksPerCycle_[f.mi] : ticksPerCycle_;
@@ -1969,6 +2200,13 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             inflight_[w.id].dmab = r.dmab;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
             inflight_[w.id].pfg = w.pfg; inflight_[w.id].pfTag = r.pfTag; inflight_[w.id].pfr = r.pf != 0;
+            if (traceF_ && !r.shadow && traceRows_ < 2000000) {   // (1.14.21): the request has entered the controller
+                TraceRow t;
+                t.seq = traceSeq_++; t.tick = curTick_; t.addr = r.addr; t.src = r.core; t.host = isHostMi(r.mi); t.wr = r.wr != 0;
+                t.injTick = w.target; t.core = r.core; t.pseq = r.seq; t.mi = r.mi;
+                t.roi = roiMarked_ && !w.out;
+                traceOpen_[w.id] = t;
+            }
             if (pumCell_ && !par()) {
                 inflight_[w.id].bank = pKey;
                 pumOut_[pKey]++;
@@ -3811,6 +4049,7 @@ void DramEpochReplay::finalize() {
         else dbgOpen = sys_->pimid_close_all_banks();
     }
     futex_unlock(&lock_);
+    traceFlush();   // (1.14.21)
     if (dbgClose) info("[mem] %s: (debug) precharge-all at the end: %d command(s); a second pass found %d rank(s) with a bank open", name_.c_str(), dbgN, dbgOpen);
     if (doorRecs_ > 0 && !doorReported_) {   // 1.12.18 (drain the lag)
         doorReported_ = true;

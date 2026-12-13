@@ -1,0 +1,29 @@
+# PE-side address translation with replayable faults: a PE's first touch of a page no element has touched costs the walk, then the
+# fault's report, service and replay times, then a second walk. SE mode has no kernel to time, so `fault_config.service_ns` has no
+# default and is required with `faults: replay`; the 2,000 ns here is an example value, not a measured driver or runtime figure:
+# replace it with the figure of the system you study. stream_triad first touches the pages of its output array inside the ROI
+# (the other two arrays are written before it), so those pages, and only those, fault.
+workload:
+  binary: benchmarks/pim_kernels/stream_triad/stream_triad
+  args: ["--size", "65536"]
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+          translation:
+            enabled: true
+            faults: replay
+            fault_config: { report_ns: 200, service_ns: 2000, replay_ns: 200 }
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: HBM3
+      noc:
+        model: analytical

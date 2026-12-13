@@ -785,6 +785,7 @@ struct TopoParsed {
     std::map<uint32_t, int> router_level;                  // (1.12.230): rlevel lines
     std::map<int, std::pair<long, int>> pipe_of_level;     // (1.12.230): pipe lines: level -> (stages, line)
     std::set<int> bus_levels;                              // (1.12.259): bus lines: the levels whose routers are shared buses
+    std::map<int, BusArbiter::DramRules> bus_rules;        // (1.14.21): the standard's column rules of a bus level, from its bus line
 };
 
 /* (1.12.230): read and check a CUSTOM file; refuses a malformed pipe line, and a pipe line for a level no router sits
@@ -848,6 +849,24 @@ void topoParse(const std::string& filename, TopoParsed& t)
             if (!(iss >> slv) || !topoInt(slv, lv) || lv < 0 || lv > 6)
                 topoFail(filename, lineno, "expected 'bus <level>' with a hierarchy level 0 .. 6, got '" + line + "'");
             t.bus_levels.insert((int)lv);
+            /* (1.14.21): "bus <level> rr N rw N wr N ww N srr N srw N swr N sww N lanes N": the DRAM bus's column
+             * rules in network cycles (rr: read then read ... sww: a write after a write from another rank) */
+            std::string k, sv;
+            while (iss >> k >> sv) {
+                long v = 0;
+                if (!topoInt(sv, v) || v < 0)
+                    topoFail(filename, lineno, "bus " + slv + ": '" + k + "' needs a count of cycles, got '" + sv + "'");
+                BusArbiter::DramRules& r = t.bus_rules[(int)lv];
+                r.on = true;
+                r.level = (int)lv;
+                if (k == "occ") r.occ = (int)v; else
+                if (k == "rr") r.gap[0][0] = (int)v; else if (k == "rw") r.gap[0][1] = (int)v;
+                else if (k == "wr") r.gap[1][0] = (int)v; else if (k == "ww") r.gap[1][1] = (int)v;
+                else if (k == "srr") r.swgap[0][0] = (int)v; else if (k == "srw") r.swgap[0][1] = (int)v;
+                else if (k == "swr") r.swgap[1][0] = (int)v; else if (k == "sww") r.swgap[1][1] = (int)v;
+                else if (k == "lanes") r.lanes = (int)(v > 0 ? v : 1);
+                else topoFail(filename, lineno, "bus " + slv + ": unknown field '" + k + "'");
+            }
         } else if (token == "pipe") {
             std::string slv, sst, extra;
             iss >> slv >> sst;
@@ -1014,6 +1033,7 @@ TopologyBuilders::buildFromFile(const std::string& filename,
             rp.width = width;
             BusArbiter* bus = new BusArbiter(rp);
             bus->setUpDown(true);
+            { auto br = t.bus_rules.find(lvlOf(i)); if (br != t.bus_rules.end()) bus->setDramRules(br->second); }   // (1.14.21)
             result.routers.push_back(bus);
         } else if (is_tree) {
             // up*/down* deadlock-free router (VC-class separation).

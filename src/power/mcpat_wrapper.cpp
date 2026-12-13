@@ -1245,6 +1245,9 @@ struct ResultBlob {
     int num_trunks;
     McPATWrapper::TrunkDie trunks[kMaxTrunks];
     McPATWrapper::PowerMetrics trunk_power;
+    /* (1.14.21) power.component_table: what the child replaced (zero records without a table). */
+    int num_ct;
+    McPATWrapper::CtRecord ct[McPATWrapper::kMaxCtRecords];
     // After this struct, num_noc_levels * sizeof(PowerMetrics) bytes follow.
 };
 constexpr McPATWrapper::ComponentType kComponentOrder[ResultBlob::kNumComponents] = {
@@ -1260,7 +1263,7 @@ constexpr McPATWrapper::ComponentType kComponentOrder[ResultBlob::kNumComponents
 /* 1.11.57 (latent C012): the blob's format stamp. Bump it whenever the layout
  * of ResultBlob changes, so a file written by a different build is rejected
  * rather than reinterpreted. */
-constexpr uint64_t kResultBlobMagic = 0x50494D4944425036ULL;  // "PIMIDBP6" (1.12.18: + clock_power, + link_readback; + per-die trunks)
+constexpr uint64_t kResultBlobMagic = 0x50494D4944425037ULL;  // "PIMIDBP7" (1.12.18: + clock_power, + link_readback; + per-die trunks; (1.14.21) + component-table records)
 
 /* FNV-1a over raw bytes. Not a cryptographic hash and does not need to be:
  * its job is to make two DIFFERENT input sets collide with negligible
@@ -1477,6 +1480,15 @@ uint64_t McPATWrapper::inputFingerprint() const {
     f(pg_spec_.r_shared_cache); f(pg_spec_.have_shared_cache);
     f(static_cast<int>(device_profile_));
 
+    /* (1.14.21) power.component_table: part of the question the McPAT child answers; hashed only when a table is
+     * bound, so a run without one hashes as before. */
+    if (ct_) {
+        f(ct_->fingerprint());
+        f(ct_host_);
+        f(ct_node_);
+        for (const auto& a : ct_assign_) { f(a.entry); f(a.inst); }
+    }
+
     return f.h;
 }
 
@@ -1505,6 +1517,10 @@ void McPATWrapper::computePower() {
      * are the same field. Must precede inputFingerprint() so the parent and
      * the child hash the same node. */
     clampTechNodeForCacti();
+
+    /* (1.14.21) power.component_table: which table entry takes which component of this run, decided here in the
+     * parent (a refused combination stops the run before the McPAT child starts). Nothing without a table. */
+    resolveComponentTable();
 
     /* 1.11.60: THE ONE PASS THAT MAY SPEAK.
      *
@@ -1636,6 +1652,8 @@ void McPATWrapper::computePower() {
             for (const auto& t : trunk_dies_)
                 if (blob.num_trunks < ResultBlob::kMaxTrunks) blob.trunks[blob.num_trunks++] = t;
             blob.trunk_power = trunk_power_;
+            blob.num_ct = static_cast<int>(std::min<size_t>(ct_records_.size(), McPATWrapper::kMaxCtRecords));   // (1.14.21)
+            for (int k = 0; k < blob.num_ct; k++) blob.ct[k] = ct_records_[(size_t)k];
             blob.core_ifu_w = blob.core_lsu_w = blob.core_mmu_w = 0.0;
             blob.core_exu_w = blob.core_pipe_w = blob.core_undiff_w = 0.0;
             blob.core_btb_area_mm2 = blob.core_bpt_area_mm2 = blob.core_bp_w = 0.0;
@@ -1885,6 +1903,15 @@ void McPATWrapper::computePower() {
     link_readback_        = blob.link_readback;   // 1.12.18
     trunk_dies_.assign(blob.trunks, blob.trunks + std::max(0, std::min(blob.num_trunks, (int)ResultBlob::kMaxTrunks)));   // PIMID 1.12.18
     trunk_power_          = blob.trunk_power;
+    /* (1.14.21) what the component table replaced, and which NoC instance rows carry a mark */
+    ct_records_.assign(blob.ct, blob.ct + std::max(0, std::min(blob.num_ct, McPATWrapper::kMaxCtRecords)));
+    ct_level_marks_.assign(noc_levels_.size(), std::string());
+    for (const auto& r : ct_records_)
+        if (ct_ && r.inst >= 0 && r.inst < (int)ct_level_marks_.size() && r.entry >= 0 && r.entry < (int)ct_->entries.size()) {
+            std::string& m = ct_level_marks_[(size_t)r.inst];
+            if (!m.empty()) m += ", ";
+            m += ct_->entries[(size_t)r.entry].name;
+        }
     core_ifu_w_    = blob.core_ifu_w;      // 1.9.36
     core_lsu_w_    = blob.core_lsu_w;
     core_mmu_w_    = blob.core_mmu_w;
@@ -1993,6 +2020,11 @@ void McPATWrapper::computePower() {
                   << " mm^2, runtime " << core_bp_w_ << " W" << std::endl;
     }
     mcpat_total_area_mm2_ = blob.total_area_mm2;
+    {   /* (1.14.21) arrays priced outside McPAT that belong to the core (addExtraArray: the PEs' TLBs and walk caches when they
+         * translate): their area joins the core's and the total. Nothing is added when there are none. */
+        const double xa = extraAreaMm2(ComponentType::CORE);
+        if (xa > 0.0) { mcpat_core_area_mm2_ += xa; mcpat_total_area_mm2_ += xa; }
+    }
 
     noc_level_power_.clear();
     if (blob.num_noc_levels > 0) {
@@ -2012,6 +2044,7 @@ void McPATWrapper::computePower() {
 
     std::cout << "[McPATWrapper] Power analysis complete" << std::endl;
     std::cout << "  Total Power: " << system_power_.total_power << " W" << std::endl;
+    printComponentTableLines();   // (1.14.21) nothing without a table
 }
 
 void McPATWrapper::extractResults() {
@@ -2280,6 +2313,7 @@ void McPATWrapper::extractResults() {
      *     unreachable. The check is also two-sided now -- a near-zero gated
      *     endpoint (the failure mode that actually shipped) warns just like
      *     an inverted one. */
+    double noc_pg_scale = 1.0;   // (1.14.21) the NoC's gating scale, for the component table's arbiter share
     {
         auto applyPG = [&](ComponentType t, double r) -> double {
             if (r <= 0.0) return 1.0;
@@ -2320,6 +2354,7 @@ void McPATWrapper::extractResults() {
         if (pg_cache) applyPG(ComponentType::L3_CACHE, r_sc);
         if (pg_spec_.pg_noc) {
             double s = applyPG(ComponentType::NOC, pg_spec_.r_noc);
+            noc_pg_scale = s;   // (1.14.21)
             /* 1.11.16: the per-level NoC breakdown must ride the same scale
              * or the printed levels sum to the pre-gating leakage while the
              * aggregate shows the post-gating figure -- the aggregate-vs-
@@ -2332,6 +2367,11 @@ void McPATWrapper::extractResults() {
         }
         if (pg_spec_.pg_mc)   applyPG(ComponentType::MEMORY_CONTROLLER, pg_spec_.r_mc);
     }
+
+    /* (1.14.21) power.component_table: the table's numbers replace the model's here, after the power gating (the
+     * table's values are final) and before the totals below are summed, so every total, both ledger checks and the
+     * area follow. A run without a table skips this. */
+    applyComponentTable(noc_pg_scale);
 
     /* System total.
      * 1.11.56: sum ONLY the components the described system
@@ -2440,7 +2480,372 @@ void McPATWrapper::extractResults() {
         peak_dyn += peakDynamic(mcpat_processor_->clk_trunk, "per-die clock trunk");
         peak_leak += peakLeakage(mcpat_processor_->clk_trunk, "per-die clock trunk");
     }
+    peak_leak += ct_peak_leak_delta_w_;   // (1.14.21) the leakage the component table changed (its peak dynamic is the model's)
     peak_power_ = peak_dyn + peak_leak;
+}
+
+//=============================================================================
+// (1.14.21) power.component_table -- external per-component numbers
+//=============================================================================
+/* A table (component_table.h) names components of the power model and gives their area, leakage and dynamic energy per
+ * event. Where an entry matches a component this wrapper prices, the table's value REPLACES the model's value for it:
+ *  - the model value is the value the model reported for that component (after the DRAM-process factors and the power
+ *    gating, as it entered the totals), so a part of a component (the PE's SRAM, a bus's arbiter) is a share or a
+ *    difference of reported values and the totals change by exactly (table - model);
+ *  - the table value is final: the area factor (and the pitch penalty), the dynamic and leakage factors of the DRAM
+ *    process and the power-gating residency are not applied to it;
+ *  - a field the entry leaves out keeps the model's value; the table has no say in the model's timing.
+ * Where it runs: extractResults() (the McPAT child), after the gating and before the totals are summed. The parent
+ * resolves which entry takes which component before forking (resolveComponentTable), and prints what the child
+ * replaced (printComponentTableLines).
+ * Not re-derived from the table's area: the clock trunk, the lengths of the buses and links (sized from the model's
+ * areas), and the peak dynamic power (the table has no peak activity). Peak power follows by the leakage difference. */
+void McPATWrapper::setComponentTable(const ComponentTable* table, bool host_side, const std::string& node) {
+    ct_ = (table && !table->empty()) ? table : nullptr;
+    ct_host_ = host_side;
+    ct_node_ = node;
+    ct_assign_.clear();
+    ct_records_.clear();
+    ct_level_marks_.clear();
+    power_computed_ = false;
+}
+
+/* The wrapper's PE class as the table names it. */
+static int ctPeClassOf(McPATWrapper::DeviceProfile p) {
+    return p == McPATWrapper::DeviceProfile::DEVICE_ALU ? 0 : (p == McPATWrapper::DeviceProfile::OOO ? 2 : 1);
+}
+
+void McPATWrapper::resolveComponentTable() {
+    ct_assign_.clear();
+    if (!ct_) return;
+    const auto& E = ct_->entries;
+    auto refuse = [&](const std::string& msg) {
+        std::cerr << "[component table] FATAL: " << msg << " (table " << ct_->path << ")" << std::endl;
+        std::exit(2);
+    };
+    auto nodeOk = [&](const CtEntry& e) { return e.node.empty() || e.node == ct_node_; };
+    // detail of an entry: one named instance outranks any other entry; otherwise the qualifiers are counted
+    auto spec = [](const CtEntry& e) {
+        return (e.instance.empty() ? 0 : 100) + (e.level >= 0 ? 1 : 0) + (e.ports >= 0 ? 1 : 0) + (e.node.empty() ? 0 : 1);
+    };
+    auto take = [&](int idx, int inst) { ct_assign_.push_back({idx, inst}); ct_->matched[(size_t)idx] = 1; };
+
+    // the PE: the entry of the part, a node-qualified entry before a general one
+    if (!ct_host_ && componentIsDescribed(ComponentType::CORE)) {
+        const int pc = ctPeClassOf(device_profile_);
+        int slot[3] = {-1, -1, -1};   // the whole PE, its logic, its SRAM
+        for (size_t i = 0; i < E.size(); ++i) {
+            const CtEntry& e = E[i];
+            const int k = (e.cls == CtClass::PE_WHOLE) ? 0 : (e.cls == CtClass::PE_LOGIC) ? 1 : (e.cls == CtClass::PE_SRAM) ? 2 : -1;
+            if (k < 0 || e.pe_class != pc || !nodeOk(e)) continue;
+            if (slot[k] < 0 || spec(e) > spec(E[(size_t)slot[k]])) slot[k] = (int)i;
+        }
+        if (slot[0] >= 0 && (slot[1] >= 0 || slot[2] >= 0))
+            refuse("'" + E[(size_t)slot[0]].name + "' (the whole PE) and '" +
+                   E[(size_t)(slot[1] >= 0 ? slot[1] : slot[2])].name + "' name the same PE: give the whole PE, or its logic and SRAM");
+        for (int k = 0; k < 3; ++k) if (slot[k] >= 0) take(slot[k], -1);
+    }
+
+    // the NoC instances: a level's router classes, network interfaces, links, bus wire and bus arbiter
+    if (!ct_host_ && !noc_levels_.empty()) {
+        for (size_t i = 0; i < noc_levels_.size(); ++i) {
+            const NoCLevelConfig& c = noc_levels_[i];
+            const int lvl = (c.name.size() >= 3 && c.name[0] == 'L' && c.name[1] >= '0' && c.name[1] <= '6' && c.name[2] == '_')
+                          ? c.name[1] - '0' : -1;
+            const bool ni = c.name.size() > 3 && c.name.compare(c.name.size() - 3, 3, "_ni") == 0;
+            std::vector<CtClass> roles;
+            if (c.type == 0) {                       // a bus: its wire, and its arbiter when it has one
+                roles.push_back(CtClass::NOC_LINK);
+                if (c.bus_arbiter_ports > 1) roles.push_back(CtClass::NOC_BUS_ARBITER);
+            } else if (c.routers_present) {
+                roles.push_back(ni ? CtClass::NOC_NI : CtClass::NOC_ROUTER);
+            } else {
+                roles.push_back(CtClass::NOC_LINK);  // a links-only instance
+            }
+            for (CtClass role : roles) {
+                int best = -1;
+                bool tie = false;
+                for (size_t j = 0; j < E.size(); ++j) {
+                    const CtEntry& e = E[j];
+                    if (e.cls != role || !nodeOk(e)) continue;
+                    if (e.level >= 0 && e.level != lvl) continue;
+                    if (!e.instance.empty() && e.instance != c.name) continue;
+                    if (e.ports >= 0 && (role != CtClass::NOC_ROUTER || e.ports != c.input_ports)) continue;
+                    if (best < 0 || spec(e) > spec(E[(size_t)best])) { best = (int)j; tie = false; }
+                    else if (spec(e) == spec(E[(size_t)best])) tie = true;
+                }
+                if (tie)
+                    refuse("two entries of equal detail name '" + c.name + "' (" + E[(size_t)best].name +
+                           "): give one of them a level, ports, instance or node qualifier the other lacks");
+                if (best >= 0) take(best, (int)i);
+            }
+        }
+    }
+
+    // the host-device bridge's link controller: each end of the link prices its own, so a host wrapper and a device
+    // wrapper both take the entry (a node qualifier picks one end)
+    if (componentIsDescribed(ComponentType::PCIE)) {
+        int best = -1;
+        for (size_t j = 0; j < E.size(); ++j) {
+            const CtEntry& e = E[j];
+            if (e.cls != CtClass::BRIDGE_HOST_DEVICE || !nodeOk(e)) continue;
+            if (best < 0 || spec(e) > spec(E[(size_t)best])) best = (int)j;
+        }
+        if (best >= 0) take(best, -1);
+    }
+}
+
+/* The accesses the PE's instruction and data stores answer in this run, as the XML hands them to McPAT: the
+ * instruction store of an ALU element is read once per instruction, a cache-based element's L1I at its fetch width
+ * (the chunks zsim counted); the data store is the scratchpad, or the L1D read and write counts. */
+double McPATWrapper::peSramAccesses() const {
+    if (config_.l1i_size_bytes == 0)
+        return static_cast<double>(total_instructions_) +
+               (config_.pe_spm_bytes > 0 ? static_cast<double>(spm_reads_ + spm_writes_) : 0.0);
+    uint64_t i = l1i_reads_;
+    if (config_.device_scope && l1i_fetch_present_ && l1i_fetch_bytes_ > 0 && l1i_fetch_bytes_ < (int)config_.cache_line_bytes &&
+        config_.cache_line_bytes % l1i_fetch_bytes_ == 0)
+        i = l1i_fetch_chunks_;
+    return static_cast<double>(i) + static_cast<double>(l1d_reads_) + static_cast<double>(l1d_writes_);
+}
+
+void McPATWrapper::applyComponentTable(double noc_pg_scale) {
+    ct_records_.clear();
+    ct_peak_leak_delta_w_ = 0.0;
+    if (!ct_ || ct_assign_.empty() || !mcpat_processor_) return;
+    const Processor& P = *mcpat_processor_;
+    const auto& E = ct_->entries;
+    const bool long_channel = (config_.longer_channel_device != 0);
+    auto need = [](double v, const char* what) {
+        if (!std::isfinite(v))
+            throw std::runtime_error(std::string("FATAL: component table: a non-finite ") + what + " in the model value it replaces");
+    };
+    // the model's values as reported before any replacement: replacements of one run do not read one another
+    const PowerMetrics core0 = component_power_[ComponentType::CORE];
+    const PowerMetrics pcie0 = component_power_[ComponentType::PCIE];
+    const std::vector<PowerMetrics> noc0 = noc_level_power_;
+    const double core_area0 = mcpat_core_area_mm2_;
+    const double pcie_area0 = mcpat_pcie_area_mm2_;
+
+    for (const auto& as : ct_assign_) {
+        const CtEntry& e = E[(size_t)as.entry];
+        if (static_cast<int>(ct_records_.size()) >= kMaxCtRecords)
+            throw std::runtime_error("FATAL: component table: more than " + std::to_string(kMaxCtRecords) +
+                                     " replaced components; narrow an entry with a level, ports or node qualifier");
+        CtRecord r{};
+        r.entry = as.entry; r.inst = as.inst; r.cls = static_cast<int>(e.cls);
+        r.has_area = e.has_area; r.has_leak = e.has_leak; r.has_dyn = e.has_dyn;
+        r.area_factor = 1.0;
+        double m_area = 0.0, m_sub = 0.0, m_gate = 0.0, m_dyn = 0.0;   // the model's value of the part, totals over its instances
+        double count = 0.0, events = 0.0, window = 0.0;
+        double clk_dyn = 0.0, clk_leak = 0.0;
+        PowerMetrics* comp = nullptr;          // the component the part belongs to
+        PowerMetrics* level = nullptr;         // and its NoC instance row
+        double* area_sum = nullptr;            // the component's cached area
+        ComponentType ct = ComponentType::CORE;
+
+        switch (e.cls) {
+        case CtClass::PE_WHOLE: case CtClass::PE_LOGIC: case CtClass::PE_SRAM: {
+            if (P.cores.empty()) continue;
+            const Core& c0 = *P.cores[0];
+            ct = ComponentType::CORE; comp = &component_power_[ct]; area_sum = &mcpat_core_area_mm2_;
+            /* The SRAM arrays' share of the core, from McPAT's own sub-objects of one core (raw, before any factor).
+             * The DRAM-process factors, the pitch penalty and the gating scale a whole core uniformly, so the share
+             * holds on the value the model reported. */
+            double s_area = 0.0, s_sub = 0.0, s_gate = 0.0, s_dyn = 0.0;
+            auto arr = [&](const Component& c) {
+                s_area += c.area.get_area();
+                s_sub  += long_channel ? c.power.readOp.longer_channel_leakage : c.power.readOp.leakage;
+                s_gate += c.power.readOp.gate_leakage;
+                s_dyn  += c.rt_power.readOp.dynamic;
+            };
+            if (c0.ifu) arr(c0.ifu->icache);
+            if (c0.lsu) arr(c0.lsu->dcache);
+            const double c_area = c0.area.get_area();
+            const double c_sub  = long_channel ? c0.power.readOp.longer_channel_leakage : c0.power.readOp.leakage;
+            const double c_gate = c0.power.readOp.gate_leakage;
+            const double c_dyn  = c0.rt_power.readOp.dynamic;
+            auto share = [](double a, double b) { return (b > 0.0) ? std::min(1.0, std::max(0.0, a / b)) : 0.0; };
+            const double fa = share(s_area, c_area), fs = share(s_sub, c_sub), fg = share(s_gate, c_gate), fd = share(s_dyn, c_dyn);
+            const double w_area = core_area0, w_sub = core0.subthreshold_leakage, w_gate = core0.gate_leakage, w_dyn = core0.runtime_dynamic;
+            if (e.cls == CtClass::PE_SRAM)       { m_area = fa * w_area; m_sub = fs * w_sub; m_gate = fg * w_gate; m_dyn = fd * w_dyn; }
+            else if (e.cls == CtClass::PE_WHOLE) { m_area = w_area; m_sub = w_sub; m_gate = w_gate; m_dyn = w_dyn; }
+            else { m_area = (1.0 - fa) * w_area; m_sub = (1.0 - fs) * w_sub; m_gate = (1.0 - fg) * w_gate; m_dyn = (1.0 - fd) * w_dyn; }
+            count = static_cast<double>(config_.num_cores);
+            window = c0.executionTime;
+            events = (e.cls == CtClass::PE_SRAM) ? peSramAccesses() : static_cast<double>(total_instructions_);
+            const double raw_total = c_area * static_cast<double>(P.procdynp.numCore);
+            if (raw_total > 0.0) r.area_factor = P.core.area.get_area() / raw_total;   // what the model scaled the PE's area by
+            if (e.cls != CtClass::PE_SRAM) {   // the core's clock network is part of its logic
+                const PowerMetrics& ck = clock_power_[ComponentType::CORE];
+                clk_dyn = ck.runtime_dynamic; clk_leak = ck.total_leakage;
+            }
+            break;
+        }
+        case CtClass::NOC_ROUTER: case CtClass::NOC_NI: case CtClass::NOC_LINK: case CtClass::NOC_BUS_ARBITER: {
+            const int i = as.inst;
+            if (i < 0 || i >= P.numNOC || i >= static_cast<int>(noc0.size())) continue;
+            const NoC& nc = *P.nocs[(size_t)i];
+            const NoCLevelConfig& cfg = noc_levels_[(size_t)i];
+            ct = ComponentType::NOC; comp = &component_power_[ct]; level = &noc_level_power_[(size_t)i]; area_sum = &mcpat_noc_area_mm2_;
+            const double fold = P.procdynp.homoNOC ? static_cast<double>(P.procdynp.numNOC) : 1.0;
+            const double nodes = static_cast<double>(nc.nocdynp.total_nodes);
+            window = nc.nocdynp.executionTime;
+            const PowerMetrics& ip = noc0[(size_t)i];
+            const double inst_area = nc.area.get_area() * 1e-6 * fold;
+            /* the bus arbiter's part of the instance: raw per access and per bus, with the factors processor.cc
+             * applies to a NoC on the memory die (dynamic, subthreshold and gate leakage) and the NoC's gating scale */
+            double a_sub = 0.0, a_gate = 0.0, a_dyn = 0.0;
+            if (nc.bus_arb_exist && nc.bus_arb) {
+                const bool fam = (P.XML->sys.dram_periph_family == 1) && P.XML->sys.NoC[i].on_dram_die;
+                const double fdy = fam ? P.XML->sys.dram_periph_dyn : 1.0;
+                const double fle = fam ? P.XML->sys.dram_periph_leak : 1.0;
+                const double fga = fam ? ((P.XML->sys.dram_periph_gate_leak > 0.0) ? P.XML->sys.dram_periph_gate_leak : fle) : 1.0;
+                const Component& ab = *nc.bus_arb;
+                a_dyn  = (window > 0.0) ? ab.rt_power.readOp.dynamic / window * fdy : 0.0;
+                a_sub  = (!fam && long_channel ? ab.power.readOp.longer_channel_leakage : ab.power.readOp.leakage) * nodes * fle * noc_pg_scale;
+                a_gate = ab.power.readOp.gate_leakage * nodes * fga;
+            }
+            const double link_acc = nc.link_is_tsv
+                ? std::max(0.0, static_cast<double>(P.XML->sys.NoC[i].tsv_die_crossings))
+                : ((P.XML->sys.NoC[i].link_traversals >= 0) ? static_cast<double>(P.XML->sys.NoC[i].link_traversals)
+                                                            : static_cast<double>(nc.rtp_stats.readAc.access));
+            if (e.cls == CtClass::NOC_BUS_ARBITER) {
+                m_area = 0.0; m_sub = a_sub; m_gate = a_gate; m_dyn = a_dyn;   // CACTI gives the arbiter no area
+                count = nodes; events = static_cast<double>(nc.rtp_stats.readAc.access);
+            } else {
+                m_area = inst_area; m_sub = ip.subthreshold_leakage; m_gate = ip.gate_leakage; m_dyn = ip.runtime_dynamic;
+                if (cfg.type == 0) { m_sub -= a_sub; m_gate -= a_gate; m_dyn -= a_dyn; }   // a bus: its wire is what is left of the instance
+                if (e.cls == CtClass::NOC_LINK) {
+                    count = static_cast<double>(nc.nocdynp.global_linked_ports) * nodes; events = link_acc;
+                } else {
+                    count = nodes; events = static_cast<double>(nc.rtp_stats.readAc.access);
+                }
+                if (window > 0.0) {   // the instance's clock network is inside its model value (family transform already applied)
+                    clk_dyn  = nc.clk.rt_power.readOp.dynamic / window;
+                    clk_leak = nc.clk.power.readOp.leakage + nc.clk.power.readOp.gate_leakage;
+                }
+            }
+            break;
+        }
+        case CtClass::BRIDGE_HOST_DEVICE: {
+            if (!P.pcie) continue;
+            ct = ComponentType::PCIE; comp = &component_power_[ct]; area_sum = &mcpat_pcie_area_mm2_;
+            m_area = pcie_area0; m_sub = pcie0.subthreshold_leakage; m_gate = pcie0.gate_leakage; m_dyn = pcie0.runtime_dynamic;
+            count = static_cast<double>(pcie_stats_.number_units);
+            window = (config_.core_clock_mhz > 0.0) ? static_cast<double>(total_cycles_) / (config_.core_clock_mhz * 1e6) : 0.0;
+            events = pcie_stats_.transferred_bytes * (e.event == "bit" ? 8.0 : 1.0);
+            break;
+        }
+        }
+        need(m_area, "area"); need(m_sub + m_gate, "leakage"); need(m_dyn, "dynamic power");
+
+        const double m_leak = m_sub + m_gate;
+        const double n_area = e.has_area ? count * e.area_mm2 : m_area;
+        const double n_leak = e.has_leak ? count * e.leak_mw * 1e-3 : m_leak;
+        double n_dyn = m_dyn;
+        if (e.has_dyn) {
+            if (!(window > 0.0))
+                throw std::runtime_error("FATAL: component table: '" + e.name + "' gives a dynamic energy but the run has no window to turn it into power");
+            n_dyn = events * e.dyn_pj * 1e-12 / window;
+        }
+        r.count = count; r.events = events; r.window_s = window;
+        r.model_area_mm2 = m_area; r.new_area_mm2 = n_area;
+        r.model_leak_w = m_leak;   r.new_leak_w = n_leak;
+        r.model_dyn_w = m_dyn;     r.new_dyn_w = n_dyn;
+        r.clk_dyn_w = e.has_dyn ? clk_dyn : 0.0; r.clk_leak_w = e.has_leak ? clk_leak : 0.0;
+
+        // the differences, into the component, its NoC instance row, its area and the totals that follow
+        const double d_sub = e.has_leak ? (n_leak - m_sub) : 0.0;
+        const double d_gate = e.has_leak ? -m_gate : 0.0;
+        const double d_dyn = n_dyn - m_dyn;
+        const double d_area = n_area - m_area;
+        auto bump = [&](PowerMetrics& p) {
+            p.subthreshold_leakage += d_sub;
+            p.gate_leakage += d_gate;
+            p.total_leakage = p.subthreshold_leakage + p.gate_leakage;
+            p.runtime_dynamic += d_dyn;
+            p.total_dynamic = p.runtime_dynamic;
+            p.total_power = p.total_dynamic + p.total_leakage;
+        };
+        if (comp) bump(*comp);
+        if (level) bump(*level);
+        if (area_sum) *area_sum += d_area;
+        mcpat_total_area_mm2_ += d_area;
+        ct_peak_leak_delta_w_ += (n_leak - m_leak);
+        // the clock network line is a share of the component: what was inside the replaced value comes off it
+        if (e.has_dyn || e.has_leak) {
+            PowerMetrics& ck = clock_power_[ct];
+            if (e.has_dyn) { ck.runtime_dynamic = std::max(0.0, ck.runtime_dynamic - clk_dyn); ck.total_dynamic = ck.runtime_dynamic; }
+            if (e.has_leak) { ck.total_leakage = std::max(0.0, ck.total_leakage - clk_leak); ck.subthreshold_leakage = std::max(0.0, ck.subthreshold_leakage - clk_leak); }
+            ck.total_power = ck.total_dynamic + ck.total_leakage;
+        }
+        if (e.cls == CtClass::BRIDGE_HOST_DEVICE && e.has_dyn) {   // the table's value covers the PHY term too
+            link_readback_.phy_w = 0.0;
+            link_readback_.phy_joules = 0.0;
+        }
+        ct_records_.push_back(r);
+    }
+}
+
+/* One line per replaced component (group): the model's value, the table's, and the table's source. Stdout of the
+ * parent; the child's is the null device. */
+void McPATWrapper::printComponentTableLines() const {
+    if (!ct_) return;
+    for (const auto& r : ct_records_) {
+        if (r.entry < 0 || r.entry >= static_cast<int>(ct_->entries.size())) continue;
+        const CtEntry& e = ct_->entries[(size_t)r.entry];
+        std::ostringstream o;
+        o << std::setprecision(6);
+        o << "  [component table] " << (ct_node_.empty() ? std::string() : ct_node_ + ": ") << ComponentTable::describe(e);
+        if (r.inst >= 0 && r.inst < static_cast<int>(noc_levels_.size())) o << " -> " << noc_levels_[(size_t)r.inst].name;
+        o << " (" << r.count << " instance(s)):";
+        if (r.has_area) {
+            o << " area model " << r.model_area_mm2 << " mm^2, table " << r.new_area_mm2 << " mm^2";
+            if (r.area_factor != 1.0)
+                o << " (the model's includes its area factor " << r.area_factor << "; not applied to the table's)";
+            o << ";";
+        }
+        if (r.has_leak)
+            o << " leakage model " << r.model_leak_w * 1e3 << " mW, table " << r.new_leak_w * 1e3 << " mW;";
+        if (r.has_dyn)
+            o << " dynamic model " << r.model_dyn_w * 1e3 << " mW, table " << r.new_dyn_w * 1e3 << " mW ("
+              << e.dyn_pj << " pJ x " << r.events << " " << e.event << " over " << r.window_s << " s);";
+        o << " source: " << e.source;
+        std::cout << o.str() << std::endl;
+    }
+}
+
+bool McPATWrapper::componentOverridden(ComponentType t) const {
+    for (const auto& r : ct_records_) {
+        const CtClass c = static_cast<CtClass>(r.cls);
+        const bool pe = (c == CtClass::PE_WHOLE || c == CtClass::PE_LOGIC || c == CtClass::PE_SRAM);
+        const bool noc = (c == CtClass::NOC_ROUTER || c == CtClass::NOC_NI || c == CtClass::NOC_LINK || c == CtClass::NOC_BUS_ARBITER);
+        if ((pe && t == ComponentType::CORE) || (noc && t == ComponentType::NOC) ||
+            (c == CtClass::BRIDGE_HOST_DEVICE && t == ComponentType::PCIE))
+            return true;
+    }
+    return false;
+}
+
+/* The breakdown row of a component names what the table replaced in it. */
+void McPATWrapper::printComponentTableMark(ComponentType t) const {
+    if (!ct_ || !componentOverridden(t)) return;
+    std::string what;
+    for (const auto& r : ct_records_) {
+        if (r.entry < 0 || r.entry >= static_cast<int>(ct_->entries.size())) continue;
+        const std::string& n = ct_->entries[(size_t)r.entry].name;
+        const CtClass c = static_cast<CtClass>(r.cls);
+        const bool pe = (c == CtClass::PE_WHOLE || c == CtClass::PE_LOGIC || c == CtClass::PE_SRAM);
+        const bool noc = (c == CtClass::NOC_ROUTER || c == CtClass::NOC_NI || c == CtClass::NOC_LINK || c == CtClass::NOC_BUS_ARBITER);
+        if (!((pe && t == ComponentType::CORE) || (noc && t == ComponentType::NOC) ||
+              (c == CtClass::BRIDGE_HOST_DEVICE && t == ComponentType::PCIE)))
+            continue;
+        if (what.find(n) != std::string::npos) continue;
+        if (!what.empty()) what += ", ";
+        what += n;
+    }
+    std::cout << "    [component table] includes numbers from the table (" << ct_->path << ") for: " << what << std::endl;
 }
 
 //=============================================================================
@@ -2577,7 +2982,10 @@ void McPATWrapper::printDetailedResults() const {
                                  ? (cfg.link_kind == 1 ? " TSV links" : " links")   /* 1.12.18 */
                                  : " NoC")) << "):"
                       << "  " << pm.runtime_dynamic << "W dynamic, "
-                      << pm.total_leakage << "W leakage" << std::endl;
+                      << pm.total_leakage << "W leakage";
+            if (i < ct_level_marks_.size() && !ct_level_marks_[i].empty())   // (1.14.21)
+                std::cout << "  [component table: " << ct_level_marks_[i] << "]";
+            std::cout << std::endl;
         }
     }
 
@@ -2690,13 +3098,14 @@ void McPATWrapper::printComponentBreakdown() const {
         pimid::debugStream(std::cout) << "      clock network UNGATED dynamic (reference, in no total): "
                   << ((iu != clock_ungated_w_.end()) ? iu->second : 0.0) << " W" << std::endl;
     };
-    auto print_component = [&print_clock](const std::string& name, const PowerMetrics& power,
+    auto print_component = [this, &print_clock](const std::string& name, const PowerMetrics& power,
                                            ComponentType t) {
         std::cout << "  " << name << ":" << std::endl;
         std::cout << "    Dynamic: " << power.runtime_dynamic << " W" << std::endl;
         std::cout << "    Leakage: " << power.total_leakage << " W" << std::endl;
         std::cout << "    Total: " << power.total_power << " W" << std::endl;
         print_clock(t);
+        printComponentTableMark(t);   // (1.14.21) a row with numbers from the component table says so
     };
 
     /* 1.11.29: report the system the USER DEFINED. The scope is

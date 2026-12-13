@@ -48,7 +48,7 @@ HAS_MPI := $(shell command -v $(MPICXX) >/dev/null 2>&1 && echo yes || echo no)
 
 .PHONY: all clean serial omp mpi
 
-all: serial omp pum
+all: serial omp pum cppk
 ifeq ($(HAS_MPI),yes)
 all: mpi
 else
@@ -98,7 +98,8 @@ PUM_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32 \
             $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32 \
             $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum \
             $(OUT)bfs$(SUBDIRARG)/bfs_pum \
-            $(OUT)pum_micro$(SUBDIRARG)/pum_micro
+            $(OUT)pum_micro$(SUBDIRARG)/pum_micro \
+            $(OUT)pum_micro$(SUBDIRARG)/pum_micro_scalar
 
 pum: $(PUM_BINS)
 
@@ -120,11 +121,17 @@ $(OUT)bfs$(SUBDIRARG)/bfs_pum: $(BENCHDIR)bfs/bfs_pum.c $(KERNEL_HDRS) $(BENCHDI
 $(OUT)pum_micro$(SUBDIRARG)/pum_micro: $(BENCHDIR)pum_micro/pum_micro.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
 	@mkdir -p $(OUT)pum_micro$(SUBDIRARG)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
+# (1.14.21) the scalar twin of pum_micro: the unmodified kernel the PuM inference detector is checked against
+$(OUT)pum_micro$(SUBDIRARG)/pum_micro_scalar: $(BENCHDIR)pum_micro/pum_micro_scalar.c $(KERNEL_HDRS)
+	@mkdir -p $(OUT)pum_micro$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
 # (1.14.19) the multi-PE PuM kernels: an OpenMP variant per kernel
 # (one PuM operation per thread on that PE) and an MPI variant per rank.
 PUM_OMP_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_omp \
-                $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum_omp
+                $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum_omp \
+                $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_omp \
+                $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_omp
 PUM_MPI_BINS := $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_mpi
 omp: $(PUM_OMP_BINS)
 mpi: $(PUM_MPI_BINS)
@@ -134,9 +141,34 @@ $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_omp: $(BENCHDIR)vector_add/vecto
 $(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_pum_omp: $(BENCHDIR)stream_triad/stream_triad_i32_pum_omp.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
 	@mkdir -p $(OUT)stream_triad$(SUBDIRARG)
 	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $@ $<
+# (1.14.21) the scalar OpenMP twins of the two PuM OpenMP kernels (the unmodified kernels pim.pe.pum.infer is checked against)
+$(OUT)vector_add$(SUBDIRARG)/vector_add_i32_omp: $(BENCHDIR)vector_add/vector_add_i32_omp.c $(KERNEL_HDRS)
+	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $@ $<
+$(OUT)stream_triad$(SUBDIRARG)/stream_triad_i32_omp: $(BENCHDIR)stream_triad/stream_triad_i32_omp.c $(KERNEL_HDRS)
+	@mkdir -p $(OUT)stream_triad$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $@ $<
 $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_mpi: $(BENCHDIR)vector_add/vector_add_i32_pum_mpi.c $(KERNEL_HDRS) $(BENCHDIR)../include/pimid_pum.h
 	@mkdir -p $(OUT)vector_add$(SUBDIRARG)
 	$(MPICXX) $(CXXFLAGS) $(MPI_INC) $(LDFLAGS) -o $@ $< $(MPI_LDFLAGS)
+
+# (1.14.21) the C++ kernels (std::unordered_map, std::list): hash_map and linked_list, each serial and OpenMP, with
+# several kinds of access (iterate or lookup; sequential or random order). `make cppk` builds them.
+CPP_KERNELS := hash_map linked_list
+CPP_BINS := $(foreach k,$(CPP_KERNELS),$(OUT)$(k)$(SUBDIRARG)/$(k) $(OUT)$(k)$(SUBDIRARG)/$(k)_omp)
+.PHONY: cppk
+cppk: $(CPP_BINS)
+define CPP_RULE
+$(OUT)$(1)$(SUBDIRARG)/$(1): $(BENCHDIR)$(1)/$(1).cpp $(KERNEL_HDRS)
+	@mkdir -p $(OUT)$(1)$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $$@ $$<
+$(OUT)$(1)$(SUBDIRARG)/$(1)_omp: $(BENCHDIR)$(1)/$(1)_omp.cpp $(KERNEL_HDRS)
+	@mkdir -p $(OUT)$(1)$(SUBDIRARG)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) $(LDFLAGS) -o $$@ $$<
+endef
+$(foreach k,$(CPP_KERNELS),$(eval $(call CPP_RULE,$(k))))
+# `make clean` removes these binaries too: they join MICRO_BINS, which the clean rule's file list names.
+MICRO_BINS += $(CPP_BINS)
 
 clean:
 	rm -f $(SERIAL_BINS) $(OMP_BINS) $(MPI_BINS) $(MICRO_BINS) $(PUM_BINS) $(PUM_OMP_BINS) $(PUM_MPI_BINS)

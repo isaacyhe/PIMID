@@ -2,7 +2,8 @@
 #
 # gen_configs.sh -- Generate all PIM kernel YAML config files.
 #
-# 9 benchmarks x 3 variants (serial, omp, mpi) x 4 tiers (tiny, small, medium, large) = 108 configs.
+# 9 benchmarks x 3 variants (serial, omp, mpi) x 4 tiers (tiny, small, medium, large) = 108 configs, and (1.14.21)
+# hash_map and linked_list: serial and omp, 4 tiers, 2 modes each = 32 more.
 #
 
 set -euo pipefail
@@ -20,7 +21,7 @@ COUNT=0
 #   args_string: YAML list contents, e.g. '"--size", "1024"'
 # ---------------------------------------------------------------------------
 emit_yaml() {
-    local dir="$1" name="$2" variant="$3" tier="$4" args_str="$5" max_instrs="$6"
+    local dir="$1" name="$2" variant="$3" tier="$4" args_str="$5" max_instrs="$6" sfx="${7:-}"
 
     # Build filename
     local fname
@@ -38,6 +39,9 @@ emit_yaml() {
         mpi_medium)    fname="${name}_mpi_medium.yaml" ;;
         mpi_large)     fname="${name}_mpi_large.yaml" ;;
     esac
+
+    # (1.14.21) an optional seventh word names a mode of the kernel in the file name (hash_map_tiny_lookup.yaml)
+    if [ -n "$sfx" ]; then fname="${fname%.yaml}${sfx}.yaml"; fi
 
     local binary_suffix=""
     [ "$variant" = "omp" ] && binary_suffix="_omp"
@@ -176,5 +180,34 @@ gen_all_tier "$D" "$N" tiny   '"--lines", "4096", "--steps", "2000"'       $MAX_
 gen_all_tier "$D" "$N" small  '"--lines", "65536", "--steps", "10000"'     $MAX_SMALL
 gen_all_tier "$D" "$N" medium '"--lines", "262144", "--steps", "20000"'    $MAX_MEDIUM
 gen_all_tier "$D" "$N" large  '"--lines", "1048576", "--steps", "50000"'   $MAX_LARGE
+
+# ===== hash_map and linked_list ===== (1.14.21) (C++ kernels, serial and omp: each rank of an MPI program would build a
+# table of its own). Objects are 64 B in 96 B nodes: 1,024 / 16,384 / 65,536 / 262,144 objects = 96 KiB / 1.5 MiB / 6 MiB / 24 MiB.
+gen_so_tier() {
+    local dir="$1" name="$2" tier="$3" args_str="$4" max_instrs="$5" sfx="${6:-}"
+    for variant in serial omp; do
+        emit_yaml "$dir" "$name" "$variant" "$tier" "$args_str" "$max_instrs" "$sfx"
+    done
+}
+D="${SCRIPT_DIR}/hash_map"
+N="hash_map"
+gen_so_tier "$D" "$N" tiny   '"--objects", "1024", "--passes", "5"'       $MAX_TINY
+gen_so_tier "$D" "$N" small  '"--objects", "16384", "--passes", "5"'      $MAX_SMALL
+gen_so_tier "$D" "$N" medium '"--objects", "65536", "--passes", "5"'      $MAX_MEDIUM
+gen_so_tier "$D" "$N" large  '"--objects", "262144", "--passes", "5"'     $MAX_LARGE
+gen_so_tier "$D" "$N" tiny   '"--mode", "lookup", "--objects", "1024", "--lookups", "2000"'      $MAX_TINY   _lookup
+gen_so_tier "$D" "$N" small  '"--mode", "lookup", "--objects", "16384", "--lookups", "20000"'    $MAX_SMALL  _lookup
+gen_so_tier "$D" "$N" medium '"--mode", "lookup", "--objects", "65536", "--lookups", "20000"'    $MAX_MEDIUM _lookup
+gen_so_tier "$D" "$N" large  '"--mode", "lookup", "--objects", "262144", "--lookups", "50000"'   $MAX_LARGE  _lookup
+D="${SCRIPT_DIR}/linked_list"
+N="linked_list"
+gen_so_tier "$D" "$N" tiny   '"--objects", "1024", "--passes", "5"'       $MAX_TINY
+gen_so_tier "$D" "$N" small  '"--objects", "16384", "--passes", "5"'      $MAX_SMALL
+gen_so_tier "$D" "$N" medium '"--objects", "65536", "--passes", "5"'      $MAX_MEDIUM
+gen_so_tier "$D" "$N" large  '"--objects", "262144", "--passes", "5"'     $MAX_LARGE
+gen_so_tier "$D" "$N" tiny   '"--order", "random", "--objects", "1024", "--passes", "5"'      $MAX_TINY   _random
+gen_so_tier "$D" "$N" small  '"--order", "random", "--objects", "16384", "--passes", "5"'     $MAX_SMALL  _random
+gen_so_tier "$D" "$N" medium '"--order", "random", "--objects", "65536", "--passes", "5"'     $MAX_MEDIUM _random
+gen_so_tier "$D" "$N" large  '"--order", "random", "--objects", "262144", "--passes", "5"'    $MAX_LARGE  _random
 
 echo "Generated ${COUNT} YAML config files."

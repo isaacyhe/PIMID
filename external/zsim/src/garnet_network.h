@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -35,6 +37,7 @@
 #include "GarnetNetwork.hh"
 #include "NetworkInterface.hh"
 #include "Router.hh"
+#include "BusArbiter.hh"   // (1.14.21): the DRAM buses' counters
 #include "CommonTypes.hh"
 #include "gem5_compat/mem/ruby/network/MessageBuffer.hh"
 #include "gem5_compat/mem/ruby/slicc_interface/Message.hh"
@@ -375,7 +378,35 @@ private:
      * cumulative -- see Router.hh); *Tot_ is the ROI-window total. */
     std::vector<double> rtrXbarSeen_, rtrBufRdSeen_, rtrBufWrSeen_;
     std::vector<uint64_t> rtrXbarTot_, rtrBufRdTot_, rtrBufWrTot_;
+    std::vector<gem5::ruby::garnet::BusArbiter::DramCounters> busBase_;   // (1.14.21): the DRAM buses' counters at roi_begin
+    /* (1.14.21): read the buses' counters at roi_begin; the report is the difference. Caller holds garnetLock_. */
+    void snapBusArbitersLocked_() {
+        busBase_.clear();
+        if (!garnetInitialized_ || !garnetNet_) return;
+        const int n = garnetNet_->getNumRouters();
+        busBase_.assign((size_t)n, gem5::ruby::garnet::BusArbiter::DramCounters());
+        for (int i = 0; i < n; i++) {
+            auto* b = dynamic_cast<gem5::ruby::garnet::BusArbiter*>(garnetNet_->getRouterAt(i));
+            if (b && b->hasDramRules()) busBase_[(size_t)i] = b->dramCounters();
+        }
+    }
 #endif
+    /* (1.14.21): per-level counters of the DRAM's shared buses, and of the routers around them, for both network models
+     * (written only when the run has buses: noc.levels_from_part / noc.levels.<level>.kind). Messages by kind that crossed
+     * a node of the level are counted at the access (both models); the detailed model's bus time (flits, column slots,
+     * turnaround, waiting) is read from the bus arbiters, the analytical model's from its calendars (noteBusBurst). */
+    struct BusLvStats {
+        std::atomic<uint64_t> reqRd{0}, reqWr{0}, reqCtrl{0};   // read-data, write-data and control messages that crossed a node of the level
+        std::atomic<uint64_t> flits{0}, dataFlits{0};           // flits they made there (analytical model; the detailed buses count their own)
+        std::atomic<uint64_t> slot{0}, turnRw{0}, turnWr{0}, turnRank{0}, wait{0}, waitN{0}, maxWait{0};   // analytical calendars, device cycles
+    };
+    BusLvStats busLv_[7];
+    uint32_t busFine_ = 1;   // (1.14.21): the analytical calendars count in 1/busFine_ device cycle (slot, turnaround, wait, burst time)
+    std::map<int, uint64_t> busNodes_[7];   // the analytical calendars' nodes that carried a burst, per level: node -> data flit cycles
+    std::mutex busNodesMx_;
+    uint32_t busMask_ = 0;
+    uint64_t (*busElapsedFn_)() = nullptr;   // the ROI's elapsed device cycles, for the buses' utilisation
+    void (*busFlushFn_)() = nullptr;         // books the last phase's data bursts before the report
 
     // Lock for thread-safe direct Garnet access from multiple PE-MIs
     lock_t garnetLock_;
@@ -934,7 +965,7 @@ public:
      * (src -> dst) + a data response (dst -> src); a write: a data request +
      * a control ack -- each flitised and counted at its own size. The MPI
      * message packets stay data. */
-    struct BatchAccess { uint32_t src, dst; uint64_t cycle; uint8_t ctrl = 0; };
+    struct BatchAccess { uint32_t src, dst; uint64_t cycle; uint8_t ctrl = 0; uint32_t busTag = 0; uint8_t req = 0; };   // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
     // Published rolling one-way avg latency (lock-free read by all PE threads).
@@ -1016,6 +1047,25 @@ private:
     uint64_t lastFoldCut_ = 0;
     uint64_t lateRecs_ = 0, lateEpochPkts_ = 0, staleReads_ = 0, keyedReads_ = 0;
     std::map<uint64_t, std::map<uint64_t, std::pair<uint64_t, uint64_t>>> epochPairAcc_;
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> prevPairAcc_;   // (1.14.21) the previous epoch's per-pair sums, for the damped variant 2
+    /* ---- load pricing (the default; simulation.det_load_pricing: false restores the epoch-lagged mean-latency pricing).
+     * The measured mean latency of an epoch whose accesses were priced too cheap is a flood's backlog, not the latency
+     * of a closed loop (a PE has one access out): charged to the accesses two epochs later it throttles them, the
+     * network empties, the next epoch measures an idle network and the cycle repeats. From the epoch's measured load
+     * (the busiest link's or bus's service over the epoch, the PEs' own access cycle) a closed-loop price is computed
+     * per epoch: the wait at which the offered load equals the capacity (an integral step on the price actually
+     * charged), and an overloaded epoch's latencies are published at the pair's unloaded latency plus that wait.
+     * An epoch within capacity publishes its measured means unchanged. */
+    bool loadPricing_ = []{ const char* d = getenv("PIMID_DET_LOAD_PRICING"); return !(d && atoi(d) == 0); }();
+    bool loadDbg_ = (getenv("PIMID_DEBUG_CHECKS") != nullptr);   // the measurement runs (and prints) with the old feedback too
+    struct EpochLoad { std::vector<uint64_t> edge, seg, bus; std::map<uint32_t, uint64_t> req; };
+    std::map<uint64_t, EpochLoad> epochLoad_;
+    std::unordered_map<uint64_t, uint32_t> l0_;     // pair -> the lowest mean any epoch measured for it: its unloaded latency
+    std::map<uint64_t, double> chargedWait_;        // epoch -> record-weighted mean excess over the unloaded latency the published price carries
+    std::vector<uint64_t> loadLastEdge_, loadLastSeg_, loadLastBus_;
+    uint64_t epochDevCycles_ = 0, tmPricedUpTo_ = 0;
+    std::set<uint64_t> floodEpochs_;   // the epochs priced from the model (overloaded, or still carrying a backlog); epochLock_
+    double loadBacklog_ = 0.0;   // the bottleneck's unserved work (network cycles) an overloaded epoch left behind: the replay carries it into the next epochs' latencies
     uint64_t frozenEpochsPublished_ = 0;
 
     // PIMID_INJ_DUMP census: per-source totals, accumulated under batchLock_ so
@@ -1061,9 +1111,9 @@ public:
      * Thread-safe (uses batchLock_).
      */
     void recordBatchAccess(uint32_t src, uint32_t dst, uint64_t cycle,
-                           bool ctrl = false) {
+                           bool ctrl = false, uint32_t busTag = 0, bool req = false) {
         futex_lock(&batchLock_);
-        phaseBatch_.push_back({src, dst, cycle, (uint8_t)(ctrl ? 1 : 0)});
+        phaseBatch_.push_back({src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, (uint8_t)(req ? 1 : 0)});
         // PIMID_INJ_DUMP=<path>: order-independent census of everything injected,
         // to separate "the runs execute different accesses" from "the runs bin the
         // same accesses into different phases". Per source node: count, and sums
@@ -1135,6 +1185,8 @@ public:
      */
     void foldByCut(uint64_t cut, uint32_t pl) {
         futex_lock(&batchLock_);
+        if (pl > 0) epochDevCycles_ = (uint64_t)pl * (detEpochPhases_ > 0 ? detEpochPhases_ : 1);   // (load pricing)
+        uint64_t tmStepTo = ~0ull;
         size_t dbgIn = phaseBatch_.size();
         for (auto& a : phaseBatch_) {
             uint64_t p = (pl > 0) ? a.cycle / pl : 0;
@@ -1146,6 +1198,7 @@ public:
             const uint64_t ePl = (uint64_t)(pl > 0 ? pl : 1) * (detEpochPhases_ > 0 ? detEpochPhases_ : 1);
             const uint64_t nE = (cut == ~0ull) ? ~0ull : cut / ePl;
             if (nE > tmFoldedEpochs_.load(std::memory_order_relaxed)) tmFoldedEpochs_.store(nE, std::memory_order_release);
+            tmStepTo = nE;
         }
         phaseBatch_.clear();
         // PIMID_FOLD_DEBUG=1: per-fold trace of the consistent cut and the pending
@@ -1181,6 +1234,7 @@ public:
         }
         for (auto& kv : buckets)
             runBatchDrain_(std::move(kv.second), kv.first);
+        tmPriceEpochs_(tmStepTo);   // (load pricing) the thread-MPI epochs the drain just completed
     }
 
     /* The region's cold start (simulation.roi_start: cold), after the records made before the region were replayed:
@@ -1192,6 +1246,7 @@ public:
         if (pairLat_) for (size_t i = 0; i < pairCells_(); ++i) pairLat_[i].store(0, std::memory_order_relaxed);
         batchAvgLatency_.store(0, std::memory_order_relaxed);
         epochAvgLat_.clear(); tmPairAcc_.clear(); tmSnaps_.clear(); epochPairAcc_.clear(); snaps_.clear();
+        epochLoad_.clear(); l0_.clear(); chargedWait_.clear(); tmPricedUpTo_ = 0; loadBacklog_ = 0.0; floodEpochs_.clear();   // (load pricing)
         bootSnap_ = FrozenSnap();
         anyPublished_ = false; lastPublishedEpoch_ = 0;
         futex_unlock(&epochLock_);
@@ -1209,6 +1264,7 @@ public:
         for (size_t i = 0; pairLat_ && i < bootSnap_.pair.size(); ++i) bootSnap_.pair[i] = pairLat_[i].load(std::memory_order_relaxed);
         bootSnap_.avg = batchAvgLatency_.load(std::memory_order_relaxed);
         epochPairAcc_.clear(); epochAvgLat_.clear(); snaps_.clear();
+        epochLoad_.clear(); l0_.clear(); chargedWait_.clear(); loadBacklog_ = 0.0; floodEpochs_.clear();   // (load pricing)
         anyPublished_ = false; lastPublishedEpoch_ = 0;
         cutAxis_ = true;
         futex_unlock(&epochLock_);
@@ -1283,16 +1339,34 @@ public:
         const uint64_t lastEpoch = (lastCompletePhase + 1) / E - 1;   // epochs 0..lastEpoch are complete
         futex_lock(&epochLock_);
         ensurePairTable_();
+        /* (1.14.21): simulation.det_feedback_damping, an experiment (default 0 = off = the epoch's own pair means): 1 = a
+         * pair's published latency is the mean of its previous published value and this epoch's mean (half-weight
+         * update); 2 = the count-weighted mean of this epoch and the one before. */
+        static const int damp = []{ const char* d = getenv("PIMID_DET_FEEDBACK_DAMP"); return d ? atoi(d) : 0; }();
+        static const bool dbgE = getenv("PIMID_DEBUG_CHECKS") != nullptr;
         while (!epochPairAcc_.empty() && epochPairAcc_.begin()->first <= lastEpoch) {
             auto it = epochPairAcc_.begin();
-            uint64_t sum = 0, cnt = 0;
+            priceStep_(it->first, it->second, 2, 2, 0.7);   // (load pricing) priced from the epoch two back
+            uint64_t sum = 0, cnt = 0, pubSum = 0, pubN = 0;
             for (const auto& kv : it->second) {
                 sum += kv.second.first; cnt += kv.second.second;
                 if (!pairLat_ || kv.second.second == 0) continue;
                 const uint32_t ps = (uint32_t)((kv.first >> 32) & 0x7fffffffu), pd = (uint32_t)(kv.first & 0xffffffffu);
                 if (ps >= pairLatN_ || pd >= pairLatN_) continue;
-                pairLat_[pairIdx_(ps, pd, (kv.first & kPairCtrlKey) != 0)].store((uint32_t)(kv.second.first / kv.second.second), std::memory_order_relaxed);
+                auto& cell = pairLat_[pairIdx_(ps, pd, (kv.first & kPairCtrlKey) != 0)];
+                uint32_t nv = (uint32_t)(kv.second.first / kv.second.second);
+                if (damp == 1) { const uint32_t ov = cell.load(std::memory_order_relaxed); if (ov) nv = (ov + nv) / 2; }
+                else if (damp == 2) {
+                    auto pv = prevPairAcc_.find(kv.first);
+                    if (pv != prevPairAcc_.end() && pv->second.second)
+                        nv = (uint32_t)((kv.second.first + pv->second.first) / (kv.second.second + pv->second.second));
+                }
+                cell.store(nv, std::memory_order_relaxed);
+                pubSum += nv; pubN++;
             }
+            if (damp == 2) prevPairAcc_ = it->second;
+            if (dbgE) fprintf(stderr, "EPOCHLAT epoch %llu records %llu mean %.1f published pairs %llu pair-mean %.1f damp %d\n", (unsigned long long)it->first,
+                              (unsigned long long)cnt, cnt ? (double)sum / (double)cnt : 0.0, (unsigned long long)pubN, pubN ? (double)pubSum / (double)pubN : 0.0, damp);
             if (cnt) batchAvgLatency_.store((uint32_t)(sum / cnt), std::memory_order_relaxed);
             frozenEpochsPublished_++;
             if (cutAxis_) {   // 1.12.18: the epoch's snapshot, read by key
@@ -1330,6 +1404,124 @@ private:
         futex_lock(&epochLock_);
         auto& acc = tmPairAcc_[epoch];
         for (const auto& kv : pp) { auto& a = acc[kv.first]; a.first += kv.second.first; a.second += kv.second.second; }
+        futex_unlock(&epochLock_);
+    }
+    /* (load pricing) a pair's zero-load latency, device cycles: injection + hops x (router + link) + ejection */
+    uint32_t zeroLoad_(uint64_t key) const {
+        const uint32_t s = (uint32_t)((key >> 32) & 0x7fffffffu), d = (uint32_t)(key & 0xffffffffu);
+        if (s == d || s >= numNodes_ || d >= numNodes_) return 0;
+        const uint64_t cyc = (uint64_t)injectionLatency_ * 2 + (uint64_t)getHopCount(s, d) * (routerLatency_ + linkLatency_);
+        return (uint32_t)fabToDev_(cyc);
+    }
+    uint32_t& l0Of_(uint64_t key, uint32_t observed) {
+        auto it = l0_.find(key);
+        if (it == l0_.end()) { const uint32_t z = zeroLoad_(key); it = l0_.emplace(key, (z > 0 && z < observed) ? z : observed).first; }
+        else if (observed < it->second) it->second = observed;
+        return it->second;
+    }
+    /* (load pricing) the load the batch just drained put on the links and buses, and the PEs that issued it: added to its epoch. */
+    void loadAccumulate_(uint64_t phaseNum, const std::vector<BatchAccess>& batch, const std::map<uint64_t, uint32_t>& pairMin) {
+        if (!loadPricing_ && !loadDbg_) return;
+        const uint64_t E = detEpochPhases_ > 0 ? detEpochPhases_ : 1;
+        futex_lock(&epochLock_);
+        for (const auto& kv : pairMin) l0Of_(kv.first, kv.second);
+        uint64_t ep = phaseNum / E;
+        if (cutAxis_ && anyPublished_ && ep <= lastPublishedEpoch_) ep = lastPublishedEpoch_ + 1;
+        EpochLoad& L = epochLoad_[ep];
+        for (const auto& a : batch) if (a.req && a.src != a.dst) L.req[a.src]++;
+        auto diff = [](const std::vector<uint64_t>& cur, std::vector<uint64_t>& last, std::vector<uint64_t>& acc) {
+            if (last.size() < cur.size()) last.resize(cur.size(), 0);
+            if (acc.size() < cur.size()) acc.resize(cur.size(), 0);
+            for (size_t i = 0; i < cur.size(); ++i) { acc[i] += (cur[i] >= last[i]) ? cur[i] - last[i] : cur[i]; last[i] = cur[i]; }
+        };
+        for (const auto& a : batch)
+            if (a.src != a.dst && a.src < numNodes_ && a.dst < numNodes_) addPathService_(a.src, a.dst, a.ctrl != 0, L.edge, L.seg);
+#ifdef HAVE_GARNET
+        if (busMask_ && garnetNet_ && garnetInitialized_) {   // the buses' column-rate slots, per lane
+            const int n = garnetNet_->getNumRouters();
+            std::vector<uint64_t> cur((size_t)n * 8, 0);
+            for (int i = 0; i < n; ++i) {
+                auto* b = dynamic_cast<gem5::ruby::garnet::BusArbiter*>(garnetNet_->getRouterAt(i));
+                if (b && b->hasDramRules()) for (int l = 0; l < 8; ++l) cur[(size_t)i * 8 + (size_t)l] = b->dramLaneSlot(l);
+            }
+            diff(cur, loadLastBus_, L.bus);
+        }
+#endif
+        futex_unlock(&epochLock_);
+    }
+    /* (load pricing) one epoch's controller step; epochLock_ held. acc: pair -> (sum of latencies, count) of the epoch, rewritten
+     * to the published price when the epoch was overloaded. chargedFrom..chargedTo: the epochs back whose published prices
+     * this epoch's accesses were charged. gain: the step's share of the distance to the equilibrium price. */
+    void priceStep_(uint64_t e, std::map<uint64_t, std::pair<uint64_t, uint64_t>>& acc, int chargedFrom, int chargedTo, double gain) {
+        if (!loadPricing_ && !loadDbg_) return;
+        static const bool dbg = (getenv("PIMID_DEBUG_CHECKS") != nullptr);
+        const double T = (double)(epochDevCycles_ > 0 ? epochDevCycles_ : 1);   // device cycles
+        double u = 0.0, c = T;
+        uint64_t nreq = 0, nsrc = 0, mEdge = 0, mSeg = 0, mBus = 0;
+        auto it = epochLoad_.find(e);
+        if (it != epochLoad_.end()) {
+            const EpochLoad& L = it->second;
+            for (uint64_t v : L.edge) mEdge = std::max(mEdge, v);
+            for (uint64_t v : L.seg) mSeg = std::max(mSeg, v);
+            for (uint64_t v : L.bus) mBus = std::max(mBus, v);
+            const uint64_t m = fabToDev_(std::max(mEdge, std::max(mSeg, mBus)));   // the counters count network cycles
+            u = (double)m / T;
+            nsrc = L.req.size();
+            for (const auto& kv : L.req) nreq += kv.second;
+            if (nreq) c = T * (double)nsrc / (double)nreq;   // the PEs' own mean access cycle in this epoch
+        }
+        double wch = 0.0; int nch = 0;
+        for (int d = chargedFrom; d <= chargedTo; ++d) {
+            if ((int64_t)e - d < 0) continue;
+            auto w = chargedWait_.find(e - (uint64_t)d);
+            if (w != chargedWait_.end()) { wch += w->second; ++nch; }
+        }
+        if (nch) wch /= nch;
+        static const double kUStar = 0.97, kUCap = 1.0;
+        double pi = wch + gain * c * (u / kUStar - 1.0);
+        if (pi < 0.0) pi = 0.0;
+        if (pi > T) pi = T;
+        /* the replay carries the bottleneck's backlog from an overloaded epoch into the following ones: their measured latencies
+         * include it although their own load is within capacity. An epoch is priced from the model while the backlog lasts. */
+        const double backlogIn = loadBacklog_;
+        loadBacklog_ = std::max(0.0, loadBacklog_ + u * T - T);
+        const bool cap = loadPricing_ && (u > kUCap || backlogIn > 0.05 * T);
+        if (cap) { floodEpochs_.insert(e); while (floodEpochs_.size() > 256) floodEpochs_.erase(floodEpochs_.begin()); }
+        double wsum = 0.0, wcnt = 0.0;
+        for (auto& kv : acc) {
+            const uint64_t cn = kv.second.second;
+            if (cn == 0) continue;
+            const double mean = (double)kv.second.first / (double)cn;
+            const double L0 = (double)l0Of_(kv.first, (uint32_t)mean);   // (a pair with no batch minimum yet: its mean, or its zero-load cost when lower)
+            double price = mean;
+            if (cap && mean > L0 + pi) { price = L0 + pi; kv.second.first = (uint64_t)(price * (double)cn); }
+            wsum += (price - L0) * (double)cn; wcnt += (double)cn;
+        }
+        chargedWait_[e] = nreq > 0 ? wsum / (double)nreq : (wcnt > 0.0 ? 2.0 * wsum / wcnt : 0.0);   // per access: summed over its messages, over the epoch's requests
+        while (chargedWait_.size() > 64) chargedWait_.erase(chargedWait_.begin());
+        if (dbg) fprintf(stderr, "PRICE epoch %llu util %.2f cycle %.0f srcs %llu requests %llu charged %.0f pi %.0f %s published-excess %.0f cycles backlog %.2f epochs (link %.2f seg %.2f bus %.2f)\n", (unsigned long long)e, u, c,
+                         (unsigned long long)nsrc, (unsigned long long)nreq, wch, pi, cap ? "CAPPED" : (u > kUCap ? "overloaded-not-priced" : "within-capacity"), chargedWait_[e],
+                         loadBacklog_ / T, (double)fabToDev_(mEdge) / T, (double)fabToDev_(mSeg) / T, (double)fabToDev_(mBus) / T);
+        if (it != epochLoad_.end()) epochLoad_.erase(it);
+    }
+    /* (load pricing) true when epoch e's measured latencies are a flood's backlog (its load exceeded the bottleneck's capacity, or the
+     * replay still carried the backlog of one): the DRAM replay does not price from such an epoch either. */
+public:
+    bool epochOverloaded(uint64_t e) {
+        if (!loadPricing_) return false;
+        futex_lock(&epochLock_);
+        const bool f = floodEpochs_.count(e) != 0;
+        futex_unlock(&epochLock_);
+        return f;
+    }
+private:
+    /* (load pricing) thread-MPI: the epochs below the cut whose every phase was drained, in order */
+    void tmPriceEpochs_(uint64_t nE) {
+        if ((!loadPricing_ && !loadDbg_) || frozenPublish_ || nE == ~0ull) return;
+        futex_lock(&epochLock_);
+        for (auto it = tmPairAcc_.lower_bound(tmPricedUpTo_); it != tmPairAcc_.end() && it->first < nE; ++it)
+            priceStep_(it->first, it->second, 2, 9, 0.25);   // priced from the mean of the 8 epochs ending two back
+        if (nE > tmPricedUpTo_) tmPricedUpTo_ = nE;
         futex_unlock(&epochLock_);
     }
     /** Fold one drained phase bucket's delivered-latency total into its epoch
@@ -1429,6 +1621,15 @@ private:
 
         // Normalize timestamps: offset so the first packet is at tick 0
         uint64_t baseTime = batch.empty() ? 0 : batch[0].cycle;
+        if (busMask_) {   // (1.14.21): the buses keep their state across batches on the simulated axis; debug: which batch the grants belong to
+            static const bool trc = (getenv("PIMID_DEBUG_CHECKS") != nullptr);
+            static uint64_t seq = 0;
+            gem5::ruby::garnet::BusArbiter::setBatch(++seq, baseTime, (double)fabDen_ / (double)fabNum_);
+            if (trc) {
+                fprintf(stderr, "BUSTRACE batch %llu base %llu fab %llu/%llu records %zu\n", (unsigned long long)seq, (unsigned long long)baseTime,
+                        (unsigned long long)fabNum_, (unsigned long long)fabDen_, batch.size());
+            }
+        }
         gem5::curTickRef() = 0;
 
         // DIAG (PIMID_NOC_DIAG_SPAN=1): a drain's wall cost is dominated by the
@@ -1463,6 +1664,7 @@ private:
         std::unordered_map<uint64_t, uint32_t> tagToDst;  // 1.11.97: per-pair attribution
         std::unordered_map<uint64_t, uint8_t> tagToCtrl;  // the message class (control messages)
         std::map<uint64_t, std::pair<uint64_t,uint32_t>> perPairLat;   // (src<<32|dst) -> {latSum, cnt}
+        std::map<uint64_t, uint32_t> perPairMin;   // (load pricing) the same key -> the lowest single-packet latency of this batch
         std::map<uint32_t, std::pair<uint64_t,uint32_t>> perSrcLat;  // src->{latSum,cnt}
         std::unordered_set<uint32_t> dstSet;
         uint32_t validCount = 0;
@@ -1530,6 +1732,7 @@ private:
                                  : gem5::ruby::MessageSizeType::Data,
                         gem5::curTickRef());
                     msg->setTag(tag);
+                    msg->setBusTag(acc.busTag);   // (1.14.21): what a DRAM bus gates the message on (0 = nothing)
                     toNetBufs_[acc.src][0]->enqueue(
                         msg, gem5::curTickRef(), uint64_t(1));
                     tagToInjectTick[tag] = gem5::curTickRef();
@@ -1567,6 +1770,8 @@ private:
                                 const uint64_t ck = tagToCtrl.count(pktTag) ? kPairCtrlKey : 0;   // the class plane (control messages)
                                 auto& pp = perPairLat[ck | ((uint64_t)st->second << 32) | dt->second];
                                 pp.first += lat; pp.second += 1;
+                                auto& pm = perPairMin[ck | ((uint64_t)st->second << 32) | dt->second];
+                                if (pm == 0 || lat < pm) pm = (uint32_t)lat;
                             }
                         }
                     }
@@ -1628,6 +1833,7 @@ private:
         // sum/count). The EWMA above stays for the OMP/non-MPI live-feedback path;
         // thread-MPI reads latencyForEpoch() instead. Order-free => deterministic.
         foldEpochLat_(phaseNum, totalLat, delivered);
+        loadAccumulate_(phaseNum, batch, perPairMin);   // (load pricing)
         if (!frozenPublish_) foldEpochPairs_(phaseNum, perPairLat);   // (1.12.237): thread-MPI per-pair epoch table
 
         // Epoch-fold DUMP (PIMID_DET_EPOCH_DUMP=<path>): per fold, append phase,
@@ -1760,8 +1966,14 @@ public:
      * replayed and dropped here instead of leaking into the first ROI
      * drain. */
     uint64_t markRoiBegin() {
+        { std::lock_guard<std::mutex> g(busNodesMx_); for (auto& n : busNodes_) n.clear(); }
+        for (auto& s : busLv_) {   // (1.14.21)
+            s.reqRd = 0; s.reqWr = 0; s.reqCtrl = 0; s.flits = 0; s.dataFlits = 0; s.slot = 0; s.turnRw = 0;
+            s.turnWr = 0; s.turnRank = 0; s.wait = 0; s.waitN = 0; s.maxWait = 0;
+        }
 #ifdef HAVE_GARNET
         futex_lock(&garnetLock_);
+        snapBusArbitersLocked_();   // (1.14.21)
         harvestRouterCountersLocked_();
         std::fill(rtrXbarTot_.begin(), rtrXbarTot_.end(), 0);
         std::fill(rtrBufRdTot_.begin(), rtrBufRdTot_.end(), 0);
@@ -1800,6 +2012,37 @@ public:
         return dropped;
     }
     bool roiRebased() const { return roi_rebased_; }
+
+    /* (1.14.21): the PE interface's side of the bus counters, both models: one message of kind dir (0 control, 1 read
+     * data, 2 write data) crossed a node of `level`, making `flits` flits there. */
+    void setBusMask(uint32_t mask) { busMask_ = mask; }
+    void setBusFine(uint32_t f) { busFine_ = f ? f : 1; }   // (1.14.21): the analytical calendars' time unit, 1/f device cycle
+    void setBusElapsedFn(uint64_t (*f)()) { busElapsedFn_ = f; }
+    void setBusFlushFn(void (*f)()) { busFlushFn_ = f; }
+    uint32_t busMask() const { return busMask_; }
+    void noteBusMessage(int level, int dir, uint32_t flits) {
+        if (level < 0 || level > 6) return;
+        BusLvStats& s = busLv_[level];
+        if (dir == 1) { s.reqRd.fetch_add(1, std::memory_order_relaxed); s.dataFlits.fetch_add(flits, std::memory_order_relaxed); }
+        else if (dir == 2) { s.reqWr.fetch_add(1, std::memory_order_relaxed); s.dataFlits.fetch_add(flits, std::memory_order_relaxed); }
+        else s.reqCtrl.fetch_add(1, std::memory_order_relaxed);
+        s.flits.fetch_add(flits, std::memory_order_relaxed);
+    }
+    /* (1.14.21): the analytical calendar of a bus node booked one data burst: the column slot it reserves, the cycles a
+     * read/write or rank switch added before it, and the cycles it waited for the bus. */
+    void noteBusBurst(int level, int node, uint64_t flits, uint64_t slot, uint64_t turnRw, uint64_t turnWr, uint64_t turnRank, uint64_t wait) {
+        if (level < 0 || level > 6) return;
+        { std::lock_guard<std::mutex> g(busNodesMx_); busNodes_[level][node] += flits; }
+        BusLvStats& s = busLv_[level];
+        s.slot.fetch_add(slot, std::memory_order_relaxed);
+        s.turnRw.fetch_add(turnRw, std::memory_order_relaxed);
+        s.turnWr.fetch_add(turnWr, std::memory_order_relaxed);
+        s.turnRank.fetch_add(turnRank, std::memory_order_relaxed);
+        s.wait.fetch_add(wait, std::memory_order_relaxed);
+        s.waitN.fetch_add(1, std::memory_order_relaxed);
+        uint64_t m = s.maxWait.load(std::memory_order_relaxed);
+        while (wait > m && !s.maxWait.compare_exchange_weak(m, wait, std::memory_order_relaxed)) {}
+    }
     uint64_t roiDroppedPackets() const { return roiDroppedPackets_; }
 
     void setTotalCycles(uint64_t cycles) { stats_.total_cycles = cycles; }
@@ -2007,6 +2250,76 @@ public:
         stats_.level_source = tierWalkUsed_ ? "tier_walk" : "";
     }
 
+    /* (1.14.21): one line per level, for a run with shared buses: the messages by direction, the flits (busy cycles), the
+     * column-rate slots, the cycles read/write and rank switches added, and the waiting. A bus level's time is the
+     * arbiters' (detailed model) or the calendars' (analytical); a router level's busy time is its flit traversals; waiting
+     * at a router is not measured. Times in device cycles; utilisation = busy / the ROI's cycles. */
+    void printBusStats() const {
+        if (!busMask_) return;
+        if (busFlushFn_) busFlushFn_();
+        static const char* kLvl[7] = { "subarray", "bank", "bankgroup", "chip", "rank", "channel", "system" };
+        const double el = (double)(busElapsedFn_ ? busElapsedFn_() : stats_.total_cycles);
+        info("  Shared buses (%s model): per level, messages by direction (read data / write data / control), busy = flit "
+             "cycles carrying data, util = busy / %lu ROI cycles, of the busiest bus and the mean of the active ones, slot = cycles the column rate reserves, turnaround = cycles "
+             "read-to-write, write-to-read and rank switches added, wait = cycles data bursts waited for the bus (total, "
+             "mean per burst, max); device cycles", cycleAccurate_ ? "detailed" : "analytical", (unsigned long)(busElapsedFn_ ? busElapsedFn_() : stats_.total_cycles));
+        for (int l = 0; l < 7; l++) {
+            const BusLvStats& s = busLv_[l];
+            const bool bus = (busMask_ >> l) & 1u;
+            const uint64_t rd = s.reqRd.load(), wr = s.reqWr.load(), ct = s.reqCtrl.load();
+            if (!bus && !rd && !wr && !ct) continue;
+            uint64_t busy = s.dataFlits.load(), slot = s.slot.load(), tRw = s.turnRw.load(), tWr = s.turnWr.load(),
+                     tRk = s.turnRank.load(), wait = s.wait.load(), waitN = s.waitN.load(), mx = s.maxWait.load();
+            uint64_t nodes = busNodes_[l].size(), busiest = 0;
+            for (const auto& kv : busNodes_[l]) if (kv.second > busiest) busiest = kv.second;
+            if (!cycleAccurate_ && busFine_ > 1) {   // (1.14.21): the calendars' totals are in 1/busFine_ cycle
+                const uint64_t F = busFine_;
+                slot /= F; tRw /= F; tWr /= F; tRk /= F; wait /= F; mx /= F; busiest /= F;
+            }
+#ifdef HAVE_GARNET
+            if (bus && cycleAccurate_ && garnetInitialized_ && garnetNet_) {
+                busy = slot = tRw = tWr = tRk = wait = waitN = mx = 0;
+                nodes = 0; busiest = 0;
+                uint64_t f = 0;
+                const int n = garnetNet_->getNumRouters();
+                for (int i = 0; i < n && (size_t)i < routerLevel_.size(); i++) {
+                    if (routerLevel_[(size_t)i] != l) continue;
+                    auto* b = dynamic_cast<gem5::ruby::garnet::BusArbiter*>(garnetNet_->getRouterAt(i));
+                    if (!b || !b->hasDramRules()) continue;
+                    gem5::ruby::garnet::BusArbiter::DramCounters c = b->dramCounters();
+                    if ((size_t)i < busBase_.size()) {
+                        const auto& z = busBase_[(size_t)i];
+                        c.dataFlits -= z.dataFlits; c.flits -= z.flits; c.slot -= z.slot; c.turnRw -= z.turnRw; c.turnWr -= z.turnWr;
+                        c.turnRank -= z.turnRank; c.wait -= z.wait; c.waitN -= z.waitN;
+                    }
+                    f += c.flits;
+                    if (c.flits) nodes++;
+                    if (c.dataFlits > busiest) busiest = c.dataFlits;
+                    busy += c.dataFlits; slot += c.slot; tRw += c.turnRw; tWr += c.turnWr; tRk += c.turnRank;
+                    wait += c.wait; waitN += c.waitN; if (c.maxWait > mx) mx = c.maxWait;
+                }
+                busiest = fabToDev_(busiest);
+                busy = fabToDev_(busy); slot = fabToDev_(slot); tRw = fabToDev_(tRw); tWr = fabToDev_(tWr); tRk = fabToDev_(tRk);
+                wait = fabToDev_(wait); mx = fabToDev_(mx);
+                (void)f;
+            }
+#endif
+            if (!bus) busy = stats_.level_flit_traversals[l];
+            if (bus) {
+                info("  Level %d (%s) BUS: reads %lu, writes %lu, control %lu; busy %lu cyc over %lu active bus(es) (util %.2f%% of the busiest, %.2f%% mean); slot %lu; turnaround rd->wr %lu, "
+                     "wr->rd %lu, rank %lu; wait %lu total, %.2f mean, %lu max over %lu bursts",
+                     l, kLvl[l], (unsigned long)rd, (unsigned long)wr, (unsigned long)ct, (unsigned long)busy, (unsigned long)nodes,
+                     el > 0.0 ? 100.0 * (double)busiest / el : 0.0, (el > 0.0 && nodes) ? 100.0 * (double)busy / (el * (double)nodes) : 0.0, (unsigned long)slot, (unsigned long)tRw, (unsigned long)tWr,
+                     (unsigned long)tRk, (unsigned long)wait, waitN ? (double)wait / (double)waitN : 0.0, (unsigned long)mx,
+                     (unsigned long)waitN);
+            } else {
+                info("  Level %d (%s) ROUTER: reads %lu, writes %lu, control %lu; busy %lu cyc (flit traversals; util %.2f%%); "
+                     "waiting not measured", l, kLvl[l], (unsigned long)rd, (unsigned long)wr, (unsigned long)ct,
+                     (unsigned long)busy, el > 0.0 ? 100.0 * (double)busy / el : 0.0);
+            }
+        }
+    }
+
     void printStats() const {
         static const char* kLvl[7] = { "subarray", "bank", "bankgroup", "chip",
                                        "rank", "channel", "system" };
@@ -2052,6 +2365,7 @@ public:
                      stats_.level_flit_traversals[l], stats_.level_packet_traversals[l]);
             }
         }
+        printBusStats();   // (1.14.21): only a run with buses prints it
         {   // 1.12.18: per-level link traversals and their sum check
             uint64_t sum = 0;
             for (int l = 0; l < 7; l++) sum += stats_.level_link_flit_traversals[l];

@@ -740,6 +740,148 @@ feature size: its I/O drivers and ESD do not shrink with the logic.
 Every model added in 1.12.18 has a `power.models.*` switch (see the YAML
 reference); a model switched off is printed as not priced by user option.
 
+## External per-component numbers (1.14.21)
+
+Synthesis and place-and-route results, or any other measured numbers, can
+replace the model's own estimate for chosen components. `power.component_table:
+<path>` names a table file; the default is no table, and then no number
+anywhere differs from a run without the key. The model's estimates stay as they
+are: the table replaces the value the model reports for a component, and every
+total that includes it follows (the component's line, the NoC level rows, the
+system total, the area, the peak leakage, the ledger). Timing never changes.
+
+**The file** is YAML with a `components` list (and an optional `description`).
+Each entry names a component and gives some of `area_mm2`, `leakage_mw` and
+`dynamic_energy_pj` (with its `event`), and a free-text `source` (a tool, a
+technology kit, a corner). A field an entry leaves out keeps the model's value.
+All values are per instance and 0 or more; PIMID multiplies by the number of
+instances the run prices and prints that number. `leakage_mw` is the static
+power, subthreshold and gate together. `dynamic_energy_pj` is per event; PIMID
+multiplies it by the run's count of that event and divides by the window the
+model turns its own energy into power over (the component's execution time).
+
+```yaml
+components:
+  - component: pe.alu_core.logic       # one PE's logic
+    area_mm2: 0.0040
+    leakage_mw: 0.30
+    dynamic_energy_pj: 1.8
+    event: instruction
+    source: "logic synthesis, 22 nm kit, typical corner"
+  - component: pe.alu_core.sram        # its instruction and data stores
+    area_mm2: 0.0032
+    leakage_mw: 0.12
+    dynamic_energy_pj: 0.9
+    event: access
+    source: "SRAM macro datasheet, 22 nm, typical corner"
+  - component: noc.router              # every router of the fabric ...
+    ports: 4                           # ... with four ports
+    level: bank                        # ... at the bank level
+    area_mm2: 0.0011
+    source: "post-route report, 22 nm"
+```
+
+**Components.** The PE classes are `alu_core`, `in_order` and `ooo`.
+
+| component | what it replaces | instances | event |
+|---|---|---|---|
+| `pe.<class>` | the whole PE core: logic, SRAM and its clock network | the PEs (`pim.pe.count`) | `instruction` |
+| `pe.<class>.sram` | the PE's instruction store (resident memory or L1I) and data store (scratchpad or L1D), with their tag, miss, fill and prefetch buffers: McPAT's instruction and data cache objects | the PEs | `access`: instruction-store reads + data-store reads and writes, as the model hands them to McPAT |
+| `pe.<class>.logic` | the rest of the core: execution unit, register files, TLBs, predictors, pipeline, clock network | the PEs | `instruction` |
+| `noc.router` | the routers of a level, one McPAT instance per port count (`_rNp`): buffers, crossbar, allocator, clock network | the routers of the instance (its nodes) | `flit`: one flit through a router |
+| `noc.network_interface` | the endpoint network interfaces of a level (`_ni`, priced as a 2-port class) | the interfaces | `flit` |
+| `noc.link` | a level's links-only instance (a router level's up-links, a TSV stack) and the wire of a bus level | the links priced | `flit`: one flit over one link (a TSV: one flit x die crossed) |
+| `noc.bus_arbiter` | the arbiter of each bus of a bus level (`noc.levels_from_part`, `memory.local_path`); the model gives it no area | the buses | `grant`: one per access |
+| `bridge.host_device` | the host-device link controller of a node, PHY term included; each end of the link prices its own, so a co-simulation has one for the host and one for the device | the link controllers of the node | `bit` or `byte` crossing the link |
+
+`pe.<class>` cannot be given together with its `.logic` or `.sram`. A `noc.*`
+entry may carry `level:` (`subarray`, `bank`, `bank_group`, `chip`, `rank`,
+`channel`, `system`, or 0 to 6; the level of the instance name, `L1_bank_r4p` is
+`bank`) and `instance:` (one McPAT instance by the name the run prints on its
+NoC Power Breakdown row, e.g. `L1_bank_grid_links` or `L3_chip_tsv`: the links
+of one level can be of different kinds, a grid's node links, a router level's
+up-links, TSVs), and `noc.router` also `ports:`. Any entry may carry `node:`,
+the name of one node of a system; without it the entry applies to every device
+node (and every link controller: `bridge.host_device` without `node:` replaces
+the controller at both ends of the link). Where two entries name the same
+component, the one naming an `instance` wins, else the one with more
+qualifiers; two of equal detail are refused (exit code 2, at the power
+analysis, after the simulation: which entry takes which component is known
+only then).
+
+The dynamic energy of a host-device crossing is charged once, at the end of the
+link that prices it (the model's own convention): `bridge.host_device` with a
+dynamic energy per `bit` or `byte` gives the other end 0 events, and its area
+and leakage still replace the model's.
+
+**Bridges between tiers of the in-memory network** are not a component of their
+own in the model; they are priced as what they are built as. A bridge between
+two tiers of the same width and clock is built as part of a link (the run prints
+`Hierarchy bridges built as links`), priced by `noc.link`. A bridge where the
+width or the clock changes (a converter) is built as a router with two
+attachments, and is priced as the two-port router class of the level it sits in:
+`noc.router` with `ports: 2` and its `level` (the row `L3_chip_r2p` of the NoC
+Power Breakdown is the converters of a DDR5 or HBM3 stack's chip level; with
+`noc.single_path_as_link: false` every such node is a router). The two-port
+class of the top level can be the root with two attachments: the same entry at
+`level: system`.
+
+Not replaceable: host cores, caches and memory controllers, the device's L2 and
+L3 caches, the PE memory-interface controllers, the memory array, and the clock
+trunk.
+
+**Where it applies, and what is not applied.** The table's value replaces the
+value the model reported for the component, after the model's own factors,
+and it is final:
+
+- PE (all three names): the DRAM-process area factor (the comm-dram to hp
+  gate-length ratio, 2.444 at 22 nm) and the pitch penalty on the on-pitch
+  logic share (`power.subarray_pitch_factor`), the DRAM-process dynamic factor,
+  the subthreshold and gate leakage factors, and the power-gating residency
+  interpolation of the leakage are not applied to the table's value. The
+  model's value of the SRAM is the cores' value times the SRAM arrays' share
+  of one core (area, subthreshold leakage, gate leakage and runtime dynamic
+  energy, each from McPAT's own arrays), the logic's is the rest.
+- `noc.router`, `noc.network_interface`, `noc.link`, `noc.bus_arbiter`: the
+  dynamic and leakage factors of a level on the memory die and the NoC power
+  gating scale are not applied. The area of the NoC carries no DRAM-process
+  factor in the model, so none is skipped there. A bus instance is its wire
+  and its arbiter: `noc.bus_arbiter` replaces the arbiter, `noc.link` the rest.
+  A flat fabric's instance holds its routers and its links together and is
+  replaced as `noc.router`.
+- `bridge.host_device`: the link controller's value is the whole component
+  (controller and PHY term; the run's `link.phy` split reads 0 when the entry
+  replaces its dynamic energy); no factor is skipped.
+
+The model's clock network of a replaced component is part of its value: the
+"of which clock network" line of the row is reduced by it for the fields the
+entry replaces.
+
+**What does not follow the table.** Quantities the model derives from its own
+areas are not re-derived from the table's: the die clock trunk, and the lengths
+of the buses and links (which set their wire energy and leakage where the
+table leaves those to the model). The peak dynamic power is the model's
+(the table has no peak activity); peak power follows by the leakage
+difference. Timing and the memory array are untouched.
+
+**What the run prints.** One line per replaced component, in the order the
+model prices them:
+
+```
+  [component table] device: pe.alu_core.sram (4 instance(s)): area model 0.163545 mm^2, table 0.0128 mm^2 (the model's includes its area factor 2.44444; not applied to the table's); leakage model 0.0414362 mW, table 0.48 mW; dynamic model 1.17076 mW, table 0.815294 mW (0.9 pJ x 38803 access over 4.28345e-05 s); source: SRAM macro datasheet, 22 nm, typical corner
+```
+
+The breakdown row of the component says `[component table] includes numbers
+from the table ... for: <names>`, a NoC level row ends with `[component table:
+<names>]`, and the ledger names `McPAT, with numbers from power.component_table`
+as the model of a replaced component. A refused table stops the run with exit
+code 2 and the entry named, before any simulation: an unknown component, field,
+event or qualifier, a negative or non-finite value, an entry with no value, a
+dynamic energy without its event, a missing source, a component given twice. An
+entry that matches no component of the run (another PE class, a level the
+fabric does not have, no bus arbiter without the bus option) is reported by
+a warning at the end of the power analysis and replaces nothing.
+
 ## Measured, and assumed
 
 Measured from the run: element and host activity counts, cache accesses and

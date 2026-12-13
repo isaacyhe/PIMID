@@ -6,6 +6,7 @@
 | Suite | Benchmarks | Parallelism |
 |---|---|---|
 | PIM kernels (9) | stream_triad, vector_add, gemv, spmv_csr, bfs, histogram, reduction, stencil_2d, pointer_chase | serial + OpenMP + MPI |
+| Data-structure kernels (2, 1.14.21) | hash_map, linked_list (C++: `std::unordered_map`, `std::list`) | serial + OpenMP |
 | BabelStream (1) | babelstream | OpenMP |
 | Rodinia (10) | hotspot, needle, pathfinder, srad, kmeans, lud, backprop, lavamd, particlefilter, myocyte | OpenMP |
 | Classic (6) | dhrystone, whetstone, binary_search, quicksort, sha256, naive_matmul | serial |
@@ -210,6 +211,25 @@ wrlat` over `rd + wr`, which includes the host-path adder printed as
 "host-path adder N cycles"; device: `pe-mi-*` `replayLat / replayPriced`) and
 the memory simulator's own mean (`dramReplay` `hostLatencySum / hostRequests`,
 `latencySum / ctrlRequests`).
+
+## The data-structure kernels: hash_map and linked_list (1.14.21)
+
+Two C++ kernels whose accesses are the pointer-following of a node-based container, the pattern a TLB and a page walk are
+sensitive to ([translation.md](translation.md)). Each has a serial binary and an OpenMP one (`<name>_omp`); there is no MPI form
+(each rank would build a container of its own). `make -C benchmarks/pim_kernels cppk` builds them with the other kernels' flags. The
+container is built before the ROI, from a seeded splitmix64 stream (`--seed`, default 12345); 64-byte objects, so a node of either
+container is 80 bytes in a 96-byte allocation. `BENCH_CHECKSUM` is an integer sum, the same in every thread count.
+
+| Kernel | Argument | What the ROI does |
+|---|---|---|
+| `hash_map` | `--objects N` (16384) | `std::unordered_map<uint64_t, Obj>` of N objects |
+| | `--mode iterate` (default) `--passes P` (10) | walks every node of the table P times, summing the key, the value and one payload word, and counting the visit in the value: the access pattern of a linked list through allocation order. OpenMP: each thread walks its share of the node list, listed before the ROI |
+| | `--mode lookup --lookups L` (20000) | L lookups of random keys that are present: the bucket array, then the node, two dependent loads to a random page each. OpenMP: each thread its share of the L |
+| `linked_list` | `--objects N` (16384) `--passes P` (10) | walks a `std::list` of N objects P times, node after node |
+| | `--order seq` (default) / `random` | links the nodes in allocation order, or in a seeded random permutation (the nodes stay where they were allocated, so every step is to a random page). OpenMP: thread t walks its N / T nodes from node t x N / T, T independent chains |
+
+`gen_configs.sh` writes the tiny, small, medium and large run configs for both kernels, with `_lookup` and `_random` variants
+(1,024 / 16,384 / 65,536 / 262,144 objects: 96 KiB, 1.5 MiB, 6 MiB, 24 MiB of nodes).
 
 ## The message-passing microbenchmarks
 

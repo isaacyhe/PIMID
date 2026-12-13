@@ -2023,6 +2023,21 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       hits += s_row_hits; misses += s_row_misses; conflicts += s_row_conflicts;
       if (m_refresh) refreshes += m_refresh->pimid_num_refresh();
     }
+    /* PIMID (1.14.21): the live values, for the DRAM trace header. The write buffer's thresholds are fractions of its size:
+     * write mode starts above high x size (or when no read waits) and ends below low x size (while a read waits). */
+    std::string pimid_describe() const override {
+      char b[640];
+      const int cap = m_scheduler ? m_scheduler->pimid_row_hit_cap() : -1;
+      snprintf(b, sizeof(b),
+               "read buffer %zu, write buffer %zu, active buffer %zu, priority buffer %zu requests per channel (%s); "
+               "write-drain high watermark %.2f, low watermark %.2f of the write buffer (%s); consecutive row-hit cap %s",
+               m_read_buffer.max_size, m_write_buffer.max_size, m_active_buffer.max_size, m_priority_buffer.max_size,
+               m_pimid_bank_parallel ? "bank-parallel controller: every bank has its own requester, so the read, write and active buffers are the default size times the banks of the channel" : "default sizes",
+               (double)m_wr_high_watermark, (double)m_wr_low_watermark,
+               (m_config["wr_high_watermark"] || m_config["wr_low_watermark"]) ? "set by the run's controller config" : "the controller's compiled defaults",
+               cap < 0 ? "none" : std::to_string(cap).c_str());
+      return std::string(b);
+    }
     uint64_t s_pimid_activates = 0;   // PIMID 1.12.18
     void pimid_cmd_totals(uint64_t& activates) const override { activates += s_pimid_activates; }
     /* PIMID (1.12.273): the activation window (tFAW) at each ACT this controller issues, probed just before it issues: an ACT

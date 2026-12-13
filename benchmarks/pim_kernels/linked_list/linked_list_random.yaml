@@ -1,0 +1,20 @@
+scope: device
+workload:
+  binary: benchmarks/pim_kernels/linked_list/linked_list
+  args: ["--order", "random", "--objects", "16384", "--passes", "5"]
+pim:
+  pe:
+    type: alu_core
+    count: 8
+    frequency_mhz: 1000
+    placement:
+      level: BANK
+  mc:
+    type: simple
+memory:
+  technology: SRAM
+noc:
+  topology: MESH_2D
+  model: simple
+simulation:
+  max_instructions: 10000000

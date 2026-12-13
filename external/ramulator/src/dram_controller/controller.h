@@ -61,6 +61,9 @@ class IDRAMController : public Clocked<IDRAMController> {
      * controller that does not keep them adds nothing. */
     virtual void pimid_ctrl_totals(uint64_t& /*hits*/, uint64_t& /*misses*/,
                                    uint64_t& /*conflicts*/, uint64_t& /*refreshes*/) const {}
+    /* PIMID (1.14.21): the controller's live queue sizes, write-drain thresholds and scheduler cap, as text, for the DRAM
+     * trace header (the values the run's controller really runs with, not the defaults of the source). */
+    virtual std::string pimid_describe() const { return ""; }
     /* PIMID 1.12.18: activate commands this controller ISSUED (every command
      * whose meta is_opening), cumulative; refresh-forced re-opens included. */
     virtual void pimid_cmd_totals(uint64_t& /*activates*/) const {}

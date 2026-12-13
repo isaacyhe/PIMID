@@ -155,6 +155,60 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
                     return false;
                 }
     }
+    /* (1.14.21): the in-memory network's shared buses (optional; see DramPartRecord::NetworkLevelRec) */
+    if (n["network"]) {
+        const YAML::Node nw = n["network"];
+        if (!nw.IsMap() || !nw["levels"] || !nw["levels"].IsMap()) {
+            error = "part record " + path + ": network must be a map holding a levels map"; return false;
+        }
+        if (!opt(nw, "read_command", r.network_read_command, error) || !opt(nw, "write_command", r.network_write_command, error) ||
+            !opt(nw, "burst_timing", r.network_burst_timing, error)) {
+            error = "part record " + path + ": network: " + error; return false;
+        }
+        if (r.network_burst_timing.empty()) {
+            error = "part record " + path + ": network.burst_timing names the standard's timing of one data burst (nBL, nBL16, ...) and is required"; return false;
+        }
+        static const char* kKeys[7] = {"subarray", "bank", "bank_group", "chip", "rank", "channel", "system"};
+        for (const auto& kv : nw["levels"]) {
+            const std::string key = kv.first.as<std::string>();
+            int li = -1;
+            for (int i = 0; i < 7; ++i) if (key == kKeys[i]) li = i;
+            if (li < 0) {
+                error = "part record " + path + ": network.levels." + key + " is not a level (subarray, bank, bank_group, chip, rank, channel, system)";
+                return false;
+            }
+            DramPartRecord::NetworkLevelRec& L = r.network_levels[li];
+            if (!need(kv.second, "kind", L.kind, error) || !need(kv.second, "source", L.source, error) ||
+                !opt(kv.second, "ramulator_level", L.ramulator_level, error) ||
+                !opt(kv.second, "rank_switch_level", L.rank_switch_level, error) ||
+                !opt(kv.second, "lanes_level", L.lanes_level, error) || !opt(kv.second, "turnaround_level", L.turnaround_level, error) || !opt(kv.second, "width_bits", L.width_bits, error) ||
+                !opt(kv.second, "width_source", L.width_source, error)) {
+                error = "part record " + path + ": network.levels." + key + ": " + error; return false;
+            }
+            if (L.kind != "bus" && L.kind != "router") {
+                error = "part record " + path + ": network.levels." + key + ".kind '" + L.kind + "' is not bus or router"; return false;
+            }
+            if (L.kind == "bus" && L.ramulator_level.empty()) {
+                error = "part record " + path + ": network.levels." + key + " is a bus and needs ramulator_level"; return false;
+            }
+            if (L.width_bits < 0 || (L.width_bits > 0 && L.width_source.empty())) {
+                error = "part record " + path + ": network.levels." + key + ".width_bits needs a positive width and its width_source"; return false;
+            }
+            L.present = true;
+        }
+        if (nw["attachment"]) {
+            static const char* aKeys[3] = {"chip", "rank", "channel"};
+            if (!nw["attachment"].IsMap()) { error = "part record " + path + ": network.attachment must be a map (chip, rank, channel)"; return false; }
+            for (const auto& kv : nw["attachment"]) {
+                const std::string key = kv.first.as<std::string>();
+                int ai = -1;
+                for (int i = 0; i < 3; ++i) if (key == aKeys[i]) ai = i;
+                if (ai < 0) { error = "part record " + path + ": network.attachment." + key + " is not chip, rank or channel"; return false; }
+                r.network_attachment[ai] = kv.second.as<std::string>();
+            }
+        }
+        r.has_network_levels = true;
+    }
     if (!need(n, "activation_window", r.activation_window, error)) { error = "part record " + path + ": " + error; return false; }
     if (r.activation_window != "enforce" && r.activation_window != "off") {
         error = "part record " + path + ": activation_window '" + r.activation_window + "' is not enforce or off"; return false;
@@ -1339,6 +1393,60 @@ bool loadComputeUnitPreset(const std::string& name, ComputeUnitRecord& out, std:
         }
         out.cycles[c] = x;
     }
+    return true;
+}
+
+const std::vector<std::string>& translationRecordKeys() {
+    static const std::vector<std::string> v = {"tlb.l1_sets", "tlb.l1_ways", "tlb.l1_hit_cycles", "tlb.l2_sets", "tlb.l2_ways",
+                                               "tlb.l2_hit_cycles", "pwc.pml4", "pwc.pdpt", "pwc.pd", "pwc.hit_cycles",
+                                               "walk.model", "walk.ad_writes", "page_table", "central_unit"};
+    return v;
+}
+
+bool loadTranslationPreset(const std::string& name, TranslationRecord& out, std::string& error) {
+    out = TranslationRecord();
+    if (name.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos) {
+        error = "translation preset '" + name + "' is not a file name under params/translation/";
+        return false;
+    }
+    out.file = paramsDir() + "/translation/" + name;
+    if (out.file.size() < 5 || out.file.substr(out.file.size() - 5) != ".yaml") out.file += ".yaml";
+    std::ifstream probe(out.file);
+    if (!probe.good()) {
+        error = "translation preset " + out.file + " is missing. The presets are the files under params/translation/; "
+                "set PIMID_PARAMS to the directory that holds them, or run from the tree that built this binary.";
+        return false;
+    }
+    YAML::Node n;
+    try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
+        error = "translation preset " + out.file + ": " + e.what();
+        return false;
+    }
+    if (!n.IsMap()) { error = "translation preset " + out.file + " is not a map"; return false; }
+    if (n["record"]) out.record = n["record"].as<std::string>("");
+    const auto& keys = translationRecordKeys();
+    for (const auto& top : n) {
+        const std::string t = top.first.as<std::string>("");
+        if (t == "record") continue;
+        if (top.second.IsMap()) {
+            for (const auto& sub : top.second) {
+                const std::string k = t + "." + sub.first.as<std::string>("");
+                if (std::find(keys.begin(), keys.end(), k) == keys.end()) {
+                    error = "translation preset " + out.file + ": '" + k + "' is not a key of a preset"; return false;
+                }
+                if (!sub.second.IsScalar()) { error = "translation preset " + out.file + ": '" + k + "' is not a value"; return false; }
+                out.v[k] = sub.second.Scalar();
+            }
+        } else {
+            if (std::find(keys.begin(), keys.end(), t) == keys.end()) {
+                error = "translation preset " + out.file + ": '" + t + "' is not a key of a preset"; return false;
+            }
+            if (!top.second.IsScalar()) { error = "translation preset " + out.file + ": '" + t + "' is not a value"; return false; }
+            out.v[t] = top.second.Scalar();
+        }
+    }
+    for (const auto& k : keys)
+        if (!out.v.count(k)) { error = "translation preset " + out.file + " lacks the key '" + k + "'"; return false; }
     return true;
 }
 

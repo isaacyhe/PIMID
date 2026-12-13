@@ -99,6 +99,7 @@ set(ZSIM_SIM_SRCS
     src/ooo_core_recorder.cpp
     src/null_core.cpp
     src/alu_core.cpp
+    src/translation.cpp         # (1.14.21) PE-side address translation
 
     # Infrastructure
     src/prefetcher.cpp
@@ -122,6 +123,7 @@ set(ZSIM_SIM_SRCS
     # Ramulator2 times DRAM by epoch replay only)
     src/dram_epoch_replay.cpp   # 1.11.98
     src/pum_model.cpp           # (1.14.19) the PuM command model
+    src/pum_infer.cpp           # (1.14.21) the PuM inference detector (pim.pe.pum.infer)
 
     # QEMU-specific replacements
     src/decoder_simple.cpp      # replaces decoder.cpp (no XED)
@@ -243,6 +245,7 @@ set(ZSIM_SIM_SRCS_TRACE
     src/ooo_core_recorder.cpp
     src/null_core.cpp
     src/alu_core.cpp
+    src/translation.cpp         # (1.14.21) PE-side address translation
 
     # Infrastructure
     src/prefetcher.cpp
@@ -266,6 +269,7 @@ set(ZSIM_SIM_SRCS_TRACE
     # Ramulator2 times DRAM by epoch replay only)
     src/dram_epoch_replay.cpp   # 1.11.98
     src/pum_model.cpp           # (1.14.19) the PuM command model
+    src/pum_infer.cpp           # (1.14.21) the PuM inference detector (pim.pe.pum.infer)
 
     # Shared replacements (no Pin/XED)
     src/decoder_simple.cpp

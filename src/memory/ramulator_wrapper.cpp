@@ -1897,6 +1897,75 @@ void RamulatorWrapper::checkTranscribedOrganizationShape() {
     }
 }
 
+/* (1.14.21): see BusTimingCk. Reads the live table of the instantiated part (the run's own, or, for an oracle with no
+ * instance, a throwaway one built from the same configuration and dropped at once, as the organisation check does). */
+RamulatorWrapper::BusTimingCk RamulatorWrapper::getBusTiming(const std::string& level, const std::string& switch_level,
+                                                             const std::string& lanes_level, const std::string& read_cmd,
+                                                             const std::string& write_cmd, const std::string& burst_timing,
+                                                             const std::string& turnaround_level) const {
+    BusTimingCk b;
+    std::shared_ptr<Ramulator::IMemorySystem> holder;
+    Ramulator::IMemorySystem* sys = ramulator_memory_system_.get();
+    if (!sys) {
+        try {
+            YAML::Node cfg = YAML::Load(config_yaml_);
+            holder.reset(Ramulator::Factory::create_memory_system(cfg));
+            sys = holder.get();
+        } catch (const std::exception&) {
+            return b;
+        }
+    }
+    const char* cmd[2] = {read_cmd.c_str(), write_cmd.c_str()};
+    bool any = false;
+    for (int a = 0; a < 2; ++a)
+        for (int c = 0; c < 2; ++c) {
+            const int g = Ramulator::pimid_probe::columnGap(sys, level.c_str(), cmd[a], cmd[c], false);
+            if (g < 0) return b;
+            b.gap[a][c] = g;
+            any = true;
+            if (a != c && !turnaround_level.empty()) {   // the standard keeps this turnaround at another level (LPDDR5: the rank): the bus carries it too
+                const int t = Ramulator::pimid_probe::columnGap(sys, turnaround_level.c_str(), cmd[a], cmd[c], false);
+                if (t > b.gap[a][c]) b.gap[a][c] = t;
+            }
+            if (!switch_level.empty()) {
+                const int s = Ramulator::pimid_probe::columnGap(sys, switch_level.c_str(), cmd[a], cmd[c], true);
+                b.swgap[a][c] = (s > 0) ? s : 0;
+            }
+        }
+    if (!any) return b;
+    if (!lanes_level.empty()) b.lanes = Ramulator::pimid_probe::levelCount(sys, lanes_level.c_str());
+    b.burst_ck = std::max(0, Ramulator::pimid_probe::liveTiming(sys, burst_timing.c_str()));   // network.burst_timing of the part record
+    b.cl = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "nCL"));
+    b.cwl = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "nCWL"));
+    b.cs = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "nCS"));
+    b.tck_ps = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "tCK_ps"));
+    /* (1.14.21): the table's spacings are command to command; a bus grants DATA bursts. A read's data comes CL after its command,
+     * a write's CWL after its: two bursts of different kinds are the table's spacing plus (the second's latency - the first's)
+     * apart. Same-kind spacings are unchanged. Across ranks the data bus itself needs the burst and then tRTRS (nCS) before the
+     * other rank's burst (the table's sibling rows give WR->RD in command time and RD->WR in data time, and no WR->WR). */
+    for (int a = 0; a < 2; ++a)
+        for (int c = 0; c < 2; ++c) { b.cmdgap[a][c] = b.gap[a][c]; b.cmdswgap[a][c] = b.swgap[a][c]; }
+    if (b.cl > 0 && b.cwl > 0) {
+        const int lat[2] = {b.cl, b.cwl};
+        for (int a = 0; a < 2; ++a)
+            for (int c = 0; c < 2; ++c)
+                if (a != c) {
+                    b.gap[a][c] = std::max(0, b.cmdgap[a][c] + lat[c] - lat[a]);
+                    b.swgap[a][c] = std::max(0, b.cmdswgap[a][c] + lat[c] - lat[a]);
+                }
+    }
+    if (!switch_level.empty() && b.burst_ck > 0) {
+        const int sw = b.burst_ck + b.cs;
+        const int fl[2][2] = {{sw, sw}, {sw, b.burst_ck}};
+        for (int a = 0; a < 2; ++a)
+            for (int c = 0; c < 2; ++c) b.swgap[a][c] = std::max(b.swgap[a][c], fl[a][c]);
+    }
+    const auto live = Ramulator::pimid_probe::liveOrganization(sys);
+    b.width_bits = (live.channel_width > 0) ? (int)live.channel_width : 0;
+    b.valid = true;
+    return b;
+}
+
 void RamulatorWrapper::createRamulatorInstance() {
     try {
         // Parse YAML configuration for Ramulator

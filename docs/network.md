@@ -627,3 +627,164 @@ releases also ran `noc.vcs_per_vnet: 2` on the generated DRAM tree and
 The complete key list with defaults is in
 [yaml_reference.md](yaml_reference.md) (sections "Per-Level Overrides" and
 "Bridge Overrides").
+
+## Shared buses in the in-memory network (`noc.levels_from_part`, 1.14.21)
+
+By default every level of the in-memory network is a router. With `noc.levels_from_part: true` the levels where the DRAM
+standard has a shared medium become **buses**: the bank group's local I/O (shared by its banks), the chip's global I/O (shared
+by its bank groups), the DQ bus of a channel (shared by its ranks), and an HBM channel's data bus (one per pseudo-channel).
+A run's `noc.levels.<level>.kind: bus|router` overrides the part record per level (a `bus` alone also turns the option on for
+that level). Nothing here is active at the default: every existing run is unchanged.
+
+**Where the levels come from.** Each part record (`params/dram/<tech>.yaml`) may carry a `network:` block:
+
+```yaml
+network:
+  read_command: RD              # the standard's column commands
+  write_command: WR
+  levels:
+    bank_group:
+      kind: bus                 # bus | router
+      ramulator_level: bankgroup    # the level of the standard's timing table whose column-to-column rules the bus carries
+      rank_switch_level: rank       # optional: the level whose sibling rules apply between two ranks (the rank-to-rank switch)
+      lanes_level: pseudochannel    # optional: the nodes of this level in one parent are independent copies of the bus
+      source: "JESD79-5D: tCCD_L ..."
+  attachment: { chip: rank, rank: rank, channel: channel }   # the standard's level an element at that tier owns
+```
+
+The timing is never written in the simulator: the run reads, from the live timing table of the record's `timing_preset`, the
+largest start-to-start spacing between two column commands at the named level (read-read, write-write, read-write,
+write-read) and, for the rank switch, the sibling constraints. The run prints one `[bus] level ...` line per level above the
+element: its kind and where that came from (part record key or the run's `kind`), the four spacings in clocks, the rank-switch
+spacings, the lanes, the burst (nBL clocks, the time it occupies the bus, the channel width), tCK, the `timing_preset` and the
+standard level used.
+
+**What the printed spacings are.** They are spacings between the *starts of two data bursts* on the bus, in clocks. The
+standard's table gives command-to-command spacings; a read's data follows its command by CL and a write's by CWL, so a
+read-then-write pair has its bursts `table - (CL - CWL)` apart and a write-then-read pair `table + (CL - CWL)` (never less than
+zero), and every spacing is at least the burst itself (nBL). Between two ranks the data bus needs the burst plus the switch time
+(tRTRS, `nCS`): `nBL + nCS` for any pair with a read, `nBL` for two writes (one driver). In command time these are the JEDEC
+formulas: write-to-read across ranks `CWL + BL/2 + tRTRS - CL`, read-to-write `CL + BL/2 + tRTRS - CWL`. The `[bus]` line prints
+the inputs of these formulas (CL, CWL, nBL, nCS), and the line shows both the table's command values and the burst values they
+became. The analytical calendar keeps these spacings and the burst times in 1/1024 of a device cycle, so a burst of 4 ck =
+2.5 ns is 2.5 cycles and the bus's capacity is the standard's (HBM3 400 per us, DDR5 tCCD_S 300 per us, tCCD_L 200 per us), not
+the capacity of whole-cycle spacings (333, 250); the report prints its totals in cycles.
+
+**What a bus does.** One data burst (a read's reply, a write's request) at a time per bus (per lane):
+- *Column rate:* a burst starts at least `tCCD` after the previous one of the same kind (`tCCD_L` on a bank group's bus,
+  `tCCD_S` on the chip's and channel's); *half-duplex:* a read after a write waits the write-to-read spacing, a write after a read
+  the read-to-write spacing; *rank switch:* two bursts from different ranks are at least the rank-to-rank spacing apart.
+  Control messages (a read's request, a write's ack) are not held.
+- *Occupancy:* a burst occupies the bus for the record's burst time (nBL x tCK), and no burst starts inside the previous one.
+  In the analytical model that is exactly the calendar's slot. In the detailed model the bus's links carry the width below.
+- *Order of service:* a bus does **not** serve first come, first served, in either model. The detailed arbiter grants one flit
+  per cycle round-robin over its input ports (and over the virtual channels of a port) and holds the first flit of a burst until
+  the spacing allows it; a burst of another port that is allowed goes first. The analytical calendar books each burst in the
+  earliest slot at or after its arrival that keeps the spacing to both neighbours, so a burst can fill a hole before one booked
+  earlier; the bursts of one phase are booked in the order (arrival, element, count). The memory controller (FR-FCFS) reorders as
+  well. An outside reference that serves in arrival order (FCFS) is not like for like.
+- *State across replays (detailed):* the network clock restarts at each replay batch, and the spans of two batches can overlap
+  on the simulated axis. The last burst of each bus (its time, kind and rank) is kept on the simulated axis across batches, so
+  the next batch finds the bus as busy as it was and no two bursts start closer than their spacing, whichever batch they belong
+  to (before 1.14.21's second round the batches could overlap and the bus could carry more than its capacity).
+
+**Which wire each level models, and its bound.** A level is a bus when the standard has one shared wire there; the bound is what
+one such wire carries per second at the part's speed. The record names the standard's section where it has one (JESD79-5D,
+JESD79-4C, JESD238B.01); nothing here comes from a vendor document.
+
+| Level | The wire | DDR4-2400 x8 (JESD79-4C; tCK 833 ps, tCCD_S 4 ck, tCCD_L 6 ck, BL8 x 8 bit = 8 B per column access) | HBM3 as shipped (JESD238B.01; 6.4 Gb/s per pin, tCCD_S 2 ck, tCCD_L 4 ck, 32 B per column access) |
+|---|---|---|---|
+| bank | the bank's sense amplifiers to the bank group's local I/O: one column access per tCCD_L at best (a row miss pays tRC first) | 1.6 GB/s per chip (8 B per 5.0 ns) | 12.8 GB/s (32 B per 2.5 ns) |
+| bank group (`bank_group`) | the bank group's internal I/O, shared by its 4 banks; consecutive columns of one group are tCCD_L apart | 1.6 GB/s per chip; 12.8 GB/s for the 8 chips of a rank in lock step (a 64 B line = one burst of the line model) | 12.8 GB/s |
+| chip (`chip`) | the chip's global I/O between its bank groups and its DQ pins; columns of different groups are tCCD_S apart | 2.4 GB/s per chip (8 B per 3.33 ns = 8 DQ x 2400 MT/s); 19.2 GB/s for the rank | 25.6 GB/s per pseudo-channel (32 B per 1.25 ns); the HBM channel is the chip slot, 2 pseudo-channels = 51.2 GB/s |
+| rank | the chips of a rank drive separate DQ lanes of the same bus in lock step: a converter, no wire of its own | -- | -- |
+| channel (`channel`) | the channel's DQ bus, shared by its ranks: one burst of nBL clocks, tRTRS idle between bursts of two ranks | 19.2 GB/s (64 DQ x 2400 MT/s; nBL 4 ck per 64 B) | the pseudo-channel's DQ, 25.6 GB/s (a stack: 16 channels x 51.2 = 819.2 GB/s) |
+
+The bound of the whole path is the smallest of its levels, per second of simulated time; a standard that keeps its turnaround
+at another level than the DQ (LPDDR5: the rank) names that level in `network.levels.<level>.turnaround_level`. The
+line model charges a PE request one burst on each bus of its path.
+
+**Load pricing (the detailed model's feedback, 1.14.21).** A PE is priced for an access from what the network measured: the mean
+latency of the access's (source, destination) pair in the epoch two epochs earlier. That is unchanged while the network
+keeps up. An epoch whose offered load exceeded the capacity of its busiest link or bus (the service its own records ask of
+each link, and each bus's column-rate slots, over the epoch) measured a flood's backlog -- PEs priced cheaply from an idle
+network issued far faster than a closed loop can -- and charging that mean two epochs later throttled them (the old limit
+cycle: epochs of ~12 000 messages alternating with epochs of ~30). So such an epoch, and the epochs the replay still carries
+its backlog into, are published at the pair's unloaded latency plus the closed-loop wait: the step that brings the PEs' access
+cycle (epoch length x PEs / requests) to the one at which the offered load is the capacity, an integral step on the wait
+actually charged (gain 0.7, target 0.97). The unloaded latency of a pair is the lower of its zero-load cost (injection +
+hops x (router + link) + ejection) and the lowest single-packet latency any replay batch measured for it. The DRAM replay's
+price does not read an epoch so flagged. `simulation.det_load_pricing: false` restores the old pricing. A debug run
+(`PIMID_DEBUG_CHECKS`) prints one `PRICE` line per epoch (load, access cycle, charged and published excess) with either setting.
+
+**Link widths.** With the option on, the links of each level default to the memory's own organization,
+from the part record (`network.levels.<level>.width_bits`, with `width_source` saying where the number comes from): one column
+access = BL x device width at the bank, the bank group's local I/O and the chip's global I/O (DDR5 x8: 16 x 8 = 128 bit; HBM:
+the pseudo-channel's 128 channel bits x 2 transfers per Ramulator column access = 256), data bits x BL on the channel or
+sub-channel (DDR5: 32 x 16 = 512; the ECC bits of an ECC DIMM are not counted), the rank's lock-step devices at the rank level.
+They are settings, not constants: a run's `noc.levels.<level>.link_width_bits` replaces the record's value, and the run prints
+`[bus] width level <level>: <bits> bit [<where it came from>]` for each. The Garnet flit is the widest link a level
+carries in one cycle: with `noc.levels_from_part` the default flit is the part record's widest level width (DDR5 512, HBM 256,
+as an SRAM/NVM die's flit follows its bank access width), an explicit `noc.flit_size_bits` wins, and the run prints the value
+and where it came from (`[noc] flit width ...`). A level wider than the flit is carried in flits of the configured size, and
+the `[bus] width level` line says so. A link takes the width of the level
+at its lower end (for the links of an element's endpoint, the level it fronts), and a link incident to a bus level takes the
+bus's; a level the record gives no width keeps the tree's own ladder. The run prints, after the topology is written, the width
+every level's up-links are served at (`[bus] up-link width per level ...`): the busiest-link floor ("Busiest tree link") serves
+one flit of that width per cycle. Nothing changes without the option. The busiest-link floor ("run time raised ... the busiest
+tree link needs that long") is computed from the same link widths, so with the record's widths and the default flit the bank
+port is no longer what sets the run time (the microbenchmarks no longer need a 576-bit flit for that).
+- A level at or below the element's own tier is never a bus: the replayed controller prices it (the boundary rule).
+
+**Detailed model.** The topology file gets `bus <level> rr N rw N wr N ww N srr N srw N swr N sww N lanes N` (network cycles) and
+the level's routers are built as arbiters (`BusArbiter`); a data message carries a bus tag (direction, rank, lane) set by the
+PE interface, and the arbiter holds the first flit of a burst until its rule allows it.
+
+**Analytical model.** One calendar per bus node and lane. An access is charged, at each bus of its path, the wait the bus had in
+the previous phase (mean per node, lane and direction, half-weighted into the table), and records its burst; when the next
+phase starts, all records of the phase are booked, sorted by (arrival, element, count), into the calendars and the table is
+rebuilt. The result does not depend on the order the host threads ran in (3 repeats of a 64-element cell are identical, line for
+line). The bus wait joins the M/D/1 term, so it is divided by the access window M like the rest of the contention.
+
+**Boundary rule.** The replayed controller prices the element's tier and below; the network prices everything above. At
+SUBARRAY, BANK and BANK_GROUP the controller already lifts the column rules above the element. With buses on, the same is done
+at CHIP, RANK and CHANNEL: it keeps the level the part record's `network.attachment` names and below, and does not enforce the
+column rules above it, nor the rank-to-rank switch at that level (the controller's own scheduling is unchanged). A technology
+whose record lifts no column command (LPDDR5: `bank_parallel.column_commands: []`) or names no attachment level for the
+placement is refused with buses, because they would be counted twice.
+
+**Report.** With buses on the end-of-run block has one line per level, both models: messages by direction (read data, write
+data, control), busy cycles (data transfer) and the utilisation of the busiest bus and the mean of the active ones, the
+column-rate slots, the turnaround cycles (read-to-write, write-to-read, rank switch), and the wait of the data bursts (total,
+mean, max). A router level shows its message counts and flit traversals; its waiting is not measured.
+
+**Power.** A bus level is priced as a bus (wire plus an arbiter over its ports), as the SRAM/NVM group buses are.
+
+**DRAM request trace (`simulation.dram_trace_out`, 1.14.21).** A path (the runner allows only a folder under its runs
+directory; a name ending in `.gz` is written compressed) turns on a CSV of every request the DRAM controller served, in the
+order the requests entered it: `t_inject_ns` (the request's stamp on the PE side), `t_ctrl_ns` (the tick it entered the
+controller, after the door queue), `t_ck`, `op` (R/W), `addr`, the coordinates the controller decodes (`ch,rank,bg,bank,row,col`;
+-1: no such level; `col` is a burst index, the device column divided by the prefetch size; at a placement at or below the chip
+the `rank` column counts one entity per chip of every physical rank, because the replay keeps every chip's banks as their own
+state: `part.json` gives `physical.ranks_per_channel` and `chips_per_rank` for the real counts), `src` (the issuing PE, `h<core>`
+for a host core), `seq`, `t_done_ns` (the controller completed it), `t_done_pe_ns` (the data back at the PE: stamp plus the
+latency the PE was charged; -1 when not noted. The charge comes from the epoch's priced table, not from this request's own
+completion, so it can be earlier than `t_done_ns` (a few percent of the rows in the microbenchmarks) and is on average later) and `roi`. Header lines (`#`) say the part, the speed grade, the timing preset,
+the address mapping, tCK and the clock the `t_ck` column counts, the refresh mode (all-bank), the PIMID version and commit
+(`simulation.dram_trace_commit`), the scheduler and row policy, a `controller (live)` line with the controller's own queue sizes (read, write, active and priority
+buffers per channel; a bank-parallel controller has the default size times the banks of the channel), its write-drain
+watermarks (fractions of the write buffer) and its cap on consecutive row hits (`none` for FR-FCFS), read from the running
+controller, and whether each bus level serves in arrival order (it does not). A footer line gives the row count. Next to the trace the run writes
+`part.json`: the organization (counts per level, device width, devices per rank, burst length, bytes per column access,
+whether `col` is a device column or a burst index), every timing in clocks and tCK, read from the live part, never typed. The
+number of rows equals the end-of-run statistic `ctrlRequests` when every request has completed. Off by default: no file, no
+change to a run.
+
+**Limits.**
+- The SUBARRAY placement keeps the `bank` level (the bank's global data lines, shared by its subarrays) a router: the standard
+  gives that medium no column rule of its own, so there is nothing for a bus to enforce.
+- The bus tag holds one lane field: one level of a part may have lanes (an HBM channel's pseudo-channels).
+- `memory.local_path` (SRAM/NVM) is refused on a DRAM device. With `noc.levels_from_part: true` it is accepted and names the kind
+  of the bank-group tier: `bus` (the default) leaves it as the part record and `noc.levels.bank_group.kind` say, `garnet_bus`
+  makes it a shared bus, `garnet` a router; the run's `noc.levels.bank_group.kind` wins when given. The element's own tier is
+  the controller's either way.

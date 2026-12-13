@@ -75,6 +75,8 @@ class IMemorySystem : public TopLevel<IMemorySystem> {
     /* PIMID: the region's cold start: every bank closed, untimed (IDRAM::pimid_precharge_all); returns the commands
      * issued, 0 when the memory system cannot */
     virtual int pimid_close_all_banks() { return 0; }
+    /* PIMID (1.14.21): the first controller's live queue sizes, write-drain thresholds and scheduler cap, as text (the DRAM trace header) */
+    virtual std::string pimid_controller_info() const { return ""; }
 
     /* PIMID 1.11.91: the cumulative bank-open sums of the DRAM
      * device (dram/pimid_bank_open.h). false when the device does not keep

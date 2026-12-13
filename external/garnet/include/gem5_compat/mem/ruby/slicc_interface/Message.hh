@@ -133,8 +133,14 @@ public:
 
     void setTag(uint64_t t) { tag_ = t; }
     uint64_t getTag() const { return tag_; }
+    /* (1.14.21): what a DRAM bus needs to know about the message: bits 0-1 the data direction (0 none, 1 read data,
+     * 2 write data), bits 8-15 the rank the burst belongs to plus one (0 = unknown), bits 16-23 the independent lane
+     * (pseudo-channel) of the bus it uses. 0 = a message no bus rule applies to. */
+    void setBusTag(uint32_t t) { busTag_ = t; }
+    uint32_t getBusTag() const { return busTag_; }
 
 private:
+    uint32_t busTag_ = 0;
     NodeID src_;
     NetDest dest_;
     MessageSizeType sizeType_;

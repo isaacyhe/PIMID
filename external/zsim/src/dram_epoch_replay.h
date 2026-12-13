@@ -54,6 +54,7 @@
 #include <vector>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -702,6 +703,26 @@ class DramEpochReplay {
 
     // replay scratch
     std::unordered_map<uint64_t, Inflight> inflight_;   // 1.12.18 (drain the lag): by request id, across epochs
+    /* (1.14.21) simulation.dram_trace_out: one CSV row per device request, from the controller's door to its completion, with the
+     * coordinates the controller decodes (default off: traceF_ stays null) */
+    struct TraceRow { uint64_t seq = 0, tick = 0, addr = 0, injTick = 0, pseq = 0; uint32_t src = 0, core = 0, mi = 0; bool host = false, wr = false, roi = false, have = false; int32_t c[6] = {-1, -1, -1, -1, -1, -1}; };
+    std::mutex tracePeMx_;
+    std::unordered_map<uint64_t, uint64_t> tracePe_;   // (core, its sequence) -> the latency the PE was charged for the access, in its cycles
+    FILE* traceF_ = nullptr;
+    bool traceGz_ = false;
+    void* traceGzCookie_ = nullptr;
+    void traceFlush();
+    uint64_t traceSeq_ = 0, traceRows_ = 0, traceRoiRows_ = 0, traceNext_ = 0;
+    std::map<uint64_t, std::string> traceDoneRows_;   // finished rows waiting for the earlier ones (written in entry order)
+    double traceTckNs_ = 0.0;
+    int trLv_[6] = {-1, -1, -1, -1, -1, -1};
+    std::unordered_map<uint64_t, TraceRow> traceOpen_;
+    void traceDone(uint64_t id, uint64_t doneTick);
+  public:
+    bool tracing() const { return traceF_ != nullptr; }
+    uint64_t lastSeq() const;   // the sequence number the last record of this thread got in its core's order
+    void tracePe(uint32_t core, uint64_t seq, uint64_t latCycles);   // the PE-observed latency of that access (the data back at the PE)
+  private:
     std::vector<uint64_t> sumLat_, cntLat_;                  // per-MI accumulators of one epoch
     std::vector<uint32_t> lastValue_;                        // per-MI last replayed service latency (carried across idle epochs)
     uint64_t outstanding_ = 0;

@@ -304,12 +304,98 @@ read and write energy per 64-byte line, and a transposition is two such
 passes. The per-run table prints the energy; it is reported separately and is
 not part of the run's `Total Power` line.
 
+## Inference: a warn-only detector
+
+`pim.pe.pum.infer` (`off` | `warn`, default `off`; (1.14.21)). The explicit API
+is the way a kernel reaches the PuM model. With `warn`, an unmodified kernel's
+loops are also checked against the shipped operations, and the regions a PuM
+unit could have served are printed at the ROI end. The detector only observes:
+it changes no timing, no counter and no power, and with `off` (the key absent
+is the same) none of its code runs, so a run is identical to a run of the same build
+without the key (checked on six cells, also against the build without the detector). It watches `alu_core` PEs in user mode; an `os: linux` run is not
+observed.
+
+**What it sees and how it decides.** In the ROI each PE's block, load and store
+calls are watched, in program order. A load or store call carries an address and
+no size, and a block call carries the block's address and its instruction-class
+counts but not its opcodes, so the detector does not read opcodes. It finds
+*streams*, runs of accesses of one kind at consecutive addresses (the step of
+the first two accesses is the element size), groups the streams that ran
+together over the same number of elements into one loop, and then asks the data
+what the loop did: it reads the bytes the streams touched (read-only) and tests
+them against the shipped operations, element by element, at the element width.
+
+| Loop (by its streams) | Reported as | The test |
+|---|---|---|
+| stores only | `init0`, `init1`, or a constant fill | every byte equals one value (INIT0, INIT1); a constant word is reported as a fill the shipped fills do not cover |
+| one load stream, one store stream | `copy` | the stores equal the loads (a library copy of whole lines or vectors is matched at small shifts) |
+| one load stream, one store stream | `not`, `relu`, or an operation with a scalar | every element equals the operation's result; the scalar is solved from the first elements |
+| two load streams, one store stream | `and`, `or`, `xor`, `nand`, `nor`, `xnor`, `add`, `sub`, `mul`, `cmp_eq`, `cmp_gt`, `cmp_ge` | every element equals the operation's result; `sub` and the compares are tried in both operand orders |
+| two load streams, one store stream | `d = a + k*b` or `d = a - k*b`, k in 2..64 | reported as the two API calls it is: a multiply by a scalar, then an add or a subtract |
+
+A reported operation is one the loop's result equals, exactly, over the bytes
+read (up to 4 MiB of each operand). When the values cannot tell two operations
+apart (a constant array, or `cmp_gt` against `cmp_ge` on data with no equal
+pair) the others are named in a note. A loop whose result no operation
+reproduces is not reported: a float loop, a gather, a prefix sum. A region
+smaller than one row stride is not reported (one in-array operation works on
+whole rows). `transpose` is a layout conversion of the API and cannot be seen
+in a kernel that has no vertical data.
+
+**What it does not find.** Descending or strided loops, a loop that updates its
+source in place (the old values are gone when the loop has run), loops of more
+than two load streams, narrowing or widening elements, and tiled loops that
+stage through a scratchpad (each tile is a separate loop below one row). A
+library copy or fill loop is reported without the head and the tail the library
+handles apart (a few vectors), unless the copy's data proves them.
+
+**The report.** One block per candidate, then a summary; every line starts
+with `[pum-infer]`. For a candidate it prints the PE and the block address of
+the loop; the operation class, the operation and the element width (the width
+of a bitwise operation, a copy or a fill is not a cost, as in the API); the
+element count and byte count; each operand's address range, whether it is
+row-aligned, and its unit, subarray and row by the run's mapping; whether the
+operands would be co-located in one subarray, and which copy path a call would
+take, by the rule `pimid_pum_op` applies (the detector re-derives that
+verdict for every real call in the same run and prints whether it agrees); the explicit API call; for the integer operations the transpositions
+the vertical layout needs; and an estimate of the commands, from this model's own
+primitive counts and the part record's latencies and tFAW tokens (one
+bank, no waiting, no copy traffic). In a cell that is not a PuM design point
+there is no part record, so the commands are counted and not timed, and the
+mapping is not available. A PE that has a scratchpad gets no mapping either:
+its accesses need not reach the array, and looking up the placement of an
+address the PE never sent there would place that page for it. The lookups are
+made only for the first and the last address the PE itself accessed. An API call the run made is listed as served. A loop
+the detector judged and did not report is listed with its block and streams.
+
+```
+[pum-infer] pe 0 candidate 1: arith add width 32, 8192 elements, 32768 B, block 0x5555557480
+[pum-infer]   dst   [0x555556b2c0, 0x55555732c0) 32768 B, row-aligned no, unit 0 subarray 0 row 284
+[pum-infer]   src_a [0x55555632b0, 0x555556b2b0) 32768 B, row-aligned no, unit 0 subarray 0 row 280
+[pum-infer]   src_b [0x555555b2a0, 0x55555632a0) 32768 B, row-aligned no, unit 0 subarray 0 row 276
+[pum-infer]   mapping: all operands in one subarray: yes (subarrays dst 0, src_a 0, src_b 0); in one bank: yes; a call would take the copy path: fpm
+[pum-infer]   API: pimid_pum_op(PIMID_PUM_ADD, dst, src_a, src_b, 32768, 32)
+[pum-infer]   layout: integer operations run on bit-sliced (vertical) data: 3 transpositions of 32768 B (2 in, 1 out), ...
+[pum-infer]   commands: 1 row/block operation(s): RowClone x 0, AAP x 193, AP x 64, 578 activations, 327.62 tFAW tokens, 13140.1 ns uncontended on one bank
+```
+
+**Why this hook.** The observing point is the ALU core's call table, which the
+core hands the plugin: with `warn` a thin wrapper stands in front of the three
+calls, with `off` the table is the unmodified one and the hot path does not
+change. The PE memory interface sees only the accesses that leave a PE's own
+unit, at line granularity; the decoder's micro-op classes are per block, cannot
+tell an AND from an ADD, and differ per ISA. The data test does not
+depend on the ISA; it has been measured on x86-64 only. `tools/pum_infer_unit.cpp` checks the detector's logic
+on synthetic loops without the simulator.
+
 ## What the model does not do
 
 - `os: linux` PuM calls are refused; the driver command-ring path is not in
   this model.
-- Inference of bulk patterns from an unmodified kernel is not part of the model;
-  an unmodified kernel keeps the factor charge with a printed note.
+- Inference of bulk patterns from an unmodified kernel does not price anything:
+  an unmodified kernel keeps the factor charge with a printed note, and
+  `pim.pe.pum.infer: warn` only reports where the API could have been used
+  (see "Inference").
 - An in-array copy is a primitive of the operation's own record and occupies
   the operation's bank (under `serial`) or subarray span (under `parallel`); a
   controller copy and a transposition are ordinary read and write records, not a

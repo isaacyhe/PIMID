@@ -44,6 +44,52 @@ bank_parallel:
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier
   activate_commands: [ACT]     # the activates whose channel command-bus occupancy it lifts
 activation_window: enforce   # JESD79-5B tFAW: at most four ACTs in one tFAW window, per rank of a sub-channel (Ramulator2 nFAW); off lifts the window (a design that widens it)
+# (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only
+# when the run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from
+# the Ramulator timing preset named by timing_preset above (the standard's own table); ramulator_level names the level of
+# that table whose column-to-column constraints (read-read, write-write, read-write and write-read spacing) the bus
+# carries, rank_switch_level the level whose sibling constraints apply when two bursts come from different ranks.
+network:
+  read_command: RD
+  write_command: WR
+  burst_timing: nBL            # the standard's timing table: the time one data burst occupies the bus (clocks)
+  levels:
+    bank:
+      kind: router
+      source: "the bank level of the tree: a router; its links carry the width below"
+      width_bits: 128
+      width_source: "BL16 x the x8 device (organization_preset DDR5_16Gb_x8) = one column access, bank to the chip I/O; the run overrides it: noc.levels.bank.link_width_bits"
+    bank_group:
+      kind: bus
+      ramulator_level: bankgroup
+      source: "JESD79-5D: tCCD_L, tCCD_L_WR and tCCD_L_WTR, the bank group's shared local I/O (DDR5.cpp nCCDL, nCCDL_WR, nCCDL_WTR; Table 334 p.448)"
+      width_bits: 128
+      width_source: "BL16 x the x8 device (organization_preset DDR5_16Gb_x8) = one column access on the bank group's local I/O; the run overrides it: noc.levels.bank_group.link_width_bits"
+    chip:
+      kind: bus
+      ramulator_level: rank
+      source: "JESD79-5D: tCCD_S, tCCD_S_WR, tCCD_S_WTR and the read-to-write spacing across bank groups, the chip's global I/O (DDR5.cpp nCCDS, nCCDS_WR, nCCDS_WTR)"
+      width_bits: 128
+      width_source: "BL16 x the x8 device (organization_preset DDR5_16Gb_x8) = one column access on the chip's global I/O; the run overrides it: noc.levels.chip.link_width_bits"
+    rank:
+      kind: router
+      source: "the rank's chips run in lock step (JESD79-5D 2.1): no bus of their own; the converter between the chip and the channel width"
+      width_bits: 512
+      width_source: "the rank's 4 lock-step x8 devices, 4 x 128 = 512 bit; the run overrides it: noc.levels.rank.link_width_bits"
+    channel:
+      kind: bus
+      ramulator_level: channel
+      rank_switch_level: rank
+      source: "JESD79-5D: the sub-channel's DQ bus (one burst of nBL clocks) and the rank-to-rank switch (DDR5.cpp nBL and nCS siblings, the tRTRS-class spacing)"
+      width_bits: 512
+      width_source: "the 32-bit sub-channel x BL16 = 512 data bits per burst (JESD79-5D; the 8 ECC bits per beat of an ECC DIMM are not counted); the run overrides it: noc.levels.channel.link_width_bits"
+    system:
+      kind: router
+      source: "the channel-to-controller hop: a width and clock change"
+      width_bits: 512
+      width_source: "the 32-bit sub-channel x BL16 = 512 data bits per burst (JESD79-5D; the 8 ECC bits per beat of an ECC DIMM are not counted) (the controller side of the channel); the run overrides it: noc.levels.system.link_width_bits"
+  attachment: { chip: rank, rank: rank, channel: channel }
+
 host_interleave_bytes: 256   # (1.12.282): how a host page no element placed is laid over the banks when the device is the host's memory: 256 B chunks over the bank groups first, then the banks -- a DDR5 host controller spreads consecutive lines over the bank groups so back-to-back column commands pay tCCD_S, not tCCD_L (JESD79-5B: tCCD_L 12 / tCCD_L_WR 24 nCK against tCCD_S 8 nCK at 4800 MT/s x8); 4096 keeps the page-by-page layout; memory.controller.host_interleave_bytes overrides
 refresh_ladder:                    # JEDEC JESD79-5: 2x refresh above 85 C (the model applies one step)
   - { above_c: 85.0, factor: 0.5 }

@@ -27,6 +27,37 @@ LiveOrganization liveOrganization(IMemorySystem* sys) {
     return o;
 }
 
+int columnGap(IMemorySystem* sys, const char* level, const char* prec, const char* foll, bool sibling) {   // (1.14.21)
+    if (!sys) return -1;
+    try {
+        IDRAM* dram = sys->get_ifce<IDRAM>();
+        if (!dram) return -1;
+        const int lv = dram->pimid_level(level), pc = dram->pimid_command(prec), fc = dram->pimid_command(foll);
+        if (lv < 0 || pc < 0 || fc < 0) return -1;
+        if (lv >= (int)dram->m_timing_cons.size() || pc >= (int)dram->m_timing_cons[(size_t)lv].size()) return -1;
+        int best = 0;
+        for (const auto& t : dram->m_timing_cons[(size_t)lv][(size_t)pc]) {
+            if (t.cmd != fc || t.sibling != sibling || t.window > 1) continue;
+            if (t.val > best) best = t.val;
+        }
+        return best;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int levelCount(IMemorySystem* sys, const char* level) {   // (1.14.21)
+    if (!sys) return 1;
+    try {
+        IDRAM* dram = sys->get_ifce<IDRAM>();
+        if (!dram) return 1;
+        const long long v = dram->get_level_size(level);
+        return v > 0 ? (int)v : 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
 int liveTiming(IMemorySystem* sys, const char* name) {
     if (!sys) return -1;
     try {

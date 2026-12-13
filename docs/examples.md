@@ -13,6 +13,7 @@ dimension; they are also shipped in the Docker image as a smoke set.
 | Network model (2) | `netmodel_*.yaml` | detailed (cycle-accurate Garnet; the default), analytical (hop-count + M/D/1 + MLP closed form, `noc.mlp` knob) |
 | Hierarchical DRAM placement (5) | `placement_*.yaml` | SUBARRAY, BANK, BANK_GROUP, CHIP, RANK |
 | HBM logic-die placement (2) | `logicdie_*.yaml` | HBM2, HBM3 |
+| PE address translation (3, 1.14.21) | `translation_*.yaml` | `translation_on`: the preset's TLB and walk caches, tables spread over every unit; `translation_highend_local`: a second-level TLB and each PE's tables in its own unit; `translation_replay`: replayable faults with a stated service time ([translation.md](translation.md)) |
 
 MPI (`--workload-type mpi --mpi-ranks N`), trace generation
 (`--method trace-gen`) and power on/off (`--power` / `--no-power`) are
@@ -64,6 +65,20 @@ host-only Linux baseline and the machine the kernel event-cost calibration runs 
 ```bash
 ./build/pimid --method exec --config examples/host_only_linux.yaml \
     --workload guest/out/bin/stream_triad_omp --size 16384 --workload-type openmp
+```
+
+### A table of external component numbers (`tables/`)
+
+`tables/power_component_table.yaml` is an example table for `power.component_table`
+(numbers from a synthesis or place-and-route run for the PE's logic and SRAM, a
+level's routers, links and bus arbiters, and the host-device link controller; the
+format is in [power.md](power.md), "External per-component numbers"). It is a
+table, not a run configuration, so it sits in its own folder; name it in a run
+configuration:
+
+```yaml
+power:
+  component_table: examples/tables/power_component_table.yaml
 ```
 
 ## Run one

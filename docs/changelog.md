@@ -6,6 +6,66 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.21 -- Shared DRAM buses as an option, load-based network pricing, PE address translation, PuM inference, and external per-component area and power
+
+The detailed network now prices an access from the measured load by default, which moves detailed-network results
+whose load exceeded the network's capacity. Every other item is an option, default off, and leaves results unchanged.
+- **The detailed network prices an access from the measured load** (`simulation.det_load_pricing`, default on).
+  - Before, a PE was priced from the mean latency its (source, destination) pair measured two epochs earlier.
+  - An epoch whose offered load exceeded the capacity of its busiest link or bus measured a flood's backlog. Charging
+    that two epochs later throttled the PEs, so the network alternated between flooded and nearly idle epochs.
+  - Such an epoch, and the epochs that still carry its backlog, are now priced at the pair's unloaded latency plus the
+    closed-loop wait. An epoch within capacity keeps its measured means.
+  - `simulation.det_load_pricing: false` restores the previous pricing. `simulation.det_feedback_damping` is an
+    experiment, off by default.
+- **DRAM levels as shared buses** (`noc.levels_from_part`, `noc.levels.<level>.kind`; default off).
+  - A level where the standard has one shared wire (bank group, chip, channel) can be built as a half-duplex bus. A
+    bus carries one burst at a time, for the record's burst time, with that level's column-to-column and turnaround
+    spacing, and with the rank switch on the channel.
+  - The part records name each level's wire, kind, width and source. The run prints them with each level's bound in
+    bytes per second ([network.md](network.md)).
+  - Both network models implement it. The detailed arbiter grants one flit per cycle and holds a burst until its
+    spacing allows it. The analytical calendar books each burst in the earliest slot that keeps the spacing. A bus
+    keeps its last burst across replay batches.
+  - `noc.bus_load_pricing` (default on): the analytical calendar's wait for a phase the bus could not keep up with is
+    the closed-loop wait.
+  - The burst timing is the one the part record names (`network.burst_timing`).
+  - LPDDR5 with buses is refused: its record lifts no column command above the element.
+  - `scripts/bus_summary.py` writes one `summary.json` per bus cell: each level's wire, spacings and bounds, bytes,
+    rates, latency and waits, with the source of each value. `--check` compares each level's busiest window with its
+    bound.
+- **PE address translation in SE mode** (`pim.pe.translation`; default off; [translation.md](translation.md)).
+  - Each PE has a data TLB, with an optional second level, and walk caches for the PML4, PDPT and PD entries.
+  - The walk is the x86-64 4-level walk. Its page-table reads and accessed/dirty writes go through the PE's memory
+    interface, so the device's memory and network price them.
+  - Page tables are placed interleaved (default), local or central. Faults are pinned (default), or replayed with a
+    service time the run states.
+  - Presets `params/translation/pe_default.yaml` and `pim_highend.yaml`; sources in [sources.md](sources.md).
+  - The TLB levels and walk caches are priced as CACTI arrays in the PE core. An `[xlate]` line per PE reports miss
+    rates, walks, reads by level, faults and translation cycles.
+  - New kernels `hash_map` and `linked_list`, serial and OpenMP. The design follows public pull request #6 ("Pim
+    virtual memory"); the implementation is written anew.
+- **PuM inference from unmodified kernels** (`pim.pe.pum.infer: off|warn`; default off).
+  - With `warn`, an ALU PE's loads, stores and block calls in the ROI are grouped into loops. The bytes they touched
+    are tested element by element against the shipped PuM operations.
+  - Each candidate is printed with its operands' row alignment and co-location under the run's mapping, the API call
+    it corresponds to, and its command count. The API calls the run made are listed as served.
+  - The detector only observes: timing, counters and power are unchanged.
+- **External per-component area and power** (`power.component_table: <file>`; default none; [power.md](power.md)).
+  - A YAML table of per-instance area, leakage and dynamic energy per event, each entry with its source. It replaces
+    the model's value for a whole PE or its logic or SRAM, router classes of a level, network interfaces, links and
+    bus wires, bus arbiters, and the host-device link controller.
+  - A table value is final: no process, pitch, gating or level factor is applied to it.
+  - The run prints one line per replaced component (model value, table value, source).
+
+**Data impact (measured by the release check against 1.14.20).** The 80 sweep cells (three device tables), the
+33 ISA cells and two ISA examples (three ISAs, three core models, serial, OpenMP and MPI) and the reproduction set (13 SE and 3 OS-mode
+cells, OS-mode jitter repeats included) are unchanged: same run time, power and checksum. Moved: three bfs cells on
+the detailed network, by load-based pricing, this release's only default change. The 8-PE OpenMP cell moves +0.32 %
+(+0.34 % in its second run; it varies by about 0.1 % between runs of one version). The HBM3 MPI cells with 16 and 64
+bank PEs move -0.30 % and -0.12 %, with power +0.15 % and +0.08 %. The 14 other small cells and 7 other sampled cells
+are unchanged.
+
 ## 1.14.20 -- Core fidelity: x86 fences and the 0F AE group, micro-fusion restored, the cold-start drain, the thread-MPI ROI start, and a compute-unit width option
 
 Out-of-order and in-order PE timing is corrected in several places. Some default results move; the moves are listed

@@ -1,0 +1,71 @@
+# Example table for power.component_table (1.14.21): numbers from a synthesis or place-and-route run replace the
+# model's own estimate for the components named here. Use it with
+#
+#   power:
+#     component_table: examples/tables/power_component_table.yaml
+#
+# The values below are placeholders to show the format, not results: put the numbers of your own tool run in, and
+# say in `source` which tool, which technology kit and which corner they come from. Format and rules:
+# docs/power.md, "External per-component numbers".
+#
+# Every value is per instance (one PE, one router, one bus arbiter) and 0 or more; an entry may give only some of
+# area_mm2, leakage_mw and dynamic_energy_pj, and the rest keep the model's value. dynamic_energy_pj is per
+# `event`: instruction (PE logic), access (PE SRAM), flit (router, network interface, link), grant (bus arbiter),
+# bit or byte (host-device link controller).
+description: placeholder numbers for one 22 nm design point
+
+components:
+  # One processing element of the alu_core class, split into logic and SRAM. Give `pe.alu_core` alone instead to
+  # replace the whole PE (not together with its parts). Classes: alu_core, in_order, ooo.
+  - component: pe.alu_core.logic
+    area_mm2: 0.0040
+    leakage_mw: 0.30
+    dynamic_energy_pj: 1.8
+    event: instruction
+    source: "logic synthesis, 22 nm kit, typical corner, 1 GHz"
+  - component: pe.alu_core.sram
+    area_mm2: 0.0032
+    leakage_mw: 0.12
+    dynamic_energy_pj: 0.9
+    event: access
+    source: "SRAM macro datasheet, 22 nm, typical corner"
+
+  # The routers of the bank level that have four ports (the level's name: subarray, bank, bank_group, chip, rank,
+  # channel, system, or 0 to 6). Without `level` the entry applies to every level, without `ports` to every router
+  # class; the entry with more qualifiers wins where two name the same router.
+  - component: noc.router
+    level: bank
+    ports: 4
+    area_mm2: 0.0011
+    leakage_mw: 0.02
+    dynamic_energy_pj: 0.6
+    event: flit
+    source: "post-route report, 22 nm, typical corner"
+
+  # The links of the chip level, and the arbiter of each shared bus (a bus level exists with
+  # noc.levels_from_part: true, or memory.local_path).
+  - component: noc.link
+    level: chip
+    dynamic_energy_pj: 0.35
+    event: flit
+    source: "extracted wire model, 22 nm"
+  - component: noc.bus_arbiter
+    area_mm2: 0.0002
+    leakage_mw: 0.004
+    dynamic_energy_pj: 0.05
+    event: grant
+    source: "arbiter synthesis, 22 nm"
+
+  # The endpoint network interfaces of every level (area only: leakage and dynamic energy stay the model's).
+  - component: noc.network_interface
+    area_mm2: 0.0003
+    source: "post-route report, 22 nm"
+
+  # The host-device link controller of a co-simulation with a link (priced on the host node), per controller; its
+  # dynamic energy is per bit crossing the link. It replaces the controller and its PHY term together.
+  - component: bridge.host_device
+    area_mm2: 0.35
+    leakage_mw: 3.5
+    dynamic_energy_pj: 0.5
+    event: bit
+    source: "link controller and PHY, vendor report, 22 nm"

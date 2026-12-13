@@ -45,6 +45,7 @@ using namespace std;
 #include "pe_memory_interface.h"
 #include "dram_epoch_replay.h"   // 1.11.98
 #include "pum_model.h"           // (1.14.19): the PuM command model
+#include "pum_infer.h"           // (1.14.21): the PuM inference detector
 #include "event_queue.h"
 #include "filter_cache.h"
 #include "galloc.h"
@@ -698,6 +699,31 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.localPathRouterCycles = config.get<uint32_t>("sys.hierarchy.localPathRouterCycles", 1);
         zinfo->hierarchy.localPathLinkCycles = config.get<uint32_t>("sys.hierarchy.localPathLinkCycles", 1);
         zinfo->hierarchy.localPathShared = config.get<uint32_t>("sys.hierarchy.localPathShared", 0);
+        zinfo->hierarchy.busMask = config.get<uint32_t>("sys.hierarchy.busMask", 0);   // (1.14.21): the DRAM's shared buses
+        if (zinfo->hierarchy.busMask && zinfo->garnetNetwork) {
+            zinfo->garnetNetwork->setBusMask(zinfo->hierarchy.busMask);
+            zinfo->garnetNetwork->setBusElapsedFn([]() -> uint64_t { return zinfo->roiWall.cycles(); });   // the run time
+            zinfo->garnetNetwork->setBusFlushFn([]() { PEMemoryInterface::busFlush(); });   // the last phase's bus bookings
+        }
+        if (zinfo->hierarchy.busMask) {
+            zinfo->hierarchy.busFlitBits = config.get<uint32_t>("sys.hierarchy.busFlitBits", 128);
+            zinfo->hierarchy.busFine = std::max(1u, config.get<uint32_t>("sys.hierarchy.busFine", 1));
+            if (zinfo->garnetNetwork) zinfo->garnetNetwork->setBusFine(zinfo->hierarchy.busFine);
+            for (int lv = 0; lv < 7; lv++) {
+                if (!(zinfo->hierarchy.busMask & (1u << lv))) continue;
+                for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+                    char key[96];
+                    snprintf(key, sizeof(key), "sys.hierarchy.busGap%d_%d%d", lv, a, b);
+                    zinfo->hierarchy.busGap[lv][a][b] = config.get<uint32_t>(key, 0);
+                    snprintf(key, sizeof(key), "sys.hierarchy.busSwGap%d_%d%d", lv, a, b);
+                    zinfo->hierarchy.busSwGap[lv][a][b] = config.get<uint32_t>(key, 0);
+                }
+                char lkey[96]; snprintf(lkey, sizeof(lkey), "sys.hierarchy.busLanes%d", lv);
+                zinfo->hierarchy.busLanes[lv] = config.get<uint32_t>(lkey, 1);
+                char okey[96]; snprintf(okey, sizeof(okey), "sys.hierarchy.busOcc%d", lv);
+                zinfo->hierarchy.busOcc[lv] = config.get<uint32_t>(okey, 1);
+            }
+        }
         zinfo->hierarchy.channelsPerSystem = config.get<uint32_t>("sys.hierarchy.channelsPerSystem", 1);
         zinfo->hierarchy.dramChannels = config.get<uint32_t>("sys.hierarchy.dramChannels", 1);
         zinfo->hierarchy.stackChannelsPerDie = config.get<uint32_t>("sys.hierarchy.stackChannelsPerDie", 0);   // 1.12.18
@@ -796,6 +822,7 @@ static void InitSystem(Config& config) {
             pt.reservedRows = zinfo->hierarchy.pumReservedRows;
             pimid::pumEngine().configure(pt);
         }
+        pimid::pumInferConfigure((int)config.get<uint32_t>("sys.hierarchy.pumInfer", 0));   // (1.14.21): off unless the YAML says warn
         zinfo->hierarchy.hostInterleaveBytes = config.get<uint32_t>("sys.hierarchy.hostInterleaveBytes", 4096);  // (1.12.282)
         zinfo->hierarchy.dramChannelIsDevice = config.get<bool>("sys.hierarchy.dramChannelIsDevice", false);   // (1.12.276)
         zinfo->hierarchy.dramChannelIsDeviceFromYaml = config.get<bool>("sys.hierarchy.dramChannelIsDeviceFromYaml", false);
@@ -811,6 +838,8 @@ static void InitSystem(Config& config) {
             put(h.dramBpBankGroupLevel, sizeof(h.dramBpBankGroupLevel), config.get<const char*>("sys.hierarchy.dramBankParBankGroupLevel", "bankgroup"), "dramBankParBankGroupLevel");
             put(h.dramBpColumnCmds, sizeof(h.dramBpColumnCmds), config.get<const char*>("sys.hierarchy.dramBankParColumnCmds", "RD,WR,RDA,WRA"), "dramBankParColumnCmds");
             put(h.dramBpActivateCmds, sizeof(h.dramBpActivateCmds), config.get<const char*>("sys.hierarchy.dramBankParActivateCmds", "ACT"), "dramBankParActivateCmds");
+            put(h.dramBusAttachLevel, sizeof(h.dramBusAttachLevel), config.get<const char*>("sys.hierarchy.dramBusAttachLevel", ""), "dramBusAttachLevel");
+            put(h.dramTraceInfo, sizeof(h.dramTraceInfo), config.get<const char*>("sys.hierarchy.dramTraceInfo", ""), "dramTraceInfo");
         }
         zinfo->hierarchy.mpiImageDataPerRank = config.get<bool>("sys.hierarchy.mpiImageDataPerRank", false);   // (1.12.281)
         zinfo->hierarchy.dramActivationWindowFromYaml = config.get<bool>("sys.hierarchy.dramActivationWindowFromYaml", false);
@@ -2272,6 +2301,9 @@ static void InitSystem(Config& config) {
                 const char* cuSpec = config.get<const char*>(prefix + "computeUnit", "");
                 const uint32_t cuWidth = config.get<uint32_t>(prefix + "computeUnitWidth", 0);
                 if (cuSpec[0]) cuDecodeEnable();
+                /* (1.14.21) pim.pe.translation (SE mode): the wire form of the part record and the run's keys (main.cpp states
+                 * it only when translation is on). Absent = the element does not translate, as before. */
+                const char* xlSpec = config.get<const char*>(prefix + "translation", "");
                 for (uint32_t j = 0; j < cores; j++) {
                     stringstream ss;
                     ss << group << "-" << j;
@@ -2316,6 +2348,7 @@ static void InitSystem(Config& config) {
                     acore->setScratchpad(spmBytes, spmMode, spmLatency, spmStack, spmStackB);   // 1.12.18
                     acore->setMpiCopy(mpiCopy);   // (1.13.2)
                     if (cuSpec[0]) acore->setComputeUnit(cuSpec, cuWidth);   // (1.14.20)
+                    if (xlSpec[0]) acore->setTranslation(xlSpec);            // (1.14.21)
                     Core* core = acore;
                     coreMap[group].push_back(core);
                     coreIdx++;

@@ -29,6 +29,40 @@ bank_parallel:
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier
   activate_commands: [ACT]     # the activates whose channel command-bus occupancy it lifts
 activation_window: enforce   # JESD250D tFAW: at most four ACTs in one tFAW window, per channel (Ramulator2 nFAW); off lifts the window (a design that widens it)
+# (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only when the
+# run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from the Ramulator
+# timing preset named by timing_preset above (the standard's own table); ramulator_level names the level of that table whose
+# column-to-column constraints (read-read, write-write, read-write and write-read spacing) the bus carries (GDDR6 has no rank level: the channel's data bus carries nBL, tCCD_S and tRTW).
+# attachment: the standard's level an element placed at that tier owns (the controller keeps it and below).
+network:
+  read_command: RD
+  write_command: WR
+  burst_timing: nBL            # the standard's timing table: the time one data burst occupies the bus (clocks)
+  levels:
+    bank:
+      kind: router
+      source: "the bank level of the tree: a router; its links carry the width below"
+      width_bits: 256
+      width_source: "BL16 x the x16 channel (JESD250D) = one column access, bank to the chip I/O; the run overrides it: noc.levels.bank.link_width_bits"
+    bank_group:
+      kind: bus
+      ramulator_level: bankgroup
+      source: "JESD250D: tCCD_L, the bank group's shared local I/O (GDDR6.cpp nCCDL)"
+      width_bits: 256
+      width_source: "BL16 x the x16 channel (JESD250D) = one column access on the bank group's local I/O; the run overrides it: noc.levels.bank_group.link_width_bits"
+    channel:
+      kind: bus
+      ramulator_level: channel
+      source: "JESD250D: the channel's data bus: nBL, tCCD_S across bank groups and tRTW (GDDR6.cpp nBL, nCCDS, nRTW)"
+      width_bits: 256
+      width_source: "the 16-bit channel x BL16 = 256 data bits per burst (JESD250D); the run overrides it: noc.levels.channel.link_width_bits"
+    system:
+      kind: router
+      source: "the channel-to-controller hop: a width and clock change"
+      width_bits: 256
+      width_source: "the 16-bit channel x BL16 = 256 data bits per burst (JESD250D) (the controller side of the channel); the run overrides it: noc.levels.system.link_width_bits"
+  attachment: { chip: channel, rank: channel, channel: channel }
+
 host_interleave_bytes: 4096   # (1.12.282): a host page no element placed stays on one unit, page by page (1.12.146); a power of two from 64 to 2048 spreads it over the bank groups, then the banks; memory.controller.host_interleave_bytes overrides
 refresh_ladder:                    # JEDEC JESD250: 2x refresh above 85 C (one step modelled)
   - { above_c: 85.0, factor: 0.5 }

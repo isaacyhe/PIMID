@@ -360,3 +360,56 @@ Values as corrected in 1.11.66; a later release that changed a row says so in it
 | LISA inter-subarray copy | 8 KB in 148.5 / 196.5 / 260.5 ns for 1 / 7 / 15 hops; linear in hop count | K. Chang et al., "LISA: Increasing Internal Connectivity in DRAM for Fast Data Movement and Low Latency", arXiv:1805.03184, Sec. 3.1 pp.2-3, Table 1 p.3 (HPCA 2016) | `PumEngine::copyPath` (lisa path) |
 | Subarray-level parallel PuM occupancy | per-subarray row-address latches; operations in different subarrays of one bank overlap, while ordinary accesses against each other stay bank-level | Y. Kim, V. Seshadri, D. Lee, J. Liu, O. Mutlu, "A Case for Exploiting Subarray-Level Parallelism (SALP) in DRAM", ISCA 2012 | `pim.pe.pum.subarrays: parallel`, `DramEpochReplay::pumOccOf`, `generic_dram_controller.cpp` |
 | MAJ/AND/OR reliability guard | MAJ3 99.00 %, MAJ5 79.64 %, MAJ7 33.87 %, MAJ9 5.91 % success on 120 COTS DDR4 chips; NOT 98.37 % average on 256 chips | A. Yüksel et al., "Simultaneous Many-Row Activation in Off-the-Shelf DRAM Chips", arXiv:2405.06081, abstract pp.1-2; F. Yüksel et al., "Functionally-Complete Boolean Logic in Real DRAM Chips", arXiv:2402.18736, abstract p.1 | docs/pum.md limits; not priced |
+## PE address translation (1.14.21)
+
+The data TLB, walk caches and walk of a processing element that translates its loads and stores (`pim.pe.translation`, SE
+mode; presets under `params/translation/`). The walk's latency is not a source figure: it is the time the device's memory
+and network models give the page-table reads the walk issues. Every value below is a field of a preset file, replaceable
+by the run's own key.
+
+| Quantity | Value in use | Source | Consumed at |
+|---|---|---|---|
+| PE data TLB, first level | 64 entries, 4-way (16 sets x 4); a lookup is 1 PE cycle, in series with the access | M. Picorel, D. Jevdjic, B. Falsafi, "Near-Memory Address Translation", PACT 2017 (DOI 10.1109/PACT.2017.56), Table III (in-order memory-side cores: data TLB 64 entries 4-way, 4 KiB pages); J. Jiang, H. Tu, Y. An, "NDPage", arXiv:2502.14220, Table I (near-data cores: L1 DTLB 64 entries 4-way, 1 cycle); R. Ausavarungnirun et al., arXiv:1708.04911 (private L1 TLB 64 entries, 1 cycle); J. Power, M. D. Hill, D. A. Wood, "Supporting x86-64 Address Translation for 100s of GPU Lanes", HPCA 2014, Table 2 (L1 TLB 64 or 128 entries, 1 cycle) | `params/translation/pe_default.yaml` `tlb.*`; `translation.cpp` |
+| PE data TLB, second level (the `pim_highend` preset; none in `pe_default`) | 1,024 entries, 8-way (128 sets x 8), 10 cycles | Picorel et al., Table III (second-level TLB 1,024 entries 8-way); Ausavarungnirun et al. (shared L2 TLB 512 entries, 10 cycles); Jiang et al., Table I (L2 TLB 1,536 entries, 12 cycles) | `params/translation/pim_highend.yaml` `tlb.l2_*` |
+| Walk caches (non-leaf entries) | PML4E 2, PDPTE 4, PDE 32 entries, fully associative, least recently used; a walk's lookup takes 1 cycle (derived: the array class of the first-level TLB, no published figure) | Picorel et al., Table III (MMU caches: PML4 2 fully associative, PDPT 4 fully associative, PD 32 4-way; the PD cache is fully associative here); Power et al., Sec. 4.3 (walk caches cut the average walk latency by over 95 %) | `params/translation/*.yaml` `pwc.*`; `translation.cpp` xlWalk |
+| Page-table format and walk | the x86-64 format: 4 levels, 8-byte entries, 9 index bits per level, 4 KiB pages; a walk reads, top down and each read after the one before, the levels the walk caches miss, and always the leaf; the reads are not cached (a PE has no data cache: NDPage, Sec. III, measures a 98.28 % L1 miss rate of page-table entries in near-data cores) | Intel 64 and IA-32 Architectures Software Developer's Manual, Vol. 3A, 4.5 (IA-32e paging: the section, with 4.1.1, that `src/power/mcpat_wrapper.cpp` already cites for paging in 64-bit mode; no page number is given anywhere in this repository); Jiang et al., Sec. III | `translation.h` `entryAddr`; `translation.cpp` |
+| Accessed and dirty bits | the accessed bit is written to the leaf entry on a page's first access, the dirty bit on its first store (one write when both are first set by a store); each write is a page-table write through the PE's memory interface; tracked per PE, so a page that k PEs touch is written up to 2k times | Intel SDM Vol. 3A, the paging chapter (the processor sets the accessed and dirty flags in the paging-structure entry; section and page not yet checked in this repository) | `translation.cpp` xlAdUpdate |
+| Page-table placement | `interleaved` (default): table pages spread page by page over all units, as a kernel that allocates tables without locality does; `local`: each PE's walks read tables in the unit it is attached to; `central`: one unit holds every table | Picorel et al., Sec. II-B (page-table entries are arbitrarily distributed across the memory chips; a walk from a memory-side core can exceed 500 ns over multi-hop memory networks) | `pe_memory_interface.h` ptUnit |
+| Arrays priced in the power model | the data TLB levels and the three walk caches as CACTI 7 arrays at the PE's node, added to the PE core: a TLB level a RAM of one set per row (a CAM when fully associative), an entry = page number less the set index (of 36 bits) + 36-bit frame + 5 state bits; a walk-cache entry = the part of the page number above its level (9, 18, 27 bits) + 36-bit table frame + valid; arrays CACTI cannot build (under 64 bytes) are priced as its smallest | the x86-64 paging-structure entry for 4 KiB pages (48-bit virtual address: 36-bit page number; Intel SDM Vol. 3A, 4.5 as above) and the 48-bit physical address the host's snoop-filter and prefetcher arrays are priced with (`main.cpp` priceHostArrays); geometries and counts as in the rows above; the arrays are built by the repository's CACTI 7 wrapper, as the host's snoop filter and stream tables are | `main.cpp` priceXlateArrays |
+| Page-table region | 1 TiB, above the guest's reservation [64 KiB, 512 GiB) and the simulator's shared heap (0xABBA000000 and its extent); a layout constant, not a model value | docs/architecture.md, Reproducibility | `translation.h` kPtBase |
+| Fault service time (`faults: replay`) | no default: SE mode has no kernel to time; the run states `fault_config.service_ns` | none shipped | `main.cpp` resolveTranslation |
+
+## Shared buses in the in-memory network (1.14.21)
+
+Option `noc.levels_from_part`. The numbers each bus enforces are read at run time from the Ramulator timing table of the part
+record's `timing_preset` (the standard's own transcription); the record (`params/dram/<tech>.yaml`, block `network:`) names
+only which level of that table a bus carries. Section and table numbers below are the ones the repository's own transcriptions
+cite; where none is recorded here the parameter name of the standard is given.
+
+| Standard | Bus level (record key) and rule | Standard | Ramulator source |
+|---|---|---|---|
+| DDR5 | `bank_group`: tCCD_L, tCCD_L_WR, tCCD_L_WTR; `chip`: tCCD_S, tCCD_S_WR, tCCD_S_WTR, read-to-write across bank groups; `channel`: the DQ burst (nBL) and the rank-to-rank switch (nCS) | JESD79-5D (Table 334 p.448 for the composites) | `DDR5.cpp` nCCDL, nCCDL_WR, nCCDL_WTR, nCCDS, nCCDS_WR, nCCDS_WTR, nBL, nCS |
+| DDR4 | `bank_group`: tCCD_L; `chip`: tCCD_S, read-to-write; `channel`: nBL and the rank switch. Where the table has no constraint (read-to-write within a bank group; any turnaround at the channel level, which holds only the burst occupancy) the spacing is 0 | JESD79-4C | `DDR4.cpp` nCCDL, nCCDS, nBL, nCS |
+| DDR3 | no bank-group bus; `chip`: tCCD, read-to-write; `channel`: nBL and the rank switch | JESD79-3F | `DDR3.cpp` nCCD, nBL, nCS |
+| LPDDR5 | as DDR4 (commands RD16/WR16, burst nBL16). The record lifts no column command above the element (`bank_parallel.column_commands: []`), so a run with buses is refused | JESD209-5C | `LPDDR5.cpp` nCCDL, nCCDS, nBL16, nCS |
+| GDDR6 | `bank_group`: tCCD_L; `channel`: nBL, tCCD_S, tRTW (no rank level) | JESD250D | `GDDR6.cpp` nCCDL, nCCDS, nBL, nRTW |
+| HBM2 | `bank_group`: tCCD_L; `chip` (the channel slot): tCCD_S, tRTW, nBL per pseudo-channel, the pseudo-channels as independent lanes | JESD235D (Table 68 note 23 for tRTW) | `HBM2.cpp` nCCDL, nCCDS, nRTW, nBL |
+| HBM3 | as HBM2; write-to-read spacings from nCWL + nBL + nWTRS / nWTRL | JESD238B.01 Table 93 p.164, NOTE 18 p.167 | `HBM3.cpp` nCCDL, nCCDS, nWTRL, nWTRS, nRTW, nBL |
+
+`network.attachment` (the level an element at CHIP, RANK or CHANNEL owns) is the standard's level name in the same table
+(`rank` for the DDR family and LPDDR5, `channel` for GDDR6 and the HBM parts).
+### Link widths of the bus levels
+
+With `noc.levels_from_part` each level's links default to the memory's own organization; the widths are data in the part
+record (`network.levels.<level>.width_bits` with `width_source`), and a run's `noc.levels.<level>.link_width_bits`
+replaces them. One column access is BL x the device width.
+
+| Standard | bank, bank group, chip (one column access) | rank | channel / sub-channel (data bits x BL) | Source |
+|---|---|---|---|---|
+| DDR5 (x8) | 128 (BL16 x 8) | 512 (4 lock-step devices) | 512 (32 x 16) | JESD79-5D: BL16, the 32-bit sub-channel; ECC bits not counted |
+| DDR4 (x8) | 64 (BL8 x 8) | 512 (8 devices) | 512 (64 x 8) | JESD79-4C |
+| DDR3 (x8) | 64 (BL8 x 8) | 512 (8 devices) | 512 (64 x 8) | JESD79-3F |
+| LPDDR5 (x16) | 256 (BL16 x 16) | 256 | 256 (16 x 16) | JESD209-5C |
+| GDDR6 | 256 (BL16 x 16) | -- | 256 (16 x 16) | JESD250D |
+| HBM2 / HBM3 | 256 (the pseudo-channel's 128 channel bits x 2 transfers per Ramulator column access) | -- | 256 | JESD235D / JESD238B.01 |
+

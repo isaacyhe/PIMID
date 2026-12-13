@@ -38,6 +38,46 @@ bank_parallel:
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier
   activate_commands: [ACT]     # the activates whose channel command-bus occupancy it lifts
 activation_window: enforce   # JESD79-3F tFAW: at most four ACTs in one tFAW window, per rank (Ramulator2 nFAW); off lifts the window (a design that widens it)
+# (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only when the
+# run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from the Ramulator
+# timing preset named by timing_preset above (the standard's own table); ramulator_level names the level of that table whose
+# column-to-column constraints (read-read, write-write, read-write and write-read spacing) the bus carries (DDR3 has no bank groups: no bank-group bus).
+# attachment: the standard's level an element placed at that tier owns (the controller keeps it and below).
+network:
+  read_command: RD
+  write_command: WR
+  burst_timing: nBL            # the standard's timing table: the time one data burst occupies the bus (clocks)
+  levels:
+    bank:
+      kind: router
+      source: "the bank level of the tree: a router; its links carry the width below"
+      width_bits: 64
+      width_source: "BL8 x the x8 device (organization_preset DDR3_2Gb_x8) = one column access, bank to the chip I/O; the run overrides it: noc.levels.bank.link_width_bits"
+    chip:
+      kind: bus
+      ramulator_level: rank
+      source: "JESD79-3F: tCCD and the read-to-write spacing, the chip's global I/O (DDR3.cpp nCCD, nCL + nBL + 2 - nCWL for read-to-write, and the write-to-read spacing)"
+      width_bits: 64
+      width_source: "BL8 x the x8 device (organization_preset DDR3_2Gb_x8) = one column access on the chip's global I/O; the run overrides it: noc.levels.chip.link_width_bits"
+    rank:
+      kind: router
+      source: "the rank's chips run in lock step: no bus of their own, the converter between the chip and the channel width"
+      width_bits: 512
+      width_source: "the rank's 8 lock-step x8 devices, 8 x 64 = 512 bit; the run overrides it: noc.levels.rank.link_width_bits"
+    channel:
+      kind: bus
+      ramulator_level: channel
+      rank_switch_level: rank
+      source: "JESD79-3F: the DQ bus (one burst of nBL clocks) and the rank-to-rank switch (DDR3.cpp nBL and the nCS sibling rows; the channel level holds only the burst occupancy, no read/write turnaround of its own: 0)"
+      width_bits: 512
+      width_source: "the 64-bit channel x BL8 = 512 data bits per burst (JESD79-3F; ECC bits not counted); the run overrides it: noc.levels.channel.link_width_bits"
+    system:
+      kind: router
+      source: "the channel-to-controller hop: a width and clock change"
+      width_bits: 512
+      width_source: "the 64-bit channel x BL8 = 512 data bits per burst (JESD79-3F; ECC bits not counted) (the controller side of the channel); the run overrides it: noc.levels.system.link_width_bits"
+  attachment: { chip: rank, rank: rank, channel: channel }
+
 host_interleave_bytes: 4096   # (1.12.282): a host page no element placed stays on one unit, page by page (1.12.146); a power of two from 64 to 2048 spreads it over the bank groups, then the banks; memory.controller.host_interleave_bytes overrides
 refresh_ladder:                    # JEDEC JESD79-3 extended temperature range: 2x refresh (tREFI/2) above 85 C
   - { above_c: 85.0, factor: 0.5 }

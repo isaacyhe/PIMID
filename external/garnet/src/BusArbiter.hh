@@ -35,7 +35,50 @@ class BusArbiter : public Router {
      * injected here starts in the UP class, a DOWN outport promotes it to the DOWN class, and an output VC
      * is drawn only from its class. Off (the BUS topology) = one shared VC pool, as before. */
     void setUpDown(bool on) { m_updown = on; }
+
+    /* (1.14.21): a bus of the DRAM's in-memory network follows the standard's column rules. Data bursts (a read's
+     * reply, a write's request: SimpleMessage bus tag, direction 1 or 2) start at least gap[a][b] cycles after the
+     * previous burst of the bus (a, b: 0 read, 1 write), at least swgap[a][b] when the two come from different ranks;
+     * a half-duplex bus pays the turnaround between a read and a write there. lanes: independent copies of the rule
+     * (pseudo-channels). Control messages and the later flits of a burst are not held. Off (the default) = as before. */
+    struct DramRules {
+        bool on = false;
+        int gap[2][2] = {{0, 0}, {0, 0}};
+        int swgap[2][2] = {{0, 0}, {0, 0}};
+        int lanes = 1;
+        int occ = 0;     // the burst's own time on the bus: no burst starts sooner than this after the previous one
+        int level = 0;   // the tree level of the bus (the debug trace's label)
+    };
+    /* debug trace (PIMID_DEBUG_CHECKS): the replay batch the grants belong to, and its base cycle in the device's clock */
+    /* (1.14.21): each replay batch restarts the network's clock at 0, but the batches' spans overlap on the simulated axis (a
+     * batch drains past its phase). A lane's last grant is kept on the simulated axis (device cycles: the batch's base cycle plus
+     * the tick times s_ratio, device cycles per tick), so the next batch finds the bus as busy as it was: one bus cannot start two
+     * bursts closer than their spacing whichever batch they belong to. */
+    static void setBatch(uint64_t seq, uint64_t base, double ratio) { s_batch = seq; s_base = base; s_ratio = ratio; }
+    static inline uint64_t s_batch = 0, s_base = 0;
+    static inline double s_ratio = 1.0;
+    struct DramCounters {
+        uint64_t reqRd = 0, reqWr = 0, reqCtrl = 0;   // messages granted their first flit, by direction
+        uint64_t flits = 0, dataFlits = 0;            // flits carried; of them, flits of read or write data
+        uint64_t slot = 0;                            // cycles the column rate reserves (sum of the bursts' own spacing)
+        uint64_t turnRw = 0, turnWr = 0, turnRank = 0;   // cycles a read-to-write, write-to-read or rank switch adds to the stream
+        uint64_t wait = 0, waitN = 0, maxWait = 0;    // cycles data bursts waited for the bus beyond the router pipe, and how many
+    };
+    void setDramRules(const DramRules& r) { m_rules = r; m_lane.assign((size_t)(r.lanes > 0 ? r.lanes : 1), Lane()); }
+    bool hasDramRules() const { return m_rules.on; }
+    const DramCounters& dramCounters() const { return m_cnt; }
+    uint64_t dramLaneSlot(int lane) const { return m_laneSlot[lane & 7]; }   // (load pricing) the column-rate cycles one lane has reserved, cumulative
   private:
+    struct Lane { bool valid = false; int dir = 0; int grp = 0; Tick start = 0; double abs = 0.0; };
+    uint64_t m_lastBatch = 0;
+    DramRules m_rules;
+    std::vector<Lane> m_lane;
+    DramCounters m_cnt;
+    uint64_t m_laneSlot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    Tick m_lastWake = 0;
+    bool dramTag(flit* f, int& dir, int& grp, int& lane) const;
+    bool dramGate(int inport, int invc);
+    void dramGrant(flit* f);
     bool m_updown = false;
     bool isDownOutport(int outport) const;
     int vcClassOf(int vc) const;

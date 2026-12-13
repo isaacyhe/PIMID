@@ -28,6 +28,41 @@ bank_parallel:
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier
   activate_commands: [ACT]     # the activates whose channel command-bus occupancy it lifts
 activation_window: enforce   # JESD235D tFAW: at most four ACTs in one tFAW window, per pseudo-channel (Ramulator2 nFAW); off lifts the window (a design that widens it)
+# (1.14.21): which levels of the in-memory network are shared buses, and which standard rules each carries. Used only when the
+# run sets noc.levels_from_part: true; noc.levels.<level>.kind overrides each level. Every timing value comes from the Ramulator
+# timing preset named by timing_preset above (the standard's own table); ramulator_level names the level of that table whose
+# column-to-column constraints (read-read, write-write, read-write and write-read spacing) the bus carries (an HBM channel is the chip slot; its pseudo-channels are independent copies of its data bus: lanes_level).
+# attachment: the standard's level an element placed at that tier owns (the controller keeps it and below).
+network:
+  read_command: RD
+  write_command: WR
+  burst_timing: nBL            # the standard's timing table: the time one data burst occupies the bus (clocks)
+  levels:
+    bank:
+      kind: router
+      source: "the bank level of the tree: a router; its links carry the width below"
+      width_bits: 256
+      width_source: "one column access = 256 bit: JESD235D BL4 on a 64-bit pseudo-channel, which is the replay's 128 channel bits x prefetch 2 = one column access, bank to the chip I/O; the run overrides it: noc.levels.bank.link_width_bits"
+    bank_group:
+      kind: bus
+      ramulator_level: bankgroup
+      source: "JESD235D: tCCD_L, the bank group's shared local I/O (HBM2.cpp nCCDL)"
+      width_bits: 256
+      width_source: "one column access = 256 bit: JESD235D BL4 on a 64-bit pseudo-channel, which is the replay's 128 channel bits x prefetch 2 = one column access on the bank group's local I/O; the run overrides it: noc.levels.bank_group.link_width_bits"
+    chip:
+      kind: bus
+      ramulator_level: pseudochannel
+      lanes_level: pseudochannel
+      source: "JESD235D Table 68 note 23: tCCD_S, tRTW and the burst length on the pseudo-channel's data bus (HBM2.cpp nCCDS, nRTW, nBL, and the write-to-read spacing)"
+      width_bits: 256
+      width_source: "one column access = 256 bit: JESD235D BL4 on a 64-bit pseudo-channel, which is the replay's 128 channel bits x prefetch 2 = one column access on the chip's global I/O; the run overrides it: noc.levels.chip.link_width_bits"
+    system:
+      kind: router
+      source: "the base die: the hub between the stack's channels and the controller"
+      width_bits: 256
+      width_source: "the same 256 bits: an HBM channel is the chip slot (the controller side of the channel); the run overrides it: noc.levels.system.link_width_bits"
+  attachment: { chip: channel, rank: channel, channel: channel }
+
 host_interleave_bytes: 4096   # (1.12.282): a host page no element placed stays on one unit, page by page (1.12.146); a power of two from 64 to 2048 spreads it over the bank groups, then the banks; memory.controller.host_interleave_bytes overrides
 stack_dies: 4                 # core dies per stack = max(JEDEC floor, channels/2) today (becomes the record's fact)
 die_capacity_gb: 8.0           # = preset MB/channel x channels x 8 / dies (NOTE: the density part is a 16 Gb die; the user decides the record's part)

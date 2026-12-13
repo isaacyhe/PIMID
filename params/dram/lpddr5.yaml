@@ -28,6 +28,46 @@ bank_parallel:
   column_commands: []          # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier; none listed: LPDDR5's column commands are RD16, WR16, RD16A and WR16A, and its PEs keep the channel's and the rank's bus constraints
   activate_commands: []        # the activates whose channel command-bus occupancy it lifts; none listed (LPDDR5 activates in two steps, ACT-1 and ACT-2)
 activation_window: enforce   # JESD209-5B tFAW: at most four ACTs in one tFAW window, per rank (Ramulator2 nFAW); off lifts the window (a design that widens it)
+network:
+  read_command: RD16
+  write_command: WR16
+  burst_timing: nBL16          # LPDDR5.cpp names its burst timing nBL16: the time one data burst occupies the bus (clocks)
+  levels:
+    bank:
+      kind: router
+      source: "the bank level of the tree: a router; its links carry the width below"
+      width_bits: 256
+      width_source: "BL16 x the x16 device (JESD209-5C) = one column access, bank to the chip I/O; the run overrides it: noc.levels.bank.link_width_bits"
+    bank_group:
+      kind: bus
+      ramulator_level: bankgroup
+      source: "JESD209-5C: tCCD_L and the read-to-write spacing at the bank group (LPDDR5.cpp nCCDL, nCL + 2 nBL16 + 2 - nCWL)"
+      width_bits: 256
+      width_source: "BL16 x the x16 device (JESD209-5C) = one column access on the bank group's local I/O; the run overrides it: noc.levels.bank_group.link_width_bits"
+    chip:
+      kind: bus
+      ramulator_level: rank
+      source: "JESD209-5C: tCCD_S and the read-to-write spacing across bank groups (LPDDR5.cpp nCCDS)"
+      width_bits: 256
+      width_source: "BL16 x the x16 device (JESD209-5C) = one column access on the chip's global I/O; the run overrides it: noc.levels.chip.link_width_bits"
+    rank:
+      kind: router
+      source: "the rank's chips run in lock step: no bus of their own, the converter between the chip and the channel width"
+      width_bits: 256
+      width_source: "one die per channel = 256 bit; the run overrides it: noc.levels.rank.link_width_bits"
+    channel:
+      kind: bus
+      ramulator_level: channel
+      rank_switch_level: rank
+      source: "JESD209-5C: the DQ bus (one burst of nBL16 clocks) and the rank-to-rank switch (LPDDR5.cpp nBL16 and the nCS sibling rows)"
+      width_bits: 256
+      width_source: "the 16-bit channel x BL16 = 256 data bits per burst (JESD209-5C); the run overrides it: noc.levels.channel.link_width_bits"
+    system:
+      kind: router
+      source: "the channel-to-controller hop: a width and clock change"
+      width_bits: 256
+      width_source: "the 16-bit channel x BL16 = 256 data bits per burst (JESD209-5C) (the controller side of the channel); the run overrides it: noc.levels.system.link_width_bits"
+  attachment: { chip: rank, rank: rank, channel: channel }
 host_interleave_bytes: 4096   # (1.12.282): a host page no element placed stays on one unit, page by page (1.12.146); a power of two from 64 to 2048 spreads it over the bank groups, then the banks; memory.controller.host_interleave_bytes overrides
 refresh_ladder:                    # JEDEC JESD209-5: derated refresh above 85 C (one step modelled)
   - { above_c: 85.0, factor: 0.5 }

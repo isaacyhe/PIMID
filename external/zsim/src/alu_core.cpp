@@ -27,6 +27,7 @@
 #include "pe_memory_interface.h"
 #include "dram_epoch_replay.h"   // (1.12.189): DMA transfers in the closed-loop replay
 #include "pum_model.h"           // (1.14.19): the PuM command model
+#include "pum_infer.h"           // (1.14.21): the PuM inference detector
 #include "zsim.h"
 #include "constants.h"
 #include <algorithm>
@@ -150,6 +151,8 @@ void ALUCore::initStats(AggregateStat* parentStat) {
     auto instrsStat = makeLambdaStat(xi);
     instrsStat->init("instrs", "Simulated instructions");
     coreStat->append(instrsStat);
+
+    if (xl_) xlInitStats(coreStat);   // (1.14.21) address translation: lookups, walks, page-table traffic
 
     /* (1.14.20) the class compute-unit model: instructions by class, the extra passes wide
      * operations took on this unit, and the instructions priced without a class. */
@@ -398,6 +401,7 @@ void ALUCore::LoadFunc(THREADID tid, ADDRINT addr) {
         core->spmReads_++; core->stkReads_++;
         return;
     }
+    if (unlikely(core->xl_ != nullptr)) core->xlTranslate(addr, false);   // (1.14.21) PE-side address translation (translation.h)
     Address lineAddr = addr >> lineBits;
     if (!core->mi_ || core->dmaWindow_ || core->mi_->isLocalAddress(lineAddr)) {
         // No MI, DMA window, or local address: direct array access cost
@@ -430,6 +434,7 @@ void ALUCore::StoreFunc(THREADID tid, ADDRINT addr) {
         core->spmWrites_++; core->stkWrites_++;
         return;
     }
+    if (unlikely(core->xl_ != nullptr)) core->xlTranslate(addr, true);   // (1.14.21) PE-side address translation (translation.h)
     Address lineAddr = addr >> lineBits;
     if (!core->mi_ || core->dmaWindow_ || core->mi_->isLocalAddress(lineAddr)) {
         core->curCycle += core->chargeAccess();  // 1.11.94: carried fraction
@@ -460,6 +465,7 @@ void ALUCore::PredLoadFunc(THREADID tid, ADDRINT addr, BOOL pred) {
             core->spmReads_++; core->stkReads_++;
             return;
         }
+        if (unlikely(core->xl_ != nullptr)) core->xlTranslate(addr, false);   // (1.14.21) PE-side address translation (translation.h)
         Address lineAddr = addr >> lineBits;
         if (!core->mi_ || core->dmaWindow_ || core->mi_->isLocalAddress(lineAddr)) {
             core->curCycle += core->chargeAccess();  // 1.11.94: carried fraction
@@ -491,6 +497,7 @@ void ALUCore::PredStoreFunc(THREADID tid, ADDRINT addr, BOOL pred) {
             core->spmWrites_++; core->stkWrites_++;
             return;
         }
+        if (unlikely(core->xl_ != nullptr)) core->xlTranslate(addr, true);   // (1.14.21) PE-side address translation (translation.h)
         Address lineAddr = addr >> lineBits;
         if (!core->mi_ || core->dmaWindow_ || core->mi_->isLocalAddress(lineAddr)) {
             core->curCycle += core->chargeAccess();  // 1.11.94: carried fraction
@@ -512,6 +519,7 @@ bool ALUCore::ffAccess(uint64_t addr) {
     if (spmCap_ && !stkInSpm_) peekStack(addr);
     if (inSpm(addr) || inCmd(addr)) return true;
     if (stkInSpm_ && inStack(addr)) return true;
+    if (xl_) xlTouchFf(addr);   // (1.14.21) the page's entry as the earlier accesses leave it
     if (mi_ && !dmaWindow_) (void)mi_->unitOfLine((Address)(addr >> lineBits));
     return true;
 }
@@ -616,6 +624,7 @@ bool ALUCore::spmDma(uint64_t dst, uint64_t src, uint64_t bytes, bool toDram) {
     const double gap = mi_->lineIssueGapCycles();
     if (gap <= 0.0)
         panic("%s: a scratchpad DMA needs the memory interface's bandwidth, and none is configured", name.c_str());
+    if (xl_) xlDma(dramSide, bytes, toDram);   // (1.14.21) the memory side's pages, translated once each
     const uint64_t start = curCycle + chargeAccess();   // the DMA command is one access instruction
     const Address first = dramSide >> lineBits, last = (dramSide + bytes - 1) >> lineBits;
     uint64_t done = start;
@@ -787,6 +796,7 @@ int ALUCore::pumOp(pimid::PimidPumParams* p) {
     curCycle += res.cycles;
     p->cycles = res.cycles;
     p->bytes_moved = res.copyBytes;
+    if (unlikely(pimid::pumInferActive())) pimid::pumInferServed(srcId_, mi_, *p, r.localOperands, r.sameBank);   // (1.14.21)
     return 0;
 }
 
@@ -855,5 +865,8 @@ bool ALUCore::mpiEngine(uint32_t kind, uint64_t dst, uint64_t src, uint64_t byte
 
 // Return function pointers for Pin instrumentation
 InstrFuncPtrs ALUCore::GetFuncPtrs() {
-    return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};
+    InstrFuncPtrs f = {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};
+    /* (1.14.21) pim.pe.pum.infer: warn puts an observing wrapper in front of the calls; off leaves the table as it was */
+    if (unlikely(pimid::pumInferActive())) pimid::pumInferWrap(f, srcId_, mi_);
+    return f;
 }

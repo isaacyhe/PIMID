@@ -137,6 +137,7 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
     }
 
     int pimid_close_all_banks() override { return m_dram ? m_dram->pimid_precharge_all() : 0; }   // PIMID: the region's cold start
+    std::string pimid_controller_info() const override { return m_controllers.empty() ? std::string() : m_controllers[0]->pimid_describe(); }   // PIMID (1.14.21)
 
     /* PIMID (1.14.19): the PuM primitive's entry (see IMemorySystem).  The
      * replay's composed address is decoded here with the memory system's own

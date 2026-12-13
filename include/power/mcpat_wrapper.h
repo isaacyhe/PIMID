@@ -2,6 +2,7 @@
 #define PIMID_MCPAT_WRAPPER_H
 
 #include "common/types.h"
+#include "power/component_table.h"   // (1.14.21) power.component_table
 #include <string>
 #include <memory>
 #include <map>
@@ -984,6 +985,26 @@ public:
     void printComponentBreakdown() const;
     void printSummaryLine() const;
 
+    /* (1.14.21) power.component_table: numbers from a table file replace the model's for the components it names
+     * (docs/power.md, "External per-component numbers"). Without a table (never bound, or an empty one) nothing here
+     * runs and every number is the model's. host_side: this wrapper prices a host (only bridge.host_device entries
+     * apply to it; a device wrapper takes the pe.* and noc.* ones, and bridge.host_device for its own end of the
+     * link). node: the node's name, for an entry's node qualifier. One CtRecord per replaced component group: the model's value, the table's, and the inputs. */
+    struct CtRecord {
+        int entry, inst, cls;               // table entry; NoC instance (-1 = none); CtClass
+        int has_area, has_leak, has_dyn;    // the fields the entry replaces
+        double count, events, window_s;     // instances priced; events of the entry's kind; the window its dynamic power is over
+        double model_area_mm2, new_area_mm2;    // totals over `count`
+        double model_leak_w, new_leak_w;        // subthreshold + gate
+        double model_dyn_w, new_dyn_w;
+        double area_factor;                 // the area factor the model's value carries (1 = none); not applied to the table's
+        double clk_dyn_w, clk_leak_w;       // the model's clock-network share inside the model value (taken off the clock line)
+    };
+    static constexpr int kMaxCtRecords = 96;
+    void setComponentTable(const ComponentTable* table, bool host_side, const std::string& node);
+    bool componentOverridden(ComponentType t) const;
+    const std::vector<CtRecord>& getComponentTableRecords() const { return ct_records_; }
+
 private:
     // Configuration
     SystemConfig config_;
@@ -1170,6 +1191,21 @@ private:
 
     // Per-NoC-level power results
     std::vector<PowerMetrics> noc_level_power_;
+
+    /* (1.14.21) power.component_table: the bound table, and what it replaced in the last computePower(). */
+    const ComponentTable* ct_ = nullptr;
+    bool ct_host_ = false;
+    std::string ct_node_;
+    struct CtAssign { int entry; int inst; };   // table entry -> NoC instance (-1: the PE, or the link controller)
+    std::vector<CtAssign> ct_assign_;           // set by the parent before the McPAT child is forked
+    std::vector<CtRecord> ct_records_;          // filled by the child, carried back in the result blob
+    std::vector<std::string> ct_level_marks_;   // per NoC instance: the table class that replaced it ("" = none)
+    double ct_peak_leak_delta_w_ = 0.0;         // the leakage difference peak power follows by
+    void printComponentTableMark(ComponentType t) const;
+    void resolveComponentTable();
+    void applyComponentTable(double noc_pg_scale);
+    void printComponentTableLines() const;
+    double peSramAccesses() const;
 
     // Peak power (design-time, from power.readOp.dynamic + leakage)
     double peak_power_ = 0.0;

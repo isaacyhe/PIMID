@@ -7,6 +7,11 @@
 
 #include "BusArbiter.hh"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
 #include "gem5_compat/debug/RubyNetwork.hh"
 #include "InputUnit.hh"
 #include "OutputUnit.hh"
@@ -44,6 +49,11 @@ BusArbiter::wakeup()
 {
     DPRINTF(RubyNetwork, "BusArbiter %d woke up\n", get_id());
     assert(clockEdge() == curTick());
+    if (m_rules.on) {   // (1.14.21): the network's clock restarts at each replay; the bursts of the last one are over
+        if (curTick() < m_lastWake && s_batch == m_lastBatch) for (auto& l : m_lane) l = Lane();   // a restart inside one batch (a probe): the bursts of the last are over
+        m_lastWake = curTick();
+        m_lastBatch = s_batch;
+    }
 
     // 1. Process incoming flits at input units
     for (int i = 0; i < m_num_inports; i++) {
@@ -139,6 +149,7 @@ BusArbiter::arbitrate_bus()
                 get_id(), inport, invc, outport, outvc,
                 *t_flit, curCycle());
 
+        if (m_rules.on) dramGrant(t_flit);   // (1.14.21)
         t_flit->set_outport(outport);
         t_flit->set_vc(outvc);
 
@@ -169,9 +180,89 @@ BusArbiter::arbitrate_bus()
     }
 }
 
+/* (1.14.21): the bus tag of a flit's message; false when the flit carries none (a message no rule applies to) */
+bool
+BusArbiter::dramTag(flit* f, int& dir, int& grp, int& lane) const
+{
+    dir = 0; grp = 0; lane = 0;
+    if (!f) return false;
+    auto sm = std::dynamic_pointer_cast<SimpleMessage>(f->get_msg_ptr());
+    if (!sm) return false;
+    const uint32_t tag = sm->getBusTag();
+    dir = (int)(tag & 3u);
+    grp = (int)((tag >> 8) & 0xffu);
+    lane = (int)((tag >> 16) & 0xffu);
+    if (lane >= (int)m_lane.size()) lane = (int)m_lane.size() - 1;
+    if (lane < 0) lane = 0;
+    return dir == 1 || dir == 2;
+}
+
+/* (1.14.21): may the flit at the head of (inport, invc) go this cycle? Only the first flit of a data burst is held. */
+bool
+BusArbiter::dramGate(int inport, int invc)
+{
+    flit* f = getInputUnit(inport)->peekTopFlit(invc);
+    if (!f) return true;
+    if (f->get_type() != HEAD_ && f->get_type() != HEAD_TAIL_) return true;
+    int dir, grp, lane;
+    if (!dramTag(f, dir, grp, lane)) return true;
+    const Lane& L = m_lane[(size_t)lane];
+    if (!L.valid) return true;
+    const int a = L.dir - 1, b = dir - 1;
+    int need = std::max(m_rules.gap[a][b], m_rules.occ);   // (1.14.21): never inside the previous burst
+    if (grp != L.grp && grp != 0 && L.grp != 0 && m_rules.swgap[a][b] > need) need = m_rules.swgap[a][b];
+    const double nowAbs = (double)s_base + (double)curTick() * s_ratio;
+    return nowAbs + 1e-6 >= L.abs + (double)need * s_ratio;
+}
+
+/* (1.14.21): the flit is granted: the bus's counters, and for the first flit of a data burst its place in the lane */
+void
+BusArbiter::dramGrant(flit* f)
+{
+    m_cnt.flits++;
+    int dir, grp, lane;
+    const bool data = dramTag(f, dir, grp, lane);
+    if (data) m_cnt.dataFlits++;
+    if (f->get_type() != HEAD_ && f->get_type() != HEAD_TAIL_) return;
+    if (!data) { m_cnt.reqCtrl++; return; }
+    const Tick now = curTick();
+    const int b = dir - 1;
+    Lane& L = m_lane[(size_t)lane];
+    const int own = std::max(m_rules.gap[b][b], m_rules.occ);
+    m_cnt.slot += (uint64_t)own;
+    m_laneSlot[lane & 7] += (uint64_t)own;
+    if (L.valid) {
+        const int a = L.dir - 1;
+        const int dirNeed = std::max(m_rules.gap[a][b], m_rules.occ);
+        if (a != b) {
+            const uint64_t extra = dirNeed > own ? (uint64_t)(dirNeed - own) : 0;
+            if (a == 0) m_cnt.turnRw += extra; else m_cnt.turnWr += extra;
+        }
+        if (grp != L.grp && grp != 0 && L.grp != 0) {
+            const int sw = m_rules.swgap[a][b];
+            const int base = dirNeed > own ? dirNeed : own;
+            if (sw > base) m_cnt.turnRank += (uint64_t)(sw - base);
+        }
+    }
+    if (dir == 1) m_cnt.reqRd++; else m_cnt.reqWr++;
+    static const bool trace = (std::getenv("PIMID_DEBUG_CHECKS") != nullptr);   // (1.14.21): debug-only: every data burst's grant
+    if (trace) {
+        static std::atomic<uint64_t> shown[8];
+        if (shown[m_rules.level & 7].fetch_add(1) < 600000)
+            std::fprintf(stderr, "BUSTRACE det L%d r%d lane%d gb%llu t%llu d%c g%d\n", m_rules.level, (int)get_id(), lane,
+                         (unsigned long long)s_batch, (unsigned long long)now, dir == 1 ? 'R' : 'W', grp);
+    }
+    const auto st = f->get_stage();
+    const uint64_t w = (now > st.second) ? (uint64_t)(now - st.second) : 0;
+    m_cnt.wait += w; m_cnt.waitN++;
+    if (w > m_cnt.maxWait) m_cnt.maxWait = w;
+    L.valid = true; L.dir = dir; L.grp = grp; L.start = now; L.abs = (double)s_base + (double)now * s_ratio;
+}
+
 bool
 BusArbiter::send_allowed(int inport, int invc, int outport, int outvc)
 {
+    if (m_rules.on && !dramGate(inport, invc)) return false;   // (1.14.21)
     int vnet = get_vnet(invc);
     bool has_outvc = (outvc != -1);
     bool has_credit = false;

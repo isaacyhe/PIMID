@@ -1,0 +1,33 @@
+# (1.14.21) PE address-translation preset: pe_default (pim.pe.translation.preset, SE mode).
+#
+# A processing element's data TLB, its walk caches, the page walk and where the page tables live, for a small
+# in-order PE in a memory-side position. Every key is required; the run's pim.pe.translation keys replace single values.
+# The page walk reads x86-64 page-table entries (4 levels, 8 bytes each) through the PE's own memory interface, so its
+# latency is what the device's memory and network models say: there is no walk-latency knob.
+#
+# Sources (docs/sources.md, "PE address translation"):
+#   Picorel, Jevdjic, Falsafi, "Near-Memory Address Translation", PACT 2017, Table III: in-order memory-side cores,
+#     data TLB 64 entries 4-way (4 KiB pages), MMU caches PML4 2 (fully associative), PDPT 4 (fully associative), PD 32
+#     (4-way), 4-level radix page table; Section II-B: page-table entries are arbitrarily distributed over the memory.
+#   Jiang, Tu, An, "NDPage", arXiv:2502.14220, Table I: near-data cores, L1 DTLB 64 entries 4-way, 1 cycle.
+#   Ausavarungnirun et al., arXiv:1708.04911: private L1 TLB 64 entries, 1 cycle.
+#   Power, Hill, Wood, "Supporting x86-64 Address Translation for 100s of GPU Lanes", HPCA 2014, Table 2: L1 TLB 64 or 128
+#     entries, 1 cycle; walk caches cut the average walk latency by over 95 %.
+record: pe_default
+tlb:
+  l1_sets: 16          # 16 sets x 4 ways = 64 entries (Picorel Table III; NDPage Table I)
+  l1_ways: 4
+  l1_hit_cycles: 1     # the lookup, in series with the access: a PE has no virtually indexed L1 (Power, MASK, NDPage: 1 cycle)
+  l2_sets: 0           # no second level: a small memory-side PE (a PE with one is the pim_highend preset)
+  l2_ways: 0
+  l2_hit_cycles: 0
+pwc:
+  pml4: 2              # entries of the walk caches (Picorel Table III), fully associative here
+  pdpt: 4
+  pd: 32
+  hit_cycles: 1        # the walk caches' lookup: the same array class as the L1 TLB (derived, not a published figure)
+walk:
+  model: levels        # each upper level the walk caches miss is a read through the PE's memory interface; the leaf is always read
+  ad_writes: true      # the accessed and dirty bits are written to the leaf entry (a page-table write through the memory interface)
+page_table: interleaved   # table pages spread page by page over every unit, as a kernel that allocates tables without locality does (Picorel Section II-B)
+central_unit: 0        # the unit that holds the tables when page_table is central

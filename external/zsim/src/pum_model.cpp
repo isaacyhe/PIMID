@@ -1,5 +1,6 @@
 /* (1.14.19) See pum_model.h. */
 #include "pum_model.h"
+#include "pum_infer.h"   // (1.14.21)
 
 #include <cerrno>
 #include <cmath>
@@ -430,6 +431,9 @@ void PumEngine::printRoi() {
     (void)n;
 }
 
-void pumReportRoi() { pumEngine().printRoi(); }
+void pumReportRoi() {
+    if (pumInferActive()) pumInferReportRoi();   // (1.14.21): the warn-only inference report, before the table
+    pumEngine().printRoi();
+}
 
 }  // namespace pimid

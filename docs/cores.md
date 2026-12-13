@@ -44,6 +44,8 @@ memory-interface path, locality, and the in-memory network. Use it for
 memory-bound kernels, which is what it is for. (1.14.20) `pim.pe.compute_unit.model: class`
 is the other cost: it prices each instruction by its class and operand vector width, so
 the unit's width changes timing ([Class-aware cost](#class-aware-cost-pimpecompute_unit-11421)).
+(1.14.21) `pim.pe.translation` adds the other thing a processor has and the compute unit does not: address translation
+([Address translation](#address-translation-pimpetranslation-11423)).
 
 That boundary is deliberate and worth stating in any write-up: the memory side of
 an element is modelled in detail, the compute side crudely. Processing in memory
@@ -936,6 +938,25 @@ system:
   operations took) and `cuUncounted` (instructions priced without a class), all ROI-relative.
 - **At the default nothing changes.** `model: uniform` emits nothing to the simulator, builds no table, adds no
   statistic and decodes as before; the run is bit-identical to a build without the key.
+
+### Address translation: `pim.pe.translation` (1.14.21)
+
+An `alu_core` PE addresses memory directly: an access costs its own access charge and the memory interface's price of reaching the
+line. `pim.pe.translation.enabled: true` puts what a PE with virtual memory has in front of that: each load and store goes through a
+64-entry data TLB (a second level is a preset away), and a miss walks x86-64 page tables whose reads and accessed/dirty-bit writes
+go through the PE's own memory interface, so the device's memory and network price them like any other access. Walk caches skip the
+upper levels, the tables' pages are placed by `page_table` (spread over every unit, in each PE's own unit, or in one), and
+`faults: replay` makes a first touch of a page cost a report, a service and a replay time the run states.
+
+- **Scope.** SE mode and `alu_core` PEs; the in-order and out-of-order PEs, the host cores and OS mode (where the PEs translate
+  through the guest's own page tables) are refused. The data access keeps its guest address, so the scratchpad and stack windows,
+  the per-rank image and the measured data statistics are as without translation. There is no instruction TLB.
+- **Output.** A `[config]` line, `[xlate]` lines at the end of the run (one per PE and the total), each PE's `xl*` counters, the
+  memory interfaces' `pageWalk*` lines, and the TLBs' and walk caches' CACTI arrays in the power report.
+- **At the default nothing changes.** Without the block nothing is emitted to the simulator, no structure is built, no statistic is
+  added and no array is priced; the run is bit-identical to a build without the feature.
+
+The model, the keys, the placement, the counters, the power pricing and the limits are in [translation.md](translation.md).
 
 ## Memory-level parallelism (MLP)
 

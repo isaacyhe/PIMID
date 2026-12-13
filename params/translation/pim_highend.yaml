@@ -1,0 +1,27 @@
+# (1.14.21) PE address-translation preset: pim_highend (pim.pe.translation.preset, SE mode).
+#
+# pe_default with a second-level TLB, as the memory-side designs of Picorel et al. and NDPage give their cores.
+# Every key is required; the run's pim.pe.translation keys replace single values.
+#
+# Sources (docs/sources.md, "PE address translation"):
+#   Picorel, Jevdjic, Falsafi, PACT 2017, Table III: second-level TLB 1,024 entries 8-way.
+#   Ausavarungnirun et al., arXiv:1708.04911: shared L2 TLB 512 entries 16-way, 10 cycles.
+#   Jiang, Tu, An, NDPage, arXiv:2502.14220, Table I: L2 TLB 1,536 entries, 12 cycles.
+record: pim_highend
+tlb:
+  l1_sets: 16          # 64 entries, 4-way, as pe_default
+  l1_ways: 4
+  l1_hit_cycles: 1
+  l2_sets: 128         # 128 sets x 8 ways = 1,024 entries (Picorel Table III)
+  l2_ways: 8
+  l2_hit_cycles: 10    # between MASK's 10 cycles for 512 entries and NDPage's 12 for 1,536
+pwc:
+  pml4: 2
+  pdpt: 4
+  pd: 32
+  hit_cycles: 1
+walk:
+  model: levels
+  ad_writes: true
+page_table: interleaved
+central_unit: 0

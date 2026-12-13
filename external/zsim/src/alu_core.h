@@ -41,9 +41,11 @@
 #include "core.h"
 #include "memory_hierarchy.h"
 #include "pad.h"
+#include "pum_infer.h"   // (1.14.21): pim.pe.pum.infer
 
 class PEMemoryInterface;  // forward declaration
 struct ALUCuState;          // (1.14.20) the class-aware cost model's state (alu_core.cpp)
+namespace pimid_xlate { struct PeXlate; }   // (1.14.21) PE-side address translation (translation.h)
 
 class ALUCore : public Core {
     private:
@@ -100,6 +102,19 @@ class ALUCore : public Core {
         ALUCuState* cu_ = nullptr;
         double cuBlockCost(const BblInfo* b);
         void cuMarkRoi();
+
+        /* (1.14.21) PE-side address translation (translation.h, translation.cpp): nullptr = none, the state of every run
+         * that does not ask for it (pim.pe.translation); else the element's TLB, walk caches and counters. */
+        pimid_xlate::PeXlate* xl_ = nullptr;
+        void xlTranslate(uint64_t addr, bool store);
+        void xlWalk(uint64_t vpn, bool store);
+        void xlAdUpdate(uint64_t vpn, bool store);
+        void xlPteAccess(uint64_t byteAddr, bool write, int level);
+        void xlDma(uint64_t dramSide, uint64_t bytes, bool toDram);
+        void xlTouchFf(uint64_t addr);
+        void xlColdReset();
+        void xlMarkRoi();
+        void xlInitStats(AggregateStat* s);
 
         // PE memory interface (nullptr = simple model only, no hierarchy)
         PEMemoryInterface* mi_;
@@ -193,6 +208,10 @@ class ALUCore : public Core {
         /* (1.14.20) Price the blocks by instruction class and operand vector width on a unit
          * `widthBits` wide (compute_unit.h); `spec` is the class table's wire form. */
         void setComputeUnit(const char* spec, uint32_t widthBits);
+        /* (1.14.21) Translate this element's loads and stores (translation.h); `spec` is the wire form of the part record
+         * and the run's keys. The element needs its memory interface: the page walk's reads go through it. */
+        void setTranslation(const char* spec);
+        void coldReset() override { if (xl_) xlColdReset(); }   // (1.14.21) the region's cold start empties the TLB and walk caches
 
         uint64_t getInstrs() const {return instrs;}
         uint64_t getPhaseCycles() const;
@@ -234,6 +253,7 @@ class ALUCore : public Core {
         void markRoiBegin() override {
             roiBaseInstrs = instrs; roiBaseCycle = curCycle; mixMarkRoi();
             if (cu_) cuMarkRoi();                                              // (1.14.20)
+            if (xl_) xlMarkRoi();                                              // (1.14.21)
             roiSyncSkip_ = syncSkip_; roiWakeSyncs_ = wakeSyncs_;              // 1.12.18 (sync to waker)
             roiSpmReads_ = spmReads_; roiSpmWrites_ = spmWrites_;            // 1.12.18
             roiDmaOps_ = dmaOps_; roiDmaLines_ = dmaLines_; roiDmaCycles_ = dmaCycles_;
@@ -241,6 +261,7 @@ class ALUCore : public Core {
             roiCmdReads_ = cmdReads_; roiCmdWrites_ = cmdWrites_;
             roiStkReads_ = stkReads_; roiStkWrites_ = stkWrites_;
             stkMinT_ = ~0ull; stkMaxT_ = 0; roiBegun_ = true;
+            if (pimid::pumInferActive()) pimid::pumInferRoiBegin(srcId_);   // (1.14.21): off: one test of a constant
         }
         void markActivity(CoreActivityMark& m) const override {   // (1.12.181)
             mixMark(m);

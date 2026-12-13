@@ -2210,6 +2210,21 @@ static double wireActivity(const WireActivityCounts& w, uint32_t W, bool* measur
     return kRandomWireActivity;
 }
 
+/* (1.14.21) PE-side address translation: the counters of a PE's translation (alu_core.cpp xlInitStats), by the index the
+ * parsed output keeps them at (per PE in its core record, summed in the totals and in each node's group). */
+enum XlStat { XL_LOOKUPS, XL_L1HITS, XL_L2HITS, XL_MISSES, XL_WALKS, XL_BYPASS, XL_PWC_PD, XL_PWC_PDPT, XL_PWC_PML4,
+              XL_RD_L1, XL_RD_L2, XL_RD_L3, XL_RD_L4, XL_RD_REMOTE, XL_WR, XL_WR_REMOTE, XL_FAULTS,
+              XL_TLB_CYC, XL_WALK_CYC, XL_AD_CYC, XL_FAULT_CYC, XL_CYC, XL_N };
+static const char* const kXlStatNames[XL_N] = {
+    "xlLookups", "xlL1Hits", "xlL2Hits", "xlMisses", "xlWalks", "xlBypass", "xlPwcHitPd", "xlPwcHitPdpt", "xlPwcHitPml4",
+    "xlPteRdL1", "xlPteRdL2", "xlPteRdL3", "xlPteRdL4", "xlPteRdRemote", "xlPteWr", "xlPteWrRemote", "xlFaults",
+    "xlTlbCycles", "xlWalkCycles", "xlAdCycles", "xlFaultCycles", "xlCycles"};
+static int xlStatIndex(const std::string& key) {
+    if (key.size() < 4 || key[0] != 'x' || key[1] != 'l') return -1;
+    for (int i = 0; i < XL_N; i++) if (key == kXlStatNames[i]) return i;
+    return -1;
+}
+
 struct ZSimParsedOutput {
     uint64_t cycles = 0;
     uint64_t instrs = 0;
@@ -2327,6 +2342,10 @@ struct ZSimParsedOutput {
     }
     uint64_t pemi_local_acc = 0;
     uint64_t pemi_remote_acc = 0;
+    /* (1.14.21) PE-side address translation: the page walkers' requests that reached the PE memory interfaces (reads, writes,
+     * those outside the issuing element's unit, those the DRAM replay recorded), and the PEs' own counters summed */
+    uint64_t pw_rd = 0, pw_wr = 0, pw_remote = 0, pw_replayed = 0;
+    uint64_t xl[XL_N] = {};
     /* 1.11.91: MEASURED bank-open time from the Ramulator2 memory
      * controller (ramulator_mem_ctrl.cpp; (1.12.147): the
      * replayed controller's, dram_epoch_replay.cpp): memory cycles x units with >= 1
@@ -2361,6 +2380,7 @@ struct ZSimParsedOutput {
         uint64_t pgActivePhases = 0;  // 1.11.8: sum of per-core PG activity
         uint64_t spm_reads = 0, spm_writes = 0, dma_lines = 0;   // 1.12.18
         uint64_t dma_cmd_reads = 0, dma_cmd_writes = 0;
+        uint64_t xl[XL_N] = {};   // (1.14.21) the PEs' translation counters of this group
         uint64_t mix_int = 0, mix_mul = 0, mix_fp = 0, mix_ld = 0, mix_st = 0, mix_br = 0;  // 1.11.10/.15
         uint64_t mix_vm_reg = 0, mix_vm_ld = 0, mix_vm_st = 0;   // 1.12.18 (bug 1b)
         uint64_t fp_ops[18] = {};   // 1.12.18: see the all-nodes field
@@ -2500,7 +2520,8 @@ struct ZSimParsedOutput {
      * instruction counts feed the derived busy cycles of the pipeline duty.
      * group: 0 = ungrouped, 1 = host cores, 2 = device PEs. */
     struct CoreRec { int group = 0; uint64_t cycles = 0, instrs = 0, synthetic = 0;
-                     uint64_t tail = 0; };   // 1.12.3: the PE's protocolTail receipt (co-sim MPI), removed from cycles
+                     uint64_t tail = 0;   // 1.12.3: the PE's protocolTail receipt (co-sim MPI), removed from cycles
+                     uint64_t xl[XL_N] = {}; bool hasXl = false; };   // (1.14.21) the PE's translation counters (hasXl: it translates)
     std::vector<CoreRec> core_recs;
     uint64_t max_core_cycles = 0;
     /* 1.12.3: a co-sim MPI device PE's 'cycles' runs to guest
@@ -2995,6 +3016,14 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
                 if (key == "protocolTail" && cur_core_rec >= 0 &&
                     core_group == CoreGroup::DEVICE)
                     out.core_recs[cur_core_rec].tail = val;
+                {   // (1.14.21) a PE that translates reports xl* counters in its core stanza
+                    const int xi = xlStatIndex(key);
+                    if (xi >= 0) {
+                        out.xl[xi] += val;
+                        if (grp) grp->xl[xi] += val;
+                        if (cur_core_rec >= 0) { out.core_recs[cur_core_rec].xl[xi] = val; out.core_recs[cur_core_rec].hasXl = true; }
+                    }
+                }
                 /* 1.11.9: instrs is SUMMED across cores, like every
                  * other activity counter. It used to latch the FIRST core's
                  * value while uops/bbls/branches/syntheticInstrs were all-core
@@ -3301,6 +3330,10 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
                 else if (key == "ctrlActivates")    { out.ctrl_activates += val; out.ctrl_act_present = true; }   // 1.12.18
                 else if (key == "localAcc")  { out.pemi_local_acc += val; }
                 else if (key == "remoteAcc") { out.pemi_remote_acc += val; }
+                else if (key == "pageWalkRd")       { out.pw_rd += val; }         // (1.14.21)
+                else if (key == "pageWalkWr")       { out.pw_wr += val; }
+                else if (key == "pageWalkRemote")   { out.pw_remote += val; }
+                else if (key == "pageWalkReplayed") { out.pw_replayed += val; }
                 /* 1.12.18: the PE-MI / replay rd-wr cross-check */
                 if (pemi_scope && key == "rd")              { out.pemi_rd += val; out.pemi_present = true; }
                 else if (pemi_scope && key == "wr")         { out.pemi_wr += val; out.pemi_present = true; }
@@ -3569,6 +3602,126 @@ static std::string yamlStringReq(const YAML::Node& n, const std::string& path) {
     if (n.IsDefined() && n.IsScalar()) return n.Scalar();
     yamlRefuseScalar(path, n, "a word (one YAML scalar)");
 }
+
+/* (1.14.21) power.component_table: read and check the table file (format and rules: docs/power.md, "External
+ * per-component numbers"). Every refusal is rc 2 with the entry named, before any simulation starts: an unknown
+ * component, event, field or qualifier, a negative or non-finite value, an entry with no value, a missing source,
+ * a component given twice, a whole PE together with a part of it. */
+[[noreturn]] static void ctFatal(const std::string& path, const std::string& what) {
+    std::cerr << "[component table] FATAL: " << path << ": " << what << std::endl;
+    std::exit(2);
+}
+static void loadComponentTableFile(const std::string& path) {
+    using pimid::CtClass;
+    using pimid::ComponentTable;
+    ComponentTable& T = pimid::componentTable();
+    T = ComponentTable();
+    YAML::Node root;
+    try {
+        root = YAML::LoadFile(path);
+    } catch (const std::exception& ex) {
+        ctFatal(path, std::string("cannot be read as YAML (") + ex.what() + ")");
+    }
+    if (!root.IsMap()) ctFatal(path, "the file must be a map with a 'components' list");
+    for (const auto& kv : root) {
+        const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string("(not a word)");
+        if (k != "components" && k != "description")
+            ctFatal(path, "unknown top-level key '" + k + "' (a table has 'components', and may have a 'description')");
+    }
+    const YAML::Node comps = root["components"];
+    if (!comps.IsDefined() || !comps.IsSequence() || comps.size() == 0)
+        ctFatal(path, "'components' must be a non-empty list of entries");
+    T.path = path;
+    static const char* kFields[] = {"component", "level", "ports", "instance", "node", "area_mm2", "dynamic_energy_pj", "event", "leakage_mw", "source"};
+    size_t number = 0;
+    for (const YAML::Node& en : comps) {
+        ++number;
+        const std::string at = "entry " + std::to_string(number);
+        if (!en.IsMap()) ctFatal(path, at + " is not a map of fields");
+        for (const auto& kv : en) {
+            const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string("(not a word)");
+            bool known = false;
+            for (const char* f : kFields) if (k == f) known = true;
+            if (!known)
+                ctFatal(path, at + ": unknown field '" + k + "' (fields: component, level, ports, instance, node, area_mm2, "
+                              "dynamic_energy_pj, event, leakage_mw, source)");
+        }
+        pimid::CtEntry e;
+        if (!en["component"]) ctFatal(path, at + " has no 'component'");
+        std::string err;
+        if (!ComponentTable::parseName(yamlStringReq(en["component"], path + " " + at + " component"), e.cls, e.pe_class, e.name, err))
+            ctFatal(path, at + ": " + err);
+        const bool is_noc = (e.cls == CtClass::NOC_ROUTER || e.cls == CtClass::NOC_NI || e.cls == CtClass::NOC_LINK ||
+                             e.cls == CtClass::NOC_BUS_ARBITER);
+        const std::string who = at + " (" + e.name + ")";
+        if (en["level"]) {
+            if (!is_noc) ctFatal(path, who + ": 'level' qualifies a noc.* component only");
+            const std::string w = yamlStringReq(en["level"], path + " " + at + " level");
+            e.level = ComponentTable::levelFromWord(w);
+            if (e.level < 0)
+                ctFatal(path, who + ": level '" + w + "' is not a hierarchy level (subarray, bank, bank_group, chip, rank, channel, system, or 0 to 6)");
+        }
+        if (en["ports"]) {
+            if (e.cls != CtClass::NOC_ROUTER) ctFatal(path, who + ": 'ports' qualifies noc.router only");
+            e.ports = yamlInt(en["ports"], 0, path + " " + at + " ports");
+            if (e.ports < 1) ctFatal(path, who + ": ports " + std::to_string(e.ports) + " is not a router port count (1 or more)");
+        }
+        if (en["instance"]) {
+            if (!is_noc) ctFatal(path, who + ": 'instance' names a noc.* instance only");
+            e.instance = yamlStringReq(en["instance"], path + " " + at + " instance");
+            if (e.instance.empty()) ctFatal(path, who + ": 'instance' is empty");
+        }
+        if (en["node"]) e.node = yamlStringReq(en["node"], path + " " + at + " node");
+        auto num = [&](const char* key, double& out, bool& has) {
+            if (!en[key]) return;
+            const double v = yamlDouble(en[key], 0.0, path + " " + at + " " + key);
+            if (!std::isfinite(v) || v < 0.0)
+                ctFatal(path, who + ": " + key + " = " + en[key].Scalar() + " is negative or not a number; the table takes values of 0 or more");
+            out = v; has = true;
+        };
+        num("area_mm2", e.area_mm2, e.has_area);
+        num("dynamic_energy_pj", e.dyn_pj, e.has_dyn);
+        num("leakage_mw", e.leak_mw, e.has_leak);
+        if (en["event"]) {
+            e.event = yamlStringReq(en["event"], path + " " + at + " event");
+            for (auto& c : e.event) c = (char)std::tolower((unsigned char)c);
+        }
+        if (!e.has_area && !e.has_dyn && !e.has_leak) ctFatal(path, who + " gives no value (area_mm2, dynamic_energy_pj or leakage_mw)");
+        if (e.has_dyn) {
+            if (e.event.empty())
+                ctFatal(path, who + ": dynamic_energy_pj needs 'event' (the event it is per: " + ComponentTable::eventsOf(e.cls) + ")");
+            if (!ComponentTable::eventOk(e.cls, e.event))
+                ctFatal(path, who + ": event '" + e.event + "' is not one this component's dynamic energy can be per (" +
+                              ComponentTable::eventsOf(e.cls) + ")");
+        } else if (!e.event.empty()) {
+            ctFatal(path, who + ": 'event' is given but dynamic_energy_pj is not");
+        }
+        if (!en["source"]) ctFatal(path, who + " has no 'source' (a tool, a kit and a corner, for example)");
+        e.source = yamlStringReq(en["source"], path + " " + at + " source");
+        if (e.source.empty()) ctFatal(path, who + ": 'source' is empty");
+        if (!T.add(e, err)) ctFatal(path, at + ": " + err);
+    }
+    // a whole PE and a part of the same PE class, where their nodes can meet
+    for (size_t i = 0; i < T.entries.size(); ++i)
+        for (size_t j = 0; j < T.entries.size(); ++j) {
+            const auto& a = T.entries[i];
+            const auto& b = T.entries[j];
+            if (a.cls != CtClass::PE_WHOLE || (b.cls != CtClass::PE_LOGIC && b.cls != CtClass::PE_SRAM)) continue;
+            if (a.pe_class != b.pe_class) continue;
+            if (!a.node.empty() && !b.node.empty() && a.node != b.node) continue;
+            ctFatal(path, "'" + a.name + "' (the whole PE) and '" + b.name + "' name the same PE: give the whole PE, or its logic and SRAM");
+        }
+}
+/* The entries that matched no component by the end of the run: said once each. */
+static void ctWarnUnmatched() {
+    const pimid::ComponentTable& T = pimid::componentTable();
+    for (size_t i = 0; i < T.entries.size(); ++i) {
+        if (T.matched[i] || T.warned[i]) continue;
+        T.warned[i] = 1;
+        std::cerr << "[component table] WARNING: " << pimid::ComponentTable::describe(T.entries[i])
+                  << " (" << T.entries[i].source << ") matches no component of this run: nothing replaced for it" << std::endl;
+    }
+}
 /* 1.12.1: the in-order PE's branch-predictor knob, ONE parser
  * for its keys (pim.pe.branch_predictor, also inside a system.devices[] node
  * since 1.11.107, and system.hosts[].branch_predictor).
@@ -3665,11 +3818,20 @@ static const char* kSchemaPaths[] = {
     "pim.pe.mpi_copy", "pim.pe.operand_width", "pim.pe.pg", "pim.pe.placement.connection", "pim.pe.placement.level", "pim.pe.placement.local_link_latency", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.pe.throughput_factor", "pim.pe.type",
     "pim.pe.pum.model", "pim.pe.pum.lisa", "pim.pe.pum.subarrays", "pim.pe.pum.tfaw_mode", "pim.pe.pum.tfaw_k", "pim.pe.pum.require_alloc", "pim.pe.pum.emu_max_insns",   // (1.14.19)
     "pim.pe.compute_unit.model", "pim.pe.compute_unit.preset",   // (1.14.20); pim.pe.compute_unit.cycles is a free map (class names checked where read)
+    "pim.pe.pum.infer",   // (1.14.21)
+    "pim.pe.translation.enabled", "pim.pe.translation.preset", "pim.pe.translation.page_table", "pim.pe.translation.central_unit",   // (1.14.21)
+    "pim.pe.translation.page_size", "pim.pe.translation.faults", "pim.pe.translation.fault_config.report_ns",
+    "pim.pe.translation.fault_config.service_ns", "pim.pe.translation.fault_config.replay_ns",
+    "pim.pe.translation.tlb.l1_sets", "pim.pe.translation.tlb.l1_ways", "pim.pe.translation.tlb.l1_hit_cycles",
+    "pim.pe.translation.tlb.l2_sets", "pim.pe.translation.tlb.l2_ways", "pim.pe.translation.tlb.l2_hit_cycles",
+    "pim.pe.translation.pwc.pml4", "pim.pe.translation.pwc.pdpt", "pim.pe.translation.pwc.pd", "pim.pe.translation.pwc.hit_cycles",
+    "pim.pe.translation.walk.model", "pim.pe.translation.walk.ad_writes", "pim.pe.translation.walk.pte_cached",
     "pim.placement.connection", "pim.placement.level", "pim.placement.local_link_latency",
     "power.device_corner", "power.device_tech_node_nm", "power.enabled", "power.host_tech_node_nm", "power.interconnect_projection", "power.logic_reference_mhz", "power.mcpat_overrides",
     "power.models.clock_network", "power.models.dram_activates_counted", "power.models.dram_bank_open_measured", "power.models.dram_dbi", "power.models.dram_data_pattern", "power.models.dram_refresh_counted", "power.models.mc_command_ops",
     "power.periphery_device", "power.report_detail", "power.subarray_pitch_factor", "power.tech_node_nm", "power.temperature_c", "power.temperature_k", "power.termination_pj_per_bit",
     "power.models.fabric_tsv", "power.models.noc_links",   // 1.12.18
+    "power.component_table",   // (1.14.21)
     "power.models.vector_moves_split", "power.models.dram_io_share_split", "power.models.dram_vpp_dynamic",   // 1.12.18: power bug batch H
     "power.models.flush_writebacks_replayed",
     "power.models.mcpat_fu_base_energy", "power.models.fpu_published", "power.models.frontend_from_timing",   // 1.12.18
@@ -3686,6 +3848,7 @@ static const char* kSchemaPaths[] = {
     "power.models.host_uncore_load", "power.host_uncore.load_w_per_mb_llc",   // (1.12.154): host uncore rise under load
     "power.models.coherence_directory", "power.models.nondram_array_system",   // 1.12.18
     "noc.single_path_as_link",   // (1.12.231): the detailed DRAM tree's two-attachment nodes as links
+    "noc.levels_from_part", "noc.bus_load_pricing", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
     "noc.fabric_clock_mhz",      // (1.12.236): the clock domain of the detailed DRAM tree's network
     "noc.mpi_pair_window_epochs",   // (1.12.237): thread-MPI per-pair pricing window, in epochs
     "power.models.passthrough_as_wire", "power.models.sharer_bits_from_children",   // 1.12.18
@@ -3696,7 +3859,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.det_feedback_damping", "simulation.det_load_pricing", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.dram_trace_out", "simulation.dram_trace_commit", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -4220,6 +4383,13 @@ struct UnifiedConfig {
     std::map<std::string, double> cu_cycles;
     std::string cu_spec;
     uint32_t cu_width_bits = 0;
+    /* (1.14.21) pim.pe.translation: PE-side address translation in SE mode (docs/sources.md, PE address translation). The
+     * block's keys as given (by dotted name, as text) and, once resolved with the preset, the wire form zsim reads;
+     * empty xl_spec = the PEs do not translate (the default). */
+    bool xl_given = false, xl_enabled = false;
+    std::string xl_preset;
+    std::map<std::string, std::string> xl_user;
+    std::string xl_spec;
     /* (1.14.19) pim.pe.pum.*: the PuM model selection and its sweep knobs. */
     std::string pum_model = "auto";            /* auto | command | factor */
     bool   pum_lisa = false;                   /* LISA inter-subarray copy path */
@@ -4228,6 +4398,7 @@ struct UnifiedConfig {
     double pum_tfaw_k = 0.22;                  /* tokens per additional wordline */
     bool   pum_require_alloc = true;
     int    pum_emu_max_insns = 16000000;
+    std::string pum_infer = "off";            /* (1.14.21) off | warn: the warn-only PuM inference detector */
 
     // In-order PE issue width (pim.pe.issue_width; in_order_core only).
     // Default 2 (dual-issue) = the core's historical hardcoded value, so
@@ -4325,6 +4496,26 @@ struct UnifiedConfig {
      * links is built as part of a link, not as a router; false builds every
      * node of the tree as a router. */
     bool noc_single_path_as_link = true;
+    /* (1.14.21): the in-memory network's shared buses. noc.levels_from_part: true takes each level's kind (bus or router)
+     * from the part record's network.levels block; noc.levels.<level>.kind overrides it per level (-1 = not given,
+     * 0 router, 1 bus). Both off = every level a router, the default. bus_on / bus_level / bus_rule are the resolved
+     * levels and the standard's column rules each bus carries (resolveBusLevels). */
+    bool noc_levels_from_part = false;
+    int noc_level_kind_user[7] = {-1, -1, -1, -1, -1, -1, -1};
+    bool bus_resolved = false;
+    bool bus_on = false;
+    std::string bus_attach_level;   // the replayed standard's level a CHIP / RANK / CHANNEL element owns (the part record's network.attachment)
+    bool bus_widths_on = false;     // (1.14.21): the levels' link widths come from the part record / the run (below), not the tree's ladder
+    int bus_level_width[7] = {0, 0, 0, 0, 0, 0, 0};   // the width of each level's links with the option on (0: the tree's own)
+    std::string bus_level_width_src[7];
+    bool bus_level[7] = {false, false, false, false, false, false, false};
+    struct BusLevelRule {
+        double gap_ns[2][2] = {{0.0, 0.0}, {0.0, 0.0}};     // start-to-start spacing: [previous burst][next burst], 0 read 1 write
+        double swgap_ns[2][2] = {{0.0, 0.0}, {0.0, 0.0}};   // the same when the two bursts come from different ranks
+        double occ_ns = 0.0;                                // the time one data burst occupies the bus: nBL x tCK of the record's part
+        int lanes = 1;                                      // independent copies of the bus (pseudo-channels)
+    };
+    BusLevelRule bus_rule[7];
     /* (1.12.236): noc.fabric_clock_mhz. The clock the detailed DRAM tree's network runs at, its own clock domain;
      * 0 = the fastest inner level clock (subarray, bank, bank group) of the technology's hierarchy. */
     double noc_fabric_clock_mhz = 0.0;
@@ -4938,6 +5129,7 @@ struct UnifiedConfig {
         bool alu_bit_serial = false;
         std::string cu_spec;               // (1.14.20) pim.pe.compute_unit, resolved ("" = uniform)
         uint32_t cu_width_bits = 0;
+        std::string xl_spec;               // (1.14.21) pim.pe.translation, resolved ("" = the PEs do not translate)
         int  inorder_issue_width = 2;
         /* 1.12.1: this node's in-order branch predictor
          * (devices[].pim.pe.branch_predictor / hosts[].branch_predictor),
@@ -7005,7 +7197,7 @@ struct SinglePathLinks {
     int built = 0;             // routers built
 };
 static SinglePathLinks planSinglePathLinks(const pimid_htree::SparseHTree& t, const double layerBits[4],
-                                           const double layerGHz[4], bool on) {
+                                           const double layerGHz[4], bool on, const bool* busLevel = nullptr) {
     SinglePathLinks p;
     const int R = t.numRouters;
     p.newId.assign((size_t)R, -1); p.parent.assign((size_t)R, -1); p.upLink.assign((size_t)R, -1);
@@ -7045,6 +7237,7 @@ static SinglePathLinks planSinglePathLinks(const pimid_htree::SparseHTree& t, co
         if (r == 0) { p.rootTwo++; continue; }
         if (fabric[(size_t)r]) { p.fabricTwo++; continue; }
         const int lv = (r < (int)t.levelOfRouter.size()) ? t.levelOfRouter[(size_t)r] : -1;
+        if (busLevel && lv >= 0 && lv <= 6 && busLevel[lv]) continue;   // (1.14.21): a shared bus is never part of a link
         const int below = (p.kids[(size_t)r] == 1) ? t.intLinks[(size_t)kidLink[(size_t)r]].li
                                                    : t.extLinks[(size_t)epLink[(size_t)r]].li;
         const int above = t.intLinks[(size_t)p.upLink[(size_t)r]].li;
@@ -7280,6 +7473,159 @@ static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
     return true;
 }
 
+/* (1.14.21): which levels of the in-memory network are shared buses, and the standard's column rules each carries.
+ * Off (the default) = nothing here runs and every level stays a router. On (noc.levels_from_part: true, or a level's
+ * noc.levels.<level>.kind: bus): each level's kind is the part record's network.levels entry, or the run's own kind;
+ * the timing a bus enforces is read from the standard's table of the part the run instantiates (the record's
+ * timing_preset), never written here. A level at or below the PE's attachment tier is the controller's (the boundary
+ * rule) and stays a router. Prints one line per level above the attachment, once per run. */
+static void resolveBusLevels(UnifiedConfig& config, const std::string& tech) {
+    if (config.bus_resolved) return;
+    config.bus_resolved = true;
+    bool anyUser = false;
+    for (int l = 0; l < 7; ++l) if (config.noc_level_kind_user[l] == 1) anyUser = true;
+    if (!config.noc_levels_from_part && !anyUser) return;   // the default: every level a router
+    static const char* kKey[7] = {"subarray", "bank", "bank_group", "chip", "rank", "channel", "system"};
+    if (!pimid::params::hasDramPartRecord(tech)) {
+        std::cerr << "[config] FATAL: shared buses (noc.levels_from_part, noc.levels.<level>.kind: bus) follow a DRAM standard's"
+                     " column rules, and " << tech << " has no DRAM part record" << std::endl;
+        std::exit(2);
+    }
+    const pimid::params::DramPartRecord& rec = pimid::params::dramPartRecord(tech);
+    if (config.noc_levels_from_part && !rec.has_network_levels) {
+        std::cerr << "[config] FATAL: noc.levels_from_part: the part record " << rec.file << " has no network.levels block, so it names"
+                     " no shared buses for " << tech << " (the shipped records that carry one: DDR5, HBM3)" << std::endl;
+        std::exit(2);
+    }
+    const int pe = config.pe_hierarchy_level;
+    if (pe <= 2 && rec.bank_parallel_column_commands.empty()) {
+        std::cerr << "[config] FATAL: shared buses on " << tech << ": its part record " << rec.file << " lifts no column command above the"
+                     " element (bank_parallel.column_commands is empty), so the replayed controller keeps the column rules the buses would"
+                     " carry and they would be counted twice" << std::endl;
+        std::exit(2);
+    }
+    if (pe > 2) {   // CHIP, RANK, CHANNEL: the controller must hand the levels above the element to the buses (the boundary rule)
+        if (pe > 5 || rec.network_attachment[pe - 3].empty()) {
+            std::cerr << "[config] FATAL: shared buses at a " << kKey[pe < 0 ? 0 : (pe > 6 ? 6 : pe)] << " placement: the part record " << rec.file
+                      << " names no standard level for it (network.attachment." << kKey[pe < 0 ? 0 : (pe > 6 ? 6 : pe)]
+                      << "), so the replayed controller would still enforce the column rules of the levels above the element and a bus"
+                         " there would count them twice" << std::endl;
+            std::exit(2);
+        }
+        config.bus_attach_level = rec.network_attachment[pe - 3];
+        std::cout << "[bus] " << kKey[pe] << " placement: the replayed controller keeps the '" << config.bus_attach_level
+                  << "' level and below (part record network.attachment." << kKey[pe] << ") and no longer enforces the column rules above it"
+                     " (the buses carry them)" << std::endl;
+    }
+    pimid::RamulatorWrapper rb("", tech);
+    applyDramKnobs(rb, config);
+    rb.setAnchorQuiet(true);
+    rb.initialize();
+    for (int l = 0; l <= 6; ++l) {
+        const auto& R = rec.network_levels[l];
+        int kind = 0;
+        std::string why = "default";
+        if (config.noc_levels_from_part && R.present) { kind = (R.kind == "bus") ? 1 : 0; why = std::string("part record network.levels.") + kKey[l]; }
+        if (config.noc_level_kind_user[l] >= 0) { kind = config.noc_level_kind_user[l]; why = std::string("noc.levels.") + kKey[l] + ".kind (the run)"; }
+        if (l <= pe) {
+            if (kind == 1)
+                std::cout << "[bus] level " << kKey[l] << ": " << (config.noc_level_kind_user[l] >= 0 ? "bus asked for" : "bus in the part record")
+                          << ", but it is at or below the PE's attachment tier (" << kKey[pe < 0 ? 0 : (pe > 6 ? 6 : pe)]
+                          << "): the controller prices it, so no bus is built" << std::endl;
+            continue;
+        }
+        if (kind == 1 && l == 6) {
+            std::cerr << "[config] FATAL: noc.levels.system.kind: bus: the system level is the controller's hop (a width and clock"
+                         " change) and stays a router" << std::endl;
+            std::exit(2);
+        }
+        if (kind == 0) {
+            std::cout << "[bus] level " << kKey[l] << ": router [" << why << (R.present && R.source.size() ? ": " + R.source : std::string()) << "]" << std::endl;
+            continue;
+        }
+        if (R.ramulator_level.empty()) {
+            std::cerr << "[config] FATAL: noc.levels." << kKey[l] << ".kind: bus, but the part record " << rec.file
+                      << " names no standard level for it (network.levels." << kKey[l] << ".ramulator_level), so there is no"
+                         " timing rule for the bus to carry" << std::endl;
+            std::exit(2);
+        }
+        const auto bt = rb.getBusTiming(R.ramulator_level, R.rank_switch_level, R.lanes_level, rec.network_read_command,
+                                        rec.network_write_command, rec.network_burst_timing, R.turnaround_level);
+        if (bt.valid && bt.burst_ck <= 0) {
+            std::cerr << "[config] FATAL: network.burst_timing '" << rec.network_burst_timing << "' (part record " << rec.file << ") is not a timing of the standard "
+                      << tech << " (or is 0): a bus needs the time one data burst occupies it" << std::endl;
+            std::exit(2);
+        }
+        if (!bt.valid) {
+            std::cerr << "[config] FATAL: network.levels." << kKey[l] << " (part record " << rec.file << "): the standard "
+                      << tech << " has no level '" << R.ramulator_level << "' or no commands " << rec.network_read_command << "/"
+                      << rec.network_write_command << " in its timing table" << std::endl;
+            std::exit(2);
+        }
+        const double tck_ns = (bt.tck_ps > 0) ? bt.tck_ps / 1000.0 : rb.getTckNs();
+        auto& out = config.bus_rule[l];
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) {
+            out.gap_ns[a][b] = bt.gap[a][b] * tck_ns;
+            out.swgap_ns[a][b] = bt.swgap[a][b] * tck_ns;
+        }
+        out.lanes = std::max(1, bt.lanes);
+        out.occ_ns = bt.burst_ck * tck_ns;
+        config.bus_level[l] = true;
+        config.bus_on = true;
+        std::ostringstream o;
+        o << "[bus] level " << kKey[l] << ": bus [" << why << "]; data-burst spacing RD->RD " << bt.gap[0][0] << ", RD->WR " << bt.gap[0][1]
+          << ", WR->RD " << bt.gap[1][0] << ", WR->WR " << bt.gap[1][1] << " ck (never less than the burst, " << rec.network_burst_timing << " " << bt.burst_ck << ")";
+        if (bt.cl > 0 && bt.cwl > 0)
+            o << " [the table's command-to-command RD->WR " << bt.cmdgap[0][1] << ", WR->RD " << bt.cmdgap[1][0] << " moved to the bursts' own time by CL "
+              << bt.cl << " - CWL " << bt.cwl << "]";
+        if (!R.rank_switch_level.empty()) {
+            o << "; rank switch RD->RD " << bt.swgap[0][0] << ", RD->WR " << bt.swgap[0][1] << ", WR->RD " << bt.swgap[1][0] << ", WR->WR "
+              << bt.swgap[1][1] << " ck [data bus: " << rec.network_burst_timing << " " << bt.burst_ck << " + tRTRS (nCS) " << bt.cs << " between bursts of two ranks, WR->WR " << rec.network_burst_timing;
+            if (bt.cl > 0 && bt.cwl > 0 && bt.cs > 0)
+                o << "; as commands RD->WR = CL " << bt.cl << " + nBL + tRTRS - CWL " << bt.cwl << " = " << (bt.cl + bt.burst_ck + bt.cs - bt.cwl)
+                  << ", WR->RD = CWL + nBL + tRTRS - CL = " << (bt.cwl + bt.burst_ck + bt.cs - bt.cl);
+            o << "]";
+        } else o << "; no rank switch";
+        o << "; lanes " << out.lanes << "; burst " << rec.network_burst_timing << " " << bt.burst_ck << " ck (" << out.occ_ns << " ns on the bus) x " << bt.width_bits << " bit; clock tCK " << bt.tck_ps
+          << " ps (" << (bt.tck_ps > 0 ? 1.0e6 / bt.tck_ps : 0.0) << " MHz); from timing_preset " << rec.timing_preset
+          << " (standard level '" << R.ramulator_level << "'" << (R.rank_switch_level.empty() ? "" : std::string(", switch level '") + R.rank_switch_level + "'")
+          << (R.lanes_level.empty() ? "" : std::string(", lanes level '") + R.lanes_level + "'") << "), via network.levels." << kKey[l]
+          << ".ramulator_level; " << R.source;
+        std::cout << o.str() << std::endl;
+    }
+    /* (1.14.21): with the option on, each level's link width is the memory's own (the part record's network.levels.<level>.width_bits:
+     * a column access, BL x device width, at the bank, bank group and chip I/O; data bits x BL on the channel), the run's
+     * noc.levels.<level>.link_width_bits when it gives one; a width above the flit is carried in flits of noc.flit_size_bits. */
+    config.bus_widths_on = true;
+    int widest = 0;
+    for (int l = 0; l <= 6; ++l) {
+        const auto& R = rec.network_levels[l];
+        int w = 0;
+        std::string src;
+        if (config.network_level_overrides[l].link_width_bits > 0) { w = config.network_level_overrides[l].link_width_bits; src = std::string("noc.levels.") + kKey[l] + ".link_width_bits (the run)"; }
+        else if (R.present && R.width_bits > 0) { w = R.width_bits; src = std::string("part record network.levels.") + kKey[l] + ".width_bits: " + R.width_source; }
+        if (w <= 0) continue;
+        config.bus_level_width[l] = w;
+        config.bus_level_width_src[l] = src;
+        widest = std::max(widest, w);
+    }
+    /* (1.14.21): the Garnet flit is the widest link a level can carry in one cycle. With noc.levels_from_part the default
+     * flit is the part record's widest level width (as an SRAM/NVM die's flit follows its bank access width); an explicit
+     * noc.flit_size_bits wins, and a level wider than the flit is carried in flits of it. */
+    if (config.noc_levels_from_part && !config.noc_flit_size_bits_user_set && widest > 0 && widest != config.noc_flit_size_bits_cfg) {
+        config.noc_flit_size_bits_cfg = widest;
+        std::cout << "  [noc] flit width " << widest << " bits (default with noc.levels_from_part: the widest level width of the part record " << rec.file
+                  << "; noc.flit_size_bits overrides)" << std::endl;
+    }
+    for (int l = 0; l <= 6; ++l) {
+        const int w = config.bus_level_width[l];
+        if (w <= 0) continue;
+        std::cout << "[bus] width level " << kKey[l] << ": " << w << " bit [" << config.bus_level_width_src[l] << "]";
+        if (w > config.noc_flit_size_bits_cfg) std::cout << "; carried in " << config.noc_flit_size_bits_cfg << "-bit flits (noc.flit_size_bits)";
+        std::cout << std::endl;
+    }
+}
+
 static bool dramHTreeBuilder(const std::string& tech,
                              const std::string& outPath,
                              UnifiedConfig& config) {
@@ -7289,6 +7635,7 @@ static bool dramHTreeBuilder(const std::string& tech,
     DramTreeLayer L[4];  // L[0]=L0 (the leaf tier below the bank) ... L[3]=L3 (channel)
     int N = 1;           // parallel DRAM channels
     if (!dramTreeLayers(tech, config, L, N, true)) return false;  // not a modeled DRAM tech
+    resolveBusLevels(config, tech);   // (1.14.21): which levels are shared buses (nothing at the default)
 
     /* 1.11.56 derived REF_BW from the HBM3 architecture object
      * and declared REF_FREQ a stated constant. 1.11.97 retired
@@ -7390,8 +7737,21 @@ static bool dramHTreeBuilder(const std::string& tech,
             std::exit(2);
         }
     }
+    /* (1.14.21): the channels the tree is built over are the ones the PE interfaces' tree (and the analytical census) is
+     * built over, the memory's own count. dramTreeLayers states 1 for a DDR part whose record has two sub-channels, so
+     * a tree whose elements all sat in one sub-channel left the other uncovered (coverage gate, rc 2) and its endpoint
+     * ids could differ from the runtime's. Taken only where the count does not move the level that carries the channel
+     * dimension, and where it is larger than the stated one: a tree with an element in every sub-channel is the same
+     * tree either way. */
+    int Nbuild = N;
+    {
+        const int chs = std::max(1, config.hierarchy_dram_channels);
+        if (chs > N && pimid_htree::channelBearingLevel(chs, config.hierarchy_chips_per_rank) ==
+                       pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank))
+            Nbuild = chs;
+    }
     pimid_htree::SparseHTree tree = pimid_htree::buildSparseHTree(
-        peHomes, config.htree_leaf_level >= 0 ? config.htree_leaf_level : pe_level, N,
+        peHomes, config.htree_leaf_level >= 0 ? config.htree_leaf_level : pe_level, Nbuild,
         config.subarrays_per_bank, config.hierarchy_banks_per_bg,
         config.hierarchy_bg_per_chip, config.hierarchy_chips_per_rank,
         config.hierarchy_ranks_per_channel, layer_w, layer_lat,
@@ -7437,7 +7797,7 @@ static bool dramHTreeBuilder(const std::string& tech,
         }
         double lBits[4], lGHz[4];
         for (int i = 0; i < 4; ++i) { lBits[i] = L[i].width_bits; lGHz[i] = L[i].freq_ghz; }
-        fold = planSinglePathLinks(tree, lBits, lGHz, config.noc_single_path_as_link);
+        fold = planSinglePathLinks(tree, lBits, lGHz, config.noc_single_path_as_link, config.bus_on ? config.bus_level : nullptr);
         censusSparseTree(tree, config, covered, config.htree_leaf_level >= 0 ? config.htree_leaf_level : pe_level, &fold.asLink);
     }
     {   /* (1.12.231): what the tree's two-attachment nodes are built as */
@@ -7507,13 +7867,44 @@ static bool dramHTreeBuilder(const std::string& tech,
         return sp;
     };
     std::ostringstream segs;
+    int levelW[7] = {0, 0, 0, 0, 0, 0, 0};   // (1.14.21): the part record's (or the run's) width of each level's links, clamped at the flit; filled below
     auto segLine = [&](int q) {
         const int lv = lvOf(q);
-        const int bits = (lv >= 0 && lv <= 6) ? treeLevelLinkWidthBits(config, lv, 0) : 0;
+        int bits = (lv >= 0 && lv <= 6) ? treeLevelLinkWidthBits(config, lv, 0) : 0;
+        if (lv >= 0 && lv <= 6 && levelW[lv] > 0) bits = levelW[lv];   // (1.14.21): a folded level's link is served at the width of its level too
         const int die = (q < (int)tree.stackDie.size()) ? tree.stackDie[(size_t)q] : 0;
         std::ostringstream o;
         o << lv << " " << std::max(0, bits) << " " << std::max(0, die) << " " << lvOf(fold.parent[(size_t)q]);
         return o.str();
+    };
+    /* (1.14.21): the links on a shared bus (its up-link, its children's up-links, the endpoints hung on it) carry a data
+     * burst in the time the record gives it (nBL x tCK), as wide as that takes up to the configured flit, in place of
+     * the tree level's own width; a router level keeps its width. */
+    int busW[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (config.bus_on) {
+        const int dataBits = config.noc_data_msg_bits > 0 ? config.noc_data_msg_bits : config.cache_line_size * 8 + config.noc_header_bits;
+        for (int lv = 0; lv < 7; ++lv) {
+            if (!config.bus_level[lv]) continue;
+            const long occ = std::max(1L, (long)std::ceil(config.bus_rule[lv].occ_ns * DEV_GHZ - 1e-9));
+            busW[lv] = (config.bus_level_width[lv] > 0) ? std::min(config.bus_level_width[lv], config.noc_flit_size_bits_cfg)
+                     : (int)std::max(8L, std::min((long)config.noc_flit_size_bits_cfg, ((long)dataBits + occ - 1) / occ));
+        }
+    }
+    if (config.bus_widths_on)
+        for (int lv = 0; lv < 7; ++lv)
+            if (config.bus_level_width[lv] > 0) levelW[lv] = std::min(config.bus_level_width[lv], config.noc_flit_size_bits_cfg);
+    auto epLevel = [&](int ep) -> int {   // the level an endpoint stands for: the element's own, or the level the aggregated region fronts
+        if (ep < tree.numPEs) return pe_level;
+        auto it = tree.frontsLevel.find(ep);
+        return (it != tree.frontsLevel.end()) ? it->second : -1;
+    };
+    auto busLinkW = [&](int ra, int rb, int w, int epLv = -1) -> int {
+        const int la = (ra >= 0) ? lvOf(ra) : -1, lb = (rb >= 0) ? lvOf(rb) : -1;
+        if (la >= 0 && la <= 6 && busW[la] > 0) return busW[la];
+        if (lb >= 0 && lb <= 6 && busW[lb] > 0) return busW[lb];
+        const int cl = (epLv >= 0) ? epLv : (la >= 0 && lb >= 0) ? std::min(la, lb) : std::max(la, lb);   // the level whose link this is: the endpoint's, or the lower router's
+        if (cl >= 0 && cl <= 6 && levelW[cl] > 0) return levelW[cl];
+        return w;
     };
     f << "routers " << fold.built << "\n";
     f << "endpoints " << tree.totalEndpoints() << "\n";
@@ -7523,12 +7914,23 @@ static bool dramHTreeBuilder(const std::string& tech,
      * An explicit noc.buffers_per_vc keeps the configured depth everywhere. */
     if (!config.noc_buffers_user_set) f << "buffers rtt\n";
     if (config.local_path_bus) f << "bus 2\n";   // (1.12.259): memory.local_path garnet_bus: the group tier's routers are shared buses
+    if (config.bus_on) {   // (1.14.21): the DRAM's shared buses and the standard's column rules they carry, in network cycles
+        auto cyc = [&](double ns) { const long c = (long)std::ceil(ns * DEV_GHZ - 1e-9); return c < 0 ? 0L : c; };
+        for (int lv = 0; lv < 7; ++lv) {
+            if (!config.bus_level[lv]) continue;
+            const auto& R = config.bus_rule[lv];
+            f << "bus " << lv << " rr " << cyc(R.gap_ns[0][0]) << " rw " << cyc(R.gap_ns[0][1]) << " wr " << cyc(R.gap_ns[1][0])
+              << " ww " << cyc(R.gap_ns[1][1]) << " srr " << cyc(R.swgap_ns[0][0]) << " srw " << cyc(R.swgap_ns[0][1])
+              << " swr " << cyc(R.swgap_ns[1][0]) << " sww " << cyc(R.swgap_ns[1][1]) << " lanes " << R.lanes << " occ " << cyc(R.occ_ns) << "\n";
+        }
+    }
     for (auto& e : tree.intLinks) {
         if (nid(e.b) < 0) continue;   // its up-link is part of the link written for the node below it
         const Span sp = spanUp(e.a, e.lat);
         const char* tag = sp.via.empty() ? "" : " span";
-        f << "int " << nid(sp.top) << " " << nid(e.b) << " 1 " << sp.lat << " " << e.w << tag << "\n";
-        f << "int " << nid(e.b) << " " << nid(sp.top) << " 1 " << sp.lat << " " << e.w << tag << "\n";
+        const int lw = busLinkW(sp.top, e.b, e.w);   // (1.14.21)
+        f << "int " << nid(sp.top) << " " << nid(e.b) << " 1 " << sp.lat << " " << lw << tag << "\n";
+        f << "int " << nid(e.b) << " " << nid(sp.top) << " 1 " << sp.lat << " " << lw << tag << "\n";
         for (int q : sp.via) segs << "lseg r " << nid(e.b) << " " << segLine(q) << "\n";
     }
     for (auto& e : tree.gridLinks) {   // 1.11.103: the in-die fabric's node links (a CROSSBAR's hub spokes)
@@ -7536,9 +7938,9 @@ static bool dramHTreeBuilder(const std::string& tech,
         f << "int " << nid(e.b) << " " << nid(e.a) << " 1 " << e.lat << " " << e.w << "\n";
     }
     for (auto& e : tree.extLinks) {
-        if (nid(e.b) >= 0) { f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << e.w << "\n"; continue; }
+        if (nid(e.b) >= 0) { f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << busLinkW(e.b, -1, e.w, epLevel(e.a)) << "\n"; continue; }
         const Span sp = spanUp(e.b, e.lat);
-        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << e.w << " span\n";
+        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << busLinkW(sp.top, -1, e.w, epLevel(e.a)) << " span\n";
         for (int q : sp.via) segs << "lseg e " << e.a << " " << segLine(q) << "\n";
     }
     /* 1.11.92 (F4/F3): the level and kind of every router built, so the
@@ -7582,12 +7984,24 @@ static bool dramHTreeBuilder(const std::string& tech,
         /* (1.12.171): "rlinkw <router> <bits>", the width of the router's up-link to its parent (the level's tree
          * link width, the one the power model prices). The network serves one flit of this width per cycle on
          * the link and queues the packets behind it. */
+        int rlMin[7] = {0, 0, 0, 0, 0, 0, 0}, rlMax[7] = {0, 0, 0, 0, 0, 0, 0}, rlN[7] = {0, 0, 0, 0, 0, 0, 0};
         for (int r = 1; r < tree.numRouters; ++r) {
             if (nid(r) < 0) continue;
             int lv = lvOf(r);
             if (lv < 0 || lv > 6) continue;
-            const int w = treeLevelLinkWidthBits(config, lv, 0);
-            if (w > 0) f << "rlinkw " << nid(r) << " " << w << "\n";
+            int w = treeLevelLinkWidthBits(config, lv, 0);
+            if (config.bus_on || config.bus_widths_on) w = busLinkW(r, fold.parent[(size_t)r], w);   // (1.14.21): a link on a bus carries the burst in its time; a level its record's width
+            if (w > 0) {
+                f << "rlinkw " << nid(r) << " " << w << "\n";
+                if (rlN[lv]++ == 0) rlMin[lv] = rlMax[lv] = w; else { rlMin[lv] = std::min(rlMin[lv], w); rlMax[lv] = std::max(rlMax[lv], w); }
+            }
+        }
+        if (config.bus_on || config.bus_widths_on) {   // (1.14.21): the widths the up-links of each level are served at (the busiest-link floor and the topology's links)
+            std::ostringstream o;
+            static const char* kLvN[7] = {"subarray", "bank", "bank_group", "chip", "rank", "channel", "system"};
+            o << "[bus] up-link width per level (bits; the busiest-link floor serves one flit of it per cycle):";
+            for (int lv = 0; lv < 7; ++lv) if (rlN[lv]) o << " " << kLvN[lv] << " " << rlMin[lv] << (rlMax[lv] != rlMin[lv] ? "-" + std::to_string(rlMax[lv]) : "") << " (" << rlN[lv] << " links)";
+            std::cout << o.str() << std::endl;
         }
         /* 1.12.18 (TSV layout): "rdie <router> <core die>" for the chip-slot
          * routers the stated layout placed; the network counts the die
@@ -7626,6 +8040,7 @@ static bool analyticalTreeCensus(const std::string& tech, UnifiedConfig& config)
     const int num_pes = config.num_pes;
     const int pe_level = config.pe_hierarchy_level;
     if (pe_level < 0 || pe_level > 6) return false;
+    resolveBusLevels(config, tech);   // (1.14.21): which levels are shared buses (nothing at the default)
     const int N = std::max(1, config.hierarchy_dram_channels);
     std::vector<uint64_t> peHomes;
     for (int pe = 0; pe < num_pes; ++pe) {
@@ -7684,7 +8099,7 @@ static bool analyticalTreeCensus(const std::string& tech, UnifiedConfig& config)
         if (dramTreeLayers(tech, config, Ly, Nl, false)) {
             double lBits[4], lGHz[4];
             for (int i = 0; i < 4; ++i) { lBits[i] = Ly[i].width_bits; lGHz[i] = Ly[i].freq_ghz; }
-            fold = planSinglePathLinks(tree, lBits, lGHz, config.noc_single_path_as_link);
+            fold = planSinglePathLinks(tree, lBits, lGHz, config.noc_single_path_as_link, config.bus_on ? config.bus_level : nullptr);
         }
     }
     /* (1.12.234): and the census prices them as what is built: links, not routers */
@@ -9045,9 +9460,21 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         std::exit(2);
     }
     if (ladder_is_dram && config.local_path_user_set) {   // (1.12.258)
-        std::cerr << "[config] FATAL: memory.local_path chooses how an SRAM or NVM element reaches the banks of its "
-                     "group; a " << tech << " device's accesses travel its tier tree. Remove the key." << std::endl;
-        std::exit(2);
+        if (!config.noc_levels_from_part) {
+            std::cerr << "[config] FATAL: memory.local_path chooses how an SRAM or NVM element reaches the banks of its "
+                         "group; a " << tech << " device's accesses travel its tier tree. Remove the key (or set noc.levels_from_part: "
+                         "true, where it names the kind of the bank-group tier)." << std::endl;
+            std::exit(2);
+        }
+        /* (1.14.21): with the in-memory network's shared buses, the group tier of a DRAM device is its bank group: bus (the
+         * default) leaves the tier as the part record and noc.levels.bank_group.kind say, garnet_bus makes it a shared bus,
+         * garnet a router (noc.levels.bank_group.kind: bus | router, which wins when given). */
+        if (config.noc_level_kind_user[2] < 0 && config.local_path != "bus")
+            config.noc_level_kind_user[2] = (config.local_path == "garnet_bus") ? 1 : 0;
+        std::cout << "[config] memory.local_path: " << config.local_path << " on " << tech << " (noc.levels_from_part): the bank-group tier is "
+                  << (config.noc_level_kind_user[2] < 0 ? "as the part record says" : (config.noc_level_kind_user[2] == 1 ? "a shared bus" : "a router"))
+                  << (config.local_path == "bus" ? "" : " [from memory.local_path]") << std::endl;
+        config.local_path_user_set = false;   // nothing of the SRAM/NVM group path applies
     }
     if (!ladder_is_dram) {
         if (config.write_buffer_user_set && config.pe_hierarchy_level != 1) {   // (1.12.266)
@@ -9117,6 +9544,18 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
     }
 
     hierarchy->setRouterPipeStages(config.noc_router_latency);
+
+    /* (1.14.21, width ladder) With noc.levels_from_part the part record's level widths (network.levels.<level>.width_bits) also
+     * feed the in-memory ladder -- the analytical tier walk, the pair fallback, the level and bridge latencies and the level
+     * bandwidths that derive from a width -- so the ladder and the links the topology builds agree: a level's record width
+     * acts as the level override the run did not give (a run's noc.levels.<level>.link_width_bits keeps its contract and
+     * moves both, the links and this ladder). */
+    if (config.noc_levels_from_part && pimid::params::hasDramPartRecord(tech)) {
+        resolveBusLevels(config, tech);   // the widths and their sources (the first call prints them; the later ones return)
+        for (int l = 0; l < 7; ++l)
+            if (config.bus_level_width[l] > 0 && config.network_level_overrides[l].link_width_bits <= 0)
+                config.network_level_overrides[l].link_width_bits = config.bus_level_width[l];
+    }
 
     // Apply per-level link + router overrides from YAML
     bool has_overrides = false;
@@ -10383,6 +10822,25 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
     if (config.local_bus_cycles > 0) out << "        localBusCycles = " << config.local_bus_cycles << ";\n"
                                          << "        localBusWidthBits = " << config.local_bus_width_bits << ";\n";
     if (config.htree_full_leaves) out << "        treeFullLeaves = 1;\n";       // (1.12.258): memory.local_path garnet
+    if (config.bus_on) {   // (1.14.21): the shared buses' column rules in device cycles (the analytical model's calendars)
+        const double devGhz = deviceCycleClockMHz(config) / 1000.0;
+        const long kFine = 1024;   // the calendars' time unit: 1/kFine of a device cycle, so 4 ck = 2.5 ns stays 2.5 cycles
+        auto fine = [&](double ns) { const long c = std::lround(ns * devGhz * (double)kFine); return c < 0 ? 0L : c; };
+        unsigned mask = 0;
+        for (int lv = 0; lv < 7; ++lv) if (config.bus_level[lv]) mask |= (1u << lv);
+        out << "        busMask = " << mask << ";\n"
+            << "        busFlitBits = " << config.noc_flit_size_bits_cfg << ";\n"
+            << "        busFine = " << kFine << ";\n";
+        for (int lv = 0; lv < 7; ++lv) {
+            if (!config.bus_level[lv]) continue;
+            const auto& R = config.bus_rule[lv];
+            for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b)
+                out << "        busGap" << lv << "_" << a << b << " = " << fine(R.gap_ns[a][b]) << ";\n"
+                    << "        busSwGap" << lv << "_" << a << b << " = " << fine(R.swgap_ns[a][b]) << ";\n";
+            out << "        busLanes" << lv << " = " << R.lanes << ";\n"
+                << "        busOcc" << lv << " = " << std::max(1L, fine(R.occ_ns)) << ";\n";
+        }
+    }
     if (config.route_all_accesses)   // (1.12.258): and the analytical model's path inside a group: the port as Garnet carries it
         out << "        routeAllAccesses = 1;\n"
             << "        localPathPortBits = " << std::max(8, std::min(config.local_path_port_bits, config.noc_flit_size_bits_cfg)) << ";\n"
@@ -10426,6 +10884,14 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             out << "        dramActivationWindow = " << (mr.windowOn ? "true" : "false") << ";\n";
             out << "        dramActivationWindowFromYaml = " << (mr.windowFromYaml ? "true" : "false") << ";\n";
             out << "        dramBankParBankLevel = \"" << mr.bankLevel << "\";\n";   // (1.14.0): the part record's names
+            if (std::getenv("PIMID_DRAM_TRACE_OUT") && pimid::params::hasDramPartRecord(config.memory_tech)) {   // (1.14.21): the trace's header
+                const auto& trec = pimid::params::dramPartRecord(config.memory_tech);
+                std::string info = trec.part + " | organization preset " + trec.organization_preset + " | timing preset " + trec.timing_preset;
+                for (char& ch : info) if (ch == '"' || ch == '\\' || ch == '\n') ch = '\'';
+                out << "        dramTraceInfo = \"" << info.substr(0, 380) << "\";\n";
+            }
+            if (config.bus_on && !config.bus_attach_level.empty())   // (1.14.21): the boundary rule at CHIP, RANK, CHANNEL
+                out << "        dramBusAttachLevel = \"" << config.bus_attach_level << "\";\n";
             out << "        dramBankParBankGroupLevel = \"" << mr.bankGroupLevel << "\";\n";
             out << "        dramBankParColumnCmds = \"" << mr.columnCmds << "\";\n";
             out << "        dramBankParActivateCmds = \"" << mr.activateCmds << "\";\n";
@@ -10640,6 +11106,17 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                           << ")" << std::endl;
             out << "        pumCell = " << (pumCell ? "true" : "false") << ";\n";
             out << "        pumCommand = " << (command ? "true" : "false") << ";\n";
+            if (config.pum_infer == "warn") {   // (1.14.21): printed and emitted only when set: off changes nothing
+                if (config.pe_type == "alu_core") {
+                    out << "        pumInfer = 1;\n";
+                    std::cout << "  [config] pim.pe.pum.infer: warn (a warn-only detector: the alu_core PEs' loops in the ROI "
+                                 "are checked against the PuM operations and the matches are printed at its end; nothing "
+                                 "in the run changes)" << std::endl;
+                } else {
+                    std::cout << "  [config] pim.pe.pum.infer: warn is set, but the PEs are " << config.pe_type
+                              << ", not alu_core: nothing is observed" << std::endl;
+                }
+            }
             if (pumCell) {
                 out << "        pumLisa = " << (config.pum_lisa ? "true" : "false") << ";\n";
                 out << "        pumSubarrayParallel = " << (config.pum_subarrays == "parallel" ? "true" : "false") << ";\n";
@@ -11129,6 +11606,7 @@ static UnifiedConfig::SystemNode runConfigDeviceNode(const UnifiedConfig& config
     dev.alu_energy_factor = config.alu_energy_factor;
     dev.cu_spec = config.cu_spec;                  // (1.14.20)
     dev.cu_width_bits = config.cu_width_bits;
+    dev.xl_spec = config.xl_spec;                  // (1.14.21)
     /* 1.12.1 (B5): the in-order element's shape. Through
      * 1.12.0 the synthesized node kept the SystemNode default issue width 2,
      * so under scope: cosim the device group was emitted issueWidth = 2 and
@@ -13771,7 +14249,7 @@ static std::vector<pimid::McPATWrapper::NoCLevelConfig> buildNoCLevelsForMcPAT(
             nc.type = (lvl <= 1) ? 0 : topologyToMcPATType(config.noc_topology);
             /* (1.12.259): memory.local_path garnet_bus: the group tier is shared buses, priced as McPAT buses (the wire
              * and, per bus, an arbiter over its ports); its up-links to the die router are priced as links. */
-            if (config.local_path_bus && lvl == 2) {
+            if ((config.local_path_bus && lvl == 2) || (lvl >= 0 && lvl <= 6 && config.bus_level[lvl])) {   // (1.14.21): the DRAM's shared buses
                 nc.type = 0;
                 nc.bus_arbiter_ports = std::max(2, config.htree_level_max_ports[lvl]);
             }
@@ -15467,7 +15945,7 @@ static bool priceHostArray(const UnifiedConfig& config, const UnifiedConfig::Sys
               << " at " << c.tech_node_nm << " nm: " << (g.cam ? "search " : "read ") << a.read_nJ * 1e3 << " pJ, write "
               << a.write_nJ * 1e3 << " pJ" << wnote << " per access, leakage " << (a.leak_sub_W + a.leak_gate_W) * 1e3 << " mW (all " << instances
               << "); " << reads << (g.cam ? " searches, " : " reads, ") << writes << " writes; area " << a.area_mm2 << " mm^2 (in the "
-              << (comp == pimid::McPATWrapper::ComponentType::L3_CACHE ? "L3" : "L2") << "'s area)" << std::endl;
+              << (comp == pimid::McPATWrapper::ComponentType::L3_CACHE ? "L3" : comp == pimid::McPATWrapper::ComponentType::CORE ? "core" : "L2") << "'s area)" << std::endl;
     return true;
 }
 static void priceHostArrays(const UnifiedConfig& config, const UnifiedConfig::SystemNode& node,
@@ -15505,6 +15983,144 @@ static void priceHostArrays(const UnifiedConfig& config, const UnifiedConfig::Sy
                        pimid::McPATWrapper::ComponentType::L2_CACHE, mcpat);
         mcpat.setL2MissBufferReplaced(true);   // the superqueue is the L2's outstanding-request queue: McPAT's template miss buffer is not priced
     }
+}
+
+/* (1.14.21) The wire form main.cpp wrote for a run's translation (resolveTranslation), and the one value of it named `key`. */
+static long long xlSpecNum(const std::string& spec, const char* key) {
+    const std::string k = std::string(key) + "=";
+    size_t p = 0;
+    while (p < spec.size()) {
+        size_t e = spec.find(';', p);
+        if (e == std::string::npos) e = spec.size();
+        if (spec.compare(p, k.size(), k) == 0) return std::strtoll(spec.c_str() + p + k.size(), nullptr, 10);
+        p = e + 1;
+    }
+    return 0;
+}
+/* the translation a device-scope run's PEs have: the run's own key, or the first compute device's (system.devices[] shape) */
+static const UnifiedConfig::SystemNode* xlNodeOf(const UnifiedConfig& config) {
+    for (const auto& n : config.system_nodes)
+        if (n.role == UnifiedConfig::SystemNode::DEVICE && n.device_type == UnifiedConfig::SystemNode::COMPUTE && n.num_pes > 0 &&
+            !n.xl_spec.empty()) return &n;
+    return nullptr;
+}
+
+/* (1.14.21) The arrays of PE-side address translation, priced with CACTI 7 at the PE's technology node and added to the PE
+ * core (McPATWrapper::addExtraArray: their energy and leakage to the core's power, their area to the core's and the total):
+ *  - the data TLB, each level: a set-associative RAM of `sets` rows, a row holding its ways' entries, a lookup reads one row
+ *    (the compare is in the read), a fill writes one entry; a fully associative level (one set) is a CAM searched by a lookup.
+ *    An entry is the virtual page number less its set index (36 bits of a 48-bit virtual address, less log2 sets), the
+ *    frame (36 bits of a 48-bit physical address) and 5 state bits (valid, writable, user, accessed, dirty).
+ *  - the three walk caches, each a CAM on the part of the virtual page number above its level (9, 18 and 27 bits) holding
+ *    the next table's frame (36 bits) and a valid bit; a walk searches all three (one access each) and writes the entry of
+ *    each level it read.
+ * Accesses are the PEs' own counters of the run: first-level lookups = translated accesses, fills = first-level misses; the
+ * second level is read on a first-level miss and written when a walk completes; the walk caches are searched once per walk.
+ * McPAT's own DTLB stays at its 1-entry floor with no accesses, as for every device element (it cannot be omitted); the
+ * instruction side is not translated, so no ITLB is priced. The arrays use the CACTI numbers of the PE's node, as the
+ * host's snoop filter and stream tables do; a PE on a DRAM die keeps McPAT's DRAM-periphery factors for its other
+ * structures, which these arrays do not take. */
+static void priceXlateArrays(const UnifiedConfig& config, const std::string& spec, const std::string& who, int tech_nm,
+                             uint32_t pes, const uint64_t* xl, pimid::McPATWrapper& mcpat) {
+    if (spec.empty() || pes == 0) return;
+    UnifiedConfig::SystemNode node;
+    node.name = who;
+    node.tech_node_nm = tech_nm;
+    const auto CORE = pimid::McPATWrapper::ComponentType::CORE;
+    auto log2u = [](uint64_t v) { uint32_t b = 0; while ((1ull << b) < v) b++; return b; };
+    const uint32_t vpnBits = 36, pfnBits = 36, stateBits = 5;
+    /* the line CACTI gets for `bits` bits (a power of two of 8 to 1024 bytes, as priceHostArray makes it) and the rows an array
+     * of such lines needs to reach CACTI's smallest capacity, 64 bytes */
+    auto lineBytes = [](uint32_t bits) { uint32_t b = 8; while (b * 8 < bits && b < 1024) b *= 2; return b; };
+    auto minRows = [&](uint32_t bits) { return static_cast<uint64_t>((64 + lineBytes(bits) - 1) / lineBytes(bits)); };
+    auto tlb = [&](const char* what, uint64_t sets, uint32_t ways, uint64_t reads, uint64_t writes) {
+        if (sets == 0 || ways == 0) return;
+        const uint32_t tag = vpnBits - log2u(sets), entry = tag + pfnBits + stateBits;
+        std::string rounded;
+        if (sets == 1) {
+            uint64_t n = ways;
+            if (n < minRows(entry)) { n = minRows(entry); rounded = "; priced as " + std::to_string(n) + " entries, the smallest array CACTI builds (64 bytes), an upper bound"; }
+            HostArrayGeom g{what, n, 0, 0, entry, false, std::to_string(ways) + " entries, a CAM on the " + std::to_string(vpnBits) +
+                            "-bit page number with " + std::to_string(pfnBits + stateBits) + " bits of frame and state" + rounded};
+            g.cam = true;
+            priceHostArray(config, node, g, pes, reads, writes, CORE, mcpat);
+        } else {
+            uint64_t rows = sets;
+            const uint64_t need = std::max(minRows(ways * entry), (minRows(entry) + ways - 1) / ways);
+            if (rows < need) { rows = need; rounded = "; priced as " + std::to_string(rows) + " rows, the smallest array CACTI builds (64 bytes), an upper bound"; }
+            HostArrayGeom g{what, rows, ways, 0, ways * entry, false, std::to_string(sets * ways) + " entries (" + std::to_string(sets) + " sets x " +
+                            std::to_string(ways) + " ways), entry " + std::to_string(tag) + " tag + " + std::to_string(pfnBits) + " frame + " +
+                            std::to_string(stateBits) + " state bits, one set per row" + rounded};
+            g.write_entry_bits = entry;
+            priceHostArray(config, node, g, pes, reads, writes, CORE, mcpat);
+        }
+    };
+    const uint64_t l1miss = xl[XL_LOOKUPS] - xl[XL_L1HITS];
+    tlb("data TLB (first level)", static_cast<uint64_t>(xlSpecNum(spec, "l1_sets")), static_cast<uint32_t>(xlSpecNum(spec, "l1_ways")),
+        xl[XL_LOOKUPS], l1miss);
+    tlb("data TLB (second level)", static_cast<uint64_t>(xlSpecNum(spec, "l2_sets")), static_cast<uint32_t>(xlSpecNum(spec, "l2_ways")),
+        l1miss, xl[XL_MISSES]);
+    const struct { const char* what; const char* key; uint32_t tag; int wr; } pwc[3] = {
+        {"walk cache (PML4 entries)", "pwc_pml4", 9, XL_RD_L4}, {"walk cache (PDPT entries)", "pwc_pdpt", 18, XL_RD_L3},
+        {"walk cache (PD entries)", "pwc_pd", 27, XL_RD_L2}};
+    for (const auto& w : pwc) {
+        const long long n = xlSpecNum(spec, w.key);
+        if (n <= 0) continue;
+        uint64_t en = static_cast<uint64_t>(n);
+        std::string rounded;
+        if (en < minRows(w.tag + pfnBits + 1u)) { en = minRows(w.tag + pfnBits + 1u); rounded = "; priced as " + std::to_string(en) + " entries, the smallest array CACTI builds (64 bytes), an upper bound"; }
+        HostArrayGeom g{w.what, en, 0, 0, w.tag + pfnBits + 1u, false,
+                        std::to_string(n) + " entries, a CAM on the " + std::to_string(w.tag) + "-bit part of the page number with " +
+                        std::to_string(pfnBits + 1u) + " bits of table frame and valid" + rounded};
+        g.cam = true;
+        priceHostArray(config, node, g, pes, xl[XL_WALKS], xl[w.wr], CORE, mcpat);
+    }
+}
+
+/* (1.14.21) The [xlate] lines of a run whose PEs translate: one per PE (its ROI counters), then the total with the page
+ * walkers' requests as the memory interfaces and the DRAM replay saw them. Printed once; nothing when no PE translates. */
+static void reportTranslation(const ZSimParsedOutput& z) {
+    static bool done = false;
+    if (done) return;
+    int n = 0;
+    for (const auto& r : z.core_recs) if (r.hasXl) n++;
+    if (n == 0) return;
+    done = true;
+    auto line = [](const char* who, const uint64_t* x, uint64_t busy) {
+        const uint64_t rd = x[XL_RD_L1] + x[XL_RD_L2] + x[XL_RD_L3] + x[XL_RD_L4];
+        char b[900];
+        snprintf(b, sizeof(b),
+                 "  [xlate] %s: %llu translated accesses = %llu first-level hits + %llu second-level hits + %llu misses (miss rate %.1f%%); "
+                 "%llu walks read %llu page-table entries (leaf %llu, PDE %llu, PDPTE %llu, PML4E %llu; %llu outside the PE's unit) and "
+                 "wrote %llu accessed/dirty bits (%llu outside); %llu faults; walk caches hit %llu (PDE) %llu (PDPTE) %llu (PML4E); "
+                 "mean walk %.1f cycles; translation %llu cycles (lookups %llu, walks %llu, bit writes %llu, faults %llu)%s",
+                 who, (unsigned long long)x[XL_LOOKUPS], (unsigned long long)x[XL_L1HITS], (unsigned long long)x[XL_L2HITS],
+                 (unsigned long long)x[XL_MISSES], x[XL_LOOKUPS] ? 100.0 * (double)x[XL_MISSES] / (double)x[XL_LOOKUPS] : 0.0,
+                 (unsigned long long)x[XL_WALKS], (unsigned long long)rd, (unsigned long long)x[XL_RD_L1], (unsigned long long)x[XL_RD_L2],
+                 (unsigned long long)x[XL_RD_L3], (unsigned long long)x[XL_RD_L4], (unsigned long long)x[XL_RD_REMOTE],
+                 (unsigned long long)x[XL_WR], (unsigned long long)x[XL_WR_REMOTE], (unsigned long long)x[XL_FAULTS],
+                 (unsigned long long)x[XL_PWC_PD], (unsigned long long)x[XL_PWC_PDPT], (unsigned long long)x[XL_PWC_PML4],
+                 x[XL_WALKS] ? (double)x[XL_WALK_CYC] / (double)x[XL_WALKS] : 0.0, (unsigned long long)x[XL_CYC],
+                 (unsigned long long)x[XL_TLB_CYC], (unsigned long long)x[XL_WALK_CYC], (unsigned long long)x[XL_AD_CYC],
+                 (unsigned long long)x[XL_FAULT_CYC], "");
+        std::string out(b);
+        if (busy > 0) {
+            char t[96];
+            snprintf(t, sizeof(t), " = %.1f%% of the PE's %llu busy cycles", 100.0 * (double)x[XL_CYC] / (double)busy, (unsigned long long)busy);
+            out += t;
+        }
+        std::cout << out << std::endl;
+    };
+    int k = 0;
+    for (const auto& r : z.core_recs) {
+        if (!r.hasXl) continue;
+        line(("PE " + std::to_string(k++)).c_str(), r.xl, r.cycles);
+    }
+    line(("all " + std::to_string(n) + " PEs").c_str(), z.xl, 0);
+    std::cout << "  [xlate] page walkers' requests at the PE memory interfaces: " << z.pw_rd << " reads, " << z.pw_wr << " writes, "
+              << z.pw_remote << " outside the issuing element's unit, " << z.pw_replayed << " recorded and priced by the DRAM replay"
+              << " (the PEs counted " << (z.xl[XL_RD_L1] + z.xl[XL_RD_L2] + z.xl[XL_RD_L3] + z.xl[XL_RD_L4]) << " reads, " << z.xl[XL_WR]
+              << " writes) [(1.14.21)]" << std::endl;
 }
 
 template <class S>
@@ -15863,6 +16479,13 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
     return p;
 }
 
+/* (1.14.21) power.component_table: the device node's name, for an entry's node qualifier (device scope prices one device). */
+static std::string ctDeviceNodeName(const UnifiedConfig& config) {
+    for (const auto& n : config.system_nodes)
+        if (n.role == UnifiedConfig::SystemNode::DEVICE && !n.name.empty()) return n.name;
+    return "device";
+}
+
 /**
  * Run McPAT power analysis using simulation stats.
  * Called after successful simulation in exec/trace/MPI modes.
@@ -15882,6 +16505,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
     /* 1.11.11 / 1.11.17: shared report (see reportFpWithoutFpu). */
     reportFpWithoutFpu(config, zsim_stats);
 
+    reportTranslation(zsim_stats);   // (1.14.21) the PEs' translation counters, when they translate
     /* 1.11.16 (verification audit): the PE-MI locality report existed only
      * in runPerNodePowerAnalysis (system scope), but the placement corpus --
      * the only sweep this measurement exists for -- is entirely DEVICE
@@ -16416,6 +17040,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
 
     McPAT mcpat(mcfg);
     mcpat.setPGSpec(pgspec);   // 1.11.8
+    mcpat.setComponentTable(&pimid::componentTable(), false, ctDeviceNodeName(config));   // (1.14.21) power.component_table; none without a table
 
     /* Device profile.
      * 1.9.37: the out-of-order case was MISSING here. This path had only
@@ -16592,6 +17217,13 @@ static void runPowerAnalysis(const UnifiedConfig& config,
     feedCoherenceDirectory(mcpat, zsim_stats, config.model_coherence_directory);   // 1.12.18
     }
 
+    {   // (1.14.21) PE-side address translation: the PEs' TLBs and walk caches, priced when the PEs translate
+        const UnifiedConfig::SystemNode* xn = xlNodeOf(config);
+        const std::string& xspec = !config.xl_spec.empty() ? config.xl_spec : (xn ? xn->xl_spec : config.xl_spec);
+        const int xpes = (priced_node && priced_node->num_pes > 0) ? priced_node->num_pes : (xn ? xn->num_pes : config.num_pes);
+        if (!xspec.empty()) priceXlateArrays(config, xspec, "device", mcfg.tech_node_nm, static_cast<uint32_t>(std::max(1, xpes)),
+                                             sys_dev_subset ? D.xl : zsim_stats.xl, mcpat);
+    }
     // MC stats from ZSim
     if (sys_dev_subset) mcpat.setMemControllerAccesses(D.mem_rd, D.mem_wr);   // 1.11.94
     else mcpat.setMemControllerAccesses(zsim_stats.mem_rd, zsim_stats.mem_wr);
@@ -16864,6 +17496,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
         }
         McPAT host_mcpat(host_cfg);
         host_mcpat.setDeviceProfile(McPAT::DeviceProfile::OOO);
+        host_mcpat.setComponentTable(&pimid::componentTable(), true, (host_node && !host_node->name.empty()) ? host_node->name : std::string("host"));   // (1.14.21) the host's link controller
         try {
             host_mcpat.initialize();   // 1.11.88: same rule as the device (was an uncaught throw)
         } catch (const std::exception& e) {
@@ -18143,7 +18776,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
             for (const auto& c : comps) {
                 const double w = mcpat.getComponentPower(c.t).total_power;
                 comp_sum += w;
-                if (w != 0.0) add(c.key, w, "McPAT");
+                if (w != 0.0) add(c.key, w, mcpat.componentOverridden(c.t) ? "McPAT, with numbers from power.component_table" : "McPAT");   // (1.14.21)
             }
             {   /* PIMID 1.12.18 (per-die clock trunk): ONE entry per die,
                  * in no component above; McPAT's per-die values must add up to its
@@ -18203,6 +18836,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
             }
         }
     }
+    ctWarnUnmatched();   // (1.14.21) a table entry that matched no component of the run
 }
 
 /**
@@ -19536,6 +20170,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
         try {
             McPAT mcpat(mcfg);
             mcpat.setDeviceProfile(profile);
+            mcpat.setComponentTable(&pimid::componentTable(), node.role == UnifiedConfig::SystemNode::HOST, node.name);   // (1.14.21) power.component_table
 
             /* 1.11.15 (audit): power gating never reached system scope --
              * setPGSpec had one call site, in the device-scope path. Device
@@ -20479,6 +21114,8 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                 mcpat.setL3Accesses(grp->l3_total_reads(), grp->l3_total_writes(),
                                     grp->l3_mGETS, grp->l3_mGETXIM);
                 priceHostArrays(config, node, *grp, mcpat);   // the snoop filter and the L2 streamers' arrays
+                if (node.role == UnifiedConfig::SystemNode::DEVICE && !node.xl_spec.empty())   // (1.14.21) the PEs' TLBs and walk caches
+                    priceXlateArrays(config, node.xl_spec, node.name, mcfg.tech_node_nm, static_cast<uint32_t>(std::max(1, node.num_pes)), grp->xl, mcpat);
                 feedCoherenceDirectory(mcpat, *grp, config.model_coherence_directory);   // 1.12.18
                 mcpat.setMemControllerAccesses(grp->mem_rd, grp->mem_wr);
                 /* 1.12.18 (no 10% convention: measured and calculated):
@@ -20752,6 +21389,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                   << "% local at this placement)" << std::defaultfloat
                   << std::setprecision(6) << std::endl;   // 1.11.17: precision must not leak
     }
+    reportTranslation(zsim_stats);   // (1.14.21) once
     /* 1.11.17: the old guard tested dev.has_activity(),
      * a CORE-group flag -- HOST_MC elements retire instructions, so the
      * flag was true and this message was unreachable on exactly the runs
@@ -21681,6 +22319,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
             std::exit(5);
         }
     }
+    ctWarnUnmatched();   // (1.14.21) a table entry that matched no component of the run
 }
 
 /* 1.12.1: the zsim core-group type of each canonical core
@@ -21830,6 +22469,8 @@ public:
                 cfg << "            computeUnit = \"" << config_.cu_spec << "\";\n";
                 cfg << "            computeUnitWidth = " << config_.cu_width_bits << ";\n";
             }
+            if (!config_.xl_spec.empty())   // (1.14.21) PE-side address translation (SE mode); nothing is emitted when it is off
+                cfg << "            translation = \"" << config_.xl_spec << ";mhz=" << config_.frequency_mhz << "\";\n";
             pimid::StreamFormatGuard fmt_guard_14385(cfg);  // 1.12.15: restores at the end of this block
             cfg << std::fixed << std::setprecision(2);
             cfg << "            energyFactor = " << alu_factor_text(config_.alu_energy_factor) << ";\n";
@@ -22925,6 +23566,8 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 cfg << "            computeUnit = \"" << node.cu_spec << "\";\n";
                 cfg << "            computeUnitWidth = " << node.cu_width_bits << ";\n";
             }
+            if (!node.xl_spec.empty())   // (1.14.21) PE-side address translation (SE mode); nothing is emitted when it is off
+                cfg << "            translation = \"" << node.xl_spec << ";mhz=" << node.frequency_mhz << "\";\n";
             pimid::StreamFormatGuard fmt_guard_15136(cfg);  // 1.12.15: restores at the end of this block
             cfg << std::fixed << std::setprecision(2);
             cfg << "            energyFactor = " << alu_factor_text(node.alu_energy_factor) << ";\n";
@@ -24001,6 +24644,169 @@ static int resolveComputeUnit(UnifiedConfig& config, const std::string& pfx) {
     return 0;
 }
 
+/* (1.14.21) pim.pe.translation: PE-side address translation in SE mode (a PE translates each load and store through its
+ * own TLB, and a miss walks x86-64 page tables through the PE's memory interface; docs/sources.md, PE address translation).
+ *   enabled      required: true or false. Absent block = off. With enabled: false no other key may be given.
+ *   preset       a file under params/translation/ (default pe_default; pim_highend adds a second TLB level).
+ *   tlb, pwc     the data TLB's two levels and the walk caches: sets, ways, hit cycles, entries (replace the preset's).
+ *   walk         model: levels (the only PE walk model), ad_writes: the accessed and dirty bits written to the entry
+ *                (a page-table write through the memory interface), pte_cached: false (a PE has no data cache).
+ *   page_table   interleaved | local | central: where the table pages are (central_unit names the unit for central).
+ *   page_size    4k (2m is not in this release).
+ *   faults       pin (the default: every page is present) | replay (a first touch of a page no element has touched
+ *                faults, is serviced and replays); replay needs fault_config.service_ns, SE mode has no kernel to time.
+ *   fault_config report_ns, service_ns, replay_ns (replay only; report_ns and replay_ns default to 0).
+ * Every value not given comes from the preset; nothing is a literal of the model. */
+static int parseTranslationKey(const YAML::Node& n, UnifiedConfig& config, const std::string& path) {
+    auto onlyKeys = [&](const YAML::Node& m, const std::string& p, const std::vector<std::string>& ok) -> bool {
+        if (!m.IsMap()) {
+            std::cerr << "Error: " << p << " is a map.\n";
+            return false;
+        }
+        for (const auto& kv : m) {
+            const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string("<not a word>");
+            if (std::find(ok.begin(), ok.end(), k) == ok.end()) {
+                std::cerr << "Error: " << p << "." << k << " is not a translation key (";
+                for (size_t i = 0; i < ok.size(); i++) std::cerr << (i ? ", " : "") << ok[i];
+                std::cerr << ").\n";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!onlyKeys(n, path, {"enabled", "preset", "tlb", "pwc", "walk", "page_table", "central_unit", "page_size", "faults", "fault_config"}))
+        return 1;
+    config.xl_given = true;
+    if (!n["enabled"]) cuFatal(path + ".enabled is required (true or false): a translation block that does not say so would change nothing or everything.");
+    config.xl_enabled = yamlBool(n["enabled"], false, path + ".enabled");
+    if (n["preset"]) config.xl_preset = yamlString(n["preset"], "", path + ".preset");
+    auto u32 = [&](const YAML::Node& m, const std::string& blk, const char* key, const std::string& dotted) {
+        if (m[key]) config.xl_user[dotted] = std::to_string(yamlU32(m[key], 0, path + "." + blk + (blk.empty() ? "" : ".") + key));
+    };
+    if (n["tlb"]) {
+        if (!onlyKeys(n["tlb"], path + ".tlb", {"l1_sets", "l1_ways", "l1_hit_cycles", "l2_sets", "l2_ways", "l2_hit_cycles"})) return 1;
+        for (const char* k : {"l1_sets", "l1_ways", "l1_hit_cycles", "l2_sets", "l2_ways", "l2_hit_cycles"}) u32(n["tlb"], "tlb", k, std::string("tlb.") + k);
+    }
+    if (n["pwc"]) {
+        if (!onlyKeys(n["pwc"], path + ".pwc", {"pml4", "pdpt", "pd", "hit_cycles"})) return 1;
+        for (const char* k : {"pml4", "pdpt", "pd", "hit_cycles"}) u32(n["pwc"], "pwc", k, std::string("pwc.") + k);
+    }
+    if (n["walk"]) {
+        if (!onlyKeys(n["walk"], path + ".walk", {"model", "ad_writes", "pte_cached"})) return 1;
+        if (n["walk"]["model"]) config.xl_user["walk.model"] = yamlString(n["walk"]["model"], "", path + ".walk.model");
+        if (n["walk"]["ad_writes"]) config.xl_user["walk.ad_writes"] = yamlBool(n["walk"]["ad_writes"], true, path + ".walk.ad_writes") ? "true" : "false";
+        if (n["walk"]["pte_cached"]) config.xl_user["walk.pte_cached"] = yamlBool(n["walk"]["pte_cached"], false, path + ".walk.pte_cached") ? "true" : "false";
+    }
+    if (n["page_table"]) config.xl_user["page_table"] = yamlString(n["page_table"], "", path + ".page_table");
+    u32(n, "", "central_unit", "central_unit");
+    if (n["page_size"]) config.xl_user["page_size"] = yamlString(n["page_size"], "", path + ".page_size");
+    if (n["faults"]) config.xl_user["faults"] = yamlString(n["faults"], "", path + ".faults");
+    if (n["fault_config"]) {
+        if (!onlyKeys(n["fault_config"], path + ".fault_config", {"report_ns", "service_ns", "replay_ns"})) return 1;
+        for (const char* k : {"report_ns", "service_ns", "replay_ns"})
+            if (n["fault_config"][k]) {
+                std::ostringstream o;
+                o.precision(12);
+                o << yamlDouble(n["fault_config"][k], 0.0, path + ".fault_config." + k);
+                config.xl_user[std::string("fault_config.") + k] = o.str();
+            }
+    }
+    return 0;
+}
+
+/* Resolve the block: with enabled, load the preset, lay the run's keys over it, check the whole description and state
+ * the wire form zsim reads (translation.h). Called after every pim.pe key of the block is read. */
+static int resolveTranslation(UnifiedConfig& config, const std::string& pfx) {
+    config.xl_spec.clear();
+    const std::string k = pfx + "pim.pe.translation";
+    if (!config.xl_given) return 0;
+    if (!config.xl_enabled) {
+        if (!config.xl_user.empty() || !config.xl_preset.empty())
+            cuFatal(k + ".enabled is false, and other keys of the block are given: they would change nothing. Set enabled: true, or drop them.");
+        return 0;
+    }
+    if (config.pe_type != "alu_core")
+        cuFatal(k + ": translation prices an ALU PE's loads and stores (pim.pe.type alu_core); this PE is " + config.pe_type +
+                ", which has its own timing model.");
+    pimid::params::TranslationRecord rec;
+    std::string err;
+    const std::string preset = config.xl_preset.empty() ? std::string("pe_default") : config.xl_preset;
+    if (!pimid::params::loadTranslationPreset(preset, rec, err)) cuFatal(k + ".preset: " + err);
+    std::map<std::string, std::string> v = rec.v;
+    for (const auto& kv : config.xl_user) v[kv.first] = kv.second;
+    auto text = [&](const char* key) -> std::string {
+        auto it = v.find(key);
+        return it == v.end() ? std::string() : it->second;
+    };
+    auto num = [&](const char* key, long long lo, long long hi) -> long long {
+        const std::string t = text(key);
+        char* end = nullptr;
+        const long long x = std::strtoll(t.c_str(), &end, 10);
+        if (t.empty() || *end || x < lo || x > hi)
+            cuFatal(k + "." + key + " = '" + t + "' is not an integer in " + std::to_string(lo) + ".." + std::to_string(hi));
+        return x;
+    };
+    auto pow2 = [&](const char* key, long long x) {
+        if (x < 1 || (x & (x - 1)) != 0) cuFatal(k + "." + key + " = " + std::to_string(x) + " is not a power of two (a TLB is indexed by the low bits of the page number).");
+    };
+    const long long l1s = num("tlb.l1_sets", 1, 65536), l1w = num("tlb.l1_ways", 1, 128), l1h = num("tlb.l1_hit_cycles", 0, 1000);
+    const long long l2s = num("tlb.l2_sets", 0, 65536), l2w = num("tlb.l2_ways", 0, 128), l2h = num("tlb.l2_hit_cycles", 0, 1000);
+    pow2("tlb.l1_sets", l1s);
+    if ((l2s == 0) != (l2w == 0))
+        cuFatal(k + ".tlb.l2_sets and .l2_ways are both 0 (no second level) or both set.");
+    if (l2s) pow2("tlb.l2_sets", l2s);
+    const long long pm = num("pwc.pml4", 0, 1024), pp = num("pwc.pdpt", 0, 1024), pd = num("pwc.pd", 0, 1024), ph = num("pwc.hit_cycles", 0, 1000);
+    if (text("walk.model") != "levels")
+        cuFatal(k + ".walk.model = '" + text("walk.model") + "': the walk of a PE is `levels` (one dependent read per level the walk caches miss).");
+    const std::string ad = text("walk.ad_writes");
+    if (ad != "true" && ad != "false") cuFatal(k + ".walk.ad_writes = '" + ad + "' is not true or false.");
+    if (config.xl_user.count("walk.pte_cached") && config.xl_user["walk.pte_cached"] != "false")
+        cuFatal(k + ".walk.pte_cached: true is refused: a PE has no data cache, its page-table reads go to the memory.");
+    const std::string pt = text("page_table");
+    if (pt != "interleaved" && pt != "local" && pt != "central")
+        cuFatal(k + ".page_table = '" + pt + "': the values are interleaved, local and central.");
+    const long long cu = num("central_unit", 0, 1LL << 24);
+    if (config.xl_user.count("central_unit") && pt != "central")
+        cuFatal(k + ".central_unit names the unit of the tables for page_table: central; this run's is " + pt + ".");
+    if (config.xl_user.count("page_size") && config.xl_user["page_size"] != "4k")
+        cuFatal(k + ".page_size = '" + config.xl_user["page_size"] + "': 4k is the only page size of this release.");
+    std::string faults = config.xl_user.count("faults") ? config.xl_user["faults"] : std::string("pin");
+    if (faults != "pin" && faults != "replay")
+        cuFatal(k + ".faults = '" + faults + "': the values are pin (every page is present, the default) and replay (a first touch faults).");
+    double rep = 0.0, svc = 0.0, rpl = 0.0;
+    auto nsval = [&](const char* key, double* out) {
+        auto it = config.xl_user.find(std::string("fault_config.") + key);
+        if (it == config.xl_user.end()) return false;
+        char* end = nullptr;
+        *out = std::strtod(it->second.c_str(), &end);
+        if (!(*out >= 0.0 && *out <= 1.0e7)) cuFatal(k + ".fault_config." + key + " = " + it->second + " is outside 0 .. 10000000 (ns).");
+        return true;
+    };
+    if (faults == "pin") {
+        if (nsval("report_ns", &rep) || nsval("service_ns", &svc) || nsval("replay_ns", &rpl))
+            cuFatal(k + ".fault_config is given, and " + k + ".faults is pin: the keys would change nothing. Set faults: replay, or drop them.");
+    } else {
+        nsval("report_ns", &rep);
+        nsval("replay_ns", &rpl);
+        if (!nsval("service_ns", &svc))
+            cuFatal(k + ".faults: replay needs " + k + ".fault_config.service_ns: SE mode has no kernel to time, so the time a fault "
+                    "takes is yours to state (a measured driver or runtime figure, with its source).");
+    }
+    std::ostringstream o;
+    o.precision(12);
+    o << "l1_sets=" << l1s << ";l1_ways=" << l1w << ";l1_hit=" << l1h << ";l2_sets=" << l2s << ";l2_ways=" << l2w << ";l2_hit=" << l2h
+      << ";pwc_pml4=" << pm << ";pwc_pdpt=" << pp << ";pwc_pd=" << pd << ";pwc_hit=" << ph << ";ad=" << (ad == "true" ? 1 : 0)
+      << ";pt=" << pt << ";central=" << cu << ";faults=" << faults << ";report_ns=" << rep << ";service_ns=" << svc << ";replay_ns=" << rpl;
+    config.xl_spec = o.str();
+    std::cout << "  [config] " << k << ": on, preset " << preset << " (" << rec.file << "): data TLB " << l1s << " x " << l1w << " ("
+              << l1h << " cycle(s))" << (l2s ? ", second level " + std::to_string(l2s) + " x " + std::to_string(l2w) + " (" + std::to_string(l2h) + " cycles)"
+                                              : std::string(", no second level"))
+              << ", walk caches " << pm << "/" << pp << "/" << pd << " (" << ph << " cycle(s)), accessed/dirty writes " << ad
+              << ", page tables " << pt << (pt == "central" ? " (unit " + std::to_string(cu) + ")" : std::string()) << ", faults " << faults
+              << (faults == "replay" ? " (service " + std::to_string(svc) + " ns)" : std::string()) << " [(1.14.21)]" << std::endl;
+    return 0;
+}
+
 /* (1.14.16) pim.pe.isa_profile: a whole profile file (a scalar, or the map's
  * `file:`) and/or single class entries for the in-order and the out-of-order
  * core model. Field values given here replace the base entry's; absent fields
@@ -24355,6 +25161,12 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
                 }
                 config.pum_require_alloc = yamlBool(pn["require_alloc"], config.pum_require_alloc, sc.pfx + "pim.pe.pum.require_alloc");
                 config.pum_emu_max_insns = yamlInt(pn["emu_max_insns"], config.pum_emu_max_insns, sc.pfx + "pim.pe.pum.emu_max_insns");
+                config.pum_infer = yamlString(pn["infer"], config.pum_infer, sc.pfx + "pim.pe.pum.infer");   // (1.14.21)
+                if (config.pum_infer != "off" && config.pum_infer != "warn") {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "pim.pe.pum.infer = " << config.pum_infer
+                              << ": the values are off and warn." << std::endl;
+                    std::exit(2);
+                }
             }
             // In-order PE issue width (in_order_core only; default 2)
             config.inorder_issue_width = yamlInt(root["pim"]["pe"]["issue_width"], config.inorder_issue_width, sc.pfx + "pim.pe.issue_width");
@@ -24419,6 +25231,10 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
                 parseComputeUnitKey(root["pim"]["pe"]["compute_unit"], config, sc.pfx + "pim.pe.compute_unit") != 0)
                 return 1;
             if (resolveComputeUnit(config, sc.pfx) != 0) return 1;
+            if (root["pim"]["pe"]["translation"] &&   // (1.14.21) PE-side address translation (SE mode)
+                parseTranslationKey(root["pim"]["pe"]["translation"], config, sc.pfx + "pim.pe.translation") != 0)
+                return 1;
+            if (resolveTranslation(config, sc.pfx) != 0) return 1;
             if (config.pe_lanes > 1 && config.alu_throughput_factor <= 1.0 && config.cu_spec.empty()) {
                 std::cerr << "[config] WARNING: " << sc.pfx << "pim.pe.lanes=" << config.pe_lanes
                           << " widens the POWER description (one arithmetic unit "
@@ -24889,6 +25705,12 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
         config.noc_buffers_per_vc = yamlInt(root["noc"]["buffers_per_vc"], config.noc_buffers_per_vc, sc.pfx + "noc.buffers_per_vc");
         config.noc_single_path_as_link = yamlBool(root["noc"]["single_path_as_link"], config.noc_single_path_as_link,
                                                   sc.pfx + "noc.single_path_as_link");   // (1.12.231)
+        config.noc_levels_from_part = yamlBool(root["noc"]["levels_from_part"], config.noc_levels_from_part,
+                                               sc.pfx + "noc.levels_from_part");   // (1.14.21)
+        if (root["noc"]["bus_load_pricing"] && !yamlBool(root["noc"]["bus_load_pricing"], true, sc.pfx + "noc.bus_load_pricing")) {   // the analytical calendar's wait table from the measured load (default on)
+            setenv("PIMID_BUS_LOAD_PRICING", "0", 1);
+            std::cout << "[config] NOTE: noc.bus_load_pricing = false: the analytical bus calendar charges the previous phase's mean booked wait" << std::endl;
+        }
         if (root["noc"]["mpi_pair_window_epochs"]) {   // (1.12.237)
             config.noc_mpi_pair_window_epochs = yamlInt(root["noc"]["mpi_pair_window_epochs"], 8, sc.pfx + "noc.mpi_pair_window_epochs");
             if (config.noc_mpi_pair_window_epochs < 1) {
@@ -25031,6 +25853,15 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
                     if (lv["model"]) {
                         config.network_level_model[i] = yamlStringReq(lv["model"], sc.pfx + "noc.levels." + key + ".model");
                         config.network_level_model_user_set[i] = true;  // 1.11.56 (B058)
+                    }
+                    if (lv["kind"]) {   // (1.14.21): bus or router; overrides the part record's network.levels
+                        const std::string kd = yamlStringReq(lv["kind"], sc.pfx + "noc.levels." + key + ".kind");
+                        if (kd != "bus" && kd != "router") {
+                            std::cerr << "[config] FATAL: " << sc.pfx << "noc.levels." << key << ".kind = " << kd
+                                      << ": it takes bus or router." << std::endl;
+                            std::exit(2);
+                        }
+                        config.noc_level_kind_user[i] = (kd == "bus") ? 1 : 0;
                     }
                     if (lv["link_width_bits"])
                         config.network_level_overrides[i].link_width_bits = lv["link_width_bits"].as<int>();
@@ -25647,7 +26478,8 @@ static bool nodePathPerNode(const std::string& c) {
         "cache.l1d_banks", "cache.l1i_banks", "cache.l2_banks", "cache.l3_banks",
         "cache.l1d_latency_ns", "cache.l1i_latency_ns", "cache.l2_latency_ns", "cache.l3_latency_ns" };
     return kPerNode.count(c) > 0 || c.compare(0, 9, "workload.") == 0 ||
-           c.compare(0, 20, "pim.pe.compute_unit.") == 0;   // (1.14.20): model, preset, cycles.<class>
+           c.compare(0, 20, "pim.pe.compute_unit.") == 0 ||   // (1.14.20): model, preset, cycles.<class>
+           c.compare(0, 19, "pim.pe.translation.") == 0;       // (1.14.21): PE-side address translation
 }
 
 /* 1.11.107: every leaf a YAML map gives, by canonical path, with its text
@@ -26120,6 +26952,8 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         config.noc_buffers_per_vc = d.noc_buffers_per_vc;
         config.noc_buffers_user_set = d.noc_buffers_user_set;
         config.noc_single_path_as_link = d.noc_single_path_as_link;   // (1.12.231)
+        config.noc_levels_from_part = d.noc_levels_from_part;         // (1.14.21)
+        for (int bi = 0; bi < 7; ++bi) config.noc_level_kind_user[bi] = d.noc_level_kind_user[bi];
         config.noc_fabric_clock_mhz = d.noc_fabric_clock_mhz;         // (1.12.236)
         config.noc_flit_size_bits_cfg = d.noc_flit_size_bits_cfg;
         config.noc_topology_file = d.noc_topology_file;
@@ -26730,6 +27564,16 @@ int main(int argc, char** argv) {
     if (yaml_cfg["power"] && yaml_cfg["power"]["termination_pj_per_bit"])
         config.termination_pj_per_bit =
             yamlDouble(yaml_cfg["power"]["termination_pj_per_bit"], -1.0, "power.termination_pj_per_bit");
+    /* (1.14.21) power.component_table: a file of numbers for chosen components (docs/power.md, "External
+     * per-component numbers"). Read and checked here, before any simulation; absent = the model's numbers everywhere. */
+    if (yaml_cfg["power"] && yaml_cfg["power"]["component_table"]) {
+        const std::string ctp = yamlString(yaml_cfg["power"]["component_table"], "", "power.component_table");
+        if (ctp.empty()) {
+            std::cerr << "[config] FATAL: power.component_table is empty: give the path of the table file, or remove the key." << std::endl;
+            std::exit(2);
+        }
+        loadComponentTableFile(ctp);
+    }
     /* 1.12.18: the fabric-link model switches (see the members). */
     if (yaml_cfg["power"] && yaml_cfg["power"]["models"]) {
         const YAML::Node pm = yaml_cfg["power"]["models"];
@@ -26857,6 +27701,29 @@ int main(int argc, char** argv) {
                                       << (cy % pl != 0 ? " (the nearest whole number of phases, at least 1)" : "") << std::endl;
                     }
                     if (hasPh || hasCy || ep != 1) setenv("PIMID_DRAM_EPOCH_PHASES", std::to_string(ep).c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["det_load_pricing"]) {   // the detailed model's feedback from the measured load (default on)
+                    const bool lp = yamlBool(yaml_cfg["simulation"]["det_load_pricing"], true, "simulation.det_load_pricing");
+                    if (!lp) {
+                        setenv("PIMID_DET_LOAD_PRICING", "0", 1);
+                        std::cout << "[config] NOTE: simulation.det_load_pricing = false: the detailed model prices an access from the mean latency its pair measured two epochs earlier (the pre-1.14.21 feedback)" << std::endl;
+                    }
+                }
+                if (yaml_cfg["simulation"]["det_feedback_damping"]) {   // (1.14.21): an experiment on the detailed model's epoch-frozen latency feedback
+                    const int dm = yamlInt(yaml_cfg["simulation"]["det_feedback_damping"], 0, "simulation.det_feedback_damping");
+                    if (dm < 0 || dm > 2) { std::cerr << "Error: simulation.det_feedback_damping must be 0 (off, the default), 1 (half-weight update) or 2 (mean of the last two epochs)" << std::endl; return 1; }
+                    if (dm) {
+                        setenv("PIMID_DET_FEEDBACK_DAMP", std::to_string(dm).c_str(), 1);
+                        std::cout << "[config] NOTE: simulation.det_feedback_damping = " << dm << " (experiment): the per-pair latency an access is priced from is "
+                                  << (dm == 1 ? "the mean of the pair's previous published value and the epoch's mean" : "the count-weighted mean of the last two epochs") << std::endl;
+                    }
+                }
+                if (yaml_cfg["simulation"]["dram_trace_out"]) {   // (1.14.21): the DRAM request trace (default off)
+                    const std::string tp = yamlStringReq(yaml_cfg["simulation"]["dram_trace_out"], "simulation.dram_trace_out");
+                    if (tp.empty()) { std::cerr << "Error: simulation.dram_trace_out is empty" << std::endl; return 1; }
+                    setenv("PIMID_DRAM_TRACE_OUT", tp.c_str(), 1);
+                    if (yaml_cfg["simulation"]["dram_trace_commit"])
+                        setenv("PIMID_DRAM_TRACE_COMMIT", yamlStringReq(yaml_cfg["simulation"]["dram_trace_commit"], "simulation.dram_trace_commit").c_str(), 1);
                 }
                 if (yaml_cfg["simulation"]["dram_price_window"]) {   // (1.12.153)
                     int pw = yamlInt(yaml_cfg["simulation"]["dram_price_window"], 8, "simulation.dram_price_window");
@@ -28460,6 +29327,7 @@ int main(int argc, char** argv) {
                             node.alu_bit_serial = dev->alu_bit_serial;      // 1.11.56 (B054)
                             node.cu_spec = dev->cu_spec;                    // (1.14.20)
                             node.cu_width_bits = dev->cu_width_bits;
+                            node.xl_spec = dev->xl_spec;                    // (1.14.21)
                             node.inorder_issue_width = dev->inorder_issue_width;
                             node.inorder_branch_predictor = dev->inorder_branch_predictor;        // 1.12.1: per node
                             node.inorder_branch_predictor_src = dev->inorder_branch_predictor_src;
@@ -28905,6 +29773,12 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
+        for (const auto& n : config.system_nodes)   // (1.14.21) PE-side address translation is SE mode's in this release
+            if (n.role == UnifiedConfig::SystemNode::DEVICE && !n.xl_spec.empty() && nlinux > 0) {
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".pim.pe.translation is on, and a host runs os: linux: PE address translation"
+                             " is SE mode's in this release (in OS mode the PEs translate through the guest's own page tables)." << std::endl;
+                std::exit(2);
+            }
         for (const auto& n : config.system_nodes) {   // the PE device's page faults exist in OS mode only
             if (n.role == UnifiedConfig::SystemNode::DEVICE && n.pe_faults_given && nlinux == 0) {
                 std::cerr << "[config] FATAL: " << n.cfg_path << ".faults is given, and no host runs os: linux"

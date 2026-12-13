@@ -1,0 +1,29 @@
+# PE-side address translation (1.14.21): eight ALU PEs, each translating its loads and stores through a 64-entry data TLB, with
+# the page walks' reads going through the device's own memory and network. Everything not named under `translation` is the
+# preset's (params/translation/pe_default.yaml): a 16-set 4-way first-level TLB (1 cycle), no second level, walk caches of 2 / 4 /
+# 32 entries, accessed and dirty bits written to the page table, the page tables' pages spread over every unit.
+# The ROI report gains `[xlate]` lines and each PE's `xl*` counters (docs/translation.md). Without the block, nothing changes.
+workload:
+  binary: benchmarks/pim_kernels/pointer_chase/pointer_chase_omp
+  args: ["--lines", "65536", "--steps", "2000"]
+  env:
+    OMP_NUM_THREADS: "8"
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+          translation:
+            enabled: true
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: HBM3
+      noc:
+        model: analytical

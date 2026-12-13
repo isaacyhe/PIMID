@@ -39,6 +39,8 @@
 #include "stats.h"
 #include "zsim.h"
 #include "dq_data_stats.h"   // (measured termination duty)
+#include "translation.h"     // (1.14.21): PE-side address translation: the page-table region
+#include "bus_calendar.h"    // (1.14.21): the DRAM's shared buses, analytical calendars
 
 /**
  * PE Memory Interface: coverage routing + hierarchy traversal + M/D/1 queuing.
@@ -316,6 +318,12 @@ protected:
     static const AccessLine& readAccessLine(uint64_t lineAddr) {
         AccessLine& al = accessLine();
         al.lineAddr = lineAddr; al.n = 1u << lineBits;
+        if (__builtin_expect(pimid_xlate::g_ptMode != 0, 0) && pimid_xlate::inPtRegion(lineAddr << lineBits)) {
+            /* (1.14.21) a page-table line is read from the walk's synthetic region, not from the guest's memory: its bytes are
+             * the x86-64 entries (translation.h) */
+            al.ok = dqDataReadable && al.n <= sizeof(al.b) && pimid_xlate::ptLineBytes(lineAddr << lineBits, al.b, al.n);
+            return al;
+        }
         al.ok = dqDataReadable && al.n <= sizeof(al.b) && pimidReadGuestBytes(lineAddr << lineBits, al.b, al.n);
         return al;
     }
@@ -334,6 +342,10 @@ protected:
     Counter profRowHits_;
     Counter profPairSampled_, profPairFallback_;   // 1.11.97
     mutable Counter profFtPages_;                  // 1.12.18: pages placed here by first touch
+    /* (1.14.21) PE-side address translation: the requests of a page walker (MemReq::PAGEWALK), counted apart from the data
+     * accesses. nullptr = none: the counters exist, and are registered, only in a run that translates (initStats). */
+    struct XlateStats { Counter rd, wr, remote, replayed; };
+    XlateStats* xlc_ = nullptr;
     mutable std::atomic<uint64_t> ftSeq_{0};       // 1.12.18: this PE's first-touched pages, in order
     Counter profRowMisses_;
     /* 1.11.57: one open-row register per BANK, sized
@@ -465,6 +477,19 @@ public:
     uint32_t mcIdOf() const { return mcId_; }   // (1.14.19) the interface's replay id
     bool pumLocalByte(uint64_t byteAddr) const {
         return isLocal(addrToUnit(byteAddr >> lineBits));
+    }
+    /* (1.14.21) PE-side address translation, faults: replay: some element has already touched the 4 KiB page (the
+     * first-touch table holds it); reads the table, claims nothing. */
+    bool pageTouched(uint64_t page) const { uint32_t u; return ftRecordedUnit(page, &u); }
+    /* (1.14.21) whether an access to this line takes the remote path of access() (the page walk counts its reads and writes
+     * by it): the rule of access() for wantLocal, which is the element's own unit on the analytical network and its
+     * coverage on the detailed one. */
+    bool pathIsRemote(Address lineAddr) const {
+        const uint32_t u = addrToUnit(lineAddr);
+        const bool caNet = zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate();
+        bool wantLocal = (caNet && (zinfo->hierarchy.routeAllAccesses || !zinfo->hierarchy.localBusCycles)) ? false : isLocal(u);
+        if (!caNet && !zinfo->hierarchy.localBusCycles && !zinfo->hierarchy.routeAllAccesses) wantLocal = (u == representativeUnit());
+        return !wantLocal;
     }
 
     /* 1.12.18: the registered guest stack holding byteAddr, if this PE owns
@@ -619,6 +644,199 @@ public:
         if (links) *links = l;
         if (cost) *cost = c;
         return true;
+    }
+
+    /* (1.14.21): the DRAM's shared buses. The index of the unit's ancestor at tree level `level` (1 bank .. 5 channel)
+     * inside its parent, or -1 when the placement tier is above that level. */
+    static long busUnitComp(uint32_t unit, int level) {
+        const pimid_htree::SparseHTree& t = tree();
+        uint64_t u = unit;
+        if (t.unitDiv > 1) u /= (uint64_t)t.unitDiv;
+        const std::vector<long> p = pimid_htree::decompose(u, t.peLevel, t.SA, t.BpBG, t.BGpC, t.CpR, t.RpCh);
+        const int pos = 5 - level;
+        if (level < t.peLevel || level > 5 || pos < 0 || (size_t)pos >= p.size()) return -1;
+        return p[(size_t)pos];
+    }
+    /* the first bus level whose bus has independent lanes (pseudo-channels), or -1 */
+    static int busLaneLevel() {
+        for (int lv = 0; lv < 7; lv++)
+            if ((zinfo->hierarchy.busMask >> lv & 1u) && zinfo->hierarchy.busLanes[lv] > 1) return lv;
+        return -1;
+    }
+    /* the lane of a unit on the bus at `lv`: its child's index among the bus node's children, spread over the lanes */
+    static uint32_t busLaneOf(uint32_t unit, int lv) {
+        const uint32_t lanes = zinfo->hierarchy.busLanes[lv];
+        if (lanes <= 1 || lv < 1 || lv > 5) return 0;
+        const pimid_htree::SparseHTree& t = tree();
+        const long fan[5] = {t.SA, t.BpBG, t.BGpC, t.CpR, t.RpCh};
+        const long c = busUnitComp(unit, lv - 1), n = fan[lv - 1] > 0 ? fan[lv - 1] : 1;
+        if (c < 0) return 0;
+        const long l = c * (long)lanes / n;
+        return (uint32_t)(l < (long)lanes ? l : (long)lanes - 1);
+    }
+    /* the tag a data message carries for the buses (SimpleMessage::setBusTag): dir 1 read data, 2 write data; the rank
+     * of the unit it reads or writes (when the channel has several), and its lane */
+    static uint32_t busTagOf(int dir, uint32_t unit) {
+        uint32_t grp = 0, lane = 0;
+        if (tree().RpCh > 1) { const long r = busUnitComp(unit, 4); if (r >= 0) grp = (uint32_t)(r + 1); }
+        const int ll = busLaneLevel();
+        if (ll >= 0) lane = busLaneOf(unit, ll);
+        return (uint32_t)dir | (grp << 8) | (lane << 16);
+    }
+    /* (1.14.21): books the data bursts of a finished phase into the buses' calendars, in time order, and rebuilds the table
+     * of waits the next phase's accesses are charged (see BusBook). Caller holds the book's lock. */
+    /* (1.14.21): simulation.dram_trace_out: the access just recorded, noted with the latency the PE is charged when the access returns */
+    static inline thread_local uint32_t trCore_ = 0;
+    static inline thread_local uint64_t trSeq_ = 0;
+    static inline thread_local bool trSet_ = false;
+    void traceNote(uint64_t lat) { if (trSet_) { trSet_ = false; if (zinfo->dramReplay) zinfo->dramReplay->tracePe(trCore_, trSeq_, lat); } }
+    static inline std::atomic<uint64_t> dbgN_{0}, dbgMd1_{0}, dbgBus_{0}, dbgNet_{0}, dbgRem_{0};   // debug trace: the terms of the access latency
+    static void busFoldLocked(BusBook& bb) {
+        GarnetNetwork* gn = zinfo->garnetNetwork;
+        const bool dbg = pimid::debugChecks();
+        const uint64_t F = std::max(1u, zinfo->hierarchy.busFine);   // (1.14.21): the calendar's time unit, 1/F device cycle
+        static std::atomic<uint64_t> shown[8];
+        std::sort(bb.recs.begin(), bb.recs.end(), [](const BusRec& x, const BusRec& y) {
+            if (x.arrive != y.arrive) return x.arrive < y.arrive;
+            if (x.core != y.core) return x.core < y.core;
+            return x.seq < y.seq;
+        });
+        std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> acc;   // table key -> (sum of waits, bursts)
+        /* (bus load pricing, simulation: noc.bus_load_pricing, default on) per bus node and lane: the phase's bursts, the column
+         * slots they asked for, the waits they were charged and the PEs that issued them */
+        struct NodeLoad { uint64_t n = 0, ask = 0, charged = 0; std::set<uint32_t> cores; };
+        std::unordered_map<uint64_t, NodeLoad> load;
+        static const bool loadPricing = []{ const char* d = getenv("PIMID_BUS_LOAD_PRICING"); return !(d && atoi(d) == 0); }();
+        for (const BusRec& r : bb.recs) {
+            BusRulesCk rules;
+            for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
+                rules.gap[a][b] = zinfo->hierarchy.busGap[r.level][a][b];
+                rules.swgap[a][b] = zinfo->hierarchy.busSwGap[r.level][a][b];
+            }
+            rules.lanes = std::max(1u, zinfo->hierarchy.busLanes[r.level]);
+            rules.fine = (uint32_t)F;
+            std::vector<BusCalendar>& cals = bb.nodes[r.node];
+            if (cals.size() < rules.lanes) cals.resize(rules.lanes);
+            uint64_t slot = 0, tRw = 0, tWr = 0, tRk = 0;
+            const uint64_t start = cals[r.lane < rules.lanes ? r.lane : 0].book(rules, r.arrive * F, r.dir, r.grp, r.dur, &slot, &tRw, &tWr, &tRk);
+            const uint64_t wait = start - r.arrive * F;
+            if (dbg && shown[r.level & 7].fetch_add(1) < 600000)   // (1.14.21): debug-only: where the calendar put every burst
+                fprintf(stderr, "BUSTRACE ana L%d n%d lane%d t%.3f a%llu d%c g%d dur%.3f ch%.2f ph%llu c%u\n", (int)r.level, r.node, (int)r.lane,
+                        (double)start / (double)F, (unsigned long long)r.arrive, r.dir ? 'W' : 'R', (int)r.grp, (double)r.dur / (double)F, (double)r.charged / (double)F,
+                        (unsigned long long)bb.phase, r.core);
+            std::pair<uint64_t, uint64_t>& q = acc[((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2) | r.dir];
+            q.first += wait; q.second++;
+            if (loadPricing) {
+                NodeLoad& nl = load[(((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2)) >> 2];   // the table's key without the direction
+                nl.n++; nl.ask += std::max<uint64_t>(slot, r.dur); nl.charged += r.charged; nl.cores.insert(r.core);
+            }
+            if (r.roi && gn) gn->noteBusBurst(r.level, r.node, r.dur, slot, tRw, tWr, tRk, wait);
+        }
+        /* the wait at which the phase's offered load equals the bus's capacity: the price actually charged plus the step that
+         * moves the PEs' access cycle (T x PEs / bursts) by the overload (u / u* - 1). A phase the bus kept up with
+         * (u <= 1) keeps its measured mean wait; an overloaded one's measured wait is a flood's backlog and is replaced
+         * by that price. */
+        auto priceOf = [&](uint64_t key, uint32_t measured) -> uint32_t {
+            if (!loadPricing) return measured;
+            auto f = load.find(key >> 2);
+            if (f == load.end() || f->second.n == 0) return measured;
+            const NodeLoad& nl = f->second;
+            const double T = (double)pimidPlDev() * (double)F;
+            const double u = (double)nl.ask / T;
+            if (u <= 1.0) return measured;
+            const double wch = (double)nl.charged / (double)nl.n;
+            const double c = T * (double)nl.cores.size() / (double)nl.n;
+            double pi = wch + 1.0 * c * (u / 0.97 - 1.0);
+            if (pi < 0.0) pi = 0.0;
+            if (pi > T) pi = T;
+            if (dbg && shown[7].fetch_add(1) < 20000)
+                fprintf(stderr, "BUSTRACE ana price node %llu lane %llu util %.2f cycle %.0f cores %zu charged %.0f pi %.0f measured %.0f (fine units /%llu)\n",
+                        (unsigned long long)(key >> 8), (unsigned long long)((key >> 2) & 0x3f), u, c, nl.cores.size(), wch, pi, (double)measured, (unsigned long long)F);
+            return (uint32_t)std::min<double>((double)measured, pi);
+        };
+        for (auto& kv : bb.wait) {   // each entry on its own: the order of the visits does not matter
+            auto f = acc.find(kv.first);
+            const uint32_t nw = (f == acc.end()) ? 0u : priceOf(kv.first, (uint32_t)(f->second.first / f->second.second));
+            kv.second = (kv.second + nw) / 2;
+        }
+        for (auto& kv : acc)
+            if (!bb.wait.count(kv.first)) bb.wait[kv.first] = priceOf(kv.first, (uint32_t)(kv.second.first / kv.second.second)) / 2;
+        bb.recs.clear();
+    }
+
+    /* (1.14.21): books what the last phase left, before the report */
+    static void busFlush() {
+        if (!zinfo->hierarchy.busMask) return;
+        BusBook& bb = BusBook::get();
+        futex_lock(&bb.lock);
+        busFoldLocked(bb);
+        bb.phase = zinfo->numPhases;
+        if (pimid::debugChecks()) {   // debug-only: the calendar's search bound, the latency terms, the elements' first and last arrivals
+            fprintf(stderr, "BUSTRACE ana summary exhausted %llu maxIter %llu\n", (unsigned long long)BusCalendar::exhausted.load(), (unsigned long long)BusCalendar::maxIter.load());
+            const uint64_t n = dbgN_.load();
+            if (n) fprintf(stderr, "BUSTRACE ana terms accesses %llu mean: M/D/1 %.2f, bus wait charged %.2f, network round trip %.2f, DRAM %.2f cycles\n", (unsigned long long)n,
+                           (double)dbgMd1_.load() / n, (double)dbgBus_.load() / n, (double)dbgNet_.load() / n, (double)dbgRem_.load() / n);
+            for (const auto& kv : bb.firstLast)
+                fprintf(stderr, "BUSTRACE ana core %u first %llu last %llu\n", kv.first, (unsigned long long)kv.second.first, (unsigned long long)kv.second.second);
+        }
+        futex_unlock(&bb.lock);
+    }
+
+    /* (1.14.21): the access's messages cross the routers of the path to the unit. Counts them per level, for the report
+     * (both models); with `book`, the analytical model charges the access the wait of each bus of the path from the table
+     * of the previous phase (BusBook), in the order the message crosses them, records the data burst for the end of the
+     * phase, and returns the cycles waited in all (added to the access's contention term). A write's data travels with
+     * its request (PE to unit), a read's with its reply (unit to PE), starting when the unit's access is done. The arrival
+     * at the k-th node is spread along the walk's own cost. A burst occupies a bus for the record's burst time. */
+    uint32_t busWalk(const MemReq& req, uint32_t targetUnit, bool isWr, uint32_t hierLat, uint32_t remoteLat, bool book) {
+        GarnetNetwork* gn = zinfo->garnetNetwork;
+        if (!zinfo->hierarchy.busMask || !gn) return 0;
+        std::vector<int> path;
+        const pimid_htree::SparseHTree& t = tree();
+        if (!walker().built || !walker().path(t, (int)mcId_, unitToEndpoint(targetUnit), path) || path.empty()) return 0;
+        const bool inRoi = !zinfo->terminationConditionMet && !inTail();
+        const uint32_t fb = std::max(8u, zinfo->hierarchy.busFlitBits);
+        const uint64_t F = std::max(1u, zinfo->hierarchy.busFine);   // (1.14.21): the wait table is in 1/F cycle
+        const uint32_t fData = std::max(1u, (gn->dataMsgBits() + fb - 1) / fb), fCtrl = std::max(1u, (gn->controlMsgBits() + fb - 1) / fb);
+        std::vector<int> dpath = path;
+        if (!isWr) std::reverse(dpath.begin(), dpath.end());
+        const uint64_t t0 = isWr ? req.cycle : req.cycle + hierLat + remoteLat;
+        const uint32_t grp = busTagOf(isWr ? 2 : 1, targetUnit) >> 8 & 0xffu;
+        const bool roi = gn->roiRebased();
+        uint64_t delay = 0;
+        const size_t n = dpath.size();
+        BusBook& bb = BusBook::get();
+        bool locked = false;
+        for (size_t k = 0; k < n; ++k) {
+            const int r = dpath[k];
+            const int lv = (r >= 0 && (size_t)r < t.levelOfRouter.size()) ? t.levelOfRouter[(size_t)r] : -1;
+            if (lv < 0 || lv > 6) continue;
+            if (!t.walkLink.empty() && (size_t)r < t.walkLink.size() && t.walkLink[(size_t)r]) continue;   // a link, not a node
+            if (inRoi) { gn->noteBusMessage(lv, isWr ? 2 : 1, fData); gn->noteBusMessage(lv, 0, fCtrl); }
+            if (!book || !((zinfo->hierarchy.busMask >> lv) & 1u)) continue;
+            if (!locked) {
+                futex_lock(&bb.lock);
+                locked = true;
+                if (bb.phase != zinfo->numPhases) { busFoldLocked(bb); bb.phase = zinfo->numPhases; }
+            }
+            const uint32_t lane = busLaneOf(targetUnit, lv);
+            const uint64_t arrive = t0 + delay + (uint64_t)((double)hierLat * (double)(k + 1) / (double)(n + 1));
+            const uint32_t lanes = std::max(1u, zinfo->hierarchy.busLanes[lv]);
+            const uint8_t ln = (uint8_t)(lane < lanes ? lane : 0);
+            const uint8_t dir = isWr ? 1 : 0;
+            const auto w = bb.wait.find(((uint64_t)(uint32_t)r << 8) | ((uint64_t)ln << 2) | dir);
+            if (!zinfo->terminationConditionMet)
+                bb.recs.push_back(BusRec{arrive, bb.seq[req.srcId]++, r, (uint32_t)req.srcId, std::max(1u, zinfo->hierarchy.busOcc[lv]),
+                                         (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, w != bb.wait.end() ? w->second : 0u});
+            if (pimid::debugChecks()) {
+                auto& fl = bb.firstLast[(uint32_t)req.srcId];
+                if (!fl.first || arrive < fl.first) fl.first = arrive;
+                if (arrive > fl.second) fl.second = arrive;
+            }
+            if (w != bb.wait.end()) delay += (w->second + F / 2) / F;
+        }
+        if (locked) futex_unlock(&bb.lock);
+        return (uint32_t)delay;
     }
 
     // Replay timestamp for the SINGLE-PROCESS (OMP/device) batch: per-core
@@ -1075,6 +1293,13 @@ public:
     uint64_t coldReset() override {
         futex_lock(&bankLock_);
         busBusy_.clear();
+        if (zinfo->hierarchy.busMask) {   // (1.14.21): the DRAM buses' calendars
+            BusBook& bb = BusBook::get();
+            futex_lock(&bb.lock);
+            for (auto& kv : bb.nodes) for (auto& c : kv.second) c.clear();
+            bb.recs.clear(); bb.wait.clear();
+            futex_unlock(&bb.lock);
+        }
         wb_.clear(); wbByDone_.clear(); wbLines_.clear(); wbBank_.clear();
         wbLast_ = ~0ull; wbPostThis_ = false;
         bankFree_.clear(); bankOwn_.clear(); bankOwnR_.clear();
@@ -1115,6 +1340,10 @@ public:
         const bool isWrite = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
         if (isWrite) DqMix::writes.fetch_add(1, std::memory_order_relaxed);
         else         DqMix::reads.fetch_add(1, std::memory_order_relaxed);
+        if (__builtin_expect((req.flags & MemReq::PAGEWALK) != 0, 0) && xlc_ && !inTail()) {   // (1.14.21) a page walker's request
+            (isWrite ? xlc_->wr : xlc_->rd).atomicInc();
+            if (pathIsRemote(req.lineAddr)) xlc_->remote.atomicInc();
+        }
         /* 1.11.8 PG residency: every device memory access rides the device MC
          * path, so devMC[0] is marked here, unconditionally, and that is
          * correct -- there is no path out of access() that skips the memory
@@ -1181,6 +1410,7 @@ public:
                 roiInc(profLocalAccesses_);
                 roiInc(profLocalLatency_, lat);
                 sysPathNote(req.lineAddr, true);
+                traceNote(lat);   // (1.14.21)
                 return req.cycle + lat;
             }
         }
@@ -1240,6 +1470,7 @@ public:
             roiInc(profLocalLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             sysPathNote(req.lineAddr, true);
+            traceNote(lat);   // (1.14.21)
             return req.cycle + lat;
         } else {
             // Remote: route through network to destination MI
@@ -1281,6 +1512,7 @@ public:
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                     roiInc(profRemoteLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                     sysPathNote(req.lineAddr, true);
+                    traceNote(lat);   // (1.14.21)
                     return req.cycle + lat;
                 }
                 // E16 site 2: past the degenerate check, every access here is a
@@ -1307,6 +1539,9 @@ public:
                 const bool isWr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
                 const bool ctrlMsgs = (sharedNoc() == nullptr);
                 const bool reqCtrl = ctrlMsgs && !isWr;
+                /* (1.14.21): a data message carries what the DRAM's buses gate it on (0 where there are none) */
+                const uint32_t tagReq = (zinfo->hierarchy.busMask && !reqCtrl && ctrlMsgs) ? busTagOf(2, targetUnit) : 0u;
+                const uint32_t tagResp = (zinfo->hierarchy.busMask && ctrlMsgs && !isWr) ? busTagOf(1, targetUnit) : 0u;
                 uint64_t respStamp = 0; bool respRec = false;
                 uint32_t legReq = 0, legResp = 0;
                 /* (measured wire activity) the data message this access
@@ -1391,7 +1626,7 @@ public:
                     // barrier cut (foldByCut from EndOfPhaseActions).
                     if (zinfo->hierarchy.mpiNocBaselined) {
                         respStamp = perCoreRoiRel(req.srcId, req.cycle);
-                        gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl);
+                        gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true);
                         respRec = ctrlMsgs;
                     }
                 } else {
@@ -1405,7 +1640,7 @@ public:
                     // consistent cut (as thread-MPI); before it on the phase grid.
                     respStamp = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined)
                               ? cutRoiRel(req.srcId, req.cycle) : phaseStamp(req.cycle);
-                    gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl);
+                    gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true);
                     respRec = ctrlMsgs;
                 }
                 if (sn && zinfo->numPhases > batchLastPhase_) {
@@ -1415,6 +1650,7 @@ public:
                     batchLastPhase_ = zinfo->numPhases;
                 }
                 }  // !postRoi
+                if (zinfo->hierarchy.busMask && srcNode != dstNode && !flatNodes) busWalk(req, targetUnit, isWr, 0, 0, false);   // (1.14.21): the report's counts
 
                 // Own unit (src == dst): the packet does not traverse the tree
                 // -- 0 network hops, the near-data case the placement model
@@ -1532,7 +1768,7 @@ public:
                  * requester, injected when the request has arrived (its leg) and the
                  * target's access is done (remoteLat), on the request's clock axis */
                 if (respRec && !postRoi && srcNode != dstNode)
-                    gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr);
+                    gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);
 
                 uint32_t totalLat = networkLat + remoteLat + 2 * localLinkLat_;
                 // DRAM channel bandwidth bottleneck (accuracy fix): the H-tree
@@ -1559,6 +1795,7 @@ public:
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                 roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                 sysPathNote(req.lineAddr, srcNode == dstNode);
+                traceNote(totalLat);   // (1.14.21)
                 return req.cycle + totalLat;
             }
 
@@ -1656,6 +1893,12 @@ public:
             // One-way = hierarchy traversal (serialisation included per tier); RTT = 2x
             uint32_t networkLat = 2 * hierLat;
             uint32_t nocContentionLat = networkContentionLatency();
+            if (zinfo->hierarchy.busMask) {   // (1.14.21): the DRAM's shared buses, one calendar each (their waiting, like the M/D/1 term, is overlapped by the MLP)
+                const uint32_t md1 = nocContentionLat;
+                const uint32_t bw = busWalk(req, targetUnit, (req.type == PUTX) || (req.type == GETX && getxIsStore_), hierLat, remoteLat, true);
+                nocContentionLat += bw;
+                if (pimid::debugChecks()) { dbgN_++; dbgMd1_ += md1; dbgBus_ += bw; dbgNet_ += networkLat; dbgRem_ += remoteLat; }
+            }
 
             uint32_t totalLat;
             if (zinfo->hierarchy.nocMlpModel) {
@@ -1790,6 +2033,7 @@ public:
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             sysPathNote(req.lineAddr, false);
+            traceNote(totalLat);   // (1.14.21)
             return req.cycle + totalLat;
         }
     }
@@ -1846,6 +2090,17 @@ public:
         s->append(&profRowFoldHits_);
         profFtPages_.init("ftPages", "4 KB pages first touched by this PE in the ROI, placed in its memory (1.12.18; pre-ROI initialisation claims are not counted)");
         s->append(&profFtPages_);
+        if (pimid_xlate::g_ptMode != 0) {   // (1.14.21) a run that translates: the page walker's requests, apart from the data accesses
+            xlc_ = new XlateStats();
+            xlc_->rd.init("pageWalkRd", "Page-table reads of the PEs' walks that reached this interface (ROI; PE-side address translation)");
+            s->append(&xlc_->rd);
+            xlc_->wr.init("pageWalkWr", "Page-table writes (accessed and dirty bits) that reached this interface (ROI)");
+            s->append(&xlc_->wr);
+            xlc_->remote.init("pageWalkRemote", "Of those, the requests whose entry is outside the issuing element's own unit on the path access() takes (ROI)");
+            s->append(&xlc_->remote);
+            xlc_->replayed.init("pageWalkReplayed", "Of those, the requests recorded in the DRAM epoch replay and priced by it (ROI)");
+            s->append(&xlc_->replayed);
+        }
         profLocalAccesses_.init("localAcc", "Local accesses (within coverage)");
         s->append(&profLocalAccesses_);
         profRemoteAccesses_.init("remoteAcc", "Remote accesses (hierarchy traversal)");
@@ -2270,6 +2525,8 @@ protected:
              * the core's over-charges lowers the charge */
             zinfo->dramReplay->record(curEpoch, stamp, unit, slot, row, req.lineAddr, isWrite, mcId_, v, inTail(), req.srcId, req.type != PUTX);   // (1.12.181): tail
             zinfo->dramReplay->notePriced(v > 0);
+            if (__builtin_expect((req.flags & MemReq::PAGEWALK) != 0, 0) && xlc_ && !inTail()) xlc_->replayed.atomicInc();   // (1.14.21) a page-walk request the replay took
+            if (zinfo->dramReplay->tracing() && zinfo->dramReplay->lastRecorded()) { trCore_ = req.srcId; trSeq_ = zinfo->dramReplay->lastSeq(); trSet_ = true; }   // (1.14.21)
             bootRec = (v == 0) && zinfo->dramReplay->lastRecorded();
             if (v > 0) {
                 v = zinfo->dramReplay->chargeLast(v, false);
@@ -2446,7 +2703,7 @@ protected:
                 // single-process runs after the ROI baseline on the ROI-relative clock.
                 hopStamp = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined)
                          ? cutRoiRel(srcId, cycle) : phaseStamp(cycle);
-                gn->recordBatchAccess(srcNode, mcNode, hopStamp, !isWr);
+                gn->recordBatchAccess(srcNode, mcNode, hopStamp, !isWr, 0, true);
             }
             uint32_t garnetLat;
             if (mpiThreadDetPricing()) {
@@ -2946,8 +3203,25 @@ protected:
         return true;
     }
 
+    /* (1.14.21) PE-side address translation: the unit of a line of the synthetic page-table region (translation.h), by the
+     * run's placement (pim.pe.translation.page_table). interleaved: the table pages spread page by page over all units, as a
+     * kernel that allocates tables without locality would; central: every table page in one configured unit; local: each
+     * element's walks read tables in the unit it is attached to. All three are a function of the address and the accessing
+     * element only (no first-touch claim: which element walked a shared table page first would depend on host thread order,
+     * and a table page claimed here would count as a data page of its element). */
+    uint32_t ptUnit(Address lineAddr) const {
+        const uint32_t n = std::max<uint32_t>(1u, totalUnits_);
+        switch (pimid_xlate::g_ptMode) {
+            case pimid_xlate::kPtInterleaved: return (uint32_t)(((((uint64_t)lineAddr << 6) - pimid_xlate::kPtBase) >> 12) % n);
+            case pimid_xlate::kPtCentral: return pimid_xlate::g_ptCentralUnit % n;
+            default: return representativeUnit();
+        }
+    }
+
     uint32_t addrToUnit(Address lineAddr) const {
         if (zinfo->guestMem.on) return guestUnitOf(lineAddr);   // system mode: the guest kernel placed the page (its NUMA node)
+        if (__builtin_expect(pimid_xlate::g_ptMode != 0, 0) && pimid_xlate::inPtRegion((uint64_t)lineAddr << 6))
+            return ptUnit(lineAddr);   // (1.14.21) a page-table line (translation.h)
         // Device-local CONTIGUOUS block mapping (point-1 fix): each unit owns a
         // contiguous address range (pagesPerUnit 4KB-pages, sized by subarray
         // capacity x subarrays-per-unit), so a PE's contiguous working set lands

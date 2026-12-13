@@ -185,6 +185,33 @@ struct DramPartRecord {
      * memory (required; memory.controller.host_interleave_bytes overrides): 4096 = page by page on one unit; a power of
      * two from 64 to 2048 = chunks of that size over the bank groups first, then the banks, ranks and channels. */
     int host_interleave_bytes = 4096;
+    /* (1.14.21): which levels of the part's in-memory network are shared buses (optional; absent = every level a
+     * router). network.levels.<level> for the seven tree levels (subarray, bank, bank_group, chip, rank, channel,
+     * system; an HBM channel is the chip slot): kind (bus | router); for a bus, ramulator_level (the standard's level
+     * whose column-to-column constraints the bus carries), optional rank_switch_level (the level whose sibling
+     * constraints apply when two bursts come from different nodes of it: the rank-to-rank switch), optional
+     * lanes_level (the nodes of that level in one parent are independent copies of the bus: pseudo-channels), and
+     * source (the standard's section). network.read_command / write_command name the standard's column commands. The
+     * run uses these only when noc.levels_from_part is on; noc.levels.<level>.kind overrides each. */
+    struct NetworkLevelRec {
+        bool present = false;
+        std::string kind = "router";
+        std::string ramulator_level, rank_switch_level, lanes_level, source;
+        std::string turnaround_level;   // optional: a second level whose read/write turnaround spacing this bus also carries (the standard keeps it there)
+        int width_bits = 0;          // optional: the link width of this level with the in-memory network's buses (0: the tree's own)
+        std::string width_source;    // where that width comes from (required with width_bits)
+    };
+    bool has_network_levels = false;
+    std::string network_read_command = "RD", network_write_command = "WR";
+    /* network.burst_timing: the name, in the standard's own timing table, of the time one data burst occupies the bus (DDR/HBM/GDDR:
+     * nBL; LPDDR5: nBL16). Required with a network block: the code carries no list of names. */
+    std::string network_burst_timing;
+    NetworkLevelRec network_levels[7];
+    /* network.attachment (optional): the standard's level an element placed at CHIP, RANK or CHANNEL owns (index 0, 1, 2).
+     * The replayed controller keeps the constraints of that level and below and does not enforce the column rules of the
+     * levels above it (the network's buses carry those), and the rank-to-rank switch between the element's own units, when
+     * noc.levels_from_part is on. A placement with no entry cannot have buses above it. */
+    std::string network_attachment[3];
     double die_capacity_gb = 0.0;  // HBM core die capacity (0 for non-stacked)
     std::vector<RefreshRung> refresh_ladder;
     IddBlock idd;                        // 1.11.104
@@ -411,6 +438,20 @@ const std::vector<std::string>& computeUnitClassNames();
 bool loadComputeUnitPreset(const std::string& name, ComputeUnitRecord& out, std::string& error);
 /* The wire form PIMID emits to zsim: name:cycles for every class, in the class order. */
 std::string renderComputeUnitCycles(const std::map<std::string, double>& cycles);
+
+/* (1.14.21) The PE address-translation presets (params/translation/<name>.yaml; pim.pe.translation.preset): the data TLB
+ * levels, the walk caches, the walk model and the page-table placement of a PE in SE mode, each value with its source in
+ * the file's comments. Every key is required; `v` maps a key's dotted name (tlb.l1_sets, pwc.pd, walk.ad_writes,
+ * page_table, ...) to its scalar text. */
+struct TranslationRecord {
+    std::string file, record;
+    std::map<std::string, std::string> v;
+};
+/* The keys a preset gives, in the order the file lists them. */
+const std::vector<std::string>& translationRecordKeys();
+/* Loads params/translation/<name>.yaml (PIMID_PARAMS honoured; `name` is a file stem, no path). False + error on a missing
+ * file, a missing or unknown key, or a key that is not a scalar. */
+bool loadTranslationPreset(const std::string& name, TranslationRecord& out, std::string& error);
 
 /* The host-device link's load/store record (params/link/load_store.yaml): for every link class, the latency a host
  * load or store of one line in the device's memory adds over the same access to the host's own memory -- the link's

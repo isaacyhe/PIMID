@@ -1,0 +1,31 @@
+# PE-side address translation with the second-level TLB of the `pim_highend` preset (1,024 entries, 8-way, 10 cycles) and every PE
+# reading its page tables in the unit it is attached to (`page_table: local`: a walk never crosses the network; the least a
+# walk can cost). Keys given here replace the preset's: the walk caches are enlarged as an example of a sweep point.
+# Compare the `[xlate]` lines with translation_on.yaml's, whose tables are spread over every unit (docs/translation.md).
+workload:
+  binary: benchmarks/pim_kernels/stream_triad/stream_triad_omp
+  args: ["--size", "65536"]
+  env:
+    OMP_NUM_THREADS: "4"
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 4
+          frequency_mhz: 1000
+          translation:
+            enabled: true
+            preset: pim_highend
+            page_table: local
+            pwc: { pml4: 2, pdpt: 4, pd: 64 }
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: DDR5
+      noc:
+        model: analytical

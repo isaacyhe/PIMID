@@ -16,8 +16,12 @@ class IScheduler {
     virtual ReqBuffer::iterator compare(ReqBuffer::iterator req1, ReqBuffer::iterator req2) = 0;
 
     virtual ReqBuffer::iterator get_best_request(ReqBuffer& buffer) = 0;
+
+    /* PIMID (1.14.21): the cap on consecutive row hits this scheduler applies before it serves an older request; -1: none
+     * (FRFCFS: ready requests first, then the oldest arrival; no row-hit counter). Read for the DRAM trace header. */
+    virtual int pimid_row_hit_cap() const { return -1; }
 };
 
 }       // namespace Ramulator
 
-#endif  // RAMULATOR_CONTROLLER_RAMULATOR_CONTROLLER_SCHEDULER_H_H
+#endif  // RAMULATOR_CONTROLLER_RAMULATOR_CONTROLLER_SCHEDULER_H_H
