@@ -6,6 +6,47 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.23 -- A line books one data burst per burst width of each shared bus
+
+A PE's 64-byte line crosses a chip's bank-group bus and its I/O as several column bursts, one per burst width of the bus.
+Before, each shared bus booked one burst per message. On DDR4 x8 a bank group could then carry up to 8 times its
+column rate, and a bus microbenchmark measured 2.5 times the bound on one bank group. This moves the results of runs with
+shared buses (`noc.levels_from_part`) whose PE traffic crosses a bus narrower than the line. The old behaviour has a
+key: with `noc.bus_line_bursts: one` the results are the same as 1.14.22's.
+- **Bursts per line** (`noc.bus_line_bursts`, default `auto`).
+  - A line message books ceil(line bits / burst bits) bursts on each bus it crosses, each at the column rate. The burst
+    is the level's width in force: the part record's `network.levels.<level>.width_bits`, or the run's
+    `link_width_bits`. Inside a chip, a wider `pim.mc.chip_internal_width_bits` widens it.
+  - On DDR4 x8 a line is 8 bursts of 8 B on its chip's bank-group and chip buses (40 ns on one bank group), and 1 burst
+    on the 512-bit channel. `chip_internal_width_bits: 512` makes a line one burst inside the chip, as before.
+  - At a placement above the chip (`RANK`, `CHANNEL`), a line spreads over the rank's chips in lock step, and each
+    chip's bus carries its share: one burst on DDR4 x8. These runs are the same as 1.14.22's.
+  - The detailed model's arbiter holds every flit that starts a burst, and keeps the bus until the line's last burst.
+    The analytical calendar spaces a line by all its bursts.
+  - A line's own later bursts add occupancy, not latency. Each crosses the bus while the bank reads the next column,
+    and the DRAM replay already times the line's column reads.
+  - `one` books one burst per message, whatever its size, as before. The run prints the bursts per level in a
+    `[bus] data bursts per 64-B line message` line.
+- **The bus summary script** (`scripts/bus_summary.py`) counts a transfer as one 64-byte line message. Before, it
+  counted the 8-byte burst, an 8x undercount of the bytes.
+  - `sustained_Bps` is the rate of the busiest wire of a level. `sustained_level_Bps` is the level's total over all its
+    buses.
+  - `sustained_mid_Bps` is the driven wire's steady rate, over one window with the same rule for every cell. The
+    window starts `--steady-from-cycles` PE cycles into the ROI (default 160000, the first 16 load-pricing epochs)
+    and ends when the first stream completes its last target row, so every stream is still issuing. The summary
+    records the window in `steady_window`.
+  - A read/write cell has a second bound, `bound_strict_alternation_Bps`: each line the other direction of the one
+    before, whole lines of several bursts.
+  - A cell whose levels are all routers takes the bounds and the driven level of its paired bus cell.
+  - A whole-rank pattern (`rankall`) drives the channel.
+
+**Data impact (measured by the release check against 1.14.22).** Every cell of the release check keeps its run time
+and power: the 80 sweep cells (three device tables), the 15 small DDR5 cells, the nine sampled cells, the 33 ISA
+cells and the two ISA examples (checksums kept, exit code 0, no unknown opcodes) and the reproduction set, whose
+OS-mode jitter repeat equals its base run. The only lines that differ come from the rebuilt guest MPI libraries: the
+count of mapped image ranges in two MPI cells (210 to 211 and 197 to 196) and one AArch64 cell's static instruction
+count (24619 to 24614).
+
 ## 1.14.22 -- A PE pays the column accesses of its own chip; a bank keeps its own column cycle; LPDDR5 at bank-parallel placements
 
 A PE placed at or below a chip now pays for the data its chip can deliver, which moves the results of `SUBARRAY`,

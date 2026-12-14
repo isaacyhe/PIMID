@@ -28,7 +28,7 @@ struct BusRulesCk {
 };
 
 class BusCalendar {
-    struct Slot { uint32_t dur; uint8_t dir; uint8_t grp; };
+    struct Slot { uint32_t dur; uint8_t dir; uint8_t grp; uint8_t nb = 1; };   // nb (1.14.23): the line's bursts, back to back
     std::map<uint64_t, Slot> s_;   // booked bursts by start cycle
   public:
     static inline std::atomic<uint64_t> exhausted{0};   // bookings that hit the iteration bound (should be 0)
@@ -40,7 +40,9 @@ class BusCalendar {
         if (a.dur > n) n = a.dur;                        // the bus is still carrying the earlier burst
         if (a.grp && bgrp && a.grp != (uint8_t)bgrp && r.swgap[a.dir][bdir] > n) n = r.swgap[a.dir][bdir];
         (void)bdur;
-        return n < 1 ? 1 : n;
+        if (n < 1) n = 1;
+        if (a.nb > 1) n += (uint64_t)(a.nb - 1) * std::max<uint64_t>(1, std::max<uint64_t>(r.gap[a.dir][a.dir], a.dur));   // (1.14.23): from its last burst
+        return n;
     }
 
   public:
@@ -48,7 +50,9 @@ class BusCalendar {
      * Returns its start. slot: the cycles its own column spacing reserves; turnRw / turnWr / turnRank: the cycles a
      * read-to-write, write-to-read or rank switch from the burst before it added to the stream. */
     uint64_t book(const BusRulesCk& r, uint64_t t, int dir, int grp, uint32_t dur,
-                  uint64_t* slot, uint64_t* turnRw, uint64_t* turnWr, uint64_t* turnRank) {
+                  uint64_t* slot, uint64_t* turnRw, uint64_t* turnWr, uint64_t* turnRank, uint32_t nb = 1) {
+        if (nb < 1) nb = 1;
+        if (nb > 255) nb = 255;
         while (!s_.empty() && s_.begin()->first + 8192ull * r.fine < t) s_.erase(s_.begin());
         if (dur < 1) dur = 1;
         uint64_t s = t;
@@ -62,7 +66,7 @@ class BusCalendar {
                 if (e > s) { s = e; continue; }
             }
             if (nx != s_.end()) {
-                const Slot me = {dur, (uint8_t)dir, (uint8_t)grp};
+                const Slot me = {dur, (uint8_t)dir, (uint8_t)grp, (uint8_t)nb};
                 const uint64_t e = s + spacing(r, me, nx->second.dir, nx->second.grp, nx->second.dur);
                 if (e > nx->first) { s = nx->first; continue; }
             }
@@ -70,7 +74,7 @@ class BusCalendar {
         }
         if (guard > maxIter.load(std::memory_order_relaxed)) maxIter.store(guard, std::memory_order_relaxed);
         const uint64_t own = r.gap[dir][dir];
-        if (slot) *slot = own;
+        if (slot) *slot = own * nb;   // (1.14.23): every burst of the line
         auto nx = s_.upper_bound(s);
         if (nx != s_.begin()) {
             auto pv = std::prev(nx);
@@ -86,7 +90,7 @@ class BusCalendar {
                 if (turnRank && sw > base) *turnRank = sw - base;
             }
         }
-        s_[s] = Slot{dur, (uint8_t)dir, (uint8_t)grp};
+        s_[s] = Slot{dur, (uint8_t)dir, (uint8_t)grp, (uint8_t)nb};
         return s;
     }
     void clear() { s_.clear(); }
@@ -102,6 +106,7 @@ struct BusRec {
     uint8_t level, lane, dir, grp;
     bool roi;           // after roi_begin: counted in the report
     uint32_t charged;   // the wait the access was charged for this bus (the table's), for the debug trace
+    uint8_t nb = 1;     // (1.14.23): the data bursts the line books on this bus
 };
 
 /* The calendars of every bus node of the run, by tree router id, shared by the elements' interfaces under one lock.

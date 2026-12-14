@@ -31,12 +31,14 @@ PATH_LEVELS = ['bank', 'bank_group', 'chip', 'rank', 'channel']   # levels the p
 
 # the fixed pattern vocabulary of the paper side
 PATTERN_BY_TOKEN = {'samebg': 'sameBG_rd', 'samebg_w': 'sameBG_wr', 'samebg_rw': 'sameBG_rw', 'diffbg': 'diffBG_rd',
-                    'rank2': 'rank2_rd', 'random': 'random_rd'}
+                    'rank2': 'rank2_rd', 'rankall': 'rank_rd', 'random': 'random_rd'}
 PATTERN_BY_GEOM = {('bank_group', 'R'): 'sameBG_rd', ('bank_group', 'W'): 'sameBG_wr', ('bank_group', 'RW'): 'sameBG_rw',
                    ('chip', 'R'): 'diffBG_rd', ('channel', 'R'): 'rank2_rd'}
 # the level a pattern is designed to saturate (used only when the run's own geometry is not available)
 DRIVEN_BY_PATTERN = {'sameBG_rd': 'bank_group', 'sameBG_wr': 'bank_group', 'sameBG_rw': 'bank_group',
-                     'diffBG_rd': 'chip', 'rank2_rd': 'channel'}
+                     'diffBG_rd': 'chip', 'rank2_rd': 'channel', 'rank_rd': 'channel'}
+
+LINE_BYTES = 64   # the data message of the bus microbenchmark: one cache line (the log's [bus] data-bursts line names it)
 
 UNIT_BPS = {'gb/s': 1e9, 'mb/s': 1e6, 'kb/s': 1e3, 'b/s': 1.0, 'bps': 1.0}
 
@@ -240,6 +242,11 @@ def parse_log(path):
             m = re.search(r'\((\d+\.\d+\.\d+[^)]*)\)\s*$', ln)
             if m:
                 L['release_alt'] = m.group(1)
+        elif ln.startswith('[bus] data bursts per ') and 'line_bursts' not in L:
+            m = re.match(r'^\[bus\] data bursts per (\d+)-B line message:(.*?);', ln)
+            if m:
+                L['line_bytes'] = int(m.group(1))
+                L['line_bursts'] = {ALIAS.get(a, a): int(b) for a, b in re.findall(r'(\w+) (\d+) \(\d+-bit burst\)', m.group(2))}
         elif ln.startswith('BUSMB_PARAMS'):
             L['busmb'] = dict(re.findall(r'(\w+)=(\S+)', ln))
         elif ln.startswith('BUSMB_LAYOUT'):
@@ -384,7 +391,7 @@ def load_trace(cell, notes):
         if tc is None or td is None or td < 0 or None in (ch, rk, bg, bk):
             bad += 1
             continue
-        rows.append((tc, td, r['op'], (ch, rk, bg, bk), r['src']))
+        rows.append((tc, td, r['op'], (ch, rk, bg, bk), r['src'], to_float(r.get('t_done_pe_ns'))))
     meta['rows_csv'] = total
     meta['rows_roi'] = len(rows)
     if bad:
@@ -531,7 +538,7 @@ def wire_from_table(std, level, kind, part):
 # ----------------------------------------------------------------------------------------------------------------------
 def pattern_from_name(cell_name):
     """The pattern token a cell name ends in: *_samebg, *_samebg_w, *_samebg_rw, *_diffbg, *_rank2, *_random."""
-    m = re.match(r'^.*?_(samebg|diffbg|rank2|random)(_w|_rw)?$', cell_name)
+    m = re.match(r'^.*?_(samebg|diffbg|rank2|rankall|random)(_w|_rw)?(_t\d+)?$', cell_name)
     if not m:
         return None
     return m.group(1) + (m.group(2) or '')
@@ -544,7 +551,15 @@ def mix_class(mix):
     return 'R' if s == {'R'} else ('W' if s == {'W'} else 'RW')
 
 
-def build_summary(cell_dir, window_us=20.0, window_clock='done'):
+def steady_basis(S):
+    w = S.get('steady_window') or {}
+    return ('the steady window, the same rule for every cell: the %d target rows the element saw complete '
+            '(t_done_pe_ns) from %d PE cycles into the ROI (%.0f ns) to the first of the %d streams\' last target row '
+            '(%.0f ns), over the window' % (w.get('rows', 0), w.get('from_cycles', 0), w.get('t0_ns') or 0,
+                                            w.get('streams', 0), w.get('t1_ns') or 0))
+
+
+def build_summary(cell_dir, window_us=20.0, window_clock='done', steady_from_cycles=160000):
     cell = os.path.basename(os.path.normpath(cell_dir))
     notes = []
     logp = os.path.join(cell_dir, 'out.log')
@@ -696,6 +711,29 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
                              'derived from the trace' % (nt, 100.0 * share))
         if targets:
             geom_level = classify_targets(targets, geo)
+            S['target_rows'] = sum(cnt[t] for t in set(targets))   # the ROI rows at the pattern's targets
+            # the steady part of a closed-loop cell, one fixed window for every cell: the target rows the element saw
+            # complete (t_done_pe_ns) from steady_from_cycles PE cycles into the ROI (after the start's unpriced epochs)
+            # until the first stream completes its last target row (every stream still issuing; no straggler tail)
+            tset = set(targets)
+            S['target_mid_Bps_per_line_byte'] = None
+            tds, last = [], {}
+            for r in tr['rows']:
+                if r[3] in tset and len(r) > 5 and r[5] is not None:
+                    tds.append(r[5])
+                    if r[5] > last.get(r[4], -1.0):
+                        last[r[4]] = r[5]
+            t0 = steady_from_cycles * 1000.0 / mhz if mhz else None
+            t1 = min(last.values()) if last else None
+            n = sum(1 for t in tds if t0 <= t < t1) if t0 is not None and t1 is not None else 0
+            S['steady_window'] = {'from_cycles': steady_from_cycles, 't0_ns': t0, 't1_ns': t1, 'rows': n, 'streams': len(last)}
+            if t0 is None:
+                notes.append('sustained_mid_Bps: null (no PE clock to place the window start)')
+            elif t1 is None or t1 <= t0 or n < 50:
+                notes.append('sustained_mid_Bps: null (the window from %d cycles to the first stream\'s end holds %d target '
+                             'row(s); the cell is too short)' % (steady_from_cycles, n))
+            else:
+                S['target_mid_Bps_per_line_byte'] = n / ((t1 - t0) * 1e-9)
     mc = mix_class(mix)
     geom_pat = PATTERN_BY_GEOM.get((geom_level, mc)) if geom_level and mc else None
     if pat is None and geom_pat and basis is None:
@@ -799,6 +837,15 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
         d['link_width_bits'] = width
         burst_bytes = (int(width // 8) if width % 8 == 0 else width / 8.0) if width else None
         d['burst_bytes'] = burst_bytes
+        # every data message is one cache line; a level whose burst is narrower than the line needs several bursts per line
+        line_bytes = L.get('line_bytes') or LINE_BYTES
+        d['line_bytes'] = line_bytes
+        d['bursts_per_line'] = (int(-(-line_bytes // burst_bytes)) if burst_bytes and burst_bytes < line_bytes else 1) if burst_bytes else None
+        d['bursts_per_line_booked'] = (L.get('line_bursts') or {}).get(lv, 1 if kind == 'bus' else None)
+        if kind == 'bus' and d['bursts_per_line'] and d['bursts_per_line_booked'] is not None and d['bursts_per_line_booked'] < d['bursts_per_line']:
+            notes.append('level %s: the run books %d burst(s) per %d-B line message but the line needs %d bursts of %g B on '
+                         'this wire; the model under-occupies this bus' % (lv, d['bursts_per_line_booked'], line_bytes,
+                                                                          d['bursts_per_line'], burst_bytes))
         d['lanes'] = (bl or {}).get('lanes')
         sp = (bl or {}).get('spacing')
         nbl = (bl or {}).get('nbl')
@@ -834,6 +881,17 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
             elif mc == 'RW' and 'WR->WR' in sp:
                 mix_ck = (eff + max(sp['WR->WR'], nbl or 0)) / 2.0
                 why_mix = '(RD->RD %d + WR->WR %d) / 2 ck' % (eff, max(sp['WR->WR'], nbl or 0))
+            # strict line alternation (each line's direction the other of the line before), per two lines of b bursts:
+            # (b-1) RD->RD + RD->WR + (b-1) WR->WR + WR->RD. Several streams interleave on the bus in no fixed order, so a
+            # cell's rate lies between this and bound_mix_Bps (no turnaround at all)
+            d['bound_strict_alternation_Bps'] = d['bound_strict_alternation_basis'] = None
+            if mc == 'RW' and 'WR->WR' in sp and 'RD->WR' in sp and 'WR->RD' in sp:
+                b = d['bursts_per_line'] or 1
+                ww = max(sp['WR->WR'], nbl or 0); rw = max(sp['RD->WR'], nbl or 0); wr = max(sp['WR->RD'], nbl or 0)
+                ck2 = (b - 1) * eff + rw + (b - 1) * ww + wr
+                d['bound_strict_alternation_Bps'] = 2.0 * b * burst_bytes / (ck2 * tck_ps * 1e-12)
+                d['bound_strict_alternation_basis'] = ('per two lines of %d bursts: %d x RD->RD %d + RD->WR %d + %d x WR->WR %d + '
+                                                       'WR->RD %d = %d ck' % (b, b - 1, eff, rw, b - 1, ww, wr, ck2))
             if mix_ck:
                 d['bound_mix_Bps'] = burst_bytes / (mix_ck * tck_ps * 1e-12)
                 d['bound_mix_basis'] = '%g B per burst / %s x tCK %d ps (mix %s)' % (burst_bytes, why_mix, tck_ps, mix)
@@ -892,13 +950,11 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
             src['transfers'] = 'trace'
             notes.append('level %s: transfers from the trace, target side only (no per-level counts in the log)' % lv)
         d['transfers'] = transfers
-        d['bytes'] = (transfers * burst_bytes) if (transfers is not None and burst_bytes) else None
+        d['bytes'] = (transfers * line_bytes) if transfers is not None else None   # a transfer is one line message
         if isinstance(d['bytes'], float) and d['bytes'] == int(d['bytes']):
             d['bytes'] = int(d['bytes'])
         if transfers is None:
             notes.append('level %s: transfers null (no per-level count in the log, no usable trace)' % lv)
-        elif burst_bytes is None:
-            notes.append('level %s: bytes null (no "[bus] width level %s" line)' % (lv, lv))
         d['sustained_Bps'] = (d['bytes'] / roi_s) if (d['bytes'] is not None and roi_s) else None
         # window, sustained busiest unit and latency from the trace
         d['window_us'] = window_us
@@ -933,7 +989,7 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
                     d['lat_mean_ns'] = sum(lat) / len(lat)
                     d['lat_p95_ns'] = percentile_nearest_rank(lat, 0.95)
                     src['latency'] = 'trace'
-                if kind == 'bus' and burst_bytes and lv in PATH_LEVELS and lv != 'bank':
+                if kind in ('bus', 'router') and lv in PATH_LEVELS and lv != 'bank':   # a router node: its wire's rate too
                     nodecount = Counter()
                     wincount = Counter()
                     for i in crossing_rows:
@@ -943,13 +999,13 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
                         wincount[(nd, int(r[tcol] // W_ns))] += 1
                     if wincount and d['busiest_window_Bps'] is None:
                         mxw = max(wincount.values())
-                        d['busiest_window_Bps'] = mxw * burst_bytes * 1e9 / W_ns
+                        d['busiest_window_Bps'] = mxw * line_bytes * 1e9 / W_ns
                         src['window'] = 'trace'
                     elif not wincount and d['busiest_window_Bps'] is None:
                         d['busiest_window_Bps'] = 0.0
                         src['window'] = 'log' if log_count == 0 else 'trace'
                     if nodecount and roi_s:
-                        d['sustained_busiest_unit_Bps'] = max(nodecount.values()) * burst_bytes / roi_s
+                        d['sustained_busiest_unit_Bps'] = max(nodecount.values()) * line_bytes / roi_s
                     elif roi_s:
                         d['sustained_busiest_unit_Bps'] = 0.0
                     if crossing_rows:
@@ -968,6 +1024,15 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
             notes.append('level %s: busiest_window_Bps is %.3f x bound_Bps; the window comes from controller-side '
                          'trace times, which the DRAM replay does not limit by this bus (see the dramReplay note), '
                          'so it is not a measurement of the wire' % (lv, d['busiest_window_Bps'] / d['bound_Bps']))
+        # the rate one wire of the level sustained (a ratio is against one wire's bound); the level's total over
+        # all its buses (each line crosses a bus at the source and one at the target) is sustained_level_Bps
+        d['sustained_level_Bps'] = d['sustained_Bps']
+        if d.get('sustained_busiest_unit_Bps') is not None:
+            d['sustained_Bps'] = d['sustained_busiest_unit_Bps']
+            d['sustained_basis'] = 'the busiest wire of the level: its crossing rows x %d B / ROI time' % line_bytes
+        elif kind == 'bus' and d['sustained_Bps'] is not None:
+            d['sustained_basis'] = 'the level total over all its buses (no per-wire placement of the trace rows)'
+            notes.append('level %s: sustained_Bps is the level total over all its buses, not one wire' % lv)
         # host / pe split
         d['host'] = None
         d['pe'] = None
@@ -988,7 +1053,7 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
                 continue
             for cls, test in (('host', lambda s: s.startswith('h')), ('pe', lambda s: not s.startswith('h'))):
                 sel = [i for i in cr if test(rows[i][4])]
-                bb = d['burst_bytes']
+                bb = d['line_bytes']
                 lat = sorted(rows[i][1] - rows[i][0] for i in sel)
                 wc = Counter()
                 for i in sel:
@@ -1029,6 +1094,13 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
         notes.append('driven_level: null (pattern %s and the run geometry do not settle it)' % S['pattern'])
     S['driven_level'] = None
     S['driven_ratio'] = None
+    mid = S.pop('target_mid_Bps_per_line_byte', None)
+    S['_mid'] = mid
+    if drv and mid is not None:
+        dl0 = next((x for x in levels if x['name'] == drv), None)
+        if dl0 is not None:
+            dl0['sustained_mid_Bps'] = mid * (dl0.get('line_bytes') or LINE_BYTES)
+            dl0['sustained_mid_basis'] = steady_basis(S)
     if drv:
         dl = next((x for x in levels if x['name'] == drv), None)
         if dl is None or dl.get('kind') != 'bus':
@@ -1042,8 +1114,66 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done'):
                 S['driven_ratio'] = dl['busiest_window_Bps'] / (dl.get('bound_mix_Bps') or dl['bound_Bps'])
             else:
                 notes.append('driven_ratio: null (busiest window or bound of %s is null)' % drv)
+    S['clock_mhz'] = L.get('clock_mhz')
     S['notes'] = notes
     return S
+
+
+def pair_router_cells(summaries):
+    """A router cell (no bus-kind level) takes its bus-kind pair's bounds and driven level: the same cell name with the
+    bus variant (det for rtr), the same standard and pattern. Its own up-link bound (width x network clock) is added."""
+    by_cell = {S['cell']: S for S in summaries}
+    for S in summaries:
+        if S.get('noc_kind') != 'router':
+            continue
+        m = re.match(r'^(.*?)_rtr_(.*)$', S['cell'])
+        P = by_cell.get('%s_det_%s' % (m.group(1), m.group(2))) if m else None
+        if P is None or P.get('noc_kind') != 'bus':
+            S['notes'].append('paired bus cell: none in this set (name with _det_ for _rtr_); bounds null')
+            continue
+        S['paired_bus_cell'] = P['cell']
+        pl = {x['name']: x for x in P['levels']}
+        mhz = S.get('clock_mhz')
+        for d in S['levels']:
+            q = pl.get(d['name'])
+            if d.get('link_width_bits') and mhz:
+                d['router_link_bound_Bps'] = d['link_width_bits'] / 8.0 * mhz * 1e6
+            if q and q.get('kind') == 'bus':
+                for k in ('bound_Bps', 'bound_mix_Bps', 'bound_mix_basis', 'bound_refresh_Bps', 'bound_rank_switch_Bps', 'bound_strict_alternation_Bps', 'bound_strict_alternation_basis', 'wire'):
+                    d[k] = q.get(k)
+                d['bound_basis'] = 'the paired bus cell %s: %s' % (P['cell'], q.get('bound_basis'))
+        if P.get('driven_level') and not any(x['name'] == P['driven_level'] for x in S['levels']):
+            # a router run prints no per-level lines: the driven wire's own entry, every target row crossing it
+            q = pl[P['driven_level']]
+            d = {'name': q['name'], 'kind': 'router', 'line_bytes': q.get('line_bytes') or LINE_BYTES, 'source': {}}
+            for k in ('bound_Bps', 'bound_mix_Bps', 'bound_mix_basis', 'bound_refresh_Bps', 'bound_rank_switch_Bps', 'bound_strict_alternation_Bps', 'bound_strict_alternation_basis', 'wire'):
+                d[k] = q.get(k)
+            d['bound_basis'] = 'the paired bus cell %s: %s' % (P['cell'], q.get('bound_basis'))
+            d['busiest_window_Bps'] = None
+            rt = S.get('run_time_ns')
+            if S.get('_mid') is not None:
+                d['sustained_mid_Bps'] = S['_mid'] * d['line_bytes']
+                d['sustained_mid_basis'] = steady_basis(S)
+            if S.get('target_rows') is not None and rt:
+                d['sustained_Bps'] = S['target_rows'] * d['line_bytes'] / (rt * 1e-9)
+                d['sustained_basis'] = ('the pattern\'s target rows x %d B / ROI time (every target row crosses the targets\' '
+                                        '%s node%s)' % (d['line_bytes'], d['name'],
+                                                        '; rank2: only the cross-rank rows do, an upper estimate'
+                                                        if S.get('pattern') == 'rank2_rd' else ''))
+            else:
+                d['sustained_Bps'] = None
+            S['levels'].append(d)
+        if P.get('driven_level'):
+            S['driven_level'] = P['driven_level']
+            S['driven_level_basis'] = 'the paired bus cell %s' % P['cell']
+            dl = next((x for x in S['levels'] if x['name'] == S['driven_level']), None)
+            b = dl and (dl.get('bound_mix_Bps') or dl.get('bound_Bps'))
+            if dl and b and dl.get('busiest_window_Bps') is not None:
+                S['driven_ratio'] = dl['busiest_window_Bps'] / b
+            elif dl and b and dl.get('sustained_Bps') is not None:
+                S['driven_ratio'] = dl['sustained_Bps'] / b
+        S['notes'].append('router cell: bounds and driven level from the paired bus cell %s (the wire the router stands in '
+                          'for); router_link_bound_Bps = the level\'s link width x the network clock' % P['cell'])
 
 
 def _node_nogeo(level, c):
@@ -1081,6 +1211,7 @@ def check_summary(S):
 
 
 def write_summary(cell_dir, S):
+    S.pop('_mid', None)
     p = os.path.join(cell_dir, 'summary.json')
     text = json.dumps(clean(S), sort_keys=True, indent=2, ensure_ascii=True) + '\n'
     with open(p, 'w', encoding='utf-8', newline='\n') as f:
@@ -1127,6 +1258,9 @@ def main(argv=None):
     ap.add_argument('--window-us', type=float, default=20.0, help='window length in us (default 20)')
     ap.add_argument('--window-clock', choices=['done', 'ctrl'], default='done',
                     help='trace time column the windows are binned on (default t_done_ns)')
+    ap.add_argument('--steady-from-cycles', type=int, default=160000,
+                    help='start of the steady window (sustained_mid_Bps), in PE cycles into the ROI (default 160000: '
+                         'the 16 first load-pricing epochs of 10000 cycles)')
     a = ap.parse_args(argv)
     cells = list(a.cells)
     if a.all:
@@ -1134,17 +1268,21 @@ def main(argv=None):
     if not cells:
         ap.error('no cell folders given')
     entries, nxx, errs = [], 0, 0
+    built = []
     for c in cells:
         if not os.path.isfile(os.path.join(c, 'out.log')):
             sys.stderr.write('skip %s: no out.log\n' % c)
             errs += 1
             continue
         try:
-            S = build_summary(c, a.window_us, a.window_clock)
+            S = build_summary(c, a.window_us, a.window_clock, a.steady_from_cycles)
         except Exception as e:   # one bad cell must not stop the others
             sys.stderr.write('error in %s: %s: %s\n' % (c, type(e).__name__, e))
             errs += 1
             continue
+        built.append((c, S))
+    pair_router_cells([S for _, S in built])
+    for c, S in built:
         if a.no_write:
             if len(cells) == 1:
                 sys.stdout.write(json.dumps(clean(S), sort_keys=True, indent=2) + '\n')

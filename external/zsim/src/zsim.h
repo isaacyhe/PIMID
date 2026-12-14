@@ -233,6 +233,7 @@ struct GlobSimInfo {
         uint32_t busGap[7][2][2] = {};
         uint32_t busSwGap[7][2][2] = {};
         uint32_t busLanes[7] = {1, 1, 1, 1, 1, 1, 1};
+        uint32_t busBursts[7] = {1, 1, 1, 1, 1, 1, 1};   // (1.14.23) the data bursts one line message books on the level's bus
         uint32_t busOcc[7] = {1, 1, 1, 1, 1, 1, 1};   // one data burst's time on the bus (the record's nBL x tCK), in 1/busFine device cycle
         uint32_t busFine = 1;   // (1.14.21) the calendar's time unit: busGap, busSwGap and busOcc are in 1/busFine of a device cycle, so a spacing of 2.5 cycles stays 2.5
         uint32_t channelsPerSystem = 1;  // >1 for multi-device (L6)

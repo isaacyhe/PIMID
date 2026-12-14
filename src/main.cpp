@@ -3848,7 +3848,7 @@ static const char* kSchemaPaths[] = {
     "power.models.host_uncore_load", "power.host_uncore.load_w_per_mb_llc",   // (1.12.154): host uncore rise under load
     "power.models.coherence_directory", "power.models.nondram_array_system",   // 1.12.18
     "noc.single_path_as_link",   // (1.12.231): the detailed DRAM tree's two-attachment nodes as links
-    "noc.levels_from_part", "noc.bus_load_pricing", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
+    "noc.levels_from_part", "noc.bus_load_pricing", "noc.bus_line_bursts", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
     "noc.fabric_clock_mhz",      // (1.12.236): the clock domain of the detailed DRAM tree's network
     "noc.mpi_pair_window_epochs",   // (1.12.237): thread-MPI per-pair pricing window, in epochs
     "power.models.passthrough_as_wire", "power.models.sharer_bits_from_children",   // 1.12.18
@@ -4514,8 +4514,35 @@ struct UnifiedConfig {
         double swgap_ns[2][2] = {{0.0, 0.0}, {0.0, 0.0}};   // the same when the two bursts come from different ranks
         double occ_ns = 0.0;                                // the time one data burst occupies the bus: nBL x tCK of the record's part
         int lanes = 1;                                      // independent copies of the bus (pseudo-channels)
+        int burst_bits = 0;                                 // (1.14.23) the bits one data burst moves: the record's width of the level
     };
     BusLevelRule bus_rule[7];
+    /* (1.14.23): the data bursts one line message books on bus level lv: ceil(line bits / the bits one burst moves), the burst
+     * being the level's width in force (the part record's network.levels.<level>.width_bits, or the run's link_width_bits).
+     * Inside a chip (subarray .. chip) a wider pim.mc.chip_internal_width_bits widens the burst with the datapath.
+     * noc.bus_line_bursts: one = one burst per message, as before. */
+    std::string noc_bus_line_bursts = "auto";
+    /* (1.14.23): the chips a line spreads over in lock step on a level inside the chip: at a placement above the chip on a
+     * standard with ranks of several chips (DDR3, DDR4, DDR5, LPDDR5), a PE's line moves rank-wide, each chip its share;
+     * at a chip-split placement (SUBARRAY .. CHIP) every chip is its own and the line is all on one chip */
+    int busLockStepChips() const {
+        const bool rank_level = (memory_tech == "DDR3" || memory_tech == "DDR4" || memory_tech == "DDR5" || memory_tech == "LPDDR5");
+        const int cpr = hierarchy_chips_per_rank, nch = hierarchy_dram_channels;
+        if (!rank_level || cpr <= 1 || pe_hierarchy_level <= 3 || (nch > 1 && cpr == nch)) return 1;
+        return cpr;
+    }
+    int busLineBurstBits(int lv) const {
+        if (lv < 0 || lv > 6) return 0;
+        int bits = bus_level_width[lv] > 0 ? bus_level_width[lv] : bus_rule[lv].burst_bits;
+        if (lv <= 3 && mc_chip_internal_bits > bits) bits = mc_chip_internal_bits;
+        if (lv <= 3) bits *= busLockStepChips();   // a chip's bus carries its share of a lock-step line
+        return bits;
+    }
+    int busLineBursts(int lv) const {
+        if (lv < 0 || lv > 6 || noc_bus_line_bursts == "one") return 1;
+        const int bits = busLineBurstBits(lv), line = cache_line_size * 8;
+        return (bits > 0 && line > bits) ? (line + bits - 1) / bits : 1;
+    }
     /* (1.12.236): noc.fabric_clock_mhz. The clock the detailed DRAM tree's network runs at, its own clock domain;
      * 0 = the fastest inner level clock (subarray, bank, bank group) of the technology's hierarchy. */
     double noc_fabric_clock_mhz = 0.0;
@@ -7585,6 +7612,7 @@ static void resolveBusLevels(UnifiedConfig& config, const std::string& tech) {
         }
         out.lanes = std::max(1, bt.lanes);
         out.occ_ns = bt.burst_ck * tck_ns;
+        out.burst_bits = bt.width_bits;   // (1.14.23)
         config.bus_level[l] = true;
         config.bus_on = true;
         std::ostringstream o;
@@ -7936,7 +7964,8 @@ static bool dramHTreeBuilder(const std::string& tech,
             const auto& R = config.bus_rule[lv];
             f << "bus " << lv << " rr " << cyc(R.gap_ns[0][0]) << " rw " << cyc(R.gap_ns[0][1]) << " wr " << cyc(R.gap_ns[1][0])
               << " ww " << cyc(R.gap_ns[1][1]) << " srr " << cyc(R.swgap_ns[0][0]) << " srw " << cyc(R.swgap_ns[0][1])
-              << " swr " << cyc(R.swgap_ns[1][0]) << " sww " << cyc(R.swgap_ns[1][1]) << " lanes " << R.lanes << " occ " << cyc(R.occ_ns) << "\n";
+              << " swr " << cyc(R.swgap_ns[1][0]) << " sww " << cyc(R.swgap_ns[1][1]) << " lanes " << R.lanes << " occ " << cyc(R.occ_ns)
+              << " bursts " << config.busLineBursts(lv) << "\n";   // (1.14.23)
         }
     }
     for (auto& e : tree.intLinks) {
@@ -10871,7 +10900,22 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 out << "        busGap" << lv << "_" << a << b << " = " << fine(R.gap_ns[a][b]) << ";\n"
                     << "        busSwGap" << lv << "_" << a << b << " = " << fine(R.swgap_ns[a][b]) << ";\n";
             out << "        busLanes" << lv << " = " << R.lanes << ";\n"
-                << "        busOcc" << lv << " = " << std::max(1L, fine(R.occ_ns)) << ";\n";
+                << "        busOcc" << lv << " = " << std::max(1L, fine(R.occ_ns)) << ";\n"
+                << "        busBursts" << lv << " = " << config.busLineBursts(lv) << ";\n";   // (1.14.23)
+        }
+        {   // (1.14.23): what one line message books on each bus
+            static const char* kLvN[7] = {"subarray", "bank", "bank_group", "chip", "rank", "channel", "system"};
+            std::ostringstream o;
+            o << "[bus] data bursts per " << config.cache_line_size << "-B line message:";
+            for (int lv = 0; lv < 7; ++lv) if (config.bus_level[lv])
+                o << " " << kLvN[lv] << " " << config.busLineBursts(lv) << " (" << config.busLineBurstBits(lv) << "-bit burst)";
+            if (config.busLockStepChips() > 1)
+                o << "; inside the chip the line spreads over the rank's " << config.busLockStepChips()
+                  << " chips in lock step (a placement above the chip), each chip's bus its share";
+            o << (config.noc_bus_line_bursts == "one" ? "; noc.bus_line_bursts: one (the run's YAML): one burst per message whatever its size, as before"
+                                                     : "; noc.bus_line_bursts: auto: a line books one burst per burst width, each at the column spacing")
+              << " [(1.14.23)]";
+            std::cout << o.str() << std::endl;
         }
     }
     if (config.route_all_accesses)   // (1.12.258): and the analytical model's path inside a group: the port as Garnet carries it
@@ -25826,6 +25870,14 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
                                                   sc.pfx + "noc.single_path_as_link");   // (1.12.231)
         config.noc_levels_from_part = yamlBool(root["noc"]["levels_from_part"], config.noc_levels_from_part,
                                                sc.pfx + "noc.levels_from_part");   // (1.14.21)
+        if (root["noc"]["bus_line_bursts"]) {   // (1.14.23): auto (a line books ceil(line / burst) bursts) or one (one per message, as before)
+            config.noc_bus_line_bursts = root["noc"]["bus_line_bursts"].as<std::string>();
+            if (config.noc_bus_line_bursts != "auto" && config.noc_bus_line_bursts != "one") {
+                std::cerr << "Error: " << sc.pfx << "noc.bus_line_bursts = '" << config.noc_bus_line_bursts
+                          << "'; auto (a line message books one burst per burst width of the bus) or one (one burst per message)." << std::endl;
+                return 1;
+            }
+        }
         if (root["noc"]["bus_load_pricing"] && !yamlBool(root["noc"]["bus_load_pricing"], true, sc.pfx + "noc.bus_load_pricing")) {   // the analytical calendar's wait table from the measured load (default on)
             setenv("PIMID_BUS_LOAD_PRICING", "0", 1);
             std::cout << "[config] NOTE: noc.bus_load_pricing = false: the analytical bus calendar charges the previous phase's mean booked wait" << std::endl;

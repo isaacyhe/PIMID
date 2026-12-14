@@ -180,6 +180,19 @@ BusArbiter::arbitrate_bus()
     }
 }
 
+/* (1.14.23): the data bursts of its line message a flit starts on a bus whose burst is narrower than the line: the
+ * message's b bursts spread evenly over its n flits on this link (flit k starts floor((k + 1) b / n) - floor(k b / n)).
+ * One burst per message (b = 1): the first flit only, as before. */
+static int
+burstsStarted(flit* f, int b)
+{
+    const bool head = (f->get_type() == HEAD_ || f->get_type() == HEAD_TAIL_);
+    if (b <= 1) return head ? 1 : 0;
+    const long n = std::max(1, f->get_size());
+    const long k = std::min<long>(std::max(0, f->get_id()), n - 1);
+    return (int)(((k + 1) * (long)b) / n - (k * (long)b) / n);
+}
+
 /* (1.14.21): the bus tag of a flit's message; false when the flit carries none (a message no rule applies to) */
 bool
 BusArbiter::dramTag(flit* f, int& dir, int& grp, int& lane) const
@@ -203,9 +216,9 @@ BusArbiter::dramGate(int inport, int invc)
 {
     flit* f = getInputUnit(inport)->peekTopFlit(invc);
     if (!f) return true;
-    if (f->get_type() != HEAD_ && f->get_type() != HEAD_TAIL_) return true;
     int dir, grp, lane;
     if (!dramTag(f, dir, grp, lane)) return true;
+    if (burstsStarted(f, m_rules.bursts) == 0) return true;   // (1.14.23): a flit inside a burst is not held
     const Lane& L = m_lane[(size_t)lane];
     if (!L.valid) return true;
     const int a = L.dir - 1, b = dir - 1;
@@ -223,14 +236,16 @@ BusArbiter::dramGrant(flit* f)
     int dir, grp, lane;
     const bool data = dramTag(f, dir, grp, lane);
     if (data) m_cnt.dataFlits++;
-    if (f->get_type() != HEAD_ && f->get_type() != HEAD_TAIL_) return;
-    if (!data) { m_cnt.reqCtrl++; return; }
+    const bool head = (f->get_type() == HEAD_ || f->get_type() == HEAD_TAIL_);
+    if (!data) { if (head) m_cnt.reqCtrl++; return; }
+    const int nb = burstsStarted(f, m_rules.bursts);   // (1.14.23): the line's bursts this flit starts (0: inside a burst)
+    if (nb == 0) return;
     const Tick now = curTick();
     const int b = dir - 1;
     Lane& L = m_lane[(size_t)lane];
     const int own = std::max(m_rules.gap[b][b], m_rules.occ);
-    m_cnt.slot += (uint64_t)own;
-    m_laneSlot[lane & 7] += (uint64_t)own;
+    m_cnt.slot += (uint64_t)own * (uint64_t)nb;
+    m_laneSlot[lane & 7] += (uint64_t)own * (uint64_t)nb;
     if (L.valid) {
         const int a = L.dir - 1;
         const int dirNeed = std::max(m_rules.gap[a][b], m_rules.occ);
@@ -244,7 +259,7 @@ BusArbiter::dramGrant(flit* f)
             if (sw > base) m_cnt.turnRank += (uint64_t)(sw - base);
         }
     }
-    if (dir == 1) m_cnt.reqRd++; else m_cnt.reqWr++;
+    if (head) { if (dir == 1) m_cnt.reqRd++; else m_cnt.reqWr++; }   // messages; the bursts are in slot
     static const bool trace = (std::getenv("PIMID_DEBUG_CHECKS") != nullptr);   // (1.14.21): debug-only: every data burst's grant
     if (trace) {
         static std::atomic<uint64_t> shown[8];
@@ -256,7 +271,8 @@ BusArbiter::dramGrant(flit* f)
     const uint64_t w = (now > st.second) ? (uint64_t)(now - st.second) : 0;
     m_cnt.wait += w; m_cnt.waitN++;
     if (w > m_cnt.maxWait) m_cnt.maxWait = w;
-    L.valid = true; L.dir = dir; L.grp = grp; L.start = now; L.abs = (double)s_base + (double)now * s_ratio;
+    L.valid = true; L.dir = dir; L.grp = grp; L.start = now;
+    L.abs = (double)s_base + (double)now * s_ratio + (double)((nb - 1) * own) * s_ratio;   // (1.14.23): the last burst this flit starts
 }
 
 bool

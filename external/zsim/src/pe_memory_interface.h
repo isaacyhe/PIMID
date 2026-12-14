@@ -718,7 +718,7 @@ public:
             std::vector<BusCalendar>& cals = bb.nodes[r.node];
             if (cals.size() < rules.lanes) cals.resize(rules.lanes);
             uint64_t slot = 0, tRw = 0, tWr = 0, tRk = 0;
-            const uint64_t start = cals[r.lane < rules.lanes ? r.lane : 0].book(rules, r.arrive * F, r.dir, r.grp, r.dur, &slot, &tRw, &tWr, &tRk);
+            const uint64_t start = cals[r.lane < rules.lanes ? r.lane : 0].book(rules, r.arrive * F, r.dir, r.grp, r.dur, &slot, &tRw, &tWr, &tRk, r.nb);
             const uint64_t wait = start - r.arrive * F;
             if (dbg && shown[r.level & 7].fetch_add(1) < 600000)   // (1.14.21): debug-only: where the calendar put every burst
                 fprintf(stderr, "BUSTRACE ana L%d n%d lane%d t%.3f a%llu d%c g%d dur%.3f ch%.2f ph%llu c%u\n", (int)r.level, r.node, (int)r.lane,
@@ -825,15 +825,18 @@ public:
             const uint8_t ln = (uint8_t)(lane < lanes ? lane : 0);
             const uint8_t dir = isWr ? 1 : 0;
             const auto w = bb.wait.find(((uint64_t)(uint32_t)r << 8) | ((uint64_t)ln << 2) | dir);
+            const uint32_t nbursts = std::min(255u, std::max(1u, zinfo->hierarchy.busBursts[lv]));   // (1.14.23)
             if (!zinfo->terminationConditionMet)
                 bb.recs.push_back(BusRec{arrive, bb.seq[req.srcId]++, r, (uint32_t)req.srcId, std::max(1u, zinfo->hierarchy.busOcc[lv]),
-                                         (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, w != bb.wait.end() ? w->second : 0u});
+                                         (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, w != bb.wait.end() ? w->second : 0u, (uint8_t)nbursts});
             if (pimid::debugChecks()) {
                 auto& fl = bb.firstLast[(uint32_t)req.srcId];
                 if (!fl.first || arrive < fl.first) fl.first = arrive;
                 if (arrive > fl.second) fl.second = arrive;
             }
             if (w != bb.wait.end()) delay += (w->second + F / 2) / F;
+            /* (1.14.23): the line's own later bursts are not charged here: each crosses the bus while the bank reads the next
+             * column, and the DRAM replay already times the line's column reads; they occupy the bus (the calendar's spacing) */
         }
         if (locked) futex_unlock(&bb.lock);
         return (uint32_t)delay;

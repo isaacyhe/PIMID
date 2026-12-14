@@ -677,6 +677,17 @@ the capacity of whole-cycle spacings (333, 250); the report prints its totals in
   Control messages (a read's request, a write's ack) are not held.
 - *Occupancy:* a burst occupies the bus for the record's burst time (nBL x tCK), and no burst starts inside the previous one.
   In the analytical model that is exactly the calendar's slot. In the detailed model the bus's links carry the width below.
+- *Bursts per line* (1.14.23, `noc.bus_line_bursts`, default `auto`): a message carries one 64 B line, and a bus whose burst
+  is narrower than the line carries it as ceil(line / burst) bursts, each at the column rate. On DDR4 x8 a PE's line is 8
+  bursts of 8 B on its chip's bank-group bus and on its chip's I/O (8 x tCCD_L = 40 ns on one bank group), and 1 burst on
+  the 512-bit channel. The burst is the level's width in force (the part record's `network.levels.<level>.width_bits`, or
+  the run's `link_width_bits`); inside a chip a wider `pim.mc.chip_internal_width_bits` widens it, so `512` makes a line one
+  burst again. At a placement above the chip a line spreads over the rank's chips in lock step, so each chip's bus carries
+  its share (one burst on DDR4 x8 at `RANK`). The detailed arbiter holds every flit that starts a burst and keeps the bus
+  until the line's last one; the analytical calendar spaces a line by all its bursts. A line's own later bursts add no
+  latency: each crosses the bus while the bank reads the next column, and the DRAM replay already times the line's column
+  reads; they add occupancy, which the next lines wait for. `one` books one burst per message whatever its size, as before
+  1.14.23. The run prints the bursts per level in its `[bus] data bursts per 64-B line message` line.
 - *Order of service:* a bus does **not** serve first come, first served, in either model. The detailed arbiter grants one flit
   per cycle round-robin over its input ports (and over the virtual channels of a port) and holds the first flit of a burst until
   the spacing allows it; a burst of another port that is allowed goes first. The analytical calendar books each burst in the
@@ -695,14 +706,14 @@ JESD79-4C, JESD238B.01); nothing here comes from a vendor document.
 | Level | The wire | DDR4-2400 x8 (JESD79-4C; tCK 833 ps, tCCD_S 4 ck, tCCD_L 6 ck, BL8 x 8 bit = 8 B per column access) | HBM3 as shipped (JESD238B.01; 6.4 Gb/s per pin, tCCD_S 2 ck, tCCD_L 4 ck, 32 B per column access) |
 |---|---|---|---|
 | bank | the bank's sense amplifiers to the bank group's local I/O: one column access per tCCD_L at best (a row miss pays tRC first) | 1.6 GB/s per chip (8 B per 5.0 ns) | 12.8 GB/s (32 B per 2.5 ns) |
-| bank group (`bank_group`) | the bank group's internal I/O, shared by its 4 banks; consecutive columns of one group are tCCD_L apart | 1.6 GB/s per chip; 12.8 GB/s for the 8 chips of a rank in lock step (a 64 B line = one burst of the line model) | 12.8 GB/s |
+| bank group (`bank_group`) | the bank group's internal I/O, shared by its 4 banks; consecutive columns of one group are tCCD_L apart | 1.6 GB/s per chip (a PE's 64 B line is 8 bursts of 8 B there); 12.8 GB/s for the 8 chips of a rank in lock step | 12.8 GB/s |
 | chip (`chip`) | the chip's global I/O between its bank groups and its DQ pins; columns of different groups are tCCD_S apart | 2.4 GB/s per chip (8 B per 3.33 ns = 8 DQ x 2400 MT/s); 19.2 GB/s for the rank | 25.6 GB/s per pseudo-channel (32 B per 1.25 ns); the HBM channel is the chip slot, 2 pseudo-channels = 51.2 GB/s |
 | rank | the chips of a rank drive separate DQ lanes of the same bus in lock step: a converter, no wire of its own | -- | -- |
 | channel (`channel`) | the channel's DQ bus, shared by its ranks: one burst of nBL clocks, tRTRS idle between bursts of two ranks | 19.2 GB/s (64 DQ x 2400 MT/s; nBL 4 ck per 64 B) | the pseudo-channel's DQ, 25.6 GB/s (a stack: 16 channels x 51.2 = 819.2 GB/s) |
 
 The bound of the whole path is the smallest of its levels, per second of simulated time; a standard that keeps its turnaround
 at another level than the DQ (LPDDR5: the rank) names that level in `network.levels.<level>.turnaround_level`. The
-line model charges a PE request one burst on each bus of its path.
+line model charges a PE request its line's bursts on each bus of its path (see *Bursts per line* above).
 
 **Load pricing (the detailed model's feedback, 1.14.21).** A PE is priced for an access from what the network measured: the mean
 latency of the access's (source, destination) pair in the epoch two epochs earlier. That is unchanged while the network

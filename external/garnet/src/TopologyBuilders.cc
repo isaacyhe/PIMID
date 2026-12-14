@@ -865,6 +865,7 @@ void topoParse(const std::string& filename, TopoParsed& t)
                 else if (k == "srr") r.swgap[0][0] = (int)v; else if (k == "srw") r.swgap[0][1] = (int)v;
                 else if (k == "swr") r.swgap[1][0] = (int)v; else if (k == "sww") r.swgap[1][1] = (int)v;
                 else if (k == "lanes") r.lanes = (int)(v > 0 ? v : 1);
+                else if (k == "bursts") r.bursts = (int)(v > 0 ? v : 1);   // (1.14.23)
                 else topoFail(filename, lineno, "bus " + slv + ": unknown field '" + k + "'");
             }
         } else if (token == "pipe") {

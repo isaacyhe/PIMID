@@ -40,7 +40,8 @@ class BusArbiter : public Router {
      * reply, a write's request: SimpleMessage bus tag, direction 1 or 2) start at least gap[a][b] cycles after the
      * previous burst of the bus (a, b: 0 read, 1 write), at least swgap[a][b] when the two come from different ranks;
      * a half-duplex bus pays the turnaround between a read and a write there. lanes: independent copies of the rule
-     * (pseudo-channels). Control messages and the later flits of a burst are not held. Off (the default) = as before. */
+     * (pseudo-channels). Control messages and the later flits of a burst are not held; (1.14.23) a line message whose burst
+     * is narrower than the line books `bursts` bursts, spread over its flits on the link. Off (the default) = as before. */
     struct DramRules {
         bool on = false;
         int gap[2][2] = {{0, 0}, {0, 0}};
@@ -48,6 +49,7 @@ class BusArbiter : public Router {
         int lanes = 1;
         int occ = 0;     // the burst's own time on the bus: no burst starts sooner than this after the previous one
         int level = 0;   // the tree level of the bus (the debug trace's label)
+        int bursts = 1;  // (1.14.23): the data bursts one line message books on the bus (ceil(line bits / the bits of one burst))
     };
     /* debug trace (PIMID_DEBUG_CHECKS): the replay batch the grants belong to, and its base cycle in the device's clock */
     /* (1.14.21): each replay batch restarts the network's clock at 0, but the batches' spans overlap on the simulated axis (a
