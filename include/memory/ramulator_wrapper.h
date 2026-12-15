@@ -426,6 +426,7 @@ public:
         int burst_ck = 0;
         int tck_ps = 0;
         int width_bits = 0;
+        int rfc_ck = -1, refi_ck = -1;          // (1.14.24) the part's all-bank refresh: tRFC (nRFC, nRFC1 or nRFCab) and tREFI (nREFI); -1: none
         int cl = 0, cwl = 0, cs = 0;           // the part's live nCL, nCWL, nCS (0: the standard does not define it)
     };
     BusTimingCk getBusTiming(const std::string& level, const std::string& switch_level, const std::string& lanes_level,

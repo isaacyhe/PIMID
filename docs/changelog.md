@@ -6,6 +6,134 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.24 -- A saturated shared bus is priced at the wait whose queue it keeps
+
+Both network models price a shared bus's waits one step late: the analytical model from the previous phase, the
+detailed model from an epoch two back. On a saturated bus the step mattered. The analytical model charged a phase the
+backlog earlier phases had left, so the next phase offered less load than the bus could carry and the bus stood idle
+(a bus microbenchmark settled at 0.87 to 0.92 of the bound on one bank group). The detailed model's price let the PEs
+run 3 % below the bus while its backlog grew. Both now charge the wait at which the bus keeps the queue it charges:
+the accesses of a saturated closed loop meet a queue as long as their wait. The results of runs with shared buses
+(`noc.levels_from_part`) whose traffic saturates a bus move; at loads the bus carries without a queue they are the
+same. Each change has a key that restores the behaviour of 1.14.23, and the run prints the keys in force.
+- **Analytical bus wait** (`noc.bus_wait_lagged`, default `false`).
+  - A bus's wait for the next phase is the larger of two terms. The first is the queueing the phase met beyond the
+    backlog it began with, half-weighted with the phase before. The second is the wait P that leaves the bus the
+    backlog it charges: the elements' offered load over the phase, s x sum 1 / (base_i + P), moves the backlog S the
+    phase begins with to P, so s x sum 1 / (base_i + P) = 1 + (P - S) / T. Here s is a booking's bus time, T the phase,
+    and base_i element i's own cycle without its wait, from the gaps between its bookings. P is 0 when the bus keeps
+    up at no wait.
+  - An element with several accesses in flight offers each block of them once: an access booked sooner after the
+    element's previous one than that one's charged wait joins its block, and the load is s x sum lines_i / (base_i + P),
+    with lines_i the element's mean accesses per block and base_i its cycle from block to block. An element with one
+    access outstanding has every access a block of its own.
+  - With no backlog the table is the half-weighted mean wait of 1.14.23.
+  - A phase without bookings lets the backlog drain by one phase and keeps the elements seen in the last 16 phases.
+  - `true` charges the previous phase's mean booked wait, as 1.14.23.
+- **Refresh on the buses** (`noc.bus_refresh`, default `true`, both network models).
+  - Every bus is idle for the part's all-bank tRFC once each tREFI, at the times the DRAM replay refreshes: no data
+    burst starts inside a window, and a line that would run into the next window waits until it has passed. The
+    analytical calendars book the windows; the detailed model's bus lanes hold a line's first flit in them, on the
+    replay's clock. The values come from the part's timing table (nRFC, nRFC1 or nRFCab, and nREFI).
+  - The windows take the bus's capacity: a saturated bus carries at most 1 - tRFC / tREFI of its column rate (DDR4-2400
+    0.955, DDR5-4800 0.924, HBM3 at 6.4 Gb/s 0.910). The waits the wait tables measure come from the same bookings
+    without the windows, because the replay already charges an access the latency refresh adds.
+  - `false`: no refresh on the buses of either model, as 1.14.23.
+- **Virtual channels on a network with buses** (`noc.vcs_per_vnet`).
+  - The default is 6 per virtual network (3 per up/down class) when the network has shared buses, and 4 otherwise.
+    With 2 per class, a bus level's stream of 3-flit line messages waited one output-VC credit round trip every few
+    messages (4 slots of 5 used on HBM3). The routers' power and area count the added buffers: on the bus checks'
+    networks the routers' power rises 5 to 16 %, the network's 2 to 12 % (with the higher throughput), the logic area
+    0.1 to 0.9 %.
+  - `noc.vcs_per_vnet: 4` restores 1.14.23. On the bus checks it runs the saturated rank and HBM3 cells 4 to 20 %
+    longer and moves the HBM3 read/write-mix cells -10 % to +61 %; the other cells move by 1.3 % or less.
+- **Analytical bus wait by place in the queue** (`noc.bus_wait_uniform`, default `false`).
+  - An access pays a bus's price as every access does, and the queueing beyond it by its element's place in the
+    queue of the phase the wait table comes from: the element's mean booked wait on that bus over the bus's mean. An
+    access's place in its own phase's queue is not known when it is charged (the other elements' accesses of the phase
+    come later), so the last phase's stands in for it.
+  - The places are scaled to a mean of 1 over the phase's accesses, and a correction per bus brings the queueing charged
+    per access to the table's (an element with a small share issues more accesses): on the bus checks within 2.5 %, on
+    DDR4 rankall 11 % over.
+  - Before, every access paid the bus's one wait, so elements that arrived together stayed together: on a stream
+    that visits its targets in turn, 64 elements moved as one convoy through the chips (9 distinct banks per 500 ns
+    where the detailed model has 25), and the result depended on the start. Now the convoy disperses as in the detailed
+    model.
+  - `true`: every access the bus's one wait, as 1.14.23.
+- **Detailed load pricing on buses** (`noc.det_price_integrated_backlog`, `noc.det_late_load_next_epoch`,
+  `noc.det_unpriced_start`, each default `false`).
+  - The bus that carries the epoch's most column slots is priced at the wait the accesses of the epoch that reads the
+    table will meet, by the same rule. S is the bus lanes' next free cycle past the epoch's last record, carried
+    through the epoch in between at the table that epoch is charged. base_i is the lower quartile of PE i's cycles
+    without its charged network wait over the last 16 epochs, so a PE a long wait has held still counts when it
+    returns. The price is at most one epoch.
+  - A pair through that bus is published at its zero-load latency plus the price times the share of its messages that
+    are data bursts. A control message (a read's request, a write's acknowledgement) crosses the bus's router but not
+    its lanes, so an access pays the price once.
+  - On a network with buses, a pair with no traffic in an epoch is published at no more than that epoch's price (a
+    data pair through the priced bus at its zero-load latency plus the price). Before, an empty pair kept the latency of
+    its last epoch with traffic, such as a flood's or a price since dropped, and an access that came back to it paid
+    that wait.
+  - An idle pair's floor is its unloaded latency: the lowest latency a message of its path group measured on the built
+    network. A group is the pairs of one message class with the same zero-load formula value and the same number of DRAM
+    buses on the path, both directions; on the bus checks every well-sampled pair of a group measures the same minimum,
+    at a low load and at saturation. Pooled, a pair whose few messages all met a queue (a thread's first or last
+    accesses) does not own a floor of thousands of cycles. The formula, injection plus hops times router and link
+    cycles, leaves out the routers' pipe stages, the bridges and a message's flits: it is 2 to 3.7 times below the
+    latency of one message on the empty network, and at it an access's network legs cost next to nothing at a low load.
+    A pair through the priced bus is still published at the formula plus the price (an approximation).
+  - `noc.det_price_integrated_backlog: true` prices the bus from a backlog integrated from the epochs' loads and
+    keeps each pair's last published latency, as 1.14.23. Networks without buses keep that price.
+  - A batch drained after its epoch was priced counts as backlog, not as the next epoch's load
+    (`noc.det_late_load_next_epoch: true`: the next epoch's load, as 1.14.23).
+  - The region's second epoch reads the first epoch's published latencies, so one epoch runs at the latencies the
+    region began with, not two (`noc.det_unpriced_start: true`: two, as 1.14.23).
+- **The bus microbenchmark** is in the tree: `benchmarks/pim_kernels/bus_mb/bus_mb.cpp`
+  (`make -C benchmarks/pim_kernels busmb`), described in `scripts/README_bus_summary.md`.
+  - `--inflight N` (a power of two up to `--lines`, default 1): an operation moves N consecutive lines of the
+    target's data page through the element's scratchpad DMA engine, so a stream keeps up to N lines in flight. 1 is
+    one blocking load or store per operation, as before.
+  - `scripts/bus_summary.py` reads a cell name ending in `_i<N>`.
+  - `--predelay N` (default 0): N register-only operations in the main thread after the data are placed and before the
+    ROI begins, a start perturbation (about 8 cycles an operation on the x86 guest at 1 GHz). 0 is the program as
+    before.
+- **The unloaded network round trip** of the ROI's accesses is printed in one `[noc]` line, and
+  `scripts/bus_summary.py` writes it to `summary.json` as `l0_network_ns`: analytical, the tier walk's two legs;
+  detailed, each of an access's two messages at its idle floor (above); both with the element's local link both ways.
+
+- **Known limits on the bus checks** (measured with this release; each is there with the keys above at their 1.14.23
+  values, so neither comes from its changes).
+  - At a low load an access's charge when it returns (the DRAM trace's `t_done_pe_ns`) holds less DRAM time than the
+    replay records for it: on the same-bank-group cells at think 16000, 58 against 81 ns (DDR4), 55 against 88 ns
+    (DDR5) and 34 against 69 ns (HBM3), the ROI's first 5 us and last 50 us left out; with the keys at their 1.14.23
+    values 57 against 75, 54 against 87 and 28 against 48 ns. The closed loop puts the rest on the core's clock later:
+    an access is priced at its interface's last replayed latency, a core's over-charges are refunded from its next
+    charges, and what the replay measured beyond the price is applied as delays at the phase barriers or, still
+    pending at the end, in the DRAM balance that raises the run time. On DDR4, per access, 80 cycles were priced, 22
+    refunded, 27 applied at the barriers and 22 pending at the end (the run time 0.07 % longer for it); on DDR5 4 and
+    on HBM3 0.2 were pending. The replay's latencies, in the DRAM trace, are the ones to compare with another DRAM
+    simulator.
+  - With 8 lines in flight a stream's DRAM rate on the detailed model is below its rate with 1 on the rank cells,
+    where the analytical model's rises (DDR5 rank2 0.96 against 0.76): the steady rate against the driven level's
+    bound is 0.36 against 0.48 on rank2 and 0.23 against 0.34 on rankall for DDR4, 0.44 against 0.67 and 0.32
+    against 0.61 for DDR5. With the keys at their 1.14.23 values DDR4 rank2 gives 0.12 against 0.33, and DDR5
+    rankall runs 3.7 times as long with 8 lines as with 1. On the HBM3 cell across bank groups, 4 lines against 1,
+    the detailed model's rate rises (0.82 against 0.77; 0.82 against 0.41 with the 1.14.23 keys) and the analytical
+    model's stays at 0.91.
+
+**Data impact (measured by the release check against 1.14.23).** The 80 sweep cells (three device tables) keep their
+run time and power, and so do the ten serial and MPI cells of the 15 small DDR5 cells, eight of the nine sampled
+cells, the 33 ISA cells and the two ISA examples (checksums kept, exit code 0, no unknown opcodes), eight of the ten
+SE simulation cells of the reproduction set and its three OS-mode cells, whose jitter repeat equals its base run. The
+cells that move are OpenMP cells on the detailed network, by its two epoch rules, which apply on networks without
+buses too (a batch drained late counts as backlog; the region's second epoch reads the first's latencies): the five
+8-PE OpenMP small cells -0.10 % to +1.88 % (bfs +1.88 %, histogram +0.22 %, the other three within 0.10 %), the
+sampled HBM3 OpenMP bfs cell with 16 bank PEs -0.02 %, and in the reproduction set the co-simulation OpenMP
+histogram -4.50 % and the host OpenMP stream triad -2.28 %; their power moves by 0.01 % or less. The other lines that
+differ are the detailed pricing's `[noc]` line, the price-epoch lines' new fields, the version and the OS-mode
+snapshot key, and those of the rebuilt guest MPI libraries: the count of mapped image ranges in two MPI cells (211 to
+210 and 196 to 197) and one AArch64 cell's static instruction count (24614 to 24589).
+
 ## 1.14.23 -- A line books one data burst per burst width of each shared bus
 
 A PE's 64-byte line crosses a chip's bank-group bus and its I/O as several column bursts, one per burst width of the bus.

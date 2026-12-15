@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <deque>
 #include <map>
 #include <queue>
 #include <sched.h>
@@ -983,7 +984,8 @@ private:
     static constexpr uint64_t kPairCtrlKey = 1ull << 63;
     size_t pairCells_() const { return 2 * (size_t)pairLatN_ * pairLatN_; }
     size_t pairIdx_(uint32_t src, uint32_t dst, bool ctrl) const { return (ctrl ? (size_t)pairLatN_ * pairLatN_ : 0) + (size_t)src * pairLatN_ + dst; }
-    void ensurePairTable_() { if (!pairLat_ && numNodes_ > 0) { pairLatN_ = numNodes_; pairLat_.reset(new std::atomic<uint32_t>[pairCells_()]); for (size_t i = 0; i < pairCells_(); ++i) pairLat_[i].store(0, std::memory_order_relaxed); } }
+    void ensurePairTable_() { if (!pairLat_ && numNodes_ > 0) { pairLatN_ = numNodes_; pairLat_.reset(new std::atomic<uint32_t>[pairCells_()]); for (size_t i = 0; i < pairCells_(); ++i) pairLat_[i].store(0, std::memory_order_relaxed);
+        roiLegCnt_.reset(new std::atomic<uint32_t>[pairCells_()]); for (size_t i = 0; i < pairCells_(); ++i) roiLegCnt_[i].store(0, std::memory_order_relaxed); } }
     volatile uint64_t batchLastPhase_ = 0;
     lock_t batchLock_;
 
@@ -1061,11 +1063,73 @@ private:
     struct EpochLoad { std::vector<uint64_t> edge, seg, bus; std::map<uint32_t, uint64_t> req; };
     std::map<uint64_t, EpochLoad> epochLoad_;
     std::unordered_map<uint64_t, uint32_t> l0_;     // pair -> the lowest mean any epoch measured for it: its unloaded latency
+    /* (1.14.24) pair cell (pairIdx_) -> the ROI accesses' messages on it, counted where an access is charged its network legs
+     * (the round trip's report: each access's two messages, not the other traffic a pair carries) */
+    std::unique_ptr<std::atomic<uint32_t>[]> roiLegCnt_;
+    /* (1.14.24) a pair's unloaded latency: the lowest latency a message of its path group measured on the built network. A group
+     * is the pairs of one message class with the same zero-load formula value (the hops' router and link cycles) and the same
+     * number of DRAM buses on the path, both directions (a write's data request and a read's data response): the pairs of a group
+     * measure one minimum when sampled at all (the bus checks: every well-sampled pair of a group the same cycle count, at a low
+     * load and at saturation). Pooled, a pair whose few messages all met a queue (a thread's first or last accesses) does
+     * not own an unloaded latency of thousands of cycles. l0_ (the pricing's) is the lower of the pair's own minimum and the
+     * formula, which leaves out the routers' pipe stages, the bridges and a message's flits. The idle-pair rule keeps a pair at
+     * no less than its group's minimum: at the formula, an idle pair of a lightly loaded network was published below what its
+     * messages meet there, and an access's network legs cost next to nothing. (Dev: PIMID_DEV_L0FORMULA=1: the rule at l0_,
+     * as the 1.14.24 drafts.) */
+    std::unordered_map<uint64_t, uint64_t> pairGrp_;   // pair -> its path group (under epochLock_)
+    std::unordered_map<uint64_t, uint32_t> l0obs_;     // path group -> its lowest measured latency (under epochLock_)
+    static bool devL0Formula_() { static const bool f = []{ const char* d = getenv("PIMID_DEV_L0FORMULA"); return d && atoi(d) != 0; }(); return f; }
+    uint64_t grpOf_(uint64_t key) {   // under epochLock_
+        const auto g = pairGrp_.find(key);
+        if (g != pairGrp_.end()) return g->second;
+        const uint32_t ps = (uint32_t)((key >> 32) & 0x7fffffffu), pd = (uint32_t)(key & 0xffffffffu);
+        uint64_t nb = 0;
+        thread_local std::vector<uint32_t> path;
+        if (garnetNet_ && pathRouters_(ps, pd, path))
+            for (uint32_t r : path) {
+                auto* b = dynamic_cast<gem5::ruby::garnet::BusArbiter*>(garnetNet_->getRouterAt((int)r));
+                if (b && b->hasDramRules()) nb++;
+            }
+        const uint64_t gk = (key & kPairCtrlKey) | (std::min<uint64_t>(nb, 255) << 40) | (uint64_t)zeroLoad_(key);
+        pairGrp_.emplace(key, gk);
+        return gk;
+    }
+    uint32_t measuredL0_(uint64_t key) {   // under epochLock_: the pair's group's lowest measured latency (the formula for a group not measured)
+        const auto o = l0obs_.find(grpOf_(key)); if (o != l0obs_.end()) return o->second;
+        return zeroLoad_(key);
+    }
+    uint32_t idleFloor_(uint64_t key) {   // under epochLock_
+        if (!devL0Formula_()) { const auto o = l0obs_.find(grpOf_(key)); if (o != l0obs_.end()) return o->second; }
+        const auto l = l0_.find(key);
+        return l != l0_.end() ? l->second : zeroLoad_(key);
+    }
     std::map<uint64_t, double> chargedWait_;        // epoch -> record-weighted mean excess over the unloaded latency the published price carries
     std::vector<uint64_t> loadLastEdge_, loadLastSeg_, loadLastBus_;
     uint64_t epochDevCycles_ = 0, tmPricedUpTo_ = 0;
     std::set<uint64_t> floodEpochs_;   // the epochs priced from the model (overloaded, or still carrying a backlog); epochLock_
     double loadBacklog_ = 0.0;   // the bottleneck's unserved work (network cycles) an overloaded epoch left behind: the replay carries it into the next epochs' latencies
+    /* (1.14.24, load pricing) the buses' real backlog: after each drained batch, how far the busiest bus lane's next free cycle
+     * lies past the batch's last record (device cycles; the lanes keep their state on the simulated axis); -1 = no bus lane */
+    double busLag_ = -1.0;
+    /* (1.14.24) the issuing PEs' own cycles without their charged network wait (each from the gap to its previous request less
+     * the excess the table charged then), kept across epochs: a PE a long wait has parked still offers its load when it returns */
+    struct SrcBase { uint64_t lastCycle = 0; int64_t lastEp = -1; double sum = 0.0; uint32_t n = 0; int64_t sumEp = -1; double base = -1.0; int64_t seen = -1; uint32_t dst = 0;
+                     std::deque<std::pair<int64_t, double>> ep; };   // ep: the per-epoch estimates of the last 16 epochs; base: their lower quartile
+                     /* (a gap after a parked or flooded epoch also carries the DRAM replay's lagged wait and a pair's excess above the
+                      * epoch's mean, so the estimates scatter above the PE's own cycle; the least of the noisy means lies below it) */
+    std::map<uint32_t, SrcBase> srcBase_;
+    double dbgLive_ = 0.0, dbgBase_ = 0.0, dbgDem0_ = 0.0;   // (1.14.24) debug trace only
+    std::map<uint64_t, std::unordered_map<uint64_t, uint32_t>> busData_;   // (1.14.24) epoch -> pair -> its messages that were data bursts
+    std::unordered_set<uint64_t> heldPairs_;   // (1.14.24) pairs published above their unloaded latency
+    double sEff_ = 0.0;              // (1.14.24) the busiest bus's column cycles per request, the last epoch it was the bottleneck
+    int64_t busRouter_ = -1, busEpoch_ = -1;   // (1.14.24) that bus (router index) and epoch
+    uint64_t lateBatches_ = 0;   // (1.14.24) drained batches whose epoch was already priced (their load: the backlog)
+    /* (1.14.24) the old behaviour of each fix, by its key (default off): noc.det_price_integrated_backlog (a: the bottleneck's
+     * backlog integrated from the epochs' loads and the price of 1.14.23), noc.det_late_load_next_epoch (d: a batch drained
+     * after its epoch was priced adds its load to the next epoch) */
+    static bool oldBacklog_() { static const bool v = []{ const char* d = getenv("PIMID_DET_PRICE_INTEGRATED_BACKLOG"); return d && atoi(d) != 0; }(); return v; }
+    static bool oldStart_() { static const bool v = []{ const char* d = getenv("PIMID_DET_UNPRICED_START"); return d && atoi(d) != 0; }(); return v; }
+    static bool oldLateLoad_() { static const bool v = []{ const char* d = getenv("PIMID_DET_LATE_LOAD_NEXT_EPOCH"); return d && atoi(d) != 0; }(); return v; }
     uint64_t frozenEpochsPublished_ = 0;
 
     // PIMID_INJ_DUMP census: per-source totals, accumulated under batchLock_ so
@@ -1246,7 +1310,7 @@ public:
         if (pairLat_) for (size_t i = 0; i < pairCells_(); ++i) pairLat_[i].store(0, std::memory_order_relaxed);
         batchAvgLatency_.store(0, std::memory_order_relaxed);
         epochAvgLat_.clear(); tmPairAcc_.clear(); tmSnaps_.clear(); epochPairAcc_.clear(); snaps_.clear();
-        epochLoad_.clear(); l0_.clear(); chargedWait_.clear(); tmPricedUpTo_ = 0; loadBacklog_ = 0.0; floodEpochs_.clear();   // (load pricing)
+        epochLoad_.clear(); l0_.clear(); l0obs_.clear(); chargedWait_.clear(); tmPricedUpTo_ = 0; loadBacklog_ = 0.0; floodEpochs_.clear(); busLag_ = -1.0; srcBase_.clear(); busData_.clear(); heldPairs_.clear(); sEff_ = 0.0; busRouter_ = busEpoch_ = -1;   // (load pricing)
         bootSnap_ = FrozenSnap();
         anyPublished_ = false; lastPublishedEpoch_ = 0;
         futex_unlock(&epochLock_);
@@ -1264,7 +1328,7 @@ public:
         for (size_t i = 0; pairLat_ && i < bootSnap_.pair.size(); ++i) bootSnap_.pair[i] = pairLat_[i].load(std::memory_order_relaxed);
         bootSnap_.avg = batchAvgLatency_.load(std::memory_order_relaxed);
         epochPairAcc_.clear(); epochAvgLat_.clear(); snaps_.clear();
-        epochLoad_.clear(); l0_.clear(); chargedWait_.clear(); loadBacklog_ = 0.0; floodEpochs_.clear();   // (load pricing)
+        epochLoad_.clear(); l0_.clear(); l0obs_.clear(); chargedWait_.clear(); loadBacklog_ = 0.0; floodEpochs_.clear(); busLag_ = -1.0; srcBase_.clear(); busData_.clear(); heldPairs_.clear(); sEff_ = 0.0; busRouter_ = busEpoch_ = -1;   // (load pricing)
         anyPublished_ = false; lastPublishedEpoch_ = 0;
         cutAxis_ = true;
         futex_unlock(&epochLock_);
@@ -1346,7 +1410,7 @@ public:
         static const bool dbgE = getenv("PIMID_DEBUG_CHECKS") != nullptr;
         while (!epochPairAcc_.empty() && epochPairAcc_.begin()->first <= lastEpoch) {
             auto it = epochPairAcc_.begin();
-            priceStep_(it->first, it->second, 2, 2, 0.7);   // (load pricing) priced from the epoch two back
+            priceStep_(it->first, it->second, 2, 2, 0.7, true);   // (load pricing) priced from the epoch two back (pub: the table it publishes)
             uint64_t sum = 0, cnt = 0, pubSum = 0, pubN = 0;
             for (const auto& kv : it->second) {
                 sum += kv.second.first; cnt += kv.second.second;
@@ -1414,6 +1478,7 @@ private:
         return (uint32_t)fabToDev_(cyc);
     }
     uint32_t& l0Of_(uint64_t key, uint32_t observed) {
+        { const uint64_t gk = grpOf_(key); auto o = l0obs_.find(gk); if (o == l0obs_.end()) l0obs_.emplace(gk, observed); else if (observed < o->second) o->second = observed; }   // (1.14.24)
         auto it = l0_.find(key);
         if (it == l0_.end()) { const uint32_t z = zeroLoad_(key); it = l0_.emplace(key, (z > 0 && z < observed) ? z : observed).first; }
         else if (observed < it->second) it->second = observed;
@@ -1426,9 +1491,48 @@ private:
         futex_lock(&epochLock_);
         for (const auto& kv : pairMin) l0Of_(kv.first, kv.second);
         uint64_t ep = phaseNum / E;
-        if (cutAxis_ && anyPublished_ && ep <= lastPublishedEpoch_) ep = lastPublishedEpoch_ + 1;
-        EpochLoad& L = epochLoad_[ep];
+        /* (1.14.24) a batch drained after its epoch was priced: its load is the bottleneck's backlog, not the next epoch's
+         * offered load (booked there it made one epoch's load many and the next ones' near none: the price swung with it);
+         * noc.det_late_load_next_epoch: as 1.14.23 */
+        const bool late = cutAxis_ && anyPublished_ && ep <= lastPublishedEpoch_;
+        if (late && oldLateLoad_()) ep = lastPublishedEpoch_ + 1;
+        EpochLoad lateL;
+        EpochLoad& L = (late && !oldLateLoad_()) ? lateL : epochLoad_[ep];
         for (const auto& a : batch) if (a.req && a.src != a.dst) L.req[a.src]++;
+        if (!oldBacklog_()) {   // (1.14.24) each pair's data bursts, in the epoch its latencies are folded into
+            uint64_t epB = phaseNum / E;
+            if (cutAxis_ && anyPublished_ && epB <= lastPublishedEpoch_) epB = lastPublishedEpoch_ + 1;
+            auto& bd = busData_[epB];
+            for (const auto& a : batch)
+                if (a.busTag && a.src != a.dst) bd[(a.ctrl ? kPairCtrlKey : 0) | ((uint64_t)a.src << 32) | a.dst]++;
+        }
+        if (!oldBacklog_()) {   // (1.14.24) each PE's own cycle without the wait it was charged (the batch's epoch: the table of two back)
+            std::vector<std::pair<uint32_t, uint64_t>> rq; rq.reserve(batch.size());
+            std::map<uint32_t, uint32_t> lastDst;
+            for (const auto& a : batch) if (a.req && a.src != a.dst) { rq.emplace_back(a.src, a.cycle); lastDst[a.src] = a.dst; }
+            std::sort(rq.begin(), rq.end());
+            const int64_t be = (int64_t)(phaseNum / E);
+            for (const auto& r : rq) {
+                SrcBase& sb = srcBase_[r.first];
+                if (sb.lastEp >= 0 && r.second >= sb.lastCycle) {
+                    double ch = 0.0;   // the excess the previous request was charged: its epoch's table of two back (one back for the region's second epoch, none for its first)
+                    const int64_t pe = sb.lastEp, fe = pe >= 2 ? pe - 2 : (pe == 1 && !oldStart_() ? 0 : -1);
+                    if (fe >= 0) { auto w = chargedWait_.find((uint64_t)fe); if (w != chargedWait_.end()) ch = w->second; }
+                    const double g = std::max(0.0, (double)(r.second - sb.lastCycle) - ch);
+                    if (sb.sumEp != be) { sb.sum = 0.0; sb.n = 0; sb.sumEp = be; }
+                    sb.sum += g; sb.n++; sb.seen = be;
+                    if (sb.ep.empty() || sb.ep.back().first != be) sb.ep.emplace_back(be, sb.sum / sb.n); else sb.ep.back().second = sb.sum / sb.n;
+                    while (!sb.ep.empty() && be - sb.ep.front().first >= 16) sb.ep.pop_front();
+                    {   // the lower quartile of the per-epoch estimates
+                        std::vector<double> v; v.reserve(sb.ep.size());
+                        for (const auto& q : sb.ep) v.push_back(q.second);
+                        std::sort(v.begin(), v.end()); sb.base = v[v.size() / 4];
+                    }
+                }
+                sb.lastCycle = r.second; sb.lastEp = be;
+            }
+            for (const auto& kv : lastDst) srcBase_[kv.first].dst = kv.second;
+        }
         auto diff = [](const std::vector<uint64_t>& cur, std::vector<uint64_t>& last, std::vector<uint64_t>& acc) {
             if (last.size() < cur.size()) last.resize(cur.size(), 0);
             if (acc.size() < cur.size()) acc.resize(cur.size(), 0);
@@ -1445,14 +1549,36 @@ private:
                 if (b && b->hasDramRules()) for (int l = 0; l < 8; ++l) cur[(size_t)i * 8 + (size_t)l] = b->dramLaneSlot(l);
             }
             diff(cur, loadLastBus_, L.bus);
+            /* (1.14.24) the buses' real backlog after this batch: the busiest lane's next free cycle past its last record */
+            if (!batch.empty()) {
+                uint64_t last = 0;
+                for (const auto& a : batch) last = std::max<uint64_t>(last, a.cycle);
+                double lag = -1.0;
+                for (int i = 0; i < n; ++i) {
+                    auto* b = dynamic_cast<gem5::ruby::garnet::BusArbiter*>(garnetNet_->getRouterAt(i));
+                    if (!b || !b->hasDramRules()) continue;
+                    for (int l = 0; l < b->dramLanes(); ++l) {
+                        const double f = b->dramLaneFree(l);
+                        lag = std::max(lag, std::max(0.0, f - (double)last));
+                    }
+                }
+                if (lag >= 0.0) busLag_ = std::max(0.0, lag);
+            }
         }
 #endif
+        if (late && !oldLateLoad_()) {   // (1.14.24): the late load's busiest link or segment service joins the modelled backlog
+            uint64_t m = 0;
+            for (uint64_t v : lateL.edge) m = std::max(m, v);
+            for (uint64_t v : lateL.seg) m = std::max(m, v);
+            loadBacklog_ += (double)fabToDev_(m);
+            lateBatches_++;
+        }
         futex_unlock(&epochLock_);
     }
     /* (load pricing) one epoch's controller step; epochLock_ held. acc: pair -> (sum of latencies, count) of the epoch, rewritten
      * to the published price when the epoch was overloaded. chargedFrom..chargedTo: the epochs back whose published prices
      * this epoch's accesses were charged. gain: the step's share of the distance to the equilibrium price. */
-    void priceStep_(uint64_t e, std::map<uint64_t, std::pair<uint64_t, uint64_t>>& acc, int chargedFrom, int chargedTo, double gain) {
+    void priceStep_(uint64_t e, std::map<uint64_t, std::pair<uint64_t, uint64_t>>& acc, int chargedFrom, int chargedTo, double gain, bool pub = false) {
         if (!loadPricing_ && !loadDbg_) return;
         static const bool dbg = (getenv("PIMID_DEBUG_CHECKS") != nullptr);
         const double T = (double)(epochDevCycles_ > 0 ? epochDevCycles_ : 1);   // device cycles
@@ -1485,24 +1611,113 @@ private:
          * include it although their own load is within capacity. An epoch is priced from the model while the backlog lasts. */
         const double backlogIn = loadBacklog_;
         loadBacklog_ = std::max(0.0, loadBacklog_ + u * T - T);
-        const bool cap = loadPricing_ && (u > kUCap || backlogIn > 0.05 * T);
+        bool cap = loadPricing_ && (u > kUCap || backlogIn > 0.05 * T);
+        /* (1.14.24) a bus the bottleneck: priced at the wait the accesses of the epoch that reads this table (two on) meet on it.
+         * A saturated bus's arrivals meet a queue as long as their wait (Little's law), so the price P leaves the bus the backlog
+         * it charges: the PEs' offered load sum_i s / (base_i + P) (s: the bus's column cycles per request; base_i: PE i's own
+         * cycle without its network wait, the lower quartile of its per-epoch estimates, every PE seen in the last 16 epochs:
+         * a PE a wait has parked offers its load again when it returns) moves the backlog the epoch begins with (S, the lanes' next free cycle past the drained records,
+         * carried through the epoch in between at the table it is charged) to P: sum_i s / (base_i + P) = 1 + (P - S) / T, one
+         * root, 0 when the bus keeps up at no wait. P is at most one epoch (a longer wait is charged by the next epochs' tables).
+         * A pair through that bus is published at its zero-load latency plus P times the share of its messages that are data
+         * bursts (the bus holds those only: a control message -- a read's request, a write's acknowledgement -- crosses its
+         * router but not its lanes, so the access pays the price once). A pair with no traffic in the epoch is published at no
+         * more than the epoch's price (a data pair through the priced bus at L0 + P): the wait an empty pair kept from an
+         * earlier epoch -- a flood's, a price since dropped -- is not the wait its next access meets. The backlog integrated from the
+         * epochs' loads (1.14.23) drifted from the lanes and its price, from the epoch's own utilisation, left the PEs 0.97 of
+         * the bus with a backlog that never drained. noc.det_price_integrated_backlog: as 1.14.23. */
+        double S = -1.0, Sp = -1.0;
+        bool busPriced = false;
+        int64_t bR = -1;
+        if (loadPricing_ && !oldBacklog_() && busLag_ >= 0.0) {
+            if (it != epochLoad_.end() && mBus > 0 && mBus >= mEdge && mBus >= mSeg && nreq > 0) {
+                const auto& bv = it->second.bus;
+                uint64_t bm = 0; size_t bi = 0;
+                for (size_t i = 0; i < bv.size(); ++i) if (bv[i] > bm) { bm = bv[i]; bi = i; }
+                busRouter_ = (int64_t)(bi / 8); busEpoch_ = (int64_t)e;
+                sEff_ = (double)fabToDev_(mBus) / (double)nreq;
+            }
+            if (busRouter_ >= 0 && (int64_t)e - busEpoch_ < 16 && sEff_ > 0.0) {
+                bR = busRouter_;
+                std::vector<double> bs;
+                for (const auto& kv : srcBase_) {
+                    const SrcBase& sb = kv.second;
+                    if (sb.base < 0.0 || sb.seen < 0 || (int64_t)e - sb.seen >= 16) continue;
+                    thread_local std::vector<uint32_t> path;
+                    if (!pathRouters_(kv.first, sb.dst, path) || std::find(path.begin(), path.end(), (uint32_t)bR) == path.end()) continue;
+                    bs.push_back(std::max(1.0, sb.base));
+                }
+                dbgLive_ = (double)bs.size(); dbgBase_ = 0.0; for (double b : bs) dbgBase_ += b; if (!bs.empty()) dbgBase_ /= (double)bs.size();
+                if (!bs.empty()) {
+                    auto dem = [&](double w) { double d = 0.0; for (double b : bs) d += sEff_ / (b + w); return d; };
+                    dbgDem0_ = dem(0.0);
+                    S = busLag_;
+                    double wNext = wch;   // the epoch in between (e + 1) is charged the table of e - 1
+                    if (e >= 1) { auto w1 = chargedWait_.find(e - 1); if (w1 != chargedWait_.end()) wNext = w1->second; }
+                    Sp = std::max(0.0, S + (dem(wNext) - 1.0) * T);
+                    auto f = [&](double p) { return dem(p) - 1.0 - (p - Sp) / T; };
+                    double P = 0.0;
+                    if (f(0.0) > 0.0) {
+                        if (f(T) > 0.0) P = T;
+                        else { double lo = 0.0, hi = T; for (int k = 0; k < 60; k++) { const double mid = 0.5 * (lo + hi); if (f(mid) > 0.0) lo = mid; else hi = mid; } P = hi; }
+                    }
+                    pi = P; cap = P > 0.0; busPriced = true;
+                }
+            }
+        }
         if (cap) { floodEpochs_.insert(e); while (floodEpochs_.size() > 256) floodEpochs_.erase(floodEpochs_.begin()); }
         double wsum = 0.0, wcnt = 0.0;
+        const std::unordered_map<uint64_t, uint32_t>* bdE = nullptr;
+        { auto q = busData_.find(e); if (q != busData_.end()) bdE = &q->second; }
         for (auto& kv : acc) {
             const uint64_t cn = kv.second.second;
             if (cn == 0) continue;
             const double mean = (double)kv.second.first / (double)cn;
             const double L0 = (double)l0Of_(kv.first, (uint32_t)mean);   // (a pair with no batch minimum yet: its mean, or its zero-load cost when lower)
             double price = mean;
-            if (cap && mean > L0 + pi) { price = L0 + pi; kv.second.first = (uint64_t)(price * (double)cn); }
+            bool onBus = false;
+            if (busPriced) {   // (1.14.24) a pair through the priced bus: each of its data bursts waits the price, its other messages do not
+                thread_local std::vector<uint32_t> path;
+                const uint32_t ps = (uint32_t)((kv.first >> 32) & 0x7fffffffu), pd = (uint32_t)(kv.first & 0xffffffffu);
+                onBus = pathRouters_(ps, pd, path) && std::find(path.begin(), path.end(), (uint32_t)bR) != path.end();
+                if (onBus) {
+                    double f = 0.0;
+                    if (bdE) { auto q = bdE->find(kv.first); if (q != bdE->end()) f = std::min(1.0, (double)q->second / (double)cn); }
+                    if (cap) { price = L0 + pi * f; kv.second.first = (uint64_t)(price * (double)cn); }
+                }
+            }
+            if (!onBus && cap && mean > L0 + pi) { price = L0 + pi; kv.second.first = (uint64_t)(price * (double)cn); }
             wsum += (price - L0) * (double)cn; wcnt += (double)cn;
+            if (pub && busLag_ >= 0.0 && !oldBacklog_()) { if (price > (double)idleFloor_(kv.first) + 0.5) heldPairs_.insert(kv.first); else heldPairs_.erase(kv.first); }
+        }
+        if (pub && busLag_ >= 0.0 && !oldBacklog_() && pairLat_) {   // (1.14.24) the held pairs with no traffic: at most the epoch's price
+            for (auto h = heldPairs_.begin(); h != heldPairs_.end(); ) {
+                if (acc.count(*h)) { ++h; continue; }
+                const uint32_t ps = (uint32_t)((*h >> 32) & 0x7fffffffu), pd = (uint32_t)(*h & 0xffffffffu);
+                const bool pc = (*h & kPairCtrlKey) != 0;
+                if (ps >= pairLatN_ || pd >= pairLatN_) { h = heldPairs_.erase(h); continue; }
+                auto& cell = pairLat_[pairIdx_(ps, pd, pc)];
+                const double cur = (double)cell.load(std::memory_order_relaxed);
+                const double L0 = (double)idleFloor_(*h);   // (1.14.24) the pair's lowest measured latency
+                double nv = std::min(cur, L0 + (cap ? pi : 0.0));
+                if (dbg) { static std::atomic<int> nIdle{0}; if (nIdle.fetch_add(1) < 400)
+                    fprintf(stderr, "IDLEPAIR epoch %llu pair %u->%u ctrl %d cur %.0f L0 %.0f formula %u cap %d pi %.0f nv %.0f\n", (unsigned long long)e, ps, pd, (int)pc, cur, L0,
+                            zeroLoad_(*h), (int)cap, pi, nv); }
+                if (busPriced && cap) {
+                    thread_local std::vector<uint32_t> pathH;
+                    if (pathRouters_(ps, pd, pathH) && std::find(pathH.begin(), pathH.end(), (uint32_t)bR) != pathH.end()) nv = pc ? L0 : L0 + pi;
+                }
+                cell.store((uint32_t)std::max(0.0, nv), std::memory_order_relaxed);
+                if (nv <= L0 + 0.5) h = heldPairs_.erase(h); else ++h;
+            }
         }
         chargedWait_[e] = nreq > 0 ? wsum / (double)nreq : (wcnt > 0.0 ? 2.0 * wsum / wcnt : 0.0);   // per access: summed over its messages, over the epoch's requests
         while (chargedWait_.size() > 64) chargedWait_.erase(chargedWait_.begin());
-        if (dbg) fprintf(stderr, "PRICE epoch %llu util %.2f cycle %.0f srcs %llu requests %llu charged %.0f pi %.0f %s published-excess %.0f cycles backlog %.2f epochs (link %.2f seg %.2f bus %.2f)\n", (unsigned long long)e, u, c,
+        if (dbg) fprintf(stderr, "PRICE epoch %llu util %.2f cycle %.0f srcs %llu requests %llu charged %.0f pi %.0f %s published-excess %.0f cycles backlog %.2f epochs (link %.2f seg %.2f bus %.2f) bus-lag %.2f projected %.2f epochs late-batches %llu bus-router %lld live %.0f base %.0f slot %.1f demand0 %.2f\n", (unsigned long long)e, u, c,
                          (unsigned long long)nsrc, (unsigned long long)nreq, wch, pi, cap ? "CAPPED" : (u > kUCap ? "overloaded-not-priced" : "within-capacity"), chargedWait_[e],
-                         loadBacklog_ / T, (double)fabToDev_(mEdge) / T, (double)fabToDev_(mSeg) / T, (double)fabToDev_(mBus) / T);
+                         loadBacklog_ / T, (double)fabToDev_(mEdge) / T, (double)fabToDev_(mSeg) / T, (double)fabToDev_(mBus) / T, S >= 0.0 ? S / T : -1.0, Sp >= 0.0 ? Sp / T : -1.0, (unsigned long long)lateBatches_, (long long)bR, dbgLive_, dbgBase_, sEff_, dbgDem0_);
         if (it != epochLoad_.end()) epochLoad_.erase(it);
+        busData_.erase(busData_.begin(), busData_.upper_bound(e));
     }
     /* (load pricing) true when epoch e's measured latencies are a flood's backlog (its load exceeded the bottleneck's capacity, or the
      * replay still carried the backlog of one): the DRAM replay does not price from such an epoch either. */
@@ -2012,6 +2227,33 @@ public:
         return dropped;
     }
     bool roiRebased() const { return roi_rebased_; }
+    /* (1.14.24) an ROI access's two messages, for the round trip's report: the request src -> dst on its class, the response
+     * dst -> src on its class (two = false: one data message both ways, the shared multi-rank log) */
+    void countRoiLegs(uint32_t s, uint32_t d, bool reqCtrl, bool respCtrl, bool two) {
+        if (!roiLegCnt_ || s >= pairLatN_ || d >= pairLatN_) return;
+        roiLegCnt_[pairIdx_(s, d, reqCtrl)].fetch_add(1, std::memory_order_relaxed);
+        if (two) roiLegCnt_[pairIdx_(d, s, respCtrl)].fetch_add(1, std::memory_order_relaxed);
+        else roiLegCnt_[pairIdx_(s, d, reqCtrl)].fetch_add(1, std::memory_order_relaxed);
+    }
+    /* (1.14.24) the ROI accesses' messages at their pairs' unloaded latencies, summed (device cycles): each message at its
+     * pair's group's lowest measured latency, the formula for a group never measured; a message within one node costs 0 */
+    double roiUnloadedSum() {
+        if (!roiLegCnt_) return 0.0;
+        const size_t NN = (size_t)pairLatN_ * pairLatN_;
+        double s = 0.0;
+        futex_lock(&epochLock_);
+        for (size_t i = 0; i < pairCells_(); ++i) {
+            const uint32_t n = roiLegCnt_[i].load(std::memory_order_relaxed);
+            if (!n) continue;
+            const bool c = i >= NN;
+            const size_t r = i % NN;
+            const uint32_t ps = (uint32_t)(r / pairLatN_), pd = (uint32_t)(r % pairLatN_);
+            if (ps == pd) continue;
+            s += (double)n * (double)measuredL0_((c ? kPairCtrlKey : 0) | ((uint64_t)ps << 32) | pd);
+        }
+        futex_unlock(&epochLock_);
+        return s;
+    }
 
     /* (1.14.21): the PE interface's side of the bus counters, both models: one message of kind dir (0 control, 1 read
      * data, 2 write data) crossed a node of `level`, making `flits` flits there. */

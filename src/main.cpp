@@ -3848,7 +3848,7 @@ static const char* kSchemaPaths[] = {
     "power.models.host_uncore_load", "power.host_uncore.load_w_per_mb_llc",   // (1.12.154): host uncore rise under load
     "power.models.coherence_directory", "power.models.nondram_array_system",   // 1.12.18
     "noc.single_path_as_link",   // (1.12.231): the detailed DRAM tree's two-attachment nodes as links
-    "noc.levels_from_part", "noc.bus_load_pricing", "noc.bus_line_bursts", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
+    "noc.levels_from_part", "noc.bus_load_pricing", "noc.bus_line_bursts", "noc.bus_wait_lagged", "noc.bus_wait_uniform", "noc.bus_refresh", "noc.det_price_integrated_backlog", "noc.det_late_load_next_epoch", "noc.det_unpriced_start", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
     "noc.fabric_clock_mhz",      // (1.12.236): the clock domain of the detailed DRAM tree's network
     "noc.mpi_pair_window_epochs",   // (1.12.237): thread-MPI per-pair pricing window, in epochs
     "power.models.passthrough_as_wire", "power.models.sharer_bits_from_children",   // 1.12.18
@@ -4515,6 +4515,7 @@ struct UnifiedConfig {
         double occ_ns = 0.0;                                // the time one data burst occupies the bus: nBL x tCK of the record's part
         int lanes = 1;                                      // independent copies of the bus (pseudo-channels)
         int burst_bits = 0;                                 // (1.14.23) the bits one data burst moves: the record's width of the level
+        double rfc_ns = 0.0, refi_ns = 0.0;                 // (1.14.24) the part's all-bank refresh (0: the standard defines none)
     };
     BusLevelRule bus_rule[7];
     /* (1.14.23): the data bursts one line message books on bus level lv: ceil(line bits / the bits one burst moves), the burst
@@ -4522,6 +4523,10 @@ struct UnifiedConfig {
      * Inside a chip (subarray .. chip) a wider pim.mc.chip_internal_width_bits widens the burst with the datapath.
      * noc.bus_line_bursts: one = one burst per message, as before. */
     std::string noc_bus_line_bursts = "auto";
+    bool noc_bus_wait_lagged = false;   // (1.14.24): true = the analytical bus wait table of 1.14.23 (the previous phase's mean wait)
+    bool noc_bus_wait_uniform = false;   // (1.14.24): true = every access through an analytical bus pays the bus's one wait, as 1.14.23
+    bool noc_bus_refresh = true;   // (1.14.24): every bus of both network models idle tRFC each tREFI (false: no refresh on the buses, as 1.14.23)
+    bool noc_det_old[3] = {false, false, false};   // (1.14.24): the detailed model's load pricing as 1.14.23: integrated backlog, late load in the next epoch, unpriced start
     /* (1.14.23): the chips a line spreads over in lock step on a level inside the chip: at a placement above the chip on a
      * standard with ranks of several chips (DDR3, DDR4, DDR5, LPDDR5), a PE's line moves rank-wide, each chip its share;
      * at a chip-split placement (SUBARRAY .. CHIP) every chip is its own and the line is all on one chip */
@@ -7613,6 +7618,7 @@ static void resolveBusLevels(UnifiedConfig& config, const std::string& tech) {
         out.lanes = std::max(1, bt.lanes);
         out.occ_ns = bt.burst_ck * tck_ns;
         out.burst_bits = bt.width_bits;   // (1.14.23)
+        if (bt.rfc_ck > 0 && bt.refi_ck > bt.rfc_ck) { out.rfc_ns = bt.rfc_ck * tck_ns; out.refi_ns = bt.refi_ck * tck_ns; }   // (1.14.24)
         config.bus_level[l] = true;
         config.bus_on = true;
         std::ostringstream o;
@@ -7965,7 +7971,10 @@ static bool dramHTreeBuilder(const std::string& tech,
             f << "bus " << lv << " rr " << cyc(R.gap_ns[0][0]) << " rw " << cyc(R.gap_ns[0][1]) << " wr " << cyc(R.gap_ns[1][0])
               << " ww " << cyc(R.gap_ns[1][1]) << " srr " << cyc(R.swgap_ns[0][0]) << " srw " << cyc(R.swgap_ns[0][1])
               << " swr " << cyc(R.swgap_ns[1][0]) << " sww " << cyc(R.swgap_ns[1][1]) << " lanes " << R.lanes << " occ " << cyc(R.occ_ns)
-              << " bursts " << config.busLineBursts(lv) << "\n";   // (1.14.23)
+              << " bursts " << config.busLineBursts(lv);   // (1.14.23)
+            if (config.noc_bus_refresh && R.rfc_ns > 0.0 && R.refi_ns > R.rfc_ns)   // (1.14.24): the part's all-bank refresh
+                f << " refi " << cyc(R.refi_ns) << " rfc " << cyc(R.rfc_ns);
+            f << "\n";
         }
     }
     for (auto& e : tree.intLinks) {
@@ -10428,7 +10437,9 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                      * VC per class a packet could not follow the one ahead of it on a link
                      * until that one's tail had freed the VC downstream, so back-to-back
                      * short packets ran far below the link rate. */
-                    if (!config.noc_vcs_user_set)     config.noc_vcs_per_vnet = 4;
+                    /* (1.14.24): 6 on a network with buses (3 per class): with 2, a bus level's line of 3-flit packets waited
+                     * one output-VC credit round trip every few packets (a 4/5 cadence on HBM3); noc.vcs_per_vnet: 4 as 1.14.23 */
+                    if (!config.noc_vcs_user_set)     config.noc_vcs_per_vnet = config.bus_on ? 6 : 4;
                     if (!config.noc_buffers_user_set) config.noc_buffers_per_vc = 2;
                     if (config.noc_vcs_per_vnet < 2) {
                         std::cerr << "[config] WARNING: noc.vcs_per_vnet="
@@ -10494,7 +10505,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                  * McPAT priced the analytical run's routers with 8 VCs per
                  * port against the detailed run's 4 for the same built tree
                  * (leakage 6.4x, energy per traversal 3.4x apart). */
-                if (!config.noc_vcs_user_set)     config.noc_vcs_per_vnet = 4;   // (1.12.233): as the detailed tree
+                if (!config.noc_vcs_user_set)     config.noc_vcs_per_vnet = config.bus_on ? 6 : 4;   // (1.12.233): as the detailed tree (1.14.24: 6 with buses)
                 if (!config.noc_buffers_user_set) config.noc_buffers_per_vc = 2;
                 if (config.noc_vcs_per_vnet < 2)  config.noc_vcs_per_vnet = 2;
             }
@@ -10902,6 +10913,9 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             out << "        busLanes" << lv << " = " << R.lanes << ";\n"
                 << "        busOcc" << lv << " = " << std::max(1L, fine(R.occ_ns)) << ";\n"
                 << "        busBursts" << lv << " = " << config.busLineBursts(lv) << ";\n";   // (1.14.23)
+            if (config.noc_bus_refresh && R.rfc_ns > 0.0 && R.refi_ns > R.rfc_ns)   // (1.14.24): the part's all-bank refresh
+                out << "        busRefi" << lv << " = " << fine(R.refi_ns) << ";\n"
+                    << "        busRfc" << lv << " = " << fine(R.rfc_ns) << ";\n";
         }
         {   // (1.14.23): what one line message books on each bus
             static const char* kLvN[7] = {"subarray", "bank", "bank_group", "chip", "rank", "channel", "system"};
@@ -10915,7 +10929,47 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             o << (config.noc_bus_line_bursts == "one" ? "; noc.bus_line_bursts: one (the run's YAML): one burst per message whatever its size, as before"
                                                      : "; noc.bus_line_bursts: auto: a line books one burst per burst width, each at the column spacing")
               << " [(1.14.23)]";
+            o << (config.noc_bus_wait_lagged ? "; analytical wait table: noc.bus_wait_lagged: true (the run's YAML): the previous phase's mean wait, as 1.14.23"
+                                             : "; analytical wait table: the larger of the queueing a phase met beyond its inherited backlog and the wait that leaves the bus the backlog it charges (noc.bus_wait_lagged: false)")
+              << " [(1.14.24)]";
+            o << (config.noc_bus_wait_uniform ? "; every access through a bus pays its one wait (noc.bus_wait_uniform: true), as 1.14.23"
+                                              : "; an access pays the bus's price and the queueing beyond it by its element's place in the last phase's queue (noc.bus_wait_uniform: false)")
+              << " [(1.14.24)]";
+            {   // (1.14.24): the refresh the analytical calendars book
+                double rfc = 0.0, refi = 0.0;
+                for (int lv = 0; lv < 7; ++lv) if (config.bus_level[lv] && config.bus_rule[lv].refi_ns > 0.0) { rfc = config.bus_rule[lv].rfc_ns; refi = config.bus_rule[lv].refi_ns; break; }
+                if (!config.noc_bus_refresh) o << "; analytical calendars: no refresh (noc.bus_refresh: false), as 1.14.23";
+                else if (refi > 0.0) o << "; analytical calendars: every bus idle tRFC " << rfc << " ns each tREFI " << refi
+                                       << " ns, the part's all-bank refresh, where the DRAM replay has it: the windows take the bus's capacity,"
+                                          " the waits the tables measure leave them out (the replay charges refresh's latency) (noc.bus_refresh: true)";
+                else o << "; analytical calendars: the part defines no all-bank refresh";
+                o << " [(1.14.24)]";
+            }
             std::cout << o.str() << std::endl;
+            std::cout << "[noc] virtual channels: " << config.noc_vcs_per_vnet << " per vnet"
+                      << (config.noc_vcs_user_set ? " (noc.vcs_per_vnet, the run's YAML)"
+                                                  : " on a network with buses, 3 per up/down class (noc.vcs_per_vnet: 4 as 1.14.23)")
+                      << " [(1.14.24)]" << std::endl;
+        }
+    }
+    if (config.noc_cycle_accurate) {   // (1.14.24): the detailed model's load pricing, and which parts run as 1.14.23
+        std::ostringstream o;
+        o << "[noc] detailed load pricing: a saturated bus priced at the wait the accesses that read the table meet, from each PE's"
+             " own cycle and the lanes' backlog carried to their epoch, paid on an access's data bursts, a pair with no traffic held"
+             " at no more than its epoch's price (noc.det_price_integrated_backlog: " << (config.noc_det_old[0] ? "true, as 1.14.23" : "false") << ");"
+             " a batch drained after its epoch was priced counted as backlog (noc.det_late_load_next_epoch: " << (config.noc_det_old[1] ? "true, as 1.14.23" : "false") << ");"
+             " the region's second epoch priced from its first (noc.det_unpriced_start: " << (config.noc_det_old[2] ? "true, as 1.14.23" : "false") << ") [(1.14.24)]";
+        std::cout << o.str() << std::endl;
+        if (config.bus_on) {   // (1.14.24): the refresh the detailed bus lanes keep
+            double rfc = 0.0, refi = 0.0;
+            for (int lv = 0; lv < 7; ++lv) if (config.bus_level[lv] && config.bus_rule[lv].refi_ns > 0.0) { rfc = config.bus_rule[lv].rfc_ns; refi = config.bus_rule[lv].refi_ns; break; }
+            std::ostringstream r;
+            r << "[noc] detailed bus lanes: ";
+            if (!config.noc_bus_refresh) r << "no refresh (noc.bus_refresh: false), as 1.14.23";
+            else if (refi > 0.0) r << "no data burst starts in the part's all-bank refresh (tRFC " << rfc << " ns each tREFI " << refi
+                                   << " ns, on the replay's clock), and a line waits rather than run into the next (noc.bus_refresh: true)";
+            else r << "the part defines no all-bank refresh";
+            std::cout << r.str() << " [(1.14.24)]" << std::endl;
         }
     }
     if (config.route_all_accesses)   // (1.12.258): and the analytical model's path inside a group: the port as Garnet carries it
@@ -25877,6 +25931,31 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
                           << "'; auto (a line message books one burst per burst width of the bus) or one (one burst per message)." << std::endl;
                 return 1;
             }
+        }
+        {   // (1.14.24): the detailed model's load pricing fixes, each with the behaviour of 1.14.23 behind its key (default off)
+            static const char* kKey[3] = {"det_price_integrated_backlog", "det_late_load_next_epoch", "det_unpriced_start"};
+            static const char* kEnv[3] = {"PIMID_DET_PRICE_INTEGRATED_BACKLOG", "PIMID_DET_LATE_LOAD_NEXT_EPOCH", "PIMID_DET_UNPRICED_START"};
+            for (int i = 0; i < 3; ++i)
+                if (root["noc"][kKey[i]] && yamlBool(root["noc"][kKey[i]], false, sc.pfx + "noc." + kKey[i])) {
+                    config.noc_det_old[i] = true;
+                    setenv(kEnv[i], "1", 1);
+                    std::cout << "[config] NOTE: noc." << kKey[i] << " = true: the detailed model's load pricing as 1.14.23 in this respect" << std::endl;
+                }
+        }
+        if (root["noc"]["bus_wait_uniform"] && yamlBool(root["noc"]["bus_wait_uniform"], false, sc.pfx + "noc.bus_wait_uniform")) {   // (1.14.24)
+            config.noc_bus_wait_uniform = true;
+            setenv("PIMID_BUS_WAIT_UNIFORM", "1", 1);
+            std::cout << "[config] NOTE: noc.bus_wait_uniform = true: every access through an analytical bus pays the bus's one wait, as 1.14.23" << std::endl;
+        }
+        if (root["noc"]["bus_refresh"] && !yamlBool(root["noc"]["bus_refresh"], true, sc.pfx + "noc.bus_refresh")) {   // (1.14.24)
+            config.noc_bus_refresh = false;
+            std::cout << "[config] NOTE: noc.bus_refresh = false: no refresh on the buses of either network model, as 1.14.23" << std::endl;
+        }
+        if (root["noc"]["bus_wait_lagged"] && yamlBool(root["noc"]["bus_wait_lagged"], false, sc.pfx + "noc.bus_wait_lagged")) {   // (1.14.24)
+            config.noc_bus_wait_lagged = true;
+            setenv("PIMID_BUS_WAIT_LAGGED", "1", 1);
+            std::cout << "[config] NOTE: noc.bus_wait_lagged = true: the analytical bus calendar charges the previous phase's mean booked wait,"
+                         " priced above the bus's capacity and half-weighted, as 1.14.23 (that mean holds the backlog the next phase drains)" << std::endl;
         }
         if (root["noc"]["bus_load_pricing"] && !yamlBool(root["noc"]["bus_load_pricing"], true, sc.pfx + "noc.bus_load_pricing")) {   // the analytical calendar's wait table from the measured load (default on)
             setenv("PIMID_BUS_LOAD_PRICING", "0", 1);

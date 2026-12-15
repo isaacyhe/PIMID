@@ -1939,6 +1939,11 @@ RamulatorWrapper::BusTimingCk RamulatorWrapper::getBusTiming(const std::string& 
     b.cwl = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "nCWL"));
     b.cs = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "nCS"));
     b.tck_ps = std::max(0, Ramulator::pimid_probe::liveTiming(sys, "tCK_ps"));
+    for (const char* k : {"nRFC", "nRFC1", "nRFCab"}) {   // (1.14.24): the all-bank refresh the replay issues
+        const int v = Ramulator::pimid_probe::liveTiming(sys, k);
+        if (v > 0) { b.rfc_ck = v; break; }
+    }
+    b.refi_ck = Ramulator::pimid_probe::liveTiming(sys, "nREFI");
     /* (1.14.21): the table's spacings are command to command; a bus grants DATA bursts. A read's data comes CL after its command,
      * a write's CWL after its: two bursts of different kinds are the table's spacing plus (the second's latency - the first's)
      * apart. Same-kind spacings are unchanged. Across ranks the data bus itself needs the burst and then tRTRS (nCS) before the

@@ -50,6 +50,7 @@ class BusArbiter : public Router {
         int occ = 0;     // the burst's own time on the bus: no burst starts sooner than this after the previous one
         int level = 0;   // the tree level of the bus (the debug trace's label)
         int bursts = 1;  // (1.14.23): the data bursts one line message books on the bus (ceil(line bits / the bits of one burst))
+        long refi = 0, rfc = 0;   // (1.14.24): the part's all-bank refresh, in network cycles: no burst in [k refi, k refi + rfc), k >= 1 (0: none)
     };
     /* debug trace (PIMID_DEBUG_CHECKS): the replay batch the grants belong to, and its base cycle in the device's clock */
     /* (1.14.21): each replay batch restarts the network's clock at 0, but the batches' spans overlap on the simulated axis (a
@@ -70,6 +71,15 @@ class BusArbiter : public Router {
     bool hasDramRules() const { return m_rules.on; }
     const DramCounters& dramCounters() const { return m_cnt; }
     uint64_t dramLaneSlot(int lane) const { return m_laneSlot[lane & 7]; }   // (load pricing) the column-rate cycles one lane has reserved, cumulative
+    /* (1.14.24, load pricing): the first device cycle a burst of the lane's last kind could start (its last burst plus its own
+     * spacing, on the simulated axis); 0 = no burst yet */
+    int dramLanes() const { return (int)m_lane.size(); }
+    double dramLaneFree(int lane) const {
+        if (lane < 0 || (size_t)lane >= m_lane.size() || !m_lane[(size_t)lane].valid) return 0.0;
+        const Lane& L = m_lane[(size_t)lane];
+        const int d = L.dir - 1;
+        return L.abs + (double)std::max(m_rules.gap[d][d], m_rules.occ) * s_ratio;
+    }
   private:
     struct Lane { bool valid = false; int dir = 0; int grp = 0; Tick start = 0; double abs = 0.0; };
     uint64_t m_lastBatch = 0;

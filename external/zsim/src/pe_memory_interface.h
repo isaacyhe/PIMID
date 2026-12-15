@@ -691,6 +691,12 @@ public:
     static inline thread_local bool trSet_ = false;
     void traceNote(uint64_t lat) { if (trSet_) { trSet_ = false; if (zinfo->dramReplay) zinfo->dramReplay->tracePe(trCore_, trSeq_, lat); } }
     static inline std::atomic<uint64_t> dbgN_{0}, dbgMd1_{0}, dbgBus_{0}, dbgNet_{0}, dbgRem_{0};   // debug trace: the terms of the access latency
+    /* (1.14.24) the ROI's accesses priced through the network (analytical, detailed), the analytical legs' unloaded round
+     * trip and the PE's local link both ways, summed (device cycles): the unloaded network round trip the [noc] line reports */
+    static inline std::atomic<uint64_t> l0AnaN_{0}, l0DetN_{0}, l0AnaNet_{0}, l0Loc_{0};
+    static inline std::atomic<uint64_t> dbgQAsk_{0}, dbgQGot_{0}, dbgQN_{0};
+    static inline std::atomic<uint64_t> dbgDN_{0}, dbgDNet_{0}, dbgDRem_{0}, dbgDTot_{0};   // debug trace: the detailed model's access latency terms (ROI)   // debug trace: the queueing above the price the tables asked and the accesses were charged (ROI)
+    static bool l0InRoi() { return zinfo->garnetNetwork && zinfo->garnetNetwork->roiRebased() && !zinfo->terminationConditionMet && !inTail(); }
     static void busFoldLocked(BusBook& bb) {
         GarnetNetwork* gn = zinfo->garnetNetwork;
         const bool dbg = pimid::debugChecks();
@@ -702,11 +708,18 @@ public:
             return x.seq < y.seq;
         });
         std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> acc;   // table key -> (sum of waits, bursts)
+        std::unordered_map<uint64_t, std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>>> accC;   // (1.14.24) the same by element
+        std::unordered_map<uint64_t, std::pair<double, double>> accK;   // (1.14.24) key -> (queueing the table asked, queueing charged)
         /* (bus load pricing, simulation: noc.bus_load_pricing, default on) per bus node and lane: the phase's bursts, the column
          * slots they asked for, the waits they were charged and the PEs that issued them */
-        struct NodeLoad { uint64_t n = 0, ask = 0, charged = 0; std::set<uint32_t> cores; };
+        struct NodeLoad { uint64_t n = 0, ask = 0, charged = 0; std::set<uint32_t> cores;
+                          uint64_t lastArrive = 0, lastOwn = 0; BusCalendar* cal = nullptr; BusRulesCk rules; };   // (1.14.24): the last arrival, its own slot, its calendar
         std::unordered_map<uint64_t, NodeLoad> load;
         static const bool loadPricing = []{ const char* d = getenv("PIMID_BUS_LOAD_PRICING"); return !(d && atoi(d) == 0); }();
+        /* (1.14.24) noc.bus_wait_lagged (default off): the table of 1.14.23 -- the previous phase's measured mean wait (priced
+         * above capacity), half-weighted. That mean holds the backlog earlier phases left, which the next phase's own lower
+         * demand drains: the bus idles while its accesses are charged the old queue (the calendar then rings: full, idle). */
+        static const bool lagged = []{ const char* d = getenv("PIMID_BUS_WAIT_LAGGED"); return d && atoi(d) != 0; }();
         for (const BusRec& r : bb.recs) {
             BusRulesCk rules;
             for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) {
@@ -715,20 +728,48 @@ public:
             }
             rules.lanes = std::max(1u, zinfo->hierarchy.busLanes[r.level]);
             rules.fine = (uint32_t)F;
+            rules.refi = zinfo->hierarchy.busRefi[r.level]; rules.rfc = zinfo->hierarchy.busRfc[r.level];   // (1.14.24)
             std::vector<BusCalendar>& cals = bb.nodes[r.node];
             if (cals.size() < rules.lanes) cals.resize(rules.lanes);
             uint64_t slot = 0, tRw = 0, tWr = 0, tRk = 0;
-            const uint64_t start = cals[r.lane < rules.lanes ? r.lane : 0].book(rules, r.arrive * F, r.dir, r.grp, r.dur, &slot, &tRw, &tWr, &tRk, r.nb);
+            const uint64_t start = cals[r.lane < rules.lanes ? r.lane : 0].book(rules, r.arrive * F, r.dir, r.grp, r.dur, &slot, &tRw, &tWr, &tRk, r.nb, r.org * (int64_t)F);
             const uint64_t wait = start - r.arrive * F;
+            /* (1.14.24): the wait the table measures is the booking's on a copy of the calendar with no refresh windows. The
+             * windows take the bus's capacity (its backlog, which the price follows); the latency refresh adds to an access
+             * is the DRAM replay's, which the access is charged already: measured here too, a lightly loaded bus charged it
+             * once per bus level on the path, and a cell bound by latency ran at 0.66 of its refresh bound. */
+            uint64_t waitT = wait;
+            if (rules.rfc > 0) {
+                std::vector<BusCalendar>& c0 = bb.nodesNoRf[r.node];
+                if (c0.size() < rules.lanes) c0.resize(rules.lanes);
+                BusRulesCk r0 = rules; r0.rfc = 0; r0.refi = 0;
+                uint64_t s0 = 0, a0 = 0, b0 = 0, k0 = 0;
+                waitT = c0[r.lane < rules.lanes ? r.lane : 0].book(r0, r.arrive * F, r.dir, r.grp, r.dur, &s0, &a0, &b0, &k0, r.nb) - r.arrive * F;
+            }
             if (dbg && shown[r.level & 7].fetch_add(1) < 600000)   // (1.14.21): debug-only: where the calendar put every burst
                 fprintf(stderr, "BUSTRACE ana L%d n%d lane%d t%.3f a%llu d%c g%d dur%.3f ch%.2f ph%llu c%u\n", (int)r.level, r.node, (int)r.lane,
                         (double)start / (double)F, (unsigned long long)r.arrive, r.dir ? 'W' : 'R', (int)r.grp, (double)r.dur / (double)F, (double)r.charged / (double)F,
                         (unsigned long long)bb.phase, r.core);
             std::pair<uint64_t, uint64_t>& q = acc[((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2) | r.dir];
-            q.first += wait; q.second++;
+            q.first += waitT; q.second++;
+            {
+                const uint64_t kk = ((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2) | r.dir;
+                auto& qc = accC[kk][r.core]; qc.first += waitT; qc.second++;
+                const auto wt = bb.wait.find(kk);   // the table this phase's accesses read (replaced after this loop)
+                if (wt != bb.wait.end()) {
+                    const auto pt = bb.price.find(kk);
+                    const double P0 = pt == bb.price.end() ? 0.0 : (double)pt->second;
+                    if ((double)wt->second > P0) {
+                        auto& k2 = accK[kk]; k2.first += (double)wt->second - P0; k2.second += std::max(0.0, (double)r.charged - P0);
+                        if (dbg && r.roi) { dbgQAsk_ += (uint64_t)((double)wt->second - P0); dbgQGot_ += (uint64_t)std::max(0.0, (double)r.charged - P0); dbgQN_++; }   // debug: mean preservation
+                    }
+                }
+            }
             if (loadPricing) {
                 NodeLoad& nl = load[(((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2)) >> 2];   // the table's key without the direction
                 nl.n++; nl.ask += std::max<uint64_t>(slot, r.dur); nl.charged += r.charged; nl.cores.insert(r.core);
+                if (r.arrive * F >= nl.lastArrive) { nl.lastArrive = r.arrive * F; nl.lastOwn = std::max<uint64_t>(slot, r.dur); }   // (1.14.24)
+                nl.cal = &cals[r.lane < rules.lanes ? r.lane : 0]; nl.rules = rules;
             }
             if (r.roi && gn) gn->noteBusBurst(r.level, r.node, r.dur, slot, tRw, tWr, tRk, wait);
         }
@@ -754,13 +795,166 @@ public:
                         (unsigned long long)(key >> 8), (unsigned long long)((key >> 2) & 0x3f), u, c, nl.cores.size(), wch, pi, (double)measured, (unsigned long long)F);
             return (uint32_t)std::min<double>((double)measured, pi);
         };
-        for (auto& kv : bb.wait) {   // each entry on its own: the order of the visits does not matter
-            auto f = acc.find(kv.first);
-            const uint32_t nw = (f == acc.end()) ? 0u : priceOf(kv.first, (uint32_t)(f->second.first / f->second.second));
-            kv.second = (kv.second + nw) / 2;
+        if (lagged || !loadPricing) {   // the table of 1.14.23 (noc.bus_wait_lagged), or the plain mean (noc.bus_load_pricing off)
+            for (auto& kv : bb.wait) {   // each entry on its own: the order of the visits does not matter
+                auto f = acc.find(kv.first);
+                const uint32_t nw = (f == acc.end()) ? 0u : priceOf(kv.first, (uint32_t)(f->second.first / f->second.second));
+                kv.second = (kv.second + nw) / 2;
+            }
+            for (auto& kv : acc)
+                if (!bb.wait.count(kv.first)) bb.wait[kv.first] = priceOf(kv.first, (uint32_t)(kv.second.first / kv.second.second)) / 2;
+            bb.recs.clear();
+            return;
         }
-        for (auto& kv : acc)
-            if (!bb.wait.count(kv.first)) bb.wait[kv.first] = priceOf(kv.first, (uint32_t)(kv.second.first / kv.second.second)) / 2;
+        /* (1.14.24): the wait the next phase's accesses are charged on a bus: the larger of
+         * (Q) the queueing the phase's arrivals met beyond the backlog the bus carried into it (the measured mean wait less
+         *     the mean of that backlog's fluid drain, max(0, S_in + (u - 1) t)), half-weighted into the table as before, and
+         * (P) the price at which the next phase leaves on the bus the backlog it charges: a saturated bus's arrivals meet a
+         *     queue as long as their wait (Little's law), so the next phase's offered load, s x sum over the elements of
+         *     lines / (base + P) (s the mean slot of a burst, an element's base its cycle between its blocks of accesses to this
+         *     bus less the wait it was charged, from its own arrivals; a block: the accesses it issued before the one ahead had
+         *     waited its charge, in flight together; lines: its mean accesses per block), must move the backlog S the calendar carries past the phase
+         *     to P: s x sum lines / (base + P) = 1 + (P - S) / T. One root (the left side falls, the right rises in P); 0 when
+         *     the bus keeps up at no wait. The price holds the bus at its capacity with no ringing: the next phase's own
+         *     lower demand is in it, so it does not charge a backlog that demand drains (the cause of 1.14.23's idle bus).
+         * With no backlog in and a bus that keeps up at no wait the table is the half-weighted measured mean of 1.14.21. */
+        const double T = (double)pimidPlDev() * (double)F;
+        auto meanB = [&](double S, double u) -> double {   // mean of max(0, S + (u - 1) t) over t in [0, T]
+            if (u >= 1.0) return S + (u - 1.0) * T / 2.0;
+            const double ts = S / (1.0 - u);
+            return ts >= T ? S - (1.0 - u) * T / 2.0 : S * ts / (2.0 * T);
+        };
+        const uint64_t ph = zinfo->numPhases;
+        auto priceOn = [&](uint64_t nlKey, double S, const std::vector<double>& bases, const std::vector<double>& lns) -> double {
+            auto sl = bb.slotOf.find(nlKey);
+            if (sl == bb.slotOf.end() || bases.empty()) return 0.0;
+            const double s = sl->second;
+            auto f = [&](double p) { double r = 0.0; for (size_t i = 0; i < bases.size(); i++) r += lns[i] / std::max(1.0, bases[i] + p); return s * r - 1.0 - (p - S) / T; };
+            if (f(0.0) <= 0.0) return 0.0;
+            double lo = 0.0, hi = std::max(8.0 * T, S + 2.0 * T);
+            if (f(hi) > 0.0) return hi;
+            for (int it = 0; it < 64; it++) { const double mid = 0.5 * (lo + hi); if (f(mid) > 0.0) lo = mid; else hi = mid; }
+            return hi;
+        };
+        /* the elements' bases from this phase's arrivals (records in time order; an element's earlier arrival on the bus and
+         * its charge are kept from phase to phase) */
+        std::unordered_map<uint64_t, std::map<uint32_t, std::pair<double, double>>> est;   // node-lane -> element -> (sum, count)
+        std::unordered_map<uint64_t, std::map<uint32_t, double>> estL;   // node-lane -> element -> lines summed over its blocks
+        for (const BusRec& r : bb.recs) {   /* an access issued sooner after its element's previous one than that one's charged
+                                             * wait did not wait for it: the two are in flight together (one block; an element with
+                                             * one access outstanding has every access a block of its own) */
+            const uint64_t nlk = (((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2)) >> 2;
+            auto& bk = bb.blk[nlk];
+            auto p = bk.find(r.core);
+            const uint64_t a = r.arrive * F;
+            if (p != bk.end()) {
+                BusBook::BlkSt& k = p->second;
+                if (a >= k.last && a - k.last < k.lastCharge) { k.lines++; k.last = a; k.lastCharge = r.charged; k.charge = std::max<uint64_t>(k.charge, r.charged); continue; }
+                const double e = (double)a - (double)k.start - (double)k.charge;   // block start to block start, less the wait it was charged
+                auto& q = est[nlk][r.core]; q.first += std::max(0.0, e); q.second += 1.0;
+                estL[nlk][r.core] += (double)k.lines;
+            }
+            BusBook::BlkSt& k = bk[r.core]; k.start = a; k.last = a; k.charge = r.charged; k.lastCharge = r.charged; k.lines = 1;
+        }
+        for (auto& kv : est)
+            for (auto& ce : kv.second) {
+                bb.base[kv.first][ce.first] = std::make_pair(ce.second.first / ce.second.second, ph);
+                bb.lines[kv.first][ce.first] = estL[kv.first][ce.first] / ce.second.second;
+            }
+        auto linesOf = [&](uint64_t nlk, uint32_t core) -> double {   // an element's mean lines per block (1: one access outstanding)
+            auto li = bb.lines.find(nlk); if (li == bb.lines.end()) return 1.0;
+            auto e = li->second.find(core); return e == li->second.end() ? 1.0 : std::max(1.0, e->second);
+        };
+        struct NodeNext { double sIn = 0, sOut = 0, u = 0, price = 0; bool have = false; };
+        std::unordered_map<uint64_t, NodeNext> nx;
+        for (auto& kv : load) {
+            const NodeLoad& nl = kv.second;
+            if (nl.n == 0) continue;
+            NodeNext& q = nx[kv.first];
+            q.have = true;
+            auto li = bb.lag.find(kv.first);
+            q.sIn = li == bb.lag.end() ? 0.0 : (double)li->second;
+            const uint64_t until = nl.cal ? nl.cal->busyUntil(nl.rules) : 0, end = nl.lastArrive + nl.lastOwn;
+            q.sOut = until > end ? (double)(until - end) : 0.0;
+            q.u = (double)nl.ask / T;
+            bb.slotOf[kv.first] = (double)nl.ask / (double)nl.n;
+            const double c = T * (double)nl.cores.size() / (double)nl.n, cb = std::max(1.0, c - (double)nl.charged / (double)nl.n);
+            std::vector<double> bases, lns;
+            const auto bi = bb.base.find(kv.first);
+            for (uint32_t core : nl.cores) {   // std::set: in element order
+                const auto e = bi == bb.base.end() ? decltype(bi->second.end()){} : bi->second.find(core);
+                bases.push_back((bi != bb.base.end() && e != bi->second.end()) ? e->second.first : cb);   // an element with no earlier arrival: the phase's mean
+                lns.push_back(linesOf(kv.first, core));
+            }
+            q.price = priceOn(kv.first, q.sOut, bases, lns);
+            bb.lag[kv.first] = (uint64_t)q.sOut;
+        }
+        /* a bus no access crossed this phase: its backlog drains a phase's worth, its price follows (the elements seen on it
+         * in the last 16 phases), its queueing part halves */
+        for (auto it = bb.lag.begin(); it != bb.lag.end(); ) {
+            if (nx.count(it->first)) { ++it; continue; }
+            NodeNext& q = nx[it->first];
+            q.sIn = (double)it->second;
+            q.sOut = q.sIn > T ? q.sIn - T : 0.0;
+            std::vector<double> bases, lns;
+            auto bi = bb.base.find(it->first);
+            if (bi != bb.base.end()) {
+                for (auto e = bi->second.begin(); e != bi->second.end(); ) {
+                    if (ph > e->second.second + 16) { e = bi->second.erase(e); continue; }
+                    bases.push_back(e->second.first); lns.push_back(linesOf(it->first, e->first)); ++e;
+                }
+            }
+            q.price = priceOn(it->first, q.sOut, bases, lns);
+            if (q.sOut > 0.0) { it->second = (uint64_t)q.sOut; ++it; } else it = bb.lag.erase(it);
+        }
+        auto setKey = [&](uint64_t key, uint32_t prevQ) {
+            auto f = acc.find(key);
+            auto q = nx.find(key >> 2);
+            uint32_t g = 0;
+            if (f != acc.end() && f->second.second) {
+                const uint32_t m = (uint32_t)(f->second.first / f->second.second);
+                const double fl = (q != nx.end() && q->second.have) ? meanB(q->second.sIn, q->second.u) : 0.0;
+                g = (uint32_t)std::max(0.0, (double)m - fl);
+                if (fl <= 0.0) g = m;   // no backlog in: the measured mean itself (1.14.21)
+            }
+            const uint32_t Q = (prevQ + g) / 2;
+            const double P = q != nx.end() ? q->second.price : 0.0;
+            bb.queue[key] = Q;
+            bb.wait[key] = (uint32_t)std::min(4294967295.0, std::max((double)Q, P));
+            /* (1.14.24): each element's place in this phase's queue (its mean booked wait over the bus's), for the queueing
+             * beyond the price its accesses pay next phase */
+            bb.price[key] = (uint32_t)std::min(4294967295.0, P);
+            double& kap = bb.kappa.emplace(key, 1.0).first->second;
+            {   // the correction: the queueing asked over the queueing charged, in this phase (a step at most x2 either way)
+                const auto kq = accK.find(key);
+                if (kq != accK.end() && kq->second.first > 0.0 && kq->second.second > 0.0)
+                    kap = std::min(4.0, std::max(0.25, kap * std::min(2.0, std::max(0.5, kq->second.first / kq->second.second))));
+            }
+            auto& shk = bb.share[key];
+            shk.clear();
+            auto ac = accC.find(key);
+            if (f != acc.end() && f->second.second && (double)f->second.first >= (double)F * (double)f->second.second && ac != accC.end() &&
+                f->second.second >= 2 * ac->second.size()) {   // a mean of a cycle or more, and two bursts an element: else every access the table's
+                const double mAll = (double)f->second.first / (double)f->second.second;
+                double nw = 0.0, nn = 0.0;
+                for (auto& ce : ac->second)
+                    if (ce.second.second) {
+                        const double sh = std::min(8.0, ((double)ce.second.first / (double)ce.second.second) / mAll);
+                        shk[ce.first] = (float)sh; nw += sh * (double)ce.second.second; nn += (double)ce.second.second;
+                    }
+                const double norm = nw > 0.0 ? nn / nw : 1.0;   // the clamp undone: a count-weighted mean of 1
+                for (auto& sv : shk) sv.second = (float)((double)sv.second * norm * kap);
+            }
+            if (dbg && shown[7].fetch_add(1) < 40000)
+                fprintf(stderr, "BUSTRACE ana table node %llu lane %llu dir %llu util %.3f backlog in %.0f out %.0f queueing %u price %.0f wait %u (fine units /%llu)\n",
+                        (unsigned long long)(key >> 8), (unsigned long long)((key >> 2) & 0x3f), (unsigned long long)(key & 3),
+                        q != nx.end() ? q->second.u : 0.0, q != nx.end() ? q->second.sIn : 0.0, q != nx.end() ? q->second.sOut : 0.0,
+                        Q, P, bb.wait[key], (unsigned long long)F);
+        };
+        std::vector<std::pair<uint64_t, uint32_t>> keys;
+        for (auto& kv : bb.wait) { auto qi = bb.queue.find(kv.first); keys.emplace_back(kv.first, qi == bb.queue.end() ? kv.second : qi->second); }
+        for (auto& kv : acc) if (!bb.wait.count(kv.first)) keys.emplace_back(kv.first, 0u);
+        for (auto& k : keys) setKey(k.first, k.second);
         bb.recs.clear();
     }
 
@@ -773,6 +967,11 @@ public:
         bb.phase = zinfo->numPhases;
         if (pimid::debugChecks()) {   // debug-only: the calendar's search bound, the latency terms, the elements' first and last arrivals
             fprintf(stderr, "BUSTRACE ana summary exhausted %llu maxIter %llu\n", (unsigned long long)BusCalendar::exhausted.load(), (unsigned long long)BusCalendar::maxIter.load());
+            if (dbgQN_.load()) fprintf(stderr, "BUSTRACE ana mean queueing over the price: bookings %llu asked %.3f charged %.3f cycles each (charged / asked %.4f)\n",
+                                       (unsigned long long)dbgQN_.load(), (double)dbgQAsk_.load() / dbgQN_.load() / (double)std::max(1u, zinfo->hierarchy.busFine),
+                                       (double)dbgQGot_.load() / dbgQN_.load() / (double)std::max(1u, zinfo->hierarchy.busFine), (double)dbgQGot_.load() / std::max<uint64_t>(1, dbgQAsk_.load()));
+            if (dbgDN_.load()) fprintf(stderr, "BUSTRACE det terms accesses %llu mean: network round trip %.2f, DRAM %.2f, sum with the local link %.2f cycles\n",
+                                       (unsigned long long)dbgDN_.load(), (double)dbgDNet_.load() / dbgDN_.load(), (double)dbgDRem_.load() / dbgDN_.load(), (double)dbgDTot_.load() / dbgDN_.load());
             const uint64_t n = dbgN_.load();
             if (n) fprintf(stderr, "BUSTRACE ana terms accesses %llu mean: M/D/1 %.2f, bus wait charged %.2f, network round trip %.2f, DRAM %.2f cycles\n", (unsigned long long)n,
                            (double)dbgMd1_.load() / n, (double)dbgBus_.load() / n, (double)dbgNet_.load() / n, (double)dbgRem_.load() / n);
@@ -780,6 +979,19 @@ public:
                 fprintf(stderr, "BUSTRACE ana core %u first %llu last %llu\n", kv.first, (unsigned long long)kv.second.first, (unsigned long long)kv.second.second);
         }
         futex_unlock(&bb.lock);
+        {   // (1.14.24) the unloaded network round trip of the ROI's accesses, as the pricing has it
+            const uint64_t nD = l0DetN_.load(), nA = l0AnaN_.load(), n = nD ? nD : nA;
+            const double ns = zinfo->freqMHz ? 1000.0 / (double)zinfo->freqMHz : 1.0;
+            if (n) {
+                const double net = nD ? zinfo->garnetNetwork->roiUnloadedSum() / (double)nD : (double)l0AnaNet_.load() / (double)nA;
+                const double loc = (double)l0Loc_.load() / (double)n;
+                printf("[noc] unloaded network round trip: %.2f ns mean over %llu ROI accesses (%s; the PE's local link both ways %.2f ns of it) [(1.14.24)]\n",
+                       (net + loc) * ns, (unsigned long long)n,
+                       nD ? "detailed: each of an access's two messages at the lowest latency its path group measured in the run, an idle pair's floor"
+                          : "analytical: the tier walk's two legs, the unloaded network latency of the pricing", loc * ns);
+                fflush(stdout);
+            }
+        }
     }
 
     /* (1.14.21): the access's messages cross the routers of the path to the unit. Counts them per level, for the report
@@ -824,17 +1036,36 @@ public:
             const uint32_t lanes = std::max(1u, zinfo->hierarchy.busLanes[lv]);
             const uint8_t ln = (uint8_t)(lane < lanes ? lane : 0);
             const uint8_t dir = isWr ? 1 : 0;
-            const auto w = bb.wait.find(((uint64_t)(uint32_t)r << 8) | ((uint64_t)ln << 2) | dir);
+            const uint64_t wkey = ((uint64_t)(uint32_t)r << 8) | ((uint64_t)ln << 2) | dir;
+            const auto w = bb.wait.find(wkey);
+            /* (1.14.24): the access pays the bus's price as every access does, and the queueing beyond it by its element's
+             * place in the queue of the phase the table comes from (an access at the head of a burst waits less than one at
+             * its tail): elements that arrive together leave apart, as in the detailed model, where an access's latency
+             * follows its place in the queue. noc.bus_wait_uniform: every access the bus's one wait, as 1.14.23. */
+            static const bool uniformWait = []{ const char* d = getenv("PIMID_BUS_WAIT_UNIFORM"); return d && atoi(d) != 0; }();
+            uint32_t wv = w != bb.wait.end() ? w->second : 0u;
+            if (!uniformWait && w != bb.wait.end()) {
+                const auto sh = bb.share.find(wkey);
+                if (sh != bb.share.end()) {
+                    const auto c = sh->second.find((uint32_t)req.srcId);
+                    if (c != sh->second.end()) {
+                        const auto pp = bb.price.find(wkey);
+                        const uint32_t P = pp == bb.price.end() ? 0u : pp->second;
+                        if (wv > P) wv = P + (uint32_t)std::lround((double)(wv - P) * (double)c->second);
+                    }
+                }
+            }
             const uint32_t nbursts = std::min(255u, std::max(1u, zinfo->hierarchy.busBursts[lv]));   // (1.14.23)
             if (!zinfo->terminationConditionMet)
                 bb.recs.push_back(BusRec{arrive, bb.seq[req.srcId]++, r, (uint32_t)req.srcId, std::max(1u, zinfo->hierarchy.busOcc[lv]),
-                                         (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, w != bb.wait.end() ? w->second : 0u, (uint8_t)nbursts});
+                                         (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, wv, (uint8_t)nbursts,
+                                         busReplayOrigin((uint32_t)req.srcId, req.cycle)});
             if (pimid::debugChecks()) {
                 auto& fl = bb.firstLast[(uint32_t)req.srcId];
                 if (!fl.first || arrive < fl.first) fl.first = arrive;
                 if (arrive > fl.second) fl.second = arrive;
             }
-            if (w != bb.wait.end()) delay += (w->second + F / 2) / F;
+            if (w != bb.wait.end()) delay += (wv + F / 2) / F;
             /* (1.14.23): the line's own later bursts are not charged here: each crosses the bus while the bank reads the next
              * column, and the DRAM replay already times the line's column reads; they occupy the bus (the calendar's spacing) */
         }
@@ -1078,6 +1309,15 @@ public:
         const uint64_t pl = pimidPlDev() > 0 ? pimidPlDev() : 10000;
         return (uint64_t)zinfo->numPhases * pl + (coreCycle % pl);
     }
+    /* (1.14.24): the access's cycle less the stamp its DRAM replay record takes (the axis the replay's refresh runs on): the
+     * analytical bus calendars put the part's refresh windows where the replay has them. 0 with no replay. */
+    static int64_t busReplayOrigin(uint32_t src, uint64_t cycle) {
+        if (!zinfo->dramReplay || !zinfo->hierarchy.dramEpochReplay) return 0;
+        const bool cut = zinfo->dramReplay->cutMode();
+        if (cut && !zinfo->hierarchy.mpiNocBaselined) return 0;
+        const uint64_t st = cut ? cutRoiRel(src, cycle) : phaseStampDev(cycle);
+        return (int64_t)cycle - (int64_t)st;
+    }
     static uint64_t phaseStamp(uint64_t coreCycle) {
         uint32_t pl = pimidEpochPl() > 0 ? pimidEpochPl() : 10000;
         // Stamp on numPhases -- THE SAME counter that gates batch claims -- not
@@ -1300,7 +1540,8 @@ public:
             BusBook& bb = BusBook::get();
             futex_lock(&bb.lock);
             for (auto& kv : bb.nodes) for (auto& c : kv.second) c.clear();
-            bb.recs.clear(); bb.wait.clear();
+            for (auto& kv : bb.nodesNoRf) for (auto& c : kv.second) c.clear();
+            bb.recs.clear(); bb.wait.clear(); bb.share.clear(); bb.price.clear(); bb.kappa.clear();
             futex_unlock(&bb.lock);
         }
         wb_.clear(); wbByDone_.clear(); wbLines_.clear(); wbBank_.clear();
@@ -1729,6 +1970,12 @@ public:
                             const uint64_t eL = (uint64_t)(pimidEpochPl() > 0 ? pimidEpochPl() : 10000) * (E > 0 ? E : 1);
                             const uint64_t k = cutRoiRel(req.srcId, req.cycle) / eL;
                             fe = (k >= kNocReadLagEpochs) ? (int64_t)(k - kNocReadLagEpochs) : -1;
+                            /* (1.14.24) the region's first epochs: an access of epoch 1 reads epoch 0 once that is
+                             * published (published at the phase barriers only: the same for every thread order), so one
+                             * epoch, not two, runs at the latencies the region began with before the price reaches
+                             * it. noc.det_unpriced_start: both, as 1.14.23. */
+                            static const bool oldStart = []{ const char* d = getenv("PIMID_DET_UNPRICED_START"); return d && atoi(d) != 0; }();
+                            if (!oldStart && k >= 1 && k < kNocReadLagEpochs) fe = (int64_t)(k - 1);
                         }
                         /* (control messages): each leg at its own class's pair latency
                          * (the request src -> dst, the response dst -> src) */
@@ -1763,6 +2010,7 @@ public:
                     if (!legResp) legResp = zinfo->hierarchy.nocAvgOneWayLatency;
                     networkLat = legReq + legResp;   // request leg + response leg (control messages)
                 }
+                if (l0InRoi()) { l0DetN_++; l0Loc_ += 2 * localLinkLat_; gn->countRoiLegs(srcNode, dstNode, reqCtrl, ctrlMsgs && isWr, ctrlMsgs); }   // (1.14.24)
                 if (deferBank) {   // (1.12.258): the bank at the request's arrival
                     remoteLat = localAccessLatency(req, &byReplay, req.cycle + legReq);
                     countWire();
@@ -1774,6 +2022,7 @@ public:
                     gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);
 
                 uint32_t totalLat = networkLat + remoteLat + 2 * localLinkLat_;
+                if (pimid::debugChecks() && l0InRoi()) { dbgDN_++; dbgDNet_ += networkLat; dbgDRem_ += remoteLat; dbgDTot_ += totalLat; }   // debug trace
                 // DRAM channel bandwidth bottleneck (accuracy fix): the H-tree
                 // Garnet replays accesses at their original (load-spread) cycles
                 // and resets per drain, so it never models the SHARED DRAM
@@ -1895,6 +2144,7 @@ public:
              * is left alone. */
             // One-way = hierarchy traversal (serialisation included per tier); RTT = 2x
             uint32_t networkLat = 2 * hierLat;
+            if (zinfo->hierarchy.busMask && l0InRoi()) { l0AnaN_++; l0AnaNet_ += networkLat; l0Loc_ += 2 * localLinkLat_; }   // (1.14.24)
             uint32_t nocContentionLat = networkContentionLatency();
             if (zinfo->hierarchy.busMask) {   // (1.14.21): the DRAM's shared buses, one calendar each (their waiting, like the M/D/1 term, is overlapped by the MLP)
                 const uint32_t md1 = nocContentionLat;

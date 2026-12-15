@@ -272,6 +272,10 @@ def parse_log(path):
             m = re.search(r'(\d+) bus constraint\(s\) above the bank tier removed,\s*(\d+) kept', ln)
             if m:
                 L['replay_removed'] = (int(m.group(1)), int(m.group(2)))
+        elif ln.startswith('[noc] unloaded network round trip:') and 'l0_network_ns' not in L:   # (1.14.24)
+            m = re.match(r'\[noc\] unloaded network round trip: ([0-9.]+) ns mean over (\d+) ROI accesses \((detailed|analytical)', ln)
+            if m:
+                L['l0_network_ns'] = (float(m.group(1)), int(m.group(2)), m.group(3))
         elif 'host_on_levels' in ln and 'host_on_levels' not in L:
             L['host_on_levels'] = bool(re.search(r'host_on_levels\W+(true|on|yes|1)\b', ln, re.I))
     return L
@@ -537,8 +541,9 @@ def wire_from_table(std, level, kind, part):
 # summary builder
 # ----------------------------------------------------------------------------------------------------------------------
 def pattern_from_name(cell_name):
-    """The pattern token a cell name ends in: *_samebg, *_samebg_w, *_samebg_rw, *_diffbg, *_rank2, *_random."""
-    m = re.match(r'^.*?_(samebg|diffbg|rank2|rankall|random)(_w|_rw)?(_t\d+)?$', cell_name)
+    """The pattern token a cell name ends in: *_samebg, *_samebg_w, *_samebg_rw, *_diffbg, *_rank2, *_random, optionally
+    followed by a load point (_t<think>) and the lines each operation moves (_i<N>, the benchmark's --inflight)."""
+    m = re.match(r'^.*?_(samebg|diffbg|rank2|rankall|random)(_w|_rw)?(_t\d+)?(_i\d+)?$', cell_name)
     if not m:
         return None
     return m.group(1) + (m.group(2) or '')
@@ -664,6 +669,13 @@ def build_summary(cell_dir, window_us=20.0, window_clock='done', steady_from_cyc
     else:
         S['run_time_ns'] = None
         notes.append('run_time_ns: needs both the cycle count and the PE clock (no "Cores: N @ F MHz" line)')
+    # --- (1.14.24) the unloaded network round trip the pricing charges an access (both legs and the PE's local link) ---
+    if L.get('l0_network_ns'):
+        S['l0_network_ns'] = L['l0_network_ns'][0]
+        S['l0_network_source'] = '%s pricing, mean over %d ROI accesses' % (L['l0_network_ns'][2], L['l0_network_ns'][1])
+    else:
+        S['l0_network_ns'] = None
+        notes.append('l0_network_ns: no "[noc] unloaded network round trip" line in the log (a build before 1.14.24, or no bus level)')
     if cyc is not None and L.get('stats_elapsed') and L['stats_elapsed'] != cyc:
         notes.append('run_time_cycles %d differs from the %d ROI cycles the bus statistics were taken over' %
                      (cyc, L['stats_elapsed']))

@@ -157,6 +157,14 @@ $(OUT)vector_add$(SUBDIRARG)/vector_add_i32_pum_mpi: $(BENCHDIR)vector_add/vecto
 CPP_KERNELS := hash_map linked_list
 CPP_BINS := $(foreach k,$(CPP_KERNELS),$(OUT)$(k)$(SUBDIRARG)/$(k) $(OUT)$(k)$(SUBDIRARG)/$(k)_omp)
 .PHONY: cppk
+
+# (1.14.24) the shared-bus microbenchmark of the bus check (scripts/README_bus_summary.md): C++17, x86-64 guest
+BUSMB_BIN := $(OUT)bus_mb$(SUBDIRARG)/bus_mb
+.PHONY: busmb
+busmb: $(BUSMB_BIN)
+$(BUSMB_BIN): $(BENCHDIR)bus_mb/bus_mb.cpp $(KERNEL_HDRS)
+	@mkdir -p $(OUT)bus_mb$(SUBDIRARG)
+	$(CXX) $(subst -std=c++11,-std=c++17,$(CXXFLAGS)) -o $@ $< $(LDFLAGS)
 cppk: $(CPP_BINS)
 define CPP_RULE
 $(OUT)$(1)$(SUBDIRARG)/$(1): $(BENCHDIR)$(1)/$(1).cpp $(KERNEL_HDRS)

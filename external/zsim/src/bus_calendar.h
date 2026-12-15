@@ -7,7 +7,10 @@
  * node (and per lane: independent pseudo-channels); a burst books the first start at or after its arrival that keeps
  * the rule to its neighbours on both sides, so a request that reaches the bus out of time order is placed where it fits,
  * as the SRAM/NVM group's bus does (PEMemoryInterface::busBook). The rule values are the detailed model's: the part's
- * timing table, in cycles of this model's clock.
+ * timing table, in cycles of this model's clock. (1.14.24) The part's all-bank refresh leaves every bus idle for tRFC
+ * each tREFI, on the clock the DRAM replay refreshes on (noc.bus_refresh: false: none, as 1.14.23). The windows
+ * take the bus's capacity; the waits the wait tables measure come from a copy of the calendar without them, since the
+ * replay already charges an access the latency refresh adds.
  */
 #ifndef PIMID_BUS_CALENDAR_H_
 #define PIMID_BUS_CALENDAR_H_
@@ -25,6 +28,7 @@ struct BusRulesCk {
     uint32_t swgap[2][2] = {{0, 0}, {0, 0}};
     uint32_t lanes = 1;
     uint32_t fine = 1;   // the calendar's time unit: 1/fine of a device cycle (gap, swgap, the bursts and every time booked are in it)
+    uint64_t refi = 0, rfc = 0;   // (1.14.24) the part's all-bank refresh: no burst in [k refi, k refi + rfc) (0: none)
 };
 
 class BusCalendar {
@@ -50,7 +54,7 @@ class BusCalendar {
      * Returns its start. slot: the cycles its own column spacing reserves; turnRw / turnWr / turnRank: the cycles a
      * read-to-write, write-to-read or rank switch from the burst before it added to the stream. */
     uint64_t book(const BusRulesCk& r, uint64_t t, int dir, int grp, uint32_t dur,
-                  uint64_t* slot, uint64_t* turnRw, uint64_t* turnWr, uint64_t* turnRank, uint32_t nb = 1) {
+                  uint64_t* slot, uint64_t* turnRw, uint64_t* turnWr, uint64_t* turnRank, uint32_t nb = 1, int64_t org = 0) {
         if (nb < 1) nb = 1;
         if (nb > 255) nb = 255;
         while (!s_.empty() && s_.begin()->first + 8192ull * r.fine < t) s_.erase(s_.begin());
@@ -69,6 +73,14 @@ class BusCalendar {
                 const Slot me = {dur, (uint8_t)dir, (uint8_t)grp, (uint8_t)nb};
                 const uint64_t e = s + spacing(r, me, nx->second.dir, nx->second.grp, nx->second.dur);
                 if (e > nx->first) { s = nx->first; continue; }
+            }
+            if (r.rfc > 0 && r.refi > r.rfc && (int64_t)s >= org) {   /* (1.14.24): the refresh windows, on the replay's clock (org: the
+                                                                        * access's cycle less its replay stamp): the line starts after one
+                                                                        * and ends before the next; the first at one tREFI */
+                const uint64_t rel = (uint64_t)((int64_t)s - org), w = (rel / r.refi) * r.refi;
+                if (w > 0 && rel < w + r.rfc) { s += w + r.rfc - rel; continue; }
+                const uint64_t occ = (uint64_t)dur + (uint64_t)(nb - 1) * std::max<uint64_t>(1, std::max<uint64_t>(r.gap[dir][dir], dur));
+                if (rel + occ > w + r.refi) { s += w + r.refi + r.rfc - rel; continue; }
             }
             break;
         }
@@ -94,6 +106,12 @@ class BusCalendar {
         return s;
     }
     void clear() { s_.clear(); }
+    /* (1.14.24): the first cycle a burst of the last-booked kind could start after everything booked (0: nothing booked) */
+    uint64_t busyUntil(const BusRulesCk& r) const {
+        if (s_.empty()) return 0;
+        auto l = std::prev(s_.end());
+        return l->first + spacing(r, l->second, l->second.dir, l->second.grp, l->second.dur);
+    }
 };
 
 /* one data burst an element's access put on a bus, recorded when the access is priced and booked at the phase's end */
@@ -107,11 +125,13 @@ struct BusRec {
     bool roi;           // after roi_begin: counted in the report
     uint32_t charged;   // the wait the access was charged for this bus (the table's), for the debug trace
     uint8_t nb = 1;     // (1.14.23): the data bursts the line books on this bus
+    int64_t org = 0;    // (1.14.24): the access's cycle less the stamp its DRAM replay record takes (the refresh windows' origin)
 };
 
 /* The calendars of every bus node of the run, by tree router id, shared by the elements' interfaces under one lock.
  * Deterministic whatever the host's thread order: an access reads the wait of the bus it crosses from a table that changes
- * only when a phase ends (the previous phase's mean wait per node, lane and direction, half-weighted into the table), and
+ * only when a phase ends (1.14.24: the larger of the half-weighted queueing the phase met beyond its backlog and the price
+ * at which the next phase leaves the backlog it charges; noc.bus_wait_lagged: the previous phase's mean wait), and
  * puts its burst in the phase's record list. The first access of the next phase books the list, sorted by (arrival, element,
  * count), into the calendars in time order and rebuilds the table -- all accesses of the phase are done by then: the
  * phase barrier. */
@@ -119,8 +139,32 @@ class BusBook {
   public:
     lock_t lock;
     std::unordered_map<int, std::vector<BusCalendar>> nodes;
+    std::unordered_map<int, std::vector<BusCalendar>> nodesNoRf;   /* (1.14.24) the same bookings with no refresh windows: the waits the
+                                                                     * tables measure (the replay charges refresh's latency) */
     std::vector<BusRec> recs;
     std::unordered_map<uint64_t, uint32_t> wait;   // (node, lane, direction) -> the wait an access is charged
+    /* (1.14.24): what the table's price needs, per bus node and lane: the backlog its calendar carried past the last folded
+     * phase; per element, the element's own cycle between its accesses to the bus less the wait it was charged (its base:
+     * from its arrivals, with the phase it was last seen) and its last arrival and charge; the mean slot of a burst. Per
+     * table entry the queueing part of the wait (the half-weighted measured wait beyond the backlog). */
+    std::unordered_map<uint64_t, uint64_t> lag;
+    std::unordered_map<uint64_t, std::map<uint32_t, std::pair<double, uint64_t>>> base;
+    std::unordered_map<uint64_t, double> slotOf;
+    /* (1.14.24) per element its current block (accesses each issued before the one ahead of it had waited its charge: in
+     * flight together) and its mean lines per block */
+    struct BlkSt { uint64_t start = 0, last = 0, charge = 0, lastCharge = 0; uint32_t lines = 0; };
+    std::unordered_map<uint64_t, std::map<uint32_t, BlkSt>> blk;
+    std::unordered_map<uint64_t, std::map<uint32_t, double>> lines;
+    std::unordered_map<uint64_t, uint32_t> queue;
+    /* (1.14.24) an element's place in the bus's queue: its mean booked wait on the bus over the bus's mean, in the phase the
+     * table comes from (key -> element -> share; an element not seen there: 1), and the part of the wait every access pays
+     * alike (the price) */
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, float>> share;
+    std::unordered_map<uint64_t, uint32_t> price;
+    /* (1.14.24) the bus's correction of the shares: the queueing the phase's accesses were to pay over what they paid (an
+     * element with a small share issues more accesses, so the mean charge per access falls below the table's); the next
+     * phase's shares are scaled by it, so the queueing charged per access is the table's in the mean */
+    std::unordered_map<uint64_t, double> kappa;
     std::unordered_map<uint32_t, uint64_t> seq;    // element -> records so far
     std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> firstLast;   // debug trace: element -> first and last arrival booked
     uint64_t phase = ~0ull;

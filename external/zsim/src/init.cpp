@@ -724,6 +724,10 @@ static void InitSystem(Config& config) {
                 zinfo->hierarchy.busOcc[lv] = config.get<uint32_t>(okey, 1);
                 char bkey[96]; snprintf(bkey, sizeof(bkey), "sys.hierarchy.busBursts%d", lv);   // (1.14.23)
                 zinfo->hierarchy.busBursts[lv] = std::max(1u, config.get<uint32_t>(bkey, 1));
+                char rkey[96]; snprintf(rkey, sizeof(rkey), "sys.hierarchy.busRefi%d", lv);   // (1.14.24)
+                zinfo->hierarchy.busRefi[lv] = config.get<uint32_t>(rkey, 0);
+                snprintf(rkey, sizeof(rkey), "sys.hierarchy.busRfc%d", lv);
+                zinfo->hierarchy.busRfc[lv] = config.get<uint32_t>(rkey, 0);
             }
         }
         zinfo->hierarchy.channelsPerSystem = config.get<uint32_t>("sys.hierarchy.channelsPerSystem", 1);

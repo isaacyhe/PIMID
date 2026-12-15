@@ -16,6 +16,23 @@ python3 scripts/bus_summary.py CELL_DIR --no-write          # print the JSON (on
 Exit status: 0 all good, 1 at least one CHK-XX, 2 a cell could not be read.
 Output is deterministic: sorted keys, floats rounded to 6 decimals, no time stamps, no absolute paths.
 
+## The microbenchmark
+
+The cells run `benchmarks/pim_kernels/bus_mb/bus_mb` (x86-64 guest; `make -C benchmarks/pim_kernels busmb` rebuilds it).
+One streaming thread per processing element drives the target units of the pattern; its source comment gives every
+option and the rule that rebuilds each stream's address and command trace from the `BUSMB_PARAMS` and `BUSMB_LAYOUT`
+lines it prints.
+
+- `--active N` streams, each with `--ops N` operations, `--think K` register-only operations between two of them.
+- `--inflight N` (1.14.24; a power of two up to `--lines`, default 1): the lines one operation moves. With 1 an
+  operation is one blocking load or store (an ALU element keeps one request outstanding), the benchmark of 1.14.21.
+  With N > 1 an operation moves N consecutive lines of the target's data page through the element's scratchpad DMA
+  engine, which issues them one per memory-interface issue gap: a stream keeps up to N lines in flight and waits for
+  the last. The run then prints `BUSMB_INFLIGHT lines_per_op=N lines_total=...`. It needs the engine
+  (`pim.pe.spm_bytes` > 0 with room for N lines, `pim.pe.spm_staging: dma`, both defaults) and stops with
+  `BUSMB_ERROR` without it. A block is N lines of one bank and row, so the pattern changes with N as well as the
+  concurrency: keep the lines per stream (`ops x N`) fixed when comparing N.
+
 ## Inputs (per cell folder)
 
 | file | use |
@@ -35,7 +52,15 @@ Top level: `schema_version`, `cell`, `release` (version in the log), `commit` (h
 level is a bus, else `router`), `flit_bits` (the NoC flit size in the log), `link_width_bits` (a run-wide setting; null
 when the run has none: use `levels[].link_width_bits`), `pattern`, `pattern_raw`, `mix`, `pe_count`, `placement`,
 `run_time_cycles` (the last `[roi] run time` line; for "A -> B cycles" it is B), `run_time_ns`, `driven_level`,
-`driven_ratio`, `levels`, `notes`.
+`driven_ratio`, `l0_network_ns`, `l0_network_source`, `levels`, `notes`.
+
+`l0_network_ns` (1.14.24): the unloaded network round trip of the ROI's accesses, mean over them, from the log's
+`[noc] unloaded network round trip` line: detailed backend, each access's request and response at the lowest latency
+a message of its path group measured in the run (the pairs of one message class with the same zero-load formula value
+and the same number of DRAM buses on the path; an idle pair's floor); analytical backend, the tier walk's two legs. Both include the element's local link both
+ways. `l0_network_source` names the backend. Null (with a note) when the log has no such line. Subtracting it from a
+row's charged latency does not give the row's DRAM time: the charged latency is not paired with the row's own
+completion (`t_done_ns`).
 
 `levels[]`, innermost first (levels with a statistics line or a bus rule line):
 
@@ -73,6 +98,7 @@ router), it is null. It never falls back to the highest ratio. `driven_ratio` = 
 
 `pattern` is one of `sameBG_rd, diffBG_rd, sameBG_wr, sameBG_rw, rank2_rd, random_rd, other`; `pattern_raw` keeps the
 name it was read from. Order of sources: the config's header token, then the cell name (any name ending in the token,
+optionally followed by a load point `_t<think>` and the lines each operation moves `_i<N>`, the benchmark's `--inflight`;
 for example `dq4_ddr4_det_samebg`, `ex_hbm2_det_samebg_rw`, `dbg_mx_ddr5_det_rank2`), then the target geometry with the
 `--mix` letters. A disagreement with the geometry is noted.
 

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -219,12 +220,23 @@ BusArbiter::dramGate(int inport, int invc)
     int dir, grp, lane;
     if (!dramTag(f, dir, grp, lane)) return true;
     if (burstsStarted(f, m_rules.bursts) == 0) return true;   // (1.14.23): a flit inside a burst is not held
+    const double nowAbs = (double)s_base + (double)curTick() * s_ratio;
+    const int b = dir - 1;
+    if (m_rules.rfc > 0 && m_rules.refi > m_rules.rfc) {   /* (1.14.24): the part's all-bank refresh, on the replay's clock (the
+                                                            * batch's axis): no burst starts in a window, and a line's first
+                                                            * burst waits when the line would run into the next one */
+        const double R = (double)m_rules.refi * s_ratio, C = (double)m_rules.rfc * s_ratio;
+        const double k = std::floor((nowAbs + 1e-6) / R), w = k * R;
+        if (k >= 1.0 && nowAbs + 1e-6 < w + C) return false;
+        const bool head = (f->get_type() == HEAD_ || f->get_type() == HEAD_TAIL_);
+        const double line = (double)m_rules.bursts * (double)std::max(m_rules.gap[b][b], m_rules.occ) * s_ratio;
+        if (head && nowAbs + line > w + R + 1e-6) return false;
+    }
     const Lane& L = m_lane[(size_t)lane];
     if (!L.valid) return true;
-    const int a = L.dir - 1, b = dir - 1;
+    const int a = L.dir - 1;
     int need = std::max(m_rules.gap[a][b], m_rules.occ);   // (1.14.21): never inside the previous burst
     if (grp != L.grp && grp != 0 && L.grp != 0 && m_rules.swgap[a][b] > need) need = m_rules.swgap[a][b];
-    const double nowAbs = (double)s_base + (double)curTick() * s_ratio;
     return nowAbs + 1e-6 >= L.abs + (double)need * s_ratio;
 }
 
