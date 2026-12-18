@@ -689,8 +689,12 @@ the capacity of whole-cycle spacings (333, 250); the report prints its totals in
   reads; they add occupancy, which the next lines wait for. `one` books one burst per message whatever its size, as before
   1.14.23. The run prints the bursts per level in its `[bus] data bursts per 64-B line message` line.
 - *Order of service:* a bus does **not** serve first come, first served, in either model. The detailed arbiter grants one flit
-  per cycle round-robin over its input ports (and over the virtual channels of a port) and holds the first flit of a burst until
-  the spacing allows it; a burst of another port that is allowed goes first. The analytical calendar books each burst in the
+  that starts a burst per cycle, round-robin over its input ports, and holds the first flit of a burst until the spacing allows
+  it; a burst of another port that is allowed goes first. A flit that starts no burst (a read's request, a write's
+  acknowledgement, a line message's head flit) does not take the bus's cycle, and in a port a burst that may start goes before
+  it (1.14.25, `noc.det_bus_data_first`, default `true`). `false` grants one flit of any kind per cycle, round-robin over the
+  ports and a port's virtual channels, as 1.14.24: there a port's turn could go to a head flit while a burst waited behind it,
+  and on HBM3, where a line is 3 flits and its head starts no burst, a bank group carried 0.93 of its column rate. The analytical calendar books each burst in the
   earliest slot at or after its arrival that keeps the spacing to both neighbours, so a burst can fill a hole before one booked
   earlier; the bursts of one phase are booked in the order (arrival, element, count). The memory controller (FR-FCFS) reorders as
   well. An outside reference that serves in arrival order (FCFS) is not like for like.

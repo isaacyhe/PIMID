@@ -39,3 +39,6 @@ host:
 system_mode:
   tlb: { l1_sets: 1, l1_ways: 72, l2_sets: 128, l2_ways: 24 }
   user_instruction_cycles: { iret: 132, xsave: 189, xrstor: 443, verw: 8 }
+# (1.14.26) the host memory's address map: AMD Data Fabric 4 hashed channel interleave as the Linux kernel's AMD address
+# translation library decodes it (drivers/ras/amd/atl), then the fold of the bank bits (pimid_host_map.h)
+memory_controller: { address_map: amd_df4 }

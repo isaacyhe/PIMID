@@ -330,6 +330,8 @@ struct HostPreset {
      * record's */
     int tlb[4] = {-1, -1, -1, -1};
     int user_cycles[4] = {-1, -1, -1, -1};
+    /* (1.14.26): memory_controller.address_map (bitslice | fold5 | intel4 | amd_df4): the host's memory address map; "" = the technology's */
+    std::string address_map;
 };
 /* The PIMID_SYS_* variables a preset's system-mode fields set (name, value), in a fixed order; empty without them. */
 std::vector<std::pair<std::string, std::string>> hostPresetSystemVariables(const HostPreset& p);

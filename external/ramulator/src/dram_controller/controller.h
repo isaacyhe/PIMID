@@ -82,6 +82,10 @@ class IDRAMController : public Clocked<IDRAMController> {
     /* PIMID (1.12.169): the host data bus at bank-parallel placements -- the host column commands that took it and the
      * burst clocks it carried */
     virtual void pimid_hdb_totals(uint64_t& /*cmds*/, uint64_t& /*burstClocks*/) const {}
+    /* PIMID (1.14.26): host/PE arbitration counters: [0,1] PE rd/wr refused, [2] host wr refused by Q,
+     * [3,4] read drain turns/cmds, [5,6] write drain turns/cmds, [7,8] bypass holds/lapses,
+     * [9,10] max wait in clocks of host reads/writes (arrive to column command), [11] the clock the longest read wait ended */
+    virtual void pimid_hdb_arb_totals(std::array<uint64_t, 12>& /*v*/) const {}
     /* PIMID (1.14.22): the column-command spacing probe (generic_dram_controller.cpp pimid_col_probe), merged over controllers */
     virtual void pimid_col_probe(std::array<int64_t, 8>& /*v*/) const {}
     /* PIMID 1.12.20: precharge power-down -- unit-cycles spent in power-down (an open interval counted to now),

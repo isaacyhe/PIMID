@@ -7,6 +7,8 @@ target_sources(
   impl/linear_mappers.cpp
   impl/rit.cpp
   impl/rit.h
+  impl/pimid_host_map.h
+  impl/pimid_host_mappers.cpp
 )
 
 target_link_libraries(

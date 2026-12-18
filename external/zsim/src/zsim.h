@@ -211,6 +211,7 @@ struct GlobSimInfo {
         uint32_t bgPerChip = 4;
         uint32_t chipsPerRank = 8;
         uint32_t ranksPerChannel = 1;    // >1 for multi-rank (L5)
+        bool orgOverridden = false;      // (1.14.26): memory.organization.{bank_groups, banks_per_group} override active
         uint32_t treeTopLevel = 6;       // (1.12.247): the tree root's tier (3: the die of an SRAM/NVM device)
         int32_t  treeLeafLevel = -1;     // (1.12.247): the tree's leaf tier when not the placement (2: SRAM/NVM groups)
         uint32_t treeUnitDiv = 1;        // (1.12.247): placement units per tree leaf
@@ -248,6 +249,7 @@ struct GlobSimInfo {
          * under the stated layout (0 = not a stacked part); places the
          * chip-slot routers on dies for the TSV die-crossing count. */
         uint32_t stackChannelsPerDie = 0;
+        bool channelsFolded = false;   // (1.14.26): stacked parts fold channels into chipsPerRank
         // Shared detailed-MPI Garnet: this rank's ROI baseline, exported by the
         // plugin (snapshotRoiBaseCyc) so the PE-MI publishes shared-NoC records
         // on the ROI-RELATIVE clock -- the established floor-free cross-rank
@@ -368,6 +370,8 @@ struct GlobSimInfo {
         char dramBpOwnCycle[512] = {};
         bool dramBankColCycleLift = false, dramChipBusFull = false, dramHostBusDdr5Only = false;
         uint32_t dramChipInternalBits = 0;
+        uint32_t dramHostWriteQueue = 48, dramHostDrainWrites = 16, dramHostDrainReads = 16;   // (1.14.26): host/PE arbitration
+        int32_t dramHostBypassLimit = -1;
         /* (1.12.281): workload.mpi_image_data per_rank (message-passing runs): a thread-MPI rank's accesses to the program's
          * own data go to its own element's memory (GlobSimInfo::imgLo, PEMemoryInterface::addrToUnit) */
         bool mpiImageDataPerRank = false;

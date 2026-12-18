@@ -86,11 +86,29 @@ BusArbiter::wakeup()
  * Same logic as the standard SwitchAllocator -- we just collect
  * per-input requests here.
  */
+static int burstsStarted(flit* f, int b);
+
 void
 BusArbiter::arbitrate_inports()
 {
     for (int inport = 0; inport < m_num_inports; inport++) {
         int invc = m_round_robin_invc[inport];
+        if (m_rules.on && m_rules.dataFirst) {   /* (1.14.25): in a port, a data burst that may start goes before a flit that starts
+                                                  * none (a read's request, a line's head flit): the port's turn of a cycle is not
+                                                  * spent on a flit the bus does not carry while a burst waits behind it */
+            bool got = false;
+            auto iu = getInputUnit(inport);
+            for (int iter = 0; iter < m_num_vcs && !got; iter++) {
+                const int v = (invc + iter) % m_num_vcs;
+                if (!iu->need_stage(v, SA_, curTick())) continue;
+                flit* pf = iu->peekTopFlit(v);
+                int d_, g_, l_;
+                if (!dramTag(pf, d_, g_, l_) || burstsStarted(pf, m_rules.bursts) == 0) continue;
+                const int op = iu->get_outport(v), ov = iu->get_outvc(v);
+                if (send_allowed(inport, v, op, ov)) { m_port_requests[inport] = op; m_vc_winners[inport] = v; got = true; }
+            }
+            if (got) continue;
+        }
 
         for (int iter = 0; iter < m_num_vcs; iter++) {
             auto input_unit = getInputUnit(inport);
@@ -122,6 +140,13 @@ void
 BusArbiter::arbitrate_bus()
 {
     int winner = -1;
+    /* (1.14.25, noc.det_bus_data_first) a flit that starts no data burst (a control message, a line's head flit before its
+     * bursts) does not take the bus's cycle: one burst-starting flit per cycle, the other flits on outports still free.
+     * false: one flit of any kind per cycle, as 1.14.24 */
+    const bool multi = m_rules.on && m_rules.dataFirst;
+    bool busUsed = false;
+    thread_local std::vector<char> outUsed;
+    if (multi) outUsed.assign((size_t)m_num_outports, 0);
 
     for (int iter = 0; iter < m_num_inports; iter++) {
         int inport = (m_bus_rr + iter) % m_num_inports;
@@ -131,6 +156,15 @@ BusArbiter::arbitrate_bus()
 
         int outport = m_port_requests[inport];
         int invc = m_vc_winners[inport];
+        bool onBus = true;
+        if (multi) {
+            flit* pf = getInputUnit(inport)->peekTopFlit(invc);
+            int d_, g_, l_;
+            const bool data = dramTag(pf, d_, g_, l_);
+            const bool hd = pf && (pf->get_type() == HEAD_ || pf->get_type() == HEAD_TAIL_);
+            onBus = data && (burstsStarted(pf, m_rules.bursts) > 0 || !hd);
+            if ((onBus && busUsed) || outUsed[(size_t)outport]) continue;
+        }
 
         auto output_unit = getOutputUnit(outport);
         auto input_unit = getInputUnit(inport);
@@ -171,6 +205,7 @@ BusArbiter::arbitrate_bus()
             input_unit->increment_credit(invc, false, curTick());
         }
 
+        if (multi) { outUsed[(size_t)outport] = 1; if (onBus) { busUsed = true; winner = inport; } continue; }
         winner = inport;
         break;  // BUS: only one grant per cycle
     }

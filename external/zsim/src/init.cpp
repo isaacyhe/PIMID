@@ -685,6 +685,7 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.bgPerChip = config.get<uint32_t>("sys.hierarchy.bgPerChip", 4);
         zinfo->hierarchy.chipsPerRank = config.get<uint32_t>("sys.hierarchy.chipsPerRank", 8);
         zinfo->hierarchy.ranksPerChannel = config.get<uint32_t>("sys.hierarchy.ranksPerChannel", 1);
+        zinfo->hierarchy.orgOverridden = (config.get<uint32_t>("sys.hierarchy.orgOverridden", 0) != 0);   // (1.14.26)
         zinfo->hierarchy.treeTopLevel = config.get<uint32_t>("sys.hierarchy.treeTopLevel", 6);   // (1.12.247)
         { const uint32_t v = config.get<uint32_t>("sys.hierarchy.treeLeafLevel", 999u);
           zinfo->hierarchy.treeLeafLevel = (v == 999u) ? -1 : (int32_t)v; }
@@ -733,6 +734,7 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.channelsPerSystem = config.get<uint32_t>("sys.hierarchy.channelsPerSystem", 1);
         zinfo->hierarchy.dramChannels = config.get<uint32_t>("sys.hierarchy.dramChannels", 1);
         zinfo->hierarchy.stackChannelsPerDie = config.get<uint32_t>("sys.hierarchy.stackChannelsPerDie", 0);   // 1.12.18
+        zinfo->hierarchy.channelsFolded = config.get<uint32_t>("sys.hierarchy.channelsFolded", zinfo->hierarchy.stackChannelsPerDie > 0 ? 1 : 0) != 0;   // (1.14.26)
         zinfo->hierarchy.indieFabric = config.get<uint32_t>("sys.hierarchy.indieFabric", 0);   // 1.11.103
         zinfo->hierarchy.indieGridW = config.get<uint32_t>("sys.hierarchy.indieGridW", 0);
         zinfo->hierarchy.indieGridH = config.get<uint32_t>("sys.hierarchy.indieGridH", 0);
@@ -852,6 +854,11 @@ static void InitSystem(Config& config) {
             h.dramChipBusFull = config.get<bool>("sys.hierarchy.dramChipBusFull", false);
             h.dramHostBusDdr5Only = config.get<bool>("sys.hierarchy.dramHostBusDdr5Only", false);
             h.dramChipInternalBits = config.get<uint32_t>("sys.hierarchy.dramChipInternalBits", 0);
+            h.dramHostWriteQueue = config.get<uint32_t>("sys.hierarchy.dramHostWriteQueue", 0);   // (1.14.26)
+            h.dramHostDrainWrites = config.get<uint32_t>("sys.hierarchy.dramHostDrainWrites", 16);
+            h.dramHostDrainReads = config.get<uint32_t>("sys.hierarchy.dramHostDrainReads", 16);
+            const char* hbl = config.get<const char*>("sys.hierarchy.dramHostBypassLimit", "4");
+            h.dramHostBypassLimit = (std::string(hbl) == "none") ? -1 : atoi(hbl);
         }
         zinfo->hierarchy.mpiImageDataPerRank = config.get<bool>("sys.hierarchy.mpiImageDataPerRank", false);   // (1.12.281)
         zinfo->hierarchy.dramActivationWindowFromYaml = config.get<bool>("sys.hierarchy.dramActivationWindowFromYaml", false);

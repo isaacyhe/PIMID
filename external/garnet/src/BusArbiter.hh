@@ -51,6 +51,7 @@ class BusArbiter : public Router {
         int level = 0;   // the tree level of the bus (the debug trace's label)
         int bursts = 1;  // (1.14.23): the data bursts one line message books on the bus (ceil(line bits / the bits of one burst))
         long refi = 0, rfc = 0;   // (1.14.24): the part's all-bank refresh, in network cycles: no burst in [k refi, k refi + rfc), k >= 1 (0: none)
+        bool dataFirst = false;   // (1.14.25): data bursts first: a flit that starts none does not take the bus's cycle (noc.det_bus_data_first)
     };
     /* debug trace (PIMID_DEBUG_CHECKS): the replay batch the grants belong to, and its base cycle in the device's clock */
     /* (1.14.21): each replay batch restarts the network's clock at 0, but the batches' spans overlap on the simulated axis (a

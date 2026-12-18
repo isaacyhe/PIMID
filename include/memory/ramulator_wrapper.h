@@ -64,9 +64,13 @@ struct PresetOrganization {
      * does (main.cpp per-tech table, the architecture objects). */
     int         bank_groups = 0;
     int         banks_per_group = 0;
+    int         preset_bank_groups = 0;      // (1.14.26) base preset bank groups
+    int         preset_banks_per_group = 0;  // (1.14.26) base preset banks per group
+    uint64_t    preset_density_mb = 0;       // (1.14.26) base preset density (MB)
     uint64_t    rows_per_bank = 0;
     uint64_t    cols_per_row = 0;
     bool        per_channel_density = false;   // true for HBM2/HBM3
+    bool        overridden = false;          // (1.14.26) true when org differs from preset
     bool        valid = false;
 
     // One bank of the simulated part, in MB. Same unit for every family.
@@ -236,6 +240,18 @@ public:
      * data rate the energy/bandwidth basis uses, and every transcription.
      * Must be called before initialize(); ignored for other technologies. */
     void setDdr5SpeedGrade(int mtps);
+    /* (1.14.26): memory.organization.{bank_groups, banks_per_group} override (0 = keep preset). */
+    void setOrganizationOverride(int bank_groups, int banks_per_group);
+    /* (1.14.26): validate and apply org override onto a resolved base preset; false + err if invalid. */
+    static bool applyOrganizationOverride(const std::string& dram_impl,
+                                          PresetOrganization& org,
+                                          int bank_groups, int banks_per_group,
+                                          std::string& err);
+    /* (1.14.26): org override YAML lines ("bankgroup:", "bank:", "density:") wrapped in before/after; "" if not overridden. */
+    static std::string orgOverrideYaml(const std::string& dram_impl,
+                                       const PresetOrganization& org,
+                                       const std::string& before,
+                                       const std::string& after);
     /* 1.11.72: stamp the preset's bank grouping (banks per group, groups per
      * chip) onto the architecture object, beside the density stamp. The
      * object literals for DDR5 described the 8 Gb part (2 banks/BG) while
@@ -300,7 +316,8 @@ public:
      * DDR4 and DDR3 adaptive open page with an idle timeout (default 128 memory clocks); every other technology
      * open page. Sources and quotes: PimidSourceRowPolicy (external/ramulator/.../basic_rowpolicies.cpp). */
     static std::string rowPolicyYaml(const std::string& tech, int host_idle_timeout_clocks = 128,
-                                     const std::string& host_closed_mode = "auto_precharge");
+                                     const std::string& host_closed_mode = "auto_precharge",
+                                     const std::string& host_policy = "auto");   // (1.14.26) memory.row_policy.host_policy
     static const char* hostRowPolicyName(const std::string& tech);   // "closed" | "timeout" | "open"
     /* 1.12.18 (write drain): the controller's
      * write-drain watermarks, fractions of the write queue in use. Default:
@@ -310,9 +327,10 @@ public:
     static constexpr double kWriteLowWatermark  = 16.0 / 48.0;
     static std::string writeDrainYaml(double high, double low);
     void setWriteDrainKnobs(double high, double low) { if (high > 0.0) wr_high_ = high; if (low > 0.0) wr_low_ = low; }
-    void setRowPolicyKnobs(int host_idle_timeout_clocks, const std::string& host_closed_mode) {
+    void setRowPolicyKnobs(int host_idle_timeout_clocks, const std::string& host_closed_mode, const std::string& host_policy = "") {
         if (host_idle_timeout_clocks > 0) row_idle_timeout_ = host_idle_timeout_clocks;
         if (!host_closed_mode.empty()) row_closed_mode_ = host_closed_mode;
+        if (!host_policy.empty()) row_host_policy_ = host_policy;   // (1.14.26)
     }
     int  getTemperatureK() const { return temperature_k_; }
     double getRefreshTempFactor() const;   // 1.11.66: the ladder multiplier in force
@@ -715,6 +733,7 @@ private:
     int row_idle_timeout_ = 128;   // 1.12.18 (row policy rule)
     double wr_high_ = kWriteHighWatermark, wr_low_ = kWriteLowWatermark;   // 1.12.18 (write drain)
     std::string row_closed_mode_ = "auto_precharge";
+    std::string row_host_policy_ = "auto";   // (1.14.26) memory.row_policy.host_policy
     int ddr5_grade_mtps_ = 0;    // 1.11.66: 3200 | 4800 | 5600; 1.12.18: 0 = the part record's grade (4800 since 1.12.19)
     // 1.11.67: the run-wide values setRunWideKnobs() recorded; consulted by
     // the constructor when s_run_knobs_set_ is true.
@@ -745,6 +764,8 @@ private:
     /* 1.11.46 (L181): device width for the whole-rank array-energy basis.
      * Empty = x8 default (the same convention backgroundUnits uses). */
     std::string device_width_;
+    int bg_per_chip_override_ = 0;   // (1.14.26) memory.organization.bank_groups; 0 = preset
+    int banks_per_bg_override_ = 0;  // (1.14.26) memory.organization.banks_per_group; 0 = preset
     /* 1.11.59: which device width is currently STAMPED on
      * dram_arch_, in bits. 0 = the factory object's own organization. It is
      * reset to 0 wherever a fresh architecture object is built, so applying a

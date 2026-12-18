@@ -48,6 +48,15 @@ decoupled host memory has its own instance. The controller counters (row hits /
 misses / conflicts, activates, refresh commands, replayed and idle cycles,
 bank-open time) feed the energy model; see [power.md](power.md).
 
+**The host memory's address map (1.14.26).** A decoupled host memory decodes each physical address with
+`system.hosts[].memory.address_map`: `bitslice` (the linear RoBaRaCoCh slices), `fold5` and `intel4` (the bank bits,
+and for `fold5` the channel bits, XOR'd with strided row bits, the published forms of client Intel and AMD functions)
+or `amd_df4` (AMD's Data Fabric 4 controller select as the Linux kernel decodes it). `auto` takes the host preset's
+line; a host with its own memory and no preset must name its map, or the run stops. With `bitslice`, when the row bits start at or below address bit 21 (16 DDR5 sub-channels
+of one rank, for example), three arrays on 2 MB pages map their lines at the same offset to the same channel and bank
+(the page-frame bits are all row bits), so a STREAM triad's three streams meet in one bank; the hashed maps spread them. `tests/hostmap/` checks the maps against an independent reference and, for
+`amd_df4`, every decoded address back through a port of the kernel's decoder.
+
 **Under load the price follows the controller (1.12.145).** A request's latency
 counts from the moment it reached the controller's door, so a wait at a full queue is latency. The replay has its own
 epoch (`simulation.dram_epoch_cycles`, 10 000 cycles, one phase at the default phase length; since 1.12.227 a shorter
@@ -94,7 +103,11 @@ out-of-order core has one L1D fill buffer per line miss in flight (the host core
 `ooo.l1d_fill_buffers` in the core record). A scratchpad DMA transfer's lines go at the engine's pace from the
 transfer's first line, and the core waits for the last. Every access a core waits for adds measured - charged to its
 core's balance (an out-of-order core's divided by the overlap of its accesses in the epoch; a DMA transfer once, by
-its last line). At the phase barrier a positive balance is added to the core's clock; a negative one is refunded
+its last line). With `simulation.dram_settlement_cap: outstanding`
+(since 1.14.26; default `none`) an out-of-order core's stall credit is bounded by the union of `[completion - measured,
+completion]` over its requests completed in the ROI: overlapping long waits cannot stall it longer than it had requests
+outstanding.
+At the phase barrier a positive balance is added to the core's clock; a negative one is refunded
 from the core's later charges, never below zero. A rank entering a message-passing operation settles its balance
 first: a delay, or its clock moved back as far as it went since its last synchronization (a rank on a device PE
 settles at its rendezvous instead, below). The run time covers what
@@ -151,6 +164,16 @@ mode starts when more than 32 host writes are held in a 48-entry per-channel wri
 are held while a host read waits. A PE's commands neither wait for the bus nor occupy it.
 LPDDR5's record lifts no column command (its PEs keep the whole table, and so does the host), so
 nothing is added there. `pim.mc.host_data_bus: ddr5` restores the earlier scope (DDR5 only).
+
+**Who goes first where a host and elements share the banks (1.14.26).** At `BANK` and `BANK_GROUP` placement the host's
+rank-wide commands and the elements' own column accesses meet in the same banks. Three rules decide the order, each a
+key under `pim.mc` (see [yaml_reference.md](yaml_reference.md)). (1) Row hits go first, as in FR-FCFS, so elements that
+stream through open rows could hold a waiting host request back without end; `host_bypass_limit` (default 4) lets at
+most that many element column commands pass it at a bank. (2) While host reads wait, the host writes at most
+`host_drain_writes` (16) lines before it returns to reads, so the writes a host sends at a launch cannot hold its reads.
+(3) Above the write queue's high mark the host turns to writes after `host_drain_reads` (16) reads. A lower bypass limit
+gives the host more of the shared banks and the elements less. Report the limit with any result of a run in which both
+use the memory at the same time.
 
 **What a PE request costs at a chip, and the column cycle of its bank (1.14.22).** A column access of
 one chip moves device width x burst length: DDR4 x8 BL8 = 8 B, DDR5 x8 BL16 = 16 B, DDR5 x4 BL16 = 8 B (an HBM pseudo-channel

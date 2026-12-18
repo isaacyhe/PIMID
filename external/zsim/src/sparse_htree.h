@@ -293,22 +293,13 @@ inline long orgsBelow(int L, int peLevel, int N,
  * Derive it from the organisation id space instead, which cannot double-count:
  * whatever the unit ids actually span, divided by what one channel holds. */
 inline int rootFanout(int peLevel, int N,
-                      int SA, int BpBG, int BGpC, int CpR, int RpCh) {
+                      int SA, int BpBG, int BGpC, int CpR, int RpCh,
+                      int channelsFolded = -1) {
     long perChannel = orgsBelow(5, peLevel, N, SA, BpBG, BGpC, CpR, RpCh);
     long declared   = (long)childFanout(6, N, SA, BpBG, BGpC, CpR, RpCh);
     if (perChannel <= 0) return 1;
-    /* If the channel count is already folded below, the id space spans one
-     * channel and the root is single-child. Detect that rather than assume it:
-     * a folded technology has its channel count equal to a lower fan-out. */
-    /* 1.11.94: ...but only while the
-     * placement sits BELOW the folded channel tier. At CHANNEL (5) or
-     * LOGIC_DIE (6) decompose() yields the unit id itself as the root's child
-     * coordinate, and that id spans the channels (slots = channel count), so
-     * the root really has `declared` children. Returning 1 there made the
-     * root's live-vs-fanout test blind: HBM3 with 4 PEs at CHANNEL or
-     * LOGIC_DIE built a tree over 4 of 16 channels and the coverage gate
-     * exited 2. Unfolded parts (declared == 1) are unchanged. */
-    if (declared > 1 && (long)CpR == declared && peLevel < 5) return 1;
+    const bool folded = (channelsFolded >= 0) ? (channelsFolded > 0) : (declared > 1 && (long)CpR == declared);
+    if (folded && peLevel < 5) return 1;
     return (int)(declared > 0 ? declared : 1);
 }
 
@@ -329,8 +320,9 @@ inline int rootFanout(int peLevel, int N,
  *
  * Detected, not assumed, by the same test rootFanout uses: a folded technology
  * has its channel count equal to a lower fan-out. */
-inline int channelBearingLevel(int N, int CpR) {
-    return (N > 1 && CpR == N) ? 3 : 5;   // 3 = chip slot (folded), else 5
+inline int channelBearingLevel(int N, int CpR, int channelsFolded = -1) {
+    const bool folded = (channelsFolded >= 0) ? (channelsFolded > 0) : (CpR == N);
+    return (N > 1 && folded) ? 3 : 5;   // 3 = chip slot (folded), else 5
 }
 
 /* 1.10.3: WHICH LAYER a link belongs to is a property of the TIER it crosses,
@@ -367,7 +359,7 @@ inline SparseHTree buildSparseHTree(const std::vector<uint64_t>& peHomes,
                                     int SA, int BpBG, int BGpC, int CpR, int RpCh,
                                     const int layerW[4], const int layerLat[4],
                                     const InDieFabric* fab = nullptr, int topLevel = 6,
-                                    bool fullLeaves = false) {
+                                    bool fullLeaves = false, int channelsFolded = -1) {
     SparseHTree t;
     if (topLevel < 1 || topLevel > 6) topLevel = 6;
     t.topLevel = topLevel;
@@ -378,7 +370,7 @@ inline SparseHTree buildSparseHTree(const std::vector<uint64_t>& peHomes,
     int nextRouter = 1;
     // Which level carries the channel: the anchor the link layers are measured
     // inward from (folded for HBM, where the chip slot IS the channel).
-    const int chanLevel = channelBearingLevel(N, CpR);
+    const int chanLevel = channelBearingLevel(N, CpR, channelsFolded);
     // per-router: (level, set of live child coords)
     std::map<int, std::pair<int, std::set<long>>> info;
     info[0] = { topLevel, {} };                // ROOT at level 6 (system), or the die (1.12.247)
@@ -528,7 +520,7 @@ inline SparseHTree buildSparseHTree(const std::vector<uint64_t>& peHomes,
      * Costs a handful of routers on sparse placements and buys a tree whose
      * every endpoint sits inside exactly one channel. */
     {
-        int chLevel = channelBearingLevel(N, CpR);
+        int chLevel = channelBearingLevel(N, CpR, channelsFolded);
         /* 1.11.94: at CHANNEL or LOGIC_DIE placement the tree's
          * channel routers are the root's children (level 5) whatever the
          * technology folds: decompose() returns the unit id, which IS the
@@ -545,7 +537,7 @@ inline SparseHTree buildSparseHTree(const std::vector<uint64_t>& peHomes,
             int level = it->second.first;
             if (level != chLevel + 1) continue;      // parent of the channel tier
             int fanout = (level == 6)
-                       ? rootFanout(t.peLevel, N, SA, BpBG, BGpC, CpR, RpCh)
+                       ? rootFanout(t.peLevel, N, SA, BpBG, BGpC, CpR, RpCh, channelsFolded)
                        : childFanout(level, N, SA, BpBG, BGpC, CpR, RpCh);
             for (int c = 0; c < fanout; ++c) {
                 std::string key = rk.second + "/" + std::to_string(c);
@@ -601,7 +593,7 @@ inline SparseHTree buildSparseHTree(const std::vector<uint64_t>& peHomes,
         }
         if (level <= leafLevel) continue;             // leaf level: below = Ramulator
         int fanout = (level == 6)
-                   ? rootFanout(t.peLevel, N, SA, BpBG, BGpC, CpR, RpCh)
+                   ? rootFanout(t.peLevel, N, SA, BpBG, BGpC, CpR, RpCh, channelsFolded)
                    : childFanout(level, N, SA, BpBG, BGpC, CpR, RpCh);
         if (live < fanout) {                          // has empty children
             int abst = nextEndpoint++;

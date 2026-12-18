@@ -3,6 +3,7 @@
 #include "base/base.h"
 #include "base/request.h"
 #include "base/factory.h"
+#include "addr_mapper/impl/pimid_host_map.h"   // (1.14.26)
 #include "frontend/frontend.h"
 #include "memory_system/memory_system.h"
 #include "dram/dram.h"
@@ -111,6 +112,10 @@ static bool g_repThrottle = false;
 static thread_local bool t_recRepLine = false;
 void DramEpochReplay::setRepThrottle(bool on) { g_repThrottle = on; }
 void DramEpochReplay::repStringLine(bool on) { t_recRepLine = on; }
+/* (1.14.26) the OS-mode stall watchdog's view of the replays: one step per 65536 DRAM ticks (and per parallel advance).
+ * Only the watchdog reads it (a long post-ROI drain or window close is progress, not a deadlock). */
+static std::atomic<uint64_t> g_replayProgress{0};
+uint64_t pimidReplayProgress() { return g_replayProgress.load(std::memory_order_relaxed); }
 
 #ifdef _WITH_RAMULATOR_
 
@@ -159,6 +164,16 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     syncP_.reset(new std::atomic<uint8_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) syncP_[k].store(0);   // (1.12.189)
     seqA_.reset(new uint64_t[kRecCores]()); maxS_.reset(new uint64_t[kRecCores]());   // (1.12.216): see settleMark
     hostOnly_ = hostOnly;   // 1.12.18
+    {   /* (1.14.26): simulation.dram_settlement_cap: none (default) or outstanding */
+        const char* v = getenv("PIMID_DRAM_SETTLEMENT_CAP");
+        if (v && v[0]) {
+            std::string s(v);
+            for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (s == "outstanding") capOn_ = true;
+            else if (s == "none") capOn_ = false;
+            else panic("DramEpochReplay %s: simulation.dram_settlement_cap (PIMID_DRAM_SETTLEMENT_CAP) must be outstanding or none (got %s)", name, v);
+        }
+    }
     pumCell_ = zinfo && zinfo->hierarchy.pumCommand;   // (1.14.19): a command-model cell counts its banks' accepted requests from the start
     /* (1.14.19) pim.pe.pum.subarrays: parallel replaces the bank with the
      * subarray as the unit of PuM occupancy.  The subarray count is the part's
@@ -192,7 +207,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     const bool hasRankLevel = (dimpl == "DDR3" || dimpl == "DDR4" || dimpl == "DDR5" || dimpl == "LPDDR5");
     {   /* 1.12.18: per-chip bank state for chip-level PE placement */
         const uint32_t cpr0 = zinfo->hierarchy.chipsPerRank, plv0 = zinfo->hierarchy.placementLevel;
-        chipSplit_ = !hostOnly_ && hasRankLevel && cpr0 > 1 && plv0 <= 3 && !(nch > 1 && cpr0 == nch);
+        chipSplit_ = !hostOnly_ && hasRankLevel && cpr0 > 1 && plv0 <= 3 && !zinfo->hierarchy.channelsFolded;   // (1.14.26): stacked parts only, not "chips = channels"
         chips_ = chipSplit_ ? cpr0 : 1;
         const uint32_t bpg0 = std::max(1u, zinfo->hierarchy.banksPerBG), bgc0 = std::max(1u, zinfo->hierarchy.bgPerChip);
         hostRowSlots_ = (plv0 == 2) ? bpg0 : (plv0 == 3) ? bpg0 * bgc0 : 1u;   // the PE row model's slots per unit
@@ -248,9 +263,17 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         const std::string hostCols = zinfo->hierarchy.dramBpColumnCmds;
         hostDataBus_ = bankPar && (zinfo->hierarchy.dramHostBusDdr5Only ? dimpl == "DDR5" : !hostCols.empty());
         if (hostDataBus_) {
+            hostWriteQueue_ = zinfo->hierarchy.dramHostWriteQueue;   // (1.14.26)
+            hostDrainWrites_ = zinfo->hierarchy.dramHostDrainWrites;
+            hostDrainReads_ = zinfo->hierarchy.dramHostDrainReads;
+            hostBypassLimit_ = zinfo->hierarchy.dramHostBypassLimit;
             config["MemorySystem"]["Controller"]["pimid_host_data_bus"] = true;
             config["MemorySystem"]["Controller"]["pimid_host_data_bus_cmds"] = hostCols;
             config["MemorySystem"]["Controller"]["pimid_host_data_bus_burst"] = std::string(zinfo->hierarchy.dramBurstTiming);
+            config["MemorySystem"]["Controller"]["pimid_host_write_queue"] = (int)hostWriteQueue_;
+            config["MemorySystem"]["Controller"]["pimid_host_drain_writes"] = (int)hostDrainWrites_;
+            config["MemorySystem"]["Controller"]["pimid_host_drain_reads"] = (int)hostDrainReads_;
+            config["MemorySystem"]["Controller"]["pimid_host_bypass_limit"] = (int)hostBypassLimit_;
         }
         /* the bound probe (a record of the column commands' spacing; no timing change) for a PE placement below the rank tier */
         colProbe_ = !hostOnly_ && plv <= 3 && !hostCols.empty();
@@ -280,6 +303,17 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         colCount_ = (uint64_t)std::max(1, counts_[colIdx_] / prefetch);
         const uint32_t txBytes = (uint32_t)std::max(1, prefetch * d->m_channel_width / 8);
         while ((1u << txBits_) < txBytes) txBits_++;
+        if (hostOnly_) {   /* (1.14.26): a PimidHost* map (pimid_host_map.h): its layout, so a record's channel is the map's */
+            const YAML::Node am = config["MemorySystem"]["AddrMapper"];
+            const int kind = pimid_hostmap::kindOf(am["impl"].as<std::string>("").c_str());
+            if (kind > pimid_hostmap::RO_BA_RA_CO_CH) {
+                hostMap_ = std::make_shared<pimid_hostmap::Layout>(pimid_hostmap::layoutFrom(d, rowIdx_, kind));
+                hostMap_->sub  = am["umc_subchannels"].as<int>(1);   // the mapper's keys and defaults (pimid_host_mappers.cpp)
+                hostMap_->e64k = am["hash_64k"].as<bool>(true);
+                hostMap_->e2m  = am["hash_2m"].as<bool>(true);
+                hostMap_->e1g  = am["hash_1g"].as<bool>(true);
+            }
+        }
         /* (1.14.22): ONE CHIP'S COLUMN ACCESS. The replayed column is the rank's (txBytes: the chips of a rank in lock step); a
          * PE at a chip split reaches one chip, whose column access moves device width x burst length (JESD79-4C 4.x: x8, BL8 =
          * 64 bits = 8 B; JESD79-5B: x8, BL16 = 16 B, x4 = 8 B), read here from the replayed organisation (dq, the standard's
@@ -571,7 +605,8 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                  (unsigned long)nw);
         }
         const uint32_t cpr = zinfo->hierarchy.chipsPerRank;
-        foldedChannels_ = !hostOnly_ && (nch > 1 && cpr == nch);
+        foldedChannels_ = !hostOnly_ && zinfo->hierarchy.channelsFolded;   // (1.14.26)
+        (void)cpr;
         perChan_.assign((size_t)std::max(1, counts_[0]), 0);
         if (hostOnly_) {   // 1.12.18
             info("[mem] %s: host memory replay organisation %s, %d channel(s), %lu banks per channel, address mapper %s (the YAML's own), %u B per column access [1.12.18]",
@@ -589,9 +624,15 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
         if (chipSplit_)
             snprintf(chipNote, sizeof(chipNote), " per chip (one chip's column access, %s; a host request moves the rank's %u B across its %u chips in lock step; "
                      "a %u-B PE line costs %u column command(s) to its chip's bank) [(1.14.22)]", chipColSrc_, 1u << txBits_, chips_, 1u << lineBits_, peBursts_);
+        const bool bankMismatch = (pimidBanks != banksPerChannel_);
         info("[mem] %s: replay organisation %s, %d channel(s), %lu banks per channel (PIMID hierarchy: %lu), ChRaBaRoCo, %u B per column access%s%s",
              name, dimpl.c_str(), counts_[0], (unsigned long)banksPerChannel_, (unsigned long)pimidBanks, chipSplit_ ? chipColBytes_ : (1u << txBits_), chipNote,
-             (pimidBanks != banksPerChannel_) ? " -- MISMATCH: bank indices wrap modulo the Ramulator count" : "");
+             bankMismatch ? " -- MISMATCH: bank indices wrap modulo the Ramulator count" : "");
+        if (bankMismatch && zinfo->hierarchy.orgOverridden) {   // (1.14.26)
+            panic("DramEpochReplay %s: bank count mismatch after memory.organization override "
+                  "(PIMID hierarchy %lu != Ramulator %lu per channel)",
+                  name, (unsigned long)pimidBanks, (unsigned long)banksPerChannel_);
+        }
         {   /* (1.14.21): simulation.dram_trace_out */
             const char* tp = getenv("PIMID_DRAM_TRACE_OUT");
             Ramulator::IDRAM* td = sys_->get_ifce<Ramulator::IDRAM>();
@@ -643,9 +684,11 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
                                      "t_done_ns = the controller completed it, t_done_pe_ns = the data back at the PE (stamp + the latency the PE was charged, network and bus waits included; -1 = not noted); "
                                      "PIMID prices the network legs outside the controller replay, so t_ctrl - t_inject is the door-queue wait only\n");
                     if (zinfo->hierarchy.busMask)
-                        fprintf(traceF_, "# buses: a bus level does NOT serve strictly first-come-first-served, in either model. Detailed: BusArbiter grants one flit per cycle "
-                                         "round-robin over its input ports (and over the virtual channels of a port); the first flit of a burst is held until the column, turnaround and "
-                                         "rank-switch spacing allows it, and another port's burst that is allowed goes first. Analytical: the calendar books each burst in the earliest slot "
+                        fprintf(traceF_, "# buses: a bus level does NOT serve strictly first-come-first-served, in either model. Detailed: BusArbiter grants one flit that starts a data "
+                                         "burst per cycle, round-robin over its input ports; the first flit of a burst is held until the column, turnaround and "
+                                         "rank-switch spacing allows it, and another port's burst that is allowed goes first; a flit that starts no burst (a request, a line's head flit) "
+                                         "does not take the bus's cycle and in a port goes after a burst that may start (noc.det_bus_data_first: false: one flit of any kind per cycle, "
+                                         "round-robin over the ports and a port's virtual channels, as 1.14.24). Analytical: the calendar books each burst in the earliest slot "
                                          "at or after its arrival that keeps the spacing to both neighbours, so a burst can fill a hole before one booked earlier; one phase's bursts are "
                                          "booked in the order (arrival, element, count). Every bus has one lane, except the HBM pseudo-channel lanes (one per pseudo-channel). "
                                          "The memory controller itself (see scheduler above) also reorders\n");
@@ -783,6 +826,7 @@ void DramEpochReplay::traceFlush() {
     traceDoneRows_.clear();
     fprintf(traceF_, "# rows %llu, inside the ROI %llu, still in flight %zu (written at a statistics dump; the last such line is the total)\n",
             (unsigned long long)traceRows_, (unsigned long long)traceRoiRows_, traceOpen_.size());
+    if (traceRows_ >= kTraceRowMax) fprintf(traceF_, "# the trace stopped at its limit of %llu requests: later requests are missing\n", (unsigned long long)kTraceRowMax);
     fflush(traceF_);
 #ifdef PIMID_TRACE_GZ
     if (traceGzCookie_) ((TraceGz*)traceGzCookie_)->flushBlock();
@@ -920,6 +964,21 @@ void DramEpochReplay::initStats(AggregateStat* parentStat) {
         profHBootstrap_.init("hostBootstrap", "Host accesses priced by the analytical bootstrap (no replayed epoch yet)"); s->append(&profHBootstrap_);
     }
     parentStat->append(s);
+    if (clOn() && zinfo && zinfo->cores) {   // (1.14.26): one banner line when closed-loop replay has an out-of-order core
+        static bool capBannerSaid = false;
+        if (!capBannerSaid) {
+            bool hasOoo = false;
+            for (uint32_t i = 0; i < zinfo->numCores; i++)
+                if (zinfo->cores[i] && zinfo->cores[i]->asOOOCore() != nullptr) { hasOoo = true; break; }
+            if (hasOoo) {
+                capBannerSaid = true;
+                info("[mem] DRAM settlement cap: %s (simulation.dram_settlement_cap: %s) [(1.14.26)]",
+                     capOn_ ? "out-of-order cores' balance bounded by their outstanding request union"
+                            : "none (unbounded, as 1.14.25)",
+                     capOn_ ? "outstanding" : "none");
+            }
+        }
+    }
 }
 
 uint64_t DramEpochReplay::composeAddr(uint32_t unit, uint32_t slot, uint64_t row, uint64_t lineAddr, uint32_t* chOut, int chipSel, bool peCol) {
@@ -1009,8 +1068,17 @@ void DramEpochReplay::tracePe(uint32_t core, uint64_t seq, uint64_t latCycles) {
     if (tracePe_.size() < 4000000) tracePe_[((uint64_t)core << 40) | (seq & ((1ull << 40) - 1))] = latCycles;
 }
 
+/* (1.14.26) The requests each side has sent to this memory so far: a guest mark (zsim_sys_mark) prints them, so the
+ * difference of two marks is a timing window's own traffic. A lock-step host request counts once. */
+void DramEpochReplay::recTotals(uint64_t (&v)[4]) {
+    futex_lock(&lock_);
+    for (int i = 0; i < 4; i++) v[i] = recTot_[i];
+    futex_unlock(&lock_);
+}
+
 void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, uint32_t ch, bool isWrite, uint32_t mi, uint8_t shadow, uint32_t grp) {
     futex_lock(&lock_);
+    if (!shadow) recTot_[(isHostMi(mi) ? 0 : 2) + (isWrite ? 1 : 0)]++;   // (1.14.26): see recTotals
     /* 1.12.17 cut mode: a record for an epoch the cut has already folded (a
      * core that was exempt from the cut while parked in an MPI wait) joins
      * the next unfolded epoch -- its stamp is behind the replay clock, so it
@@ -1111,6 +1179,7 @@ void DramEpochReplay::hostLineAddr(uint64_t lineAddr, uint64_t& addr, uint32_t& 
         /* the host memory's own controller: the line's physical address,
          * decoded by Ramulator's address mapper from the YAML */
         addr = lineAddr << lineBits_;
+        if (hostMap_) ch = (uint32_t)pimid_hostmap::decode(*hostMap_, addr).ch;   // (1.14.26): the PimidHost* map's channel
         if (hostRoBaRaCoCh_ && !counts_.empty()) ch = (uint32_t)((addr >> txBits_) % (uint64_t)std::max(1, counts_[0]));
     } else {
         if (!hostTarget_) panic("DramEpochReplay %s: a host interface on the shared array needs the device placement (setHostTarget)", name_.c_str());
@@ -1470,6 +1539,7 @@ void DramEpochReplay::tickOnce() {
     sys_->tick();
     curTick_++;
     raw_.ticks++;
+    if ((curTick_ & 0xFFFFull) == 0) g_replayProgress.fetch_add(1, std::memory_order_relaxed);   // (1.14.26): the watchdog's
     if (!pumJobs_.empty()) pumTick();   // (1.14.19): the per-bank PuM queues, on the controller's clock
     if (outstanding_ == 0 && waitingN_ == 0) raw_.idle++;   // row 28: a controller cycle with nothing in flight
     if (waitingN_ > 0) serveDoors();   // 1.12.18 (drain the lag)
@@ -1528,13 +1598,21 @@ uint64_t DramEpochReplay::phaseWindowCycles(std::string* why, bool withRunTime) 
             if (w > wall[node]) wall[node] = w;
         }
     }
-    double best = (double)roi;
+    /* (1.14.26) the run time is on the global clock (the host's in a co-simulation); the shared array's axis is the
+     * device's (pimidHostToDev, as the window's start b0 in armClose). Each node's busy count goes to this instance's
+     * clock on its own, and is compared with the run time there: max(busy, run time) was taken in the node's cycles,
+     * so a node on another clock than the instance's scaled the run time by f_inst / f_node (the shared array of a
+     * 2.2 GHz host and a 500 MHz device closed its window at 4.4 x the run time). */
+    const double roiAx = (!hostOnly_ && pimidClkScaled()) ? (double)pimidHostToDev(roi) : (double)roi;
+    double best = roiAx;
     std::string src = "run time";
     for (uint32_t n = 0; n < wall.size(); n++) {
         if (wall[n] == 0) continue;
         const double f = nn ? (double)zinfo->nodeMap.nodes[n].freqMHz * 1e6 : (double)coreFreqHz_;
         if (!(f > 0.0)) continue;
-        const double v = (double)std::max(wall[n], roi) * (double)coreFreqHz_ / f;
+        const double v = (f == (double)coreFreqHz_ && roiAx == (double)roi)
+                             ? (double)std::max(wall[n], roi) * (double)coreFreqHz_ / f
+                             : (double)wall[n] * (double)coreFreqHz_ / f;
         if (v > best + 0.5) { best = v; src = "busy max"; }
     }
     if (why) *why = src;
@@ -1682,6 +1760,11 @@ void DramEpochReplay::applySnap(const Snap& s) {
 
 void DramEpochReplay::snapClose() {
     Snap s; takeSnap(s); applySnap(s);
+    closeHeldH_ = closeHeldP_ = 0; closeInCtl_ = outstanding_;   // (1.14.26): what the run end left unserved (a count, no timing)
+    auto held = [&](const Waiting& w) { (isHostMi(w.r.mi) ? closeHeldH_ : closeHeldP_)++; };
+    for (const auto& kv : cl_) for (const Waiting& w : kv.second.fifo) held(w);
+    for (const auto& kv : rel_) held(kv.second);
+    for (const auto& kv : doors_) for (const Waiting& w : kv.second) held(w);
 }
 
 void DramEpochReplay::tickTo(uint64_t tick) {
@@ -1970,9 +2053,16 @@ void DramEpochReplay::feedWaiting(Waiting& w) {
             return;
         }
     }
-    const uint32_t key = w.r.ch * 2u + (w.r.wr ? 1u : 0u);
+    const uint32_t key = doorKey(w.r);
     std::deque<Waiting>& q = doors_[key];
-    if (!q.empty() || !acceptOne(w)) { q.push_back(w); waitingN_++; }
+    if (!q.empty() || !acceptOne(w)) {
+        if (isHostMi(w.r.mi)) doorHost_[key]++;
+        else if (hostMis_ > 0) {
+            const auto h = doorHost_.find(key);
+            if (h != doorHost_.end() && h->second > 0) { w.behindHost = true; w.doorAt = curTick_; peBehindHost_++; }
+        }
+        q.push_back(w); waitingN_++;
+    }
 }
 
 /* (1.14.19) A PuM record reached its tick: move its plan to its bank's PuM
@@ -2388,7 +2478,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             inflight_[w.id].dmab = r.dmab;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
             inflight_[w.id].pfg = w.pfg; inflight_[w.id].pfTag = r.pfTag; inflight_[w.id].pfr = r.pf != 0;
-            if (traceF_ && !r.shadow && traceRows_ < 2000000) {   // (1.14.21): the request has entered the controller
+            if (traceF_ && !r.shadow && traceRows_ < kTraceRowMax) {   // (1.14.21): the request has entered the controller
                 TraceRow t;
                 t.seq = traceSeq_++; t.tick = curTick_; t.addr = r.addr; t.src = r.core; t.host = isHostMi(r.mi); t.wr = r.wr != 0;
                 t.injTick = w.target; t.core = r.core; t.pseq = r.seq; t.mi = r.mi;
@@ -2456,7 +2546,12 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
 void DramEpochReplay::serveDoors() {
     for (auto& kv : doors_) {
         std::deque<Waiting>& q = kv.second;
-        while (!q.empty() && q.front().target <= curTick_ && acceptOne(q.front())) { q.pop_front(); waitingN_--; }
+        while (!q.empty() && q.front().target <= curTick_ && acceptOne(q.front())) {
+            const Waiting& f = q.front();
+            if (isHostMi(f.r.mi)) { uint64_t& h = doorHost_[kv.first]; if (h > 0) h--; }
+            else if (f.behindHost) peBehindHostClk_ += curTick_ - f.doorAt;
+            q.pop_front(); waitingN_--;
+        }
     }
 }
 
@@ -2609,17 +2704,26 @@ void DramEpochReplay::clRelease(CoreCL& k) {
          * the next one at the gate. */
         const double bal = k.diff + k.refSeen - k.dlySeen;
         const double off = k.ooo ? std::max(0.0, bal) : bal;
-        double t = ((double)h.r.stamp + off) * ticksPerCycle_;
+        /* (1.14.26) the balance is in the interface's own cycles (a host interface of the shared array: host cycles), the
+         * stamp on this replay's axis (the device's, pimidHostToDev since 1.12.277): each goes to ticks at its own clock.
+         * They used to be added as one unit, which put a host core's records behind its timeline by its balance times
+         * f_host / f_dev, so a host on a faster clock than the device fell ever further behind the controller. */
+        const double tpcMi = (h.r.mi < miTicksPerCycle_.size()) ? miTicksPerCycle_[h.r.mi] : ticksPerCycle_;
+        double t = (tpcMi == ticksPerCycle_) ? ((double)h.r.stamp + off) * ticksPerCycle_
+                                             : (double)h.r.stamp * ticksPerCycle_ + off * tpcMi;
         if (cutMode_) t += (double)roiTick0_;
         if (!k.ooo && h.r.hold && !inDma && !h.r.sync && k.lastDoneT) {
-            const double gap = std::max(0.0, (double)h.r.stamp - k.lastChgEndS - (double)h.r.dly);
+            const double gap = (tpcMi == ticksPerCycle_)   // (1.14.26): the delay in the core's cycles, taken to the axis
+                                   ? std::max(0.0, (double)h.r.stamp - k.lastChgEndS - (double)h.r.dly)
+                                   : std::max(0.0, (double)h.r.stamp - k.lastChgEndS - (double)h.r.dly * tpcMi / ticksPerCycle_);
             t = std::max(t, (double)k.lastDoneT + gap * ticksPerCycle_);
         }
         if (inDma && h.r.hold)   // a later line of the transfer: the engine's pace from the transfer's start
             t = k.dmaT0 + (double)(h.r.stamp > k.dmaS0 ? h.r.stamp - k.dmaS0 : 0) * ticksPerCycle_;
         if (k.fenceT > 0.0) {   // (1.13.2): the core starts once the flush's writes are done; the wait is its own time
             if (t < k.fenceT) {
-                const double w = (k.fenceT - t) / ticksPerCycle_;
+                const double w = (k.fenceT - t) / tpcMi;   // (1.14.26): in the interface's own cycles, as the balance
+                if (capOn_ && k.ooo && roiMarked_) k.outUni.add(t / tpcMi, k.fenceT / tpcMi);   // (1.14.26): the flush's writes carry no core: its wait for them counts as outstanding time
                 k.diff += w;
                 ledAdd(k, h.r.seq, w);
                 ledMAdd(k, h.r.seq, w);   // (1.14.0): a wait the core took
@@ -2640,7 +2744,7 @@ void DramEpochReplay::clRelease(CoreCL& k) {
         if (g_repThrottle && h.r.rep && k.ooo && h.r.hold && !inDma && !dmaWasOpen && !h.r.dmab && roiMarked_ && !h.out) {
             const double ready = std::max(t, (double)h.queued);
             if ((double)curTick_ > ready) {
-                const double w = ((double)curTick_ - ready) / ticksPerCycle_;
+                const double w = ((double)curTick_ - ready) / tpcMi;   // (1.14.26): in the core's own cycles, as off and the delays
                 const double need = off + w + (double)h.r.repDlyAt;
                 if (need > k.repNeed) k.repNeed = need;
                 repThr_.late++; repThr_.waitSum += w; if (w > repThr_.waitMax) repThr_.waitMax = w;
@@ -2673,7 +2777,9 @@ void DramEpochReplay::clRelease(CoreCL& k) {
         if (h.r.hold) { k.out++; h.gated = true; }
         if (h.r.pf) { k.pfOut++; h.pfg = true; }
         if (h.r.hold && !k.ooo) {   // (1.12.189): its charged end on its own clock (a DMA transfer: its lines' latest)
-            const double ce = (double)h.r.stamp + (double)(h.r.chg - std::min(h.r.chg, h.r.ref));
+            const double ce = (tpcMi == ticksPerCycle_)   // (1.14.26): the charge in the core's cycles, taken to the axis
+                                  ? (double)h.r.stamp + (double)(h.r.chg - std::min(h.r.chg, h.r.ref))
+                                  : (double)h.r.stamp + (double)(h.r.chg - std::min(h.r.chg, h.r.ref)) * tpcMi / ticksPerCycle_;
             k.pendChgEndS = (h.r.dmab && inDma) ? std::max(k.pendChgEndS, ce) : ce;
         }
         if (h.r.hold && h.r.dmab) {   // (1.12.189): a DMA transfer's line; in the ROI, the transfer's charged end on the shifted stamps
@@ -2710,7 +2816,12 @@ void DramEpochReplay::recFeed(EpochAcc& acc, const std::vector<Rec>& recs) {
         RecAcc& a = acc.rec[r.core];
         a.chg += (double)r.chg; a.host = isHostMi(r.mi);
         /* (1.12.216): the interval still open is kept with the epoch (uniOf), so an epoch fed in parts unites as one */
-        const double s = (double)r.stamp, e = (double)(r.stamp + r.chg);
+        /* (1.14.26) the union on the core's own clock: a host record of the shared array has its stamp on the device's
+         * axis and its charge in host cycles; the stamp is taken to host cycles first */
+        const double own = (r.mi < miTicksPerCycle_.size() && miTicksPerCycle_[r.mi] != ticksPerCycle_ && miTicksPerCycle_[r.mi] > 0.0)
+                               ? ticksPerCycle_ / miTicksPerCycle_[r.mi] : 1.0;
+        const double s = (own == 1.0) ? (double)r.stamp : (double)r.stamp * own;
+        const double e = (own == 1.0) ? (double)(r.stamp + r.chg) : s + (double)r.chg;
         if (!a.ropen || s > a.re) { if (a.ropen) a.uni += a.re - a.rs; a.rs = s; a.re = e; a.ropen = true; }
         else if (e > a.re) a.re = e;
     }
@@ -2721,6 +2832,14 @@ void DramEpochReplay::recFeed(EpochAcc& acc, const std::vector<Rec>& recs) {
  * out-of-order core) into the core's balance. Under lock_. */
 void DramEpochReplay::recDone(std::map<uint64_t, EpochAcc>::iterator a, uint32_t core, uint32_t mi, bool wr, bool hold, bool out,
                               bool boot, uint64_t meas, uint32_t chg, uint64_t doneTick, uint32_t dmab, uint64_t seq) {
+    if (capOn_ && clOn() && roiMarked_ && !out && core != ~0u && doneTick > 0) {   // (1.14.26): core's outstanding request union
+        auto ku = cl_.find(core);
+        if (ku != cl_.end() && ku->second.on && ku->second.ooo) {
+            const double tpc = (mi < miTicksPerCycle_.size() && miTicksPerCycle_[mi] > 0.0) ? miTicksPerCycle_[mi] : ticksPerCycle_;
+            const double e = (double)doneTick / tpc;
+            ku->second.outUni.add(e - (double)meas, e);
+        }
+    }
     if (dmab && hold && !out && core != ~0u && clOn() && roiMarked_) {   // (1.12.189): a DMA line: its transfer reconciles once, at its last line (recDmaClose)
         auto kd = cl_.find(core);
         if (kd != cl_.end() && dmab == kd->second.dmaOpen && doneTick > kd->second.dmaComp) kd->second.dmaComp = doneTick;
@@ -2777,6 +2896,25 @@ void DramEpochReplay::recSettle(EpochAcc& acc) {
     }
 }
 
+/* (1.14.26): bound an out-of-order core's cumulative settlement claim (diff + refunds taken) by the union of
+ * [completion - measured, completion] over its requests completed in the ROI. Excess is deducted from diff
+ * and booked in ledBase so every ledger query (balanceAt) and diff + used/1024 - dlyTot agree. */
+void DramEpochReplay::capCore(uint32_t core, CoreCL& k) {
+    if (!capOn_ || !k.ooo || core >= kRecCores) return;
+    const int64_t usedRaw = runEndMarked_ ? k.usedAtEnd : used_[core].load(std::memory_order_relaxed);
+    const double claim = k.diff + (double)usedRaw / 1024.0;
+    const double ulen = k.outUni.total;
+    if (claim > ulen) {
+        const double ex = claim - ulen;
+        k.diff -= ex;
+        k.ledBase -= ex;
+        k.capDropped += ex;
+        k.capDropN++;
+        capDropCycles_ += ex;
+        capDropN_++;
+    }
+}
+
 void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake) {
     if (!sys_ || !clOn()) return;
     futex_lock(&lock_);
@@ -2787,6 +2925,7 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
             const uint32_t c = kv.first;
             if (!k.on || c >= kRecCores) continue;
             if (k.dmaOpen && k.out == 0) recDmaClose(k);   // (1.12.189): a transfer done before the barrier
+            capCore(c, k);
             double owed = k.diff + (double)used_[c].load(std::memory_order_relaxed) / 1024.0 - (double)k.dlyTot;
             const double balOwed = owed;
             if (g_repThrottle) {   // the REP throttle: the larger of the balance and what the gate still requires
@@ -2825,6 +2964,7 @@ int64_t DramEpochReplay::reconcileCore(uint32_t core, uint64_t maxRewind) {
         CoreCL& k = it->second;
         Core* co = zinfo->cores[core];
         if (k.dmaOpen && k.out == 0) recDmaClose(k);   // (1.12.189)
+        capCore(core, k);
         double owed = k.diff + (double)used_[core].load(std::memory_order_relaxed) / 1024.0 - (double)k.dlyTot;
         recComms_++;
         if (owed >= 1.0) {
@@ -3132,6 +3272,7 @@ double DramEpochReplay::balanceAt(uint32_t core, uint64_t seq) {
     double b = 0.0;
     auto it = cl_.find(core);
     if (it != cl_.end()) {
+        capCore(core, it->second);
         b = it->second.ledBase;
         for (auto e = it->second.led.begin(); e != it->second.led.end() && e->first < seq; ++e) b += e->second;
     }
@@ -3194,6 +3335,7 @@ void DramEpochReplay::settleApply(uint32_t core, int64_t adj) {
     auto it = cl_.find(core);
     if (it != cl_.end()) {
         CoreCL& k = it->second;
+        capCore(core, k);
         if (adj) {
             k.dlyTot += adj; k.pendDly += adj;
             ledAdd(k, ++seqA_[core], -(double)adj);
@@ -3281,7 +3423,8 @@ double DramEpochReplay::owedEnd(uint32_t core) {
     double o = 0.0;
     auto it = cl_.find(core);
     if (it != cl_.end() && it->second.on && core < kRecCores) {
-        const CoreCL& k = it->second;
+        CoreCL& k = it->second;
+        capCore(core, k);
         const int64_t used = runEndMarked_ ? k.usedAtEnd : used_[core].load(std::memory_order_relaxed);
         const int64_t dly = runEndMarked_ ? k.dlyAtEnd : k.dlyTot;
         o = k.diff + (double)used / 1024.0 - (double)dly;
@@ -3362,6 +3505,15 @@ void DramEpochReplay::recReport() {
     info("[rec] %s: applied=%lu cycles in %lu delays over %lu barriers; refunded=%lu; pending=%.0f on %u core(s) (max %.0f, core %d); negative=%.0f; applied device %lu host %lu",
          name_.c_str(), (unsigned long)recApplied_, (unsigned long)recDelays_, (unsigned long)recBarriers_, (unsigned long)recRefund_, pend, pn, pmax, pcore, neg,
          (unsigned long)recAppliedCls_[0], (unsigned long)recAppliedCls_[1]);
+    if (capOn_ && capDropCycles_ >= 0.5) {   // (1.14.26): cycles dropped by the outstanding-time cap
+        double uSum = 0.0;
+        uint32_t cN = 0;
+        for (const auto& kv : cl_) {
+            if (kv.second.capDropped > 0.0) { cN++; uSum += kv.second.outUni.total; }
+        }
+        info("[rec] %s: outstanding-time cap: dropped %.0f cycles in %lu cap(s) on %u core(s) (their outstanding unions %.0f cycles)",
+             name_.c_str(), capDropCycles_, (unsigned long)capDropN_, cN, uSum);
+    }
     if (fenceN_)   // (1.13.2): the coherence-flush fences (fenceSeal) and the core starts they held
         info("[rec] %s: coherence-flush fences %lu; core starts held behind one %lu, waiting %.0f cycles in all (in the cores' "
              "balances, applied with them)", name_.c_str(), (unsigned long)fenceN_, (unsigned long)fenceHeldN_, fenceWait_);
@@ -3433,7 +3585,7 @@ void DramEpochReplay::drainAll() {
              (unsigned long)kDrainIdleBound);
     if (outstanding_ > 0 || waitingN_ > 0 || !rel_.empty() || clHeld_ > 0) {
         raw_.unserved += outstanding_ + waitingN_ + rel_.size() + clHeld_;
-        outstanding_ = 0; waitingN_ = 0; doors_.clear(); inflight_.clear();
+        outstanding_ = 0; waitingN_ = 0; doors_.clear(); doorHost_.clear(); inflight_.clear();
         rel_.clear(); clHeld_ = 0; for (auto& kv : cl_) { kv.second.fifo.clear(); kv.second.out = 0; kv.second.live.clear(); }   // (1.12.216): live
     }
     while (!acc_.empty()) finalizeEpoch(acc_.begin()->first);
@@ -3727,6 +3879,7 @@ void DramEpochReplay::chanMerge(uint64_t startTick, uint64_t endTick) {
     raw_.ticks += endTick - startTick;
     raw_.idle += idleCount(endTick);
     curTick_ = endTick;
+    g_replayProgress.fetch_add(1, std::memory_order_relaxed);   // (1.14.26): the watchdog's
     for (Chan& K : chans_) {
         raw_.req += K.d.req; raw_.rd += K.d.rd; raw_.wr += K.d.wr;
         raw_.hreq += K.d.hreq; raw_.hrd += K.d.hrd; raw_.hwr += K.d.hwr;
@@ -3836,7 +3989,7 @@ void DramEpochReplay::replayEpochPar(uint64_t epoch) {
         for (ChanWork& cw : work[c]) {
             chanTickTo(K, cw.target);
             cw.w.feed = K.curTick;   // (1.12.145): the tick the record reached the door
-            const uint32_t key = cw.w.r.ch * 2u + (cw.w.r.wr ? 1u : 0u);
+            const uint32_t key = doorKey(cw.w.r);
             std::deque<Waiting>& q = K.doors[key];
             if (!q.empty() || !chanAccept(K, cw.w)) { q.push_back(cw.w); K.waitingN++; }
         }
@@ -3920,6 +4073,7 @@ void DramEpochReplay::markRoi() {
     recOvChg_[0] = recOvChg_[1] = recOvUni_[0] = recOvUni_[1] = 0.0;
     recApplied_ = recDelays_ = recBarriers_ = recRefund_ = 0; recAppliedCls_[0] = recAppliedCls_[1] = 0; recChgSum_ = 0; lastRoiDone_ = lastHeldDone_ = 0; recDma_ = 0.0; recDmaN_ = 0;
     recCommDelay_ = recCommRewind_ = recComms_ = 0; runEndMarked_ = settled_ = false;
+    capDropCycles_ = 0.0; capDropN_ = 0;
     clShiftSum_ = 0.0; clShiftN_ = 0; cl_.clear(); compBin_.clear();
     for (uint32_t k = 0; k < kRecCores; k++) { pool_[k].store(0, std::memory_order_relaxed); used_[k].store(0, std::memory_order_relaxed); ovA_[k].store(1.0, std::memory_order_relaxed); }
     std::fill(perChan_.begin(), perChan_.end(), 0);
@@ -4045,6 +4199,10 @@ void DramEpochReplay::finalize() {
             info("[mem] %s: replay window closed at the ROI end (run time %lu cycles, source %u): %lu DRAM cycles ticked past the last request's drain; window %lu DRAM cycles [1.12.18]",
                  name_.c_str(), (unsigned long)zinfo->roiWall.cycles(), (unsigned)zinfo->roiWall.source,
                  (unsigned long)(curTick_ - t0), (unsigned long)((closeSnapped_ ? snapTicks_ : raw_.ticks) - base_.ticks));
+            if (closeSnapped_ && clOn() && !par())
+                info("[mem] %s: not served at the ROI end: %lu host and %lu PE requests waiting, %lu in the controller; served in the ROI: %lu host, %lu PE [(1.14.26)]",
+                     name_.c_str(), (unsigned long)closeHeldH_, (unsigned long)closeHeldP_, (unsigned long)closeInCtl_,
+                     (unsigned long)(raw_.hreq - base_.hreq), (unsigned long)(raw_.req - base_.req));
             if (closeSnapped_ && (cutMode_ || pastEndRecs_ > 0 || closeLate_ > 0))
                 info("[mem] %s: 1.12.18: window frozen at the ROI end (DRAM tick %lu%s): ticks, idle ticks, refreshes and bank-open time are counted to it; "
                      "%lu record(s) stamped past it or issued in a rank's post-ROI tail replayed OUTSIDE the ROI (not priced, see outside*), %lu DRAM cycles replayed past it; "
@@ -4077,6 +4235,34 @@ void DramEpochReplay::finalize() {
                  "(an HBM pseudo-channel: its own bus), either direction, with its same-group spacing, turnaround and rank switch; PE data stays in the chip "
                  "and does not use it): host column commands %lu, burst clocks %lu (cumulative, every window)",
                  name_.c_str(), (unsigned long)hc, (unsigned long)hb);
+            if (hostWriteQueue_ > 0 || hostDrainWrites_ > 0 || hostDrainReads_ > 0 || hostBypassLimit_ >= 0) {   // (1.14.26)
+                std::array<uint64_t, 12> a = {};
+                bool ag = false;
+                if (par()) {
+                    for (Chan& K : chans_) {
+                        std::array<uint64_t, 12> w = {};
+                        if (!K.sys->pimid_hdb_arb_totals(w)) continue;
+                        for (int i = 0; i < 9; i++) a[i] += w[i];
+                        if (w[9] > a[9]) { a[9] = w[9]; a[11] = w[11]; }
+                        if (w[10] > a[10]) a[10] = w[10];
+                        ag = true;
+                    }
+                } else ag = sys_ && sys_->pimid_hdb_arb_totals(a);
+                if (ag) {
+                    const double rdMean = a[3] ? (double)a[4] / (double)a[3] : 0.0;
+                    const double wrMean = a[5] ? (double)a[6] / (double)a[5] : 0.0;
+                    info("[mem] %s: host/PE arbitration: PE refused rd %lu wr %lu, host writes refused by Q %lu; "
+                         "drain turns rd %lu (mean %.2f) wr %lu (mean %.2f); bypass holds %lu lapses %lu; "
+                         "host max wait rd %lu (ended at clock %lu) wr %lu clocks [(1.14.26)]",
+                         name_.c_str(), (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
+                         (unsigned long)a[3], rdMean, (unsigned long)a[5], wrMean,
+                         (unsigned long)a[7], (unsigned long)a[8],
+                         (unsigned long)a[9], (unsigned long)a[11], (unsigned long)a[10]);
+                }
+                if (clOn() && hostMis_ > 0 && !par())
+                    info("[mem] %s: PE requests that waited at a door behind a host request: %lu (mean %.1f clocks) [(1.14.26)]",
+                         name_.c_str(), (unsigned long)peBehindHost_, peBehindHost_ ? (double)peBehindHostClk_ / (double)peBehindHost_ : 0.0);
+            }
         }
     }
     if (chipSplit_ && !chipReported_) {   /* 1.12.18 */
@@ -4314,6 +4500,7 @@ void DramEpochReplay::prefetchConsumed(uint32_t, uint32_t, uint64_t, uint64_t, u
 void DramEpochReplay::prefetchDropped(uint32_t, uint32_t) {}
 void DramEpochReplay::bindCounters(uint32_t, Counter*, Counter*, Counter*, Counter*) {}
 void DramEpochReplay::recordAddr(uint64_t, uint64_t, uint64_t, uint32_t, bool, uint32_t, uint8_t, uint32_t) {}
+void DramEpochReplay::recTotals(uint64_t (&v)[4]) { for (int i = 0; i < 4; i++) v[i] = 0; }
 DramEpochReplay::~DramEpochReplay() {}
 void DramEpochReplay::record(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, bool, uint32_t, uint32_t, bool, uint32_t, bool) {}
 void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>&) {}

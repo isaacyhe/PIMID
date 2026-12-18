@@ -30,3 +30,7 @@ host:
 system_mode:
   tlb: { l1_sets: 16, l1_ways: 6, l2_sets: 128, l2_ways: 16 }
   user_instruction_cycles: { iret: 327, xsave: 546, xrstor: 170, verw: 25 }
+# (1.14.26) the host memory's address map, what system.hosts[].memory.address_map: auto gives this host: intel4, the published
+# form of Intel's DDR5 client controllers (Wi et al., DRAMSec 2025, Table 2), taken for this server part: its own map is not known here
+# (external/ramulator/src/addr_mapper/impl/pimid_host_map.h)
+memory_controller: { address_map: intel4 }

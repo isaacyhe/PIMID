@@ -3058,8 +3058,8 @@ static inline void sysAt(unsigned v, int w) { if (v < MAX_VCPU_SLOTS) g_sysWhere
 static void sysWatchdogFire(long secs) {
     static char m[16384];
     const bool roi = in_roi.load(std::memory_order_relaxed);
-    int k = snprintf(m, sizeof(m), "[system] FATAL: the simulation made no progress for %ld s of wall time (no phase ended and no guest "
-                     "instruction ran under the untimed schedule): a deadlock. Phase %lu, %s, fixed-thread-order joins "
+    int k = snprintf(m, sizeof(m), "[system] FATAL: the simulation made no progress for %ld s of wall time (no phase ended, no guest "
+                     "instruction ran under the untimed schedule and no DRAM replay ticked): a deadlock. Phase %lu, %s, fixed-thread-order joins "
                      "pending %ld. Guest CPUs (vCPU:thread/credited wake/at the wake gate/off its core/halted):", secs,
                      (unsigned long)(zinfo ? zinfo->numPhases : 0), roi ? (sysUntimed() ? "untimed ROI" : "timed ROI") : "before the ROI",
                      (long)g_detPending.load());
@@ -3091,7 +3091,7 @@ static void sysWatchdogStart() {
         auto t0 = std::chrono::steady_clock::now();
         while (!g_sysWdStop.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
-            const uint64_t p = detsched::progress() + (zinfo ? zinfo->numPhases : 0);
+            const uint64_t p = detsched::progress() + (zinfo ? zinfo->numPhases : 0) + pimidReplayProgress();   // (1.14.26): + replay ticks
             const auto now = std::chrono::steady_clock::now();
             if (p != last) { last = p; t0 = now; continue; }
             const long s = (long)std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
@@ -5941,10 +5941,21 @@ static bool sysRoiCloseAtExit() {
                      "closes at the program's exit, where the guest runner closed it\n");
     return true;
 }
+/* (1.14.26) the DRAM requests of each side so far, as the replayed controllers received them */
+static std::string sysRequestText() {
+    uint64_t d[4] = {0, 0, 0, 0}, h[4] = {0, 0, 0, 0};
+    if (!zinfo->dramReplay) return std::string();
+    zinfo->dramReplay->recTotals(d);
+    if (zinfo->hostDramReplay && zinfo->hostDramReplay != zinfo->dramReplay) zinfo->hostDramReplay->recTotals(h);
+    char b[256];
+    snprintf(b, sizeof(b), " dram_host_reads %lu dram_host_writes %lu dram_pe_reads %lu dram_pe_writes %lu",
+             (unsigned long)(d[0] + h[0]), (unsigned long)(d[1] + h[1]), (unsigned long)d[2], (unsigned long)d[3]);
+    return b;
+}
 static void sysMark(unsigned vcpu, uint32_t tid, uint32_t id) {
     const uint64_t cyc = (tid < MAX_THREADS && cores[tid]) ? cores[tid]->pimidRawCycle() : 0;
     const std::string m = "[system] mark " + std::to_string(id) + " cpu " + std::to_string(vcpu) + " cycle " + std::to_string(cyc) + ":" + sysCountText()
-                        + (zinfo->guestMem.on ? sysGuestMemoryText() : std::string()) + "\n";
+                        + (zinfo->guestMem.on ? sysGuestMemoryText() : std::string()) + sysRequestText() + "\n";
     qemu_plugin_outs(m.c_str());
 }
 /* An MPI program whose ranks are processes (MPICH's mpiexec in the guest; the guest runner sets PIMID_SYS_MPI_PROCS):

@@ -25,6 +25,8 @@ system:
         l2_kb: 256
       memory:
         technology: DDR5
+        address_map: intel4            # how the memory spreads addresses over channels and banks: intel4, amd_df4, fold5 or bitslice (a host with
+                                       # its own memory and no CPU preset must name one)
       noc:
         topology: crossbar
         model: analytical

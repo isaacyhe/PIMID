@@ -593,7 +593,8 @@ public:
                 (int)zinfo->hierarchy.subarraysPerBank, (int)zinfo->hierarchy.banksPerBG,
                 (int)zinfo->hierarchy.bgPerChip, (int)zinfo->hierarchy.chipsPerRank,
                 (int)zinfo->hierarchy.ranksPerChannel, W, Lt, fab.kind > 0 ? &fab : nullptr,
-                (int)zinfo->hierarchy.treeTopLevel, zinfo->hierarchy.treeFullLeaves != 0);
+                (int)zinfo->hierarchy.treeTopLevel, zinfo->hierarchy.treeFullLeaves != 0,
+                zinfo->hierarchy.channelsFolded ? 1 : 0);
             t.unitDiv = div;
             /* 1.12.18: the stated stack layout, as main.cpp placed it */
             pimid_htree::assignStackDies(t, (int)zinfo->hierarchy.stackChannelsPerDie);
@@ -3300,7 +3301,7 @@ protected:
             const uint64_t nch = std::max<uint64_t>(1, (uint64_t)totalUnits_ / perCh);
             /* HBM folds its channels into the chips (the chip IS the channel, no lock step): the chips are spread over
              * too, right after the bank groups; the chips of a DDR rank work in lock step: chip 0 */
-            const bool folded = hh.dramChannels > 1 && hh.chipsPerRank == hh.dramChannels;
+            const bool folded = hh.channelsFolded;   // (1.14.26)
             const uint64_t nc = folded ? nchip : 1;
             const uint64_t spread = ((lv == 2) ? nbg : nbg * nb) * nc * nrk * nch;   // the host-visible banks
             const uint64_t c = byteAddr / g;

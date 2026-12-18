@@ -208,6 +208,10 @@ pimid::PresetOrganization makePresetOrg(const char* name, const char* src,
      * written. */
     p.bank_groups = bank_groups;
     p.banks_per_group = banks_per_group;
+    p.preset_bank_groups = bank_groups;
+    p.preset_banks_per_group = banks_per_group;
+    p.preset_density_mb = density_mb;
+    p.overridden = false;
     if (bank_groups <= 0 || banks_per_group <= 0 ||
         static_cast<long long>(bank_groups) * banks_per_group * channels != banks) {
         std::cerr << "[mem] FATAL: transcribed bank grouping for " << name
@@ -483,6 +487,13 @@ void RamulatorWrapper::resolvePresetOrganization() {
                      "transcribed preset; nothing is substituted." << std::endl;
         std::exit(2);
     }
+    if (bg_per_chip_override_ > 0 || banks_per_bg_override_ > 0) {   // (1.14.26)
+        std::string err;
+        if (!applyOrganizationOverride(dt, preset_org_, bg_per_chip_override_, banks_per_bg_override_, err)) {
+            std::cerr << "[config] FATAL: " << err << std::endl;
+            std::exit(2);
+        }
+    }
 }
 uint64_t RamulatorWrapper::getPresetDeviceCapacityMB() const {
     if (!preset_org_.valid) return 0;
@@ -586,12 +597,15 @@ void RamulatorWrapper::applyPresetBankGroupingToArchitecture() {
     if ((old_bg != preset_org_.bank_groups || old_bp != preset_org_.banks_per_group)
         && !anchor_quiet_) {
         static std::set<std::string> said;
-        if (said.insert(dram_type_ + preset_org_.preset_name).second) {
+        const std::string key = dram_type_ + preset_org_.preset_name + ":" +
+            std::to_string(preset_org_.bank_groups) + "x" + std::to_string(preset_org_.banks_per_group);
+        if (said.insert(key).second) {
             std::cerr << "[mem] NOTE: " << dram_type_ << " architecture object bank grouping "
                       << old_bg << " groups x " << old_bp << " banks -> "
                       << preset_org_.bank_groups << " x " << preset_org_.banks_per_group
-                      << ", stamped from preset " << preset_org_.preset_name
-                      << " (the object literal described a different part)."
+                      << (preset_org_.overridden ? ", stamped from memory.organization override on preset " : ", stamped from preset ")
+                      << preset_org_.preset_name
+                      << (preset_org_.overridden ? "." : " (the object literal described a different part).")
                       << std::endl;
         }
     }
@@ -646,13 +660,16 @@ void RamulatorWrapper::applyPresetDensityToArchitecture() {
      * literal already agreed. */
     if (moved) {
         static std::set<std::string> said_density;
-        if (!anchor_quiet_ && said_density.insert(dt + preset_org_.preset_name).second) {
+        const std::string key = dt + preset_org_.preset_name + ":" +
+            std::to_string(preset_org_.bank_groups) + "x" + std::to_string(preset_org_.banks_per_group);
+        if (!anchor_quiet_ && said_density.insert(key).second) {
             std::cerr << "[mem] NOTE: " << dt << " architecture object density "
                       << old_chip_mb << " MB device / " << old_bank_mb
                       << " MB per bank -> " << chip_mb << " MB / " << bank_mb
-                      << " MB, stamped from preset " << preset_org_.preset_name
+                      << " MB" << (preset_org_.overridden ? ", stamped from memory.organization override on preset " : ", stamped from preset ")
+                      << preset_org_.preset_name
                       << " (" << preset_org_.banks_in_density
-                      << " banks; the object literal described a different part)."
+                      << (preset_org_.overridden ? " banks)." : " banks; the object literal described a different part).")
                       << std::endl;
         }
     }
@@ -1494,6 +1511,199 @@ void RamulatorWrapper::setDdr5SpeedGrade(int mtps) {
     ddr5_grade_mtps_ = mtps;
 }
 
+static bool isOrgPowerOfTwo(int v) {
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+static bool hasRamulatorRefreshEntry(const std::string& dt, uint64_t density_Mb, const char*& valid_list) {
+    if (dt == "DDR3") {
+        valid_list = "1024, 2048, 4096, 8192 Mb (1/2/4/8 Gb)";
+        return density_Mb == 1024 || density_Mb == 2048 || density_Mb == 4096 || density_Mb == 8192;
+    }
+    if (dt == "DDR4" || dt == "LPDDR5") {
+        valid_list = "2048, 4096, 8192, 16384 Mb (2/4/8/16 Gb)";
+        return density_Mb == 2048 || density_Mb == 4096 || density_Mb == 8192 || density_Mb == 16384;
+    }
+    if (dt == "DDR5") {
+        valid_list = "8192, 16384, 32768 Mb (8/16/32 Gb)";
+        return density_Mb == 8192 || density_Mb == 16384 || density_Mb == 32768;
+    }
+    if (dt == "GDDR6") {
+        valid_list = "4096, 8192, 16384 Mb (4/8/16 Gb)";
+        return density_Mb == 4096 || density_Mb == 8192 || density_Mb == 16384;
+    }
+    if (dt == "HBM2" || dt == "HBM3") {
+        valid_list = "2048, 4096, 8192, 16384 Mb per channel (2/4/8/16 Gb/ch)";
+        return density_Mb == 2048 || density_Mb == 4096 || density_Mb == 8192 || density_Mb == 16384;
+    }
+    valid_list = "none";
+    return false;
+}
+
+bool RamulatorWrapper::applyOrganizationOverride(const std::string& dram_impl,
+                                                 PresetOrganization& org,
+                                                 int bank_groups, int banks_per_group,
+                                                 std::string& err) {
+    err.clear();
+    if (bank_groups < 0) {
+        err = "memory.organization.bank_groups = " + std::to_string(bank_groups) +
+              " is invalid; valid values: 0 (unset/preset) or a positive power-of-two integer.";
+        return false;
+    }
+    if (banks_per_group < 0) {
+        err = "memory.organization.banks_per_group = " + std::to_string(banks_per_group) +
+              " is invalid; valid values: 0 (unset/preset) or a positive power-of-two integer.";
+        return false;
+    }
+    if (bank_groups == 0 && banks_per_group == 0) return true;
+    if (!org.valid) {
+        err = "cannot apply memory.organization override onto an invalid preset organization.";
+        return false;
+    }
+
+    std::string dt = dram_impl;
+    std::transform(dt.begin(), dt.end(), dt.begin(), ::toupper);
+
+    const int base_bg = (org.preset_bank_groups > 0) ? org.preset_bank_groups : org.bank_groups;
+    const int base_bpg = (org.preset_banks_per_group > 0) ? org.preset_banks_per_group : org.banks_per_group;
+    const uint64_t base_mb = (org.preset_density_mb > 0) ? org.preset_density_mb : org.density_mb;
+
+    // DDR3 has no bankgroup level in Ramulator (channel, rank, bank, row, column).
+    if (dt == "DDR3" && bank_groups > 0 && bank_groups != 1) {
+        err = "memory.organization.bank_groups = " + std::to_string(bank_groups) +
+              " cannot be built for DDR3 (DDR3 has no bankgroup level in Ramulator: channel/rank/bank/row/column). "
+              "Valid values for memory.organization.bank_groups on DDR3: 0 (unset) or 1; "
+              "use memory.organization.banks_per_group (2, 4, 8 or 16 on 4 Gb; 1, 2, 4 or 8 on 8 Gb).";
+        return false;
+    }
+
+    const int eff_bg = (bank_groups > 0) ? bank_groups : base_bg;
+    const int eff_bpg = (banks_per_group > 0) ? banks_per_group : base_bpg;
+
+    if (eff_bg == base_bg && eff_bpg == base_bpg) {
+        org.overridden = false;
+        return true;
+    }
+
+    if (!isOrgPowerOfTwo(eff_bg)) {
+        err = "memory.organization.bank_groups = " + std::to_string(eff_bg) +
+              " must be a positive power of two (Ramulator address mappers require power-of-two counts; "
+              "valid values: 1, 2, 4, 8, ... yielding a tabulated refresh density).";
+        return false;
+    }
+    if (!isOrgPowerOfTwo(eff_bpg)) {
+        err = "memory.organization.banks_per_group = " + std::to_string(eff_bpg) +
+              " must be a positive power of two (Ramulator address mappers require power-of-two counts; "
+              "valid values: 1, 2, 4, 8, ... yielding a tabulated refresh density).";
+        return false;
+    }
+
+    // HBM folds 2 pseudo-channels into bank_groups, so Ramulator's bankgroup is eff_bg / 2.
+    if ((dt == "HBM2" || dt == "HBM3") && (eff_bg % 2 != 0)) {
+        err = "memory.organization.bank_groups = " + std::to_string(eff_bg) +
+              " cannot be built for " + dt + " (HBM folds 2 pseudo-channels into bank_groups, so Ramulator bankgroup = bank_groups / 2). "
+              "Valid values for memory.organization.bank_groups on " + dt +
+              ": positive even powers of two (e.g. 2, 4, 8, 16) yielding a tabulated per-channel density.";
+        return false;
+    }
+
+    const uint64_t base_banks_per_unit = static_cast<uint64_t>(base_bg) * static_cast<uint64_t>(base_bpg);
+    const uint64_t eff_banks_per_unit = static_cast<uint64_t>(eff_bg) * static_cast<uint64_t>(eff_bpg);
+    const uint64_t base_Mb = base_mb * 8ULL;
+    if (base_banks_per_unit == 0 || (base_Mb * eff_banks_per_unit) % base_banks_per_unit != 0) {
+        err = "memory.organization (" + std::to_string(eff_bg) + " x " + std::to_string(eff_bpg) +
+              ") does not scale " + org.preset_name + " (" + std::to_string(base_Mb) + " Mb over " +
+              std::to_string(base_banks_per_unit) + " banks) to an integer Mb density.";
+        return false;
+    }
+
+    const uint64_t scaled_Mb = (base_Mb * eff_banks_per_unit) / base_banks_per_unit;
+    const char* valid_densities = "";
+    if (!hasRamulatorRefreshEntry(dt, scaled_Mb, valid_densities)) {
+        const uint64_t bank_Mb = base_Mb / base_banks_per_unit;
+        std::ostringstream valid_banks;
+        bool first = true;
+        for (uint64_t d : {1024ULL, 2048ULL, 4096ULL, 8192ULL, 16384ULL, 32768ULL}) {
+            const char* dummy = "";
+            if (hasRamulatorRefreshEntry(dt, d, dummy) && bank_Mb > 0 && d % bank_Mb == 0) {
+                if (!first) valid_banks << ", ";
+                valid_banks << (d / bank_Mb);
+                first = false;
+            }
+        }
+        err = "memory.organization (" + std::to_string(eff_bg) + " bank_groups x " + std::to_string(eff_bpg) +
+              " banks_per_group = " + std::to_string(eff_banks_per_unit) + " banks) on " + org.preset_name +
+              " gives density " + std::to_string(scaled_Mb) + " Mb, which has no refresh timing entry in " + dt +
+              ".cpp (tabulated densities: " + valid_densities + "; valid bank counts for " + org.preset_name +
+              ": " + valid_banks.str() + ").";
+        return false;
+    }
+
+    if (scaled_Mb % 8ULL != 0) {
+        err = "scaled density " + std::to_string(scaled_Mb) + " Mb is not a whole number of MB.";
+        return false;
+    }
+
+    org.bank_groups = eff_bg;
+    org.banks_per_group = eff_bpg;
+    org.banks_in_density = static_cast<int>(eff_banks_per_unit) * org.channels_in_density;
+    org.density_mb = scaled_Mb / 8ULL;
+    org.overridden = true;
+
+    const uint64_t bits = static_cast<uint64_t>(org.banks_in_density) * org.rows_per_bank *
+                          org.cols_per_row * static_cast<uint64_t>(org.dq_bits);
+    const uint64_t declared_bits = org.density_mb * 1024ULL * 1024ULL * 8ULL;
+    if (bits != declared_bits) {
+        err = "internal density check failed after memory.organization override.";
+        org.valid = false;
+        return false;
+    }
+    return true;
+}
+
+std::string RamulatorWrapper::orgOverrideYaml(const std::string& dram_impl,
+                                              const PresetOrganization& org,
+                                              const std::string& before,
+                                              const std::string& after) {
+    if (!org.valid || !org.overridden) return "";
+    std::string dt = dram_impl;
+    std::transform(dt.begin(), dt.end(), dt.begin(), ::toupper);
+    const uint64_t density_Mb = org.density_mb * 8ULL;
+    std::ostringstream o;
+    if (dt == "DDR3") {
+        o << before << "bank: " << org.banks_per_group << after
+          << before << "density: " << density_Mb << after;
+    } else if (dt == "HBM2" || dt == "HBM3") {
+        o << before << "bankgroup: " << (org.bank_groups / 2) << after
+          << before << "bank: " << org.banks_per_group << after
+          << before << "density: " << density_Mb << after;
+    } else {
+        o << before << "bankgroup: " << org.bank_groups << after
+          << before << "bank: " << org.banks_per_group << after
+          << before << "density: " << density_Mb << after;
+    }
+    return o.str();
+}
+
+void RamulatorWrapper::setOrganizationOverride(int bank_groups, int banks_per_group) {
+    if (bank_groups < 0 || banks_per_group < 0) {
+        std::cerr << "[config] FATAL: memory.organization.{bank_groups, banks_per_group} must be >= 0 (0 = preset)." << std::endl;
+        std::exit(2);
+    }
+    if (bg_per_chip_override_ == bank_groups && banks_per_bg_override_ == banks_per_group) return;
+    bg_per_chip_override_ = bank_groups;
+    banks_per_bg_override_ = banks_per_group;
+    resolvePresetOrganization();
+    if (config_path_.empty() && !config_yaml_.empty()) {
+        parseConfiguration();
+    }
+    applyPresetDensityToArchitecture();
+    applyPresetBankGroupingToArchitecture();
+    if (config_path_.empty() && !config_yaml_.empty()) {
+        derivePresetCapacityAndBandwidth();
+    }
+}
+
 void RamulatorWrapper::setDeviceWidth(const std::string& w) {
     device_width_ = w;
     applyDeviceWidthToArchitecture();  // no-op until dram_arch_ exists
@@ -1509,7 +1719,8 @@ void RamulatorWrapper::setDeviceWidth(const std::string& w) {
      * bandwidth_, which the width does not reach) and re-stamp the ns bin.
      * Only on the DEFAULT path: with a config FILE the YAML is the authority
      * for both, and parseConfiguration() has already applied it. */
-    if (config_path_.empty()) derivePresetCapacityAndBandwidth();
+    if (config_path_.empty() && (!config_yaml_.empty() || dram_arch_))   // (1.14.26): before initialize() there is nothing to re-derive
+        derivePresetCapacityAndBandwidth();
     applyPresetTimingsToArchitecture();  // no-op until dram_arch_ exists
 }
 
@@ -1663,12 +1874,13 @@ void RamulatorWrapper::parseConfiguration() {
             return "Frontend:\n  impl: GEM5\n\nMemorySystem:\n  impl: GenericDRAM\n  clock_ratio: 1\n"
                    "  DRAM:\n    impl: " + dram_impl + "\n    org:\n      preset: " + org_preset +
                    "\n      channel_width: " + cw +
+                   orgOverrideYaml(dram_impl, preset_org_, "\n      ", "") +   // (1.14.26)
                    "\n    timing:\n      preset: " + timing_preset + recordTimingOverrideYaml(dram_impl, "\n      ", "") + rfm +   // 1.12.19
                    "\n  Controller:\n    impl: Generic\n" + writeDrainYaml(wr_high_, wr_low_) +   // 1.12.18 (write drain)
                    "    Scheduler:\n      impl: FRFCFS\n"
                    "    RefreshManager:\n      impl: AllBank\n"
                    + refreshTemperatureYaml(dram_impl, temperature_k_, "      ", "\n") +   // (1.12.86): refresh at the operating temperature
-                   rowPolicyYaml(dram_impl, row_idle_timeout_, row_closed_mode_) +   // 1.12.18 (row policy rule): was ClosedRowPolicy cap 4 for every technology
+                   rowPolicyYaml(dram_impl, row_idle_timeout_, row_closed_mode_, row_host_policy_) +   // 1.12.18 (row policy rule): was ClosedRowPolicy cap 4 for every technology
                    "  AddrMapper:\n    impl: RoBaRaCoCh\n";
         };
 
@@ -3653,10 +3865,10 @@ std::string RamulatorWrapper::writeDrainYaml(double high, double low) {
     return o.str();
 }
 std::string RamulatorWrapper::rowPolicyYaml(const std::string& tech, int host_idle_timeout_clocks,
-                                            const std::string& host_closed_mode) {
+                                            const std::string& host_closed_mode, const std::string& host_policy) {
     std::ostringstream o;
     o << "    RowPolicy:\n      impl: PimidSourceRowPolicy\n"
-      << "      host: " << hostRowPolicyName(tech) << "\n"
+      << "      host: " << ((host_policy.empty() || host_policy == "auto") ? std::string(hostRowPolicyName(tech)) : host_policy) << "\n"   // (1.14.26)
       << "      host_closed_mode: " << (host_closed_mode.empty() ? std::string("auto_precharge") : host_closed_mode) << "\n"
       << "      host_idle_timeout: " << (host_idle_timeout_clocks > 0 ? host_idle_timeout_clocks : 128) << "\n";
     return o.str();

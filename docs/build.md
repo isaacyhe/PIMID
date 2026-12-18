@@ -259,7 +259,7 @@ guest libraries in use.
 MPICH), so its machine code is part of the program being simulated: compiled by another compiler it gives other
 message-passing results (measured: GCC 13.4 instead of 13.3 moved the thread-MPI and co-simulation MPI cells compared).
 The tree therefore ships one prebuilt copy, `guest-shim/libpimid_mpi.so`, built with Ubuntu 24.04's g++
-`13.3.0-6ubuntu2~24.04.1` and the build's own flags, and the build installs it next to `pimid` instead of
+`13.3.0-6ubuntu2~24.04.2` and the build's own flags, and the build installs it next to `pimid` instead of
 compiling it. Before the first launch PIMID checks the shim the guest will load against
 `guest-shim/libpimid_mpi.so.sum` (its size and FNV-1a 64 hash; the file also records its md5, the PIMID version it
 carries and the compiler); the `[mpi] guest shim` line reports it.

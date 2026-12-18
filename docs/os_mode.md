@@ -314,7 +314,9 @@ g++ -O2 -static -fopenmp -I external/zsim/misc/hooks -o myprog myprog.c
 ```
 
 The program's environment is the OpenMP runtime's variables, PIMID's guest variables and `workload.env`, as in SE
-mode. `zsim_sys_mark(id)` prints the guest's memory requests by node so far, tagged with `id`.
+mode. `zsim_sys_mark(id)` prints the guest's memory requests by node so far, tagged with `id`, and since 1.14.26 the
+DRAM requests the host and the processing elements have sent (`dram_host_reads`, `dram_host_writes`, `dram_pe_reads`,
+`dram_pe_writes`): the difference of two marks is the traffic of the window between them.
 
 **Message passing (MPI).** An MPI program on the host (`--workload-type mpi --mpi-ranks N`) runs its N ranks in one of
 two ways, chosen by the host's `os_config.mpi_runtime`:

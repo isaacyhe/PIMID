@@ -29,6 +29,8 @@ system:
         l1d_kb: 32
         l1i_kb: 32
         l2_kb: 256
+      memory:
+        address_map: intel4          # how the host's own memory spreads addresses: intel4, amd_df4, fold5 or bitslice
       allowed_address_ranges:        # the host reaches both windows
         - { base: 0x0, size: 8G }
 

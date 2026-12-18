@@ -119,25 +119,101 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     static constexpr int m_hdb_wq = 48;   // the per-channel write queue of the published controller (Chatterjee et al., HPCA 2012); marks 32/16
     bool m_hdb_wm = false;
     int m_hdb_hc[3][2] = {{0, 0}, {0, 0}, {0, 0}};                // host requests held: [read, write, active buffer][read, write]
+    int m_hdb_drain_writes = 0;    // (1.14.26): pimid_host_drain_writes (0 = no limit)
+    int m_hdb_drain_reads = 0;     // (1.14.26): pimid_host_drain_reads (0 = no limit)
+    int m_hdb_wq_limit = 0;        // (1.14.26): pimid_host_write_queue (0 = share m_write_buffer)
+    int m_hdb_bypass_limit = -1;   // (1.14.26): pimid_host_bypass_limit (-1 = none)
+    int m_hdb_turn_rd = 0, m_hdb_turn_wr = 0;   // (1.14.26): host column cmds since last m_hdb_wm flip
+    uint64_t s_pimid_pe_rd_refused = 0, s_pimid_pe_wr_refused = 0, s_pimid_host_wr_refused_q = 0;
+    uint64_t s_hdb_rd_turns = 0, s_hdb_rd_turn_cmds = 0, s_hdb_wr_turns = 0, s_hdb_wr_turn_cmds = 0;
+    uint64_t s_pimid_bp_holds = 0, s_pimid_bp_lapses = 0;
+    uint64_t s_pimid_host_rd_max_wait = 0, s_pimid_host_wr_max_wait = 0, s_pimid_host_rd_max_at = 0;   // the last: the clock the longest read wait ended
+    bool m_hdb_bp_on = false, m_bp_warned = false;
+    int m_bp_groups = 0;
+    std::vector<std::array<int, 3>> m_bp_wait;   // (1.14.26): [group][read, write, active] host requests held
+    std::vector<int> m_bp_counts;                // (1.14.26): [group * m_pimid_ls + chip] PE column cmds while host waits
+    std::vector<int> m_bp_max;                   // (1.14.26): [group] max across chips
+    std::vector<Clk_t> m_bp_hold_since;          // (1.14.26): [group] first clock in HOLD (-1 = not held)
+    static bool pimid_is_host(const Request& r) { return r.source_id == 1 || r.source_id == 3; }
     void hdb_count(ReqBuffer* b, const Request& r, int d) {
-      if (!m_pimid_hdb || !(r.source_id == 1 || r.source_id == 3)) return;
+      if (!m_pimid_hdb || !pimid_is_host(r)) return;
       const int bi = (b == &m_read_buffer) ? 0 : (b == &m_write_buffer) ? 1 : (b == &m_active_buffer) ? 2 : -1;
-      if (bi >= 0) m_hdb_hc[bi][r.type_id == Request::Type::Write ? 1 : 0] += d;
+      if (bi >= 0) {
+        m_hdb_hc[bi][r.type_id == Request::Type::Write ? 1 : 0] += d;
+        if (m_hdb_bp_on) {
+          const int g = hdb_node(m_bank_addr_idx, r.addr_vec);
+          if (g >= 0 && g < m_bp_groups) m_bp_wait[g][bi] += d;
+        }
+      }
+    }
+    bool hdb_bp_waiting(int g) const {
+      return m_bp_wait[g][2] > 0 || m_bp_wait[g][m_hdb_wm ? 1 : 0] > 0;
+    }
+    bool hdb_bp_held(int g) const {
+      return hdb_bp_waiting(g) && m_bp_max[g] >= m_hdb_bypass_limit;
+    }
+    bool hdb_bp_blocks(const Request& r) const {
+      if (!m_hdb_bp_on) return false;
+      const int g = hdb_node(m_bank_addr_idx, r.addr_vec);
+      return g >= 0 && g < m_bp_groups && hdb_bp_held(g);
+    }
+    void hdb_bp_reset_group(int g) {
+      if (g < 0 || g >= m_bp_groups) return;
+      const int base = g * m_pimid_ls;
+      for (int c = 0; c < m_pimid_ls; c++) m_bp_counts[base + c] = 0;
+      m_bp_max[g] = 0;
+      m_bp_hold_since[g] = -1;
+    }
+    void hdb_bp_tick() {
+      if (!m_hdb_bp_on) return;
+      for (int g = 0; g < m_bp_groups; g++) {
+        if (!hdb_bp_held(g)) { m_bp_hold_since[g] = -1; continue; }
+        if (m_bp_hold_since[g] < 0) { m_bp_hold_since[g] = m_clk; continue; }
+        if (m_clk - m_bp_hold_since[g] > 100000) {
+          hdb_bp_reset_group(g);
+          for (int c = 0; c < m_pimid_ls; c++) m_bp_counts[g * m_pimid_ls + c] = -1;   // below any limit: with a limit of 0 one PE
+          m_bp_max[g] = -1;                                                            // column command passes before the next hold
+          s_pimid_bp_lapses++;
+          if (!m_bp_warned) {
+            m_bp_warned = true;
+            std::fprintf(stderr, "[dram] WARNING: channel %d host bypass limit: no host command for 100000 clocks, hold lapsed\n",
+                         m_channel_id);
+          }
+        }
+      }
     }
     void hdb_set_mode() {
       if (!m_pimid_hdb) return;
       const int nrd = m_hdb_hc[0][0] + m_hdb_hc[2][0], nwr = m_hdb_hc[1][1] + m_hdb_hc[2][1];
-      if (!m_hdb_wm) { if (nwr > m_wr_high_watermark * m_hdb_wq || (nrd == 0 && nwr > 0)) m_hdb_wm = true; }
-      else if (nwr == 0 || (nwr < m_wr_low_watermark * m_hdb_wq && nrd > 0)) m_hdb_wm = false;
+      const int wq = (m_hdb_wq_limit > 0) ? m_hdb_wq_limit : m_hdb_wq;
+      const bool prev = m_hdb_wm;
+      if (!m_hdb_wm) {
+        if ((nrd == 0 && nwr > 0) ||
+            (nwr > m_wr_high_watermark * wq && (m_hdb_drain_reads == 0 || m_hdb_turn_rd >= m_hdb_drain_reads)))
+          m_hdb_wm = true;
+      } else if (nwr == 0 ||
+                 (nrd > 0 && (nwr < m_wr_low_watermark * wq ||
+                              (m_hdb_drain_writes > 0 && m_hdb_turn_wr >= m_hdb_drain_writes)))) {
+        m_hdb_wm = false;
+      }
+      if (m_hdb_wm != prev) {
+        if (!prev) {
+          if (m_hdb_turn_rd > 0) { s_hdb_rd_turns++; s_hdb_rd_turn_cmds += (uint64_t)m_hdb_turn_rd; }
+        } else {
+          if (m_hdb_turn_wr > 0) { s_hdb_wr_turns++; s_hdb_wr_turn_cmds += (uint64_t)m_hdb_turn_wr; }
+        }
+        m_hdb_turn_rd = 0;
+        m_hdb_turn_wr = 0;
+      }
     }
     /* A host request of the other direction waits for the mode before it opens a row or takes a column hit. A request that
      * has opened its row (the active buffer) is exempt: it finishes, so a row is never held by a request the mode keeps
      * waiting (a held row would hold a bank-scoped precharge and, behind it, the refresh). */
     bool hdb_dir_blocked(const Request& r, bool active) const {
-      return m_pimid_hdb && !active && (r.source_id == 1 || r.source_id == 3) && ((r.type_id == Request::Type::Write) != m_hdb_wm);
+      return m_pimid_hdb && !active && pimid_is_host(r) && ((r.type_id == Request::Type::Write) != m_hdb_wm);
     }
     bool hdb_host(const Request& r, int cmd) const {
-      return m_pimid_hdb && (r.source_id == 1 || r.source_id == 3) && cmd >= 0 && cmd < (int)m_hdb_col.size() && m_hdb_col[cmd];
+      return m_pimid_hdb && pimid_is_host(r) && cmd >= 0 && cmd < (int)m_hdb_col.size() && m_hdb_col[cmd];
     }
     /* the first clock the host data bus takes command cmd of r (-1: the bus does not bind it) */
     Clk_t hdb_ready_at(const Request& r, int cmd) const {
@@ -1095,6 +1171,13 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       m_pimid_hdb = param<bool>("pimid_host_data_bus").desc("PIMID (1.12.169): host column commands obey the shared data bus (bank-parallel mode).").default_val(false);
       m_hdb_cmds_csv = param<std::string>("pimid_host_data_bus_cmds").desc("PIMID (1.14.22): the standard's column commands the host data bus carries (comma-joined).").default_val(std::string("RD,WR,RDA,WRA"));
       m_hdb_burst_name = param<std::string>("pimid_host_data_bus_burst").desc("PIMID (1.14.22): the timing of one data burst in the standard's table (the part record's network.burst_timing).").default_val(std::string("nBL"));
+      m_hdb_wq_limit = param<int>("pimid_host_write_queue").desc("PIMID (1.14.26): host write queue cap when host data bus is on (0: share write buffer).").default_val(0);
+      m_hdb_drain_writes = param<int>("pimid_host_drain_writes").desc("PIMID (1.14.26): max host writes per drain turn before returning to reads if reads wait (0: no limit).").default_val(0);
+      m_hdb_drain_reads = param<int>("pimid_host_drain_reads").desc("PIMID (1.14.26): max host reads per turn before draining writes above high mark (0: no limit).").default_val(0);
+      if (m_hdb_wq_limit < 0) m_hdb_wq_limit = 0;
+      if (m_hdb_drain_writes < 0) m_hdb_drain_writes = 0;
+      if (m_hdb_drain_reads < 0) m_hdb_drain_reads = 0;
+      m_hdb_bypass_limit = param<int>("pimid_host_bypass_limit").desc("PIMID (1.14.26): max PE column cmds per chip in a group while a host request waits (-1: none).").default_val(-1);
       m_pimid_colprobe = param<bool>("pimid_col_probe").desc("PIMID (1.14.22): record the spacing of the PE column commands of each bank and each rank (a bound check; no timing change).").default_val(false);
       m_pimid_bank_parallel = param<bool>("pimid_bank_parallel").desc("PIMID: one command per bank per cycle, no shared bus (processing elements below the channel tier).").default_val(false);
 
@@ -1176,7 +1259,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         const int ncmd = (int)m_dram->m_commands.size();
         m_hdb_cons.assign(ncmd, {});
         m_hdb_radix.assign(m_bank_addr_idx + 1, 1);
-        for (int l = 1; l < m_bank_addr_idx; l++) {
+        for (int l = 1; l <= m_bank_addr_idx; l++) {
           int c = std::max(1, m_dram->m_organization.count[l]);
           if (l == m_pimid_rank_lv && m_pimid_ls > 1) c /= m_pimid_ls;
           m_hdb_radix[l] = std::max(1, c);
@@ -1209,6 +1292,15 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           if (hit) { m_hdb_buslv = l; break; }
         }
         { int nodes = 1; for (int k = 1; k <= m_hdb_buslv; k++) nodes *= m_hdb_radix[k]; m_hdb_freeu.assign((size_t)nodes, (Clk_t)0); }
+        if (m_pimid_ls > 1 && m_hdb_bypass_limit >= 0) {   // (1.14.26): per-group PE bypass limit
+          m_hdb_bp_on = true;
+          m_bp_groups = 1;
+          for (int l = 1; l <= m_bank_addr_idx; l++) m_bp_groups *= m_hdb_radix[l];
+          m_bp_wait.assign((size_t)m_bp_groups, std::array<int, 3>{0, 0, 0});
+          m_bp_counts.assign((size_t)m_bp_groups * (size_t)m_pimid_ls, 0);
+          m_bp_max.assign((size_t)m_bp_groups, 0);
+          m_bp_hold_since.assign((size_t)m_bp_groups, (Clk_t)-1);
+        }
       }
       if (m_pimid_colprobe) {   /* (1.14.22): the PE column-command spacing probe: the bank and the rank (chip) of each column command */
         const int ncmd = (int)m_dram->m_commands.size();
@@ -1292,6 +1384,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     };
 
     bool send(Request& req) override {
+      if (m_pimid_hdb && m_hdb_wq_limit > 0 && pimid_is_host(req) && req.type_id == Request::Type::Write &&
+          (m_hdb_hc[1][1] + m_hdb_hc[2][1]) >= m_hdb_wq_limit) {   // (1.14.26): host write queue cap before any counter changes
+        s_pimid_host_wr_refused_q++;
+        return false;
+      }
       req.final_command = m_dram->m_request_translations(req.type_id);
 
       switch (req.type_id) {
@@ -1334,6 +1431,10 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         throw std::runtime_error("Invalid request type!");
       }
       if (!is_success) {
+        if (!pimid_is_host(req)) {   // (1.14.26)
+          if (req.type_id == Request::Type::Read) s_pimid_pe_rd_refused++;
+          else if (req.type_id == Request::Type::Write) s_pimid_pe_wr_refused++;
+        }
         // We could not enqueue the request
         req.arrive = -1;
         return false;
@@ -1465,7 +1566,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       const AddrVec_t* begin() const { return v.data(); }
       const AddrVec_t* end() const { return v.data() + n; }
     };
-    PlKeys m_pl_used, m_pl_blocked;
+    PlKeys m_pl_used, m_pl_blocked, m_pl_rankwait;
     AddrVec_t m_pl_key;
     bool pimid_best(ReqBuffer& buf, const PlKeys& used, ReqBuffer::iterator& out) {
       ReqBuffer::iterator cand = buf.end();
@@ -1483,6 +1584,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         bool taken = false;
         for (const auto& k : used) if (pimid_same_bank(k, it->addr_vec)) { taken = true; break; }
         if (taken) continue;
+        if (&buf != &m_active_buffer && hdb_bp_blocks(*it)) { s_pimid_bp_holds++; continue; }   // (1.14.26): bypass limit
         it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
         if (!pimid_ready(it->command, it->addr_vec)) continue;
         if (hdb_blocks(*it, it->command)) continue;   // PIMID (1.12.169): the host data bus
@@ -1792,6 +1894,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         bool taken = false;
         for (const auto& u : used) if (pimid_same_bank(u, it->addr_vec)) { taken = true; break; }
         if (taken) continue;
+        if (hdb_bp_blocks(*it)) { s_pimid_bp_holds++; continue; }   // (1.14.26): bypass limit
         if (!known) {
           s.cmd = m_dram->get_preq_command(it->final_command, it->addr_vec);
           s.cached = s.bank >= 0; s.ep = m_pl_ep; s.ver = s.bank >= 0 ? m_pl_bank_ver[s.bank] : 0;
@@ -1911,11 +2014,28 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       if (hdb_host(*req_it, req_it->command)) {
         { const int bn = hdb_node(m_hdb_buslv, req_it->addr_vec); if (bn >= 0 && bn < (int)m_hdb_freeu.size()) m_hdb_freeu[bn] = m_clk + m_hdb_burst; }   // (1.14.22): the request's own bus
         s_hdb_cmds++;
+        if (req_it->type_id == Request::Type::Write) m_hdb_turn_wr++; else m_hdb_turn_rd++;   // (1.14.26)
+        if (req_it->arrive >= 0 && m_clk >= req_it->arrive) {
+          const uint64_t w = (uint64_t)(m_clk - req_it->arrive);
+          if (req_it->type_id == Request::Type::Write) { if (w > s_pimid_host_wr_max_wait) s_pimid_host_wr_max_wait = w; }
+          else { if (w > s_pimid_host_rd_max_wait) { s_pimid_host_rd_max_wait = w; s_pimid_host_rd_max_at = (uint64_t)m_clk; } }
+        }
+        if (m_hdb_bp_on) hdb_bp_reset_group(hdb_node(m_bank_addr_idx, req_it->addr_vec));
         for (int l = 0; l <= m_hdb_top; l++) {
           auto& v = m_hdb_last[l][req_it->command];
           if (v.empty()) continue;
           const int n = hdb_node(l, req_it->addr_vec);
           if (n >= 0) v[n] = m_clk;
+        }
+      } else if (m_hdb_bp_on && !pimid_is_host(*req_it) && req_it->command >= 0 &&
+                 req_it->command < (int)m_hdb_col.size() && m_hdb_col[req_it->command]) {   // (1.14.26): PE column cmd in group
+        const int g = hdb_node(m_bank_addr_idx, req_it->addr_vec);
+        const int c = (m_pimid_rank_lv >= 0 && m_pimid_rank_lv < (int)req_it->addr_vec.size())
+                          ? (req_it->addr_vec[m_pimid_rank_lv] % m_pimid_ls) : -1;
+        if (g >= 0 && g < m_bp_groups && c >= 0 && c < m_pimid_ls && hdb_bp_waiting(g)) {
+          int& cnt = m_bp_counts[g * m_pimid_ls + c];
+          cnt++;
+          if (cnt > m_bp_max[g]) m_bp_max[g] = cnt;
         }
       }   // PIMID (1.12.169): the burst takes the host data bus
       if (req_it->command == req_it->final_command) {
@@ -1956,6 +2076,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
        * 2/3): they all occupy the queue. Bank-parallel mode bypassed this. */
       set_write_mode();
       hdb_set_mode();   // PIMID (1.12.173): the host write drain
+      hdb_bp_tick();    // PIMID (1.14.26): bypass-limit hold safety timer
       if (m_read_buffer.size() == 0 && m_write_buffer.size() == 0 && m_active_buffer.size() == 0 && m_priority_buffer.size() == 0) {
         /* PIMID (1.12.138): every queue is empty. The loop below would find nothing at its first pick and only tell the row
          * policy and the plugins so (no request exists for the scheduler's indexes to track: pl_cycle catches up, from
@@ -1982,6 +2103,15 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
        * rank/channel-scoped head keeps the old rule. */
       const bool bankScopedHead = m_priority_buffer.size() != 0 &&
                                   m_priority_buffer.begin()->addr_vec[m_bank_addr_idx] != -1;
+      /* PIMID (1.14.26): maintenance addressed to one rank (the refresh of DDR3/4/5 and LPDDR5 and the precharge-all before
+       * it) is that rank's own, as a bank's PRE is the bank's. In a chip split every chip is a rank of this DRAM, and
+       * under the old rule each chip's refresh stopped the channel until the one before it was out: 64 chips stood
+       * still for 0.9 us at every tREFI. Now a waiting refresh holds back new requests to its own rank only. In one
+       * clock the chips of one real rank may take theirs together (one command on the rank's CA bus). Maintenance
+       * addressed to the channel (HBM, GDDR6) keeps the old rule. */
+      auto rankScoped = [&](const AddrVec_t& a) { return m_bank_addr_idx > 1 && a[m_bank_addr_idx] == -1 && a[1] != -1; };
+      const bool chanScopedHead = m_priority_buffer.size() != 0 && !bankScopedHead && !rankScoped(m_priority_buffer.begin()->addr_vec);
+      int maintGroup = -1;   // the real rank that took a maintenance command in this clock
       for (int n = 0; n < m_pimid_banks_per_channel; n++) {
         ReqBuffer::iterator req_it;
         ReqBuffer* buffer = nullptr;
@@ -1989,10 +2119,27 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         PlKeys& blocked = m_pl_blocked;   // used banks + banks with a pending, not-ready PRE (PIMID (1.12.140): storage kept)
         blocked.clear();
         for (const auto& k : used) blocked.push(k);
-        if (bankScopedHead) {
-          // 0. bank-scoped priority requests, in order, up to the first rank/channel-scoped one
+        PlKeys& rankWait = m_pl_rankwait;   // ranks whose refresh waits (it holds back new requests, not rows being opened)
+        rankWait.clear();
+        ReqBuffer::iterator rankIt;
+        bool rankReady = false;
+        if (m_priority_buffer.size() != 0 && !chanScopedHead) {
+          // 0. bank- and rank-scoped priority requests, in order, up to the first channel-scoped one
           for (auto it = m_priority_buffer.begin(); it != m_priority_buffer.end(); ++it) {
-            if (it->addr_vec[m_bank_addr_idx] == -1) break;
+            if (it->addr_vec[m_bank_addr_idx] == -1) {
+              if (!rankScoped(it->addr_vec)) break;
+              if (it->final_command == m_pum_ref_cmd && pum_any_held(it->addr_vec)) continue;   // held by a primitive: it waits, its rank does not
+              if (!rankReady) {
+                bool busy = maintGroup >= 0 && it->addr_vec[1] / m_pimid_ls != maintGroup;
+                for (const auto& k : blocked) if (busy || pimid_same_bank(k, it->addr_vec)) { busy = true; break; }
+                if (!busy) {
+                  it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
+                  if (pimid_ready(it->command, it->addr_vec)) { rankIt = it; rankReady = true; }
+                }
+              }
+              rankWait.push(it->addr_vec);
+              continue;
+            }
             bool taken = false;
             for (const auto& k : blocked) if (pimid_same_bank(k, it->addr_vec)) { taken = true; break; }
             if (taken) continue;
@@ -2005,7 +2152,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
          * active buffer: a primitive waits for it, and an active stream could
          * otherwise keep the priority head from ever being the first command
          * (a refresh starvation the primitive must not turn into a deadlock). */
-        if (!found && m_pimid_pum_cell && issued == 0 && !bankScopedHead && m_priority_buffer.size() != 0) {
+        if (!found && m_pimid_pum_cell && rankReady) { req_it = rankIt; buffer = &m_priority_buffer; found = true; }
+        if (!found && m_pimid_pum_cell && issued == 0 && chanScopedHead) {
           req_it = m_priority_buffer.begin();
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
           if (req_it->final_command == m_pum_ref_cmd && pum_any_held(req_it->addr_vec)) {
@@ -2019,7 +2167,9 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         if (!found && pimid_best(m_active_buffer, blocked, req_it)) { buffer = &m_active_buffer; found = true; }
         // 2. maintenance (refresh) keeps schedule_request's rule: when its head is
         //    not ready nothing else issues; it is served only as the cycle's first command
-        if (!found && !bankScopedHead && m_priority_buffer.size() != 0) {
+        if (!found && rankReady) { req_it = rankIt; buffer = &m_priority_buffer; found = true; }
+        if (!found) for (const auto& k : rankWait) blocked.push(k);   // a waiting refresh: no new request to its rank
+        if (!found && chanScopedHead) {
           if (issued > 0) break;
           req_it = m_priority_buffer.begin();
           req_it->command = m_dram->get_preq_command(req_it->final_command, req_it->addr_vec);
@@ -2064,7 +2214,8 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         m_rowpolicy->update(found, req_it);
         for (auto plugin : m_plugins) plugin->update(found, req_it);
         if (!found) break;
-        const bool maintenance = (buffer == &m_priority_buffer) && !bankScopedHead;
+        const bool maintenance = (buffer == &m_priority_buffer) && chanScopedHead;
+        if (buffer == &m_priority_buffer && rankScoped(req_it->addr_vec)) maintGroup = req_it->addr_vec[1] / m_pimid_ls;
         m_pl_key = req_it->addr_vec;   // PIMID (1.12.140): storage kept (req_it may leave its queue at the issue)
         pimid_issue(req_it, buffer);
         used.push(m_pl_key);
@@ -2177,6 +2328,21 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     void pimid_hdb_totals(uint64_t& cmds, uint64_t& burstClocks) const override {   // PIMID (1.12.169): the host data bus
       cmds += s_hdb_cmds; burstClocks += s_hdb_cmds * (uint64_t)m_hdb_burst;
     }
+    void pimid_hdb_arb_totals(std::array<uint64_t, 12>& v) const override {   // PIMID (1.14.26): host/PE arbitration counters
+      v[0] += s_pimid_pe_rd_refused;
+      v[1] += s_pimid_pe_wr_refused;
+      v[2] += s_pimid_host_wr_refused_q;
+      uint64_t rdt = s_hdb_rd_turns, rdc = s_hdb_rd_turn_cmds;
+      uint64_t wrt = s_hdb_wr_turns, wrc = s_hdb_wr_turn_cmds;
+      if (!m_hdb_wm && m_hdb_turn_rd > 0) { rdt++; rdc += (uint64_t)m_hdb_turn_rd; }
+      if (m_hdb_wm && m_hdb_turn_wr > 0)  { wrt++; wrc += (uint64_t)m_hdb_turn_wr; }
+      v[3] += rdt; v[4] += rdc;
+      v[5] += wrt; v[6] += wrc;
+      v[7] += s_pimid_bp_holds;
+      v[8] += s_pimid_bp_lapses;
+      if (s_pimid_host_rd_max_wait > v[9])  { v[9] = s_pimid_host_rd_max_wait; v[11] = s_pimid_host_rd_max_at; }
+      if (s_pimid_host_wr_max_wait > v[10]) v[10] = s_pimid_host_wr_max_wait;
+    }
     /* (1.14.22): the column-command probe: v[0] commands, v[1] banks used, v[2] the most commands of one bank, v[3] smallest
      * gap and v[4] smallest 16-command span of one bank, v[5], v[6] the same per rank (chip), v[7] ranks used; the
      * smallest values take the minimum over controllers, the others add (v[2] the maximum) */
@@ -2265,12 +2431,16 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
      * This function is called at the beginning of the tick() function.
      * It checks the pending queue to see if the top request has received data from DRAM.
      * If so, it finishes this request by calling its callback and poping it from the pending queue.
+     * PIMID (1.14.26): one read per clock is right for a shared data bus, where no two reads end in the same clock. In
+     * bank-parallel mode every bank sends its data to its own element, so every read that has ended is served; through
+     * 1.14.25 the rest waited, and a channel's elements together got one column read per clock.
      */
     void serve_completed_reads() {
-      if (pending.size()) {
+      while (pending.size()) {
         // Check the first pending request
         auto& req = pending[0];
-        if (req.depart <= m_clk) {
+        if (req.depart > m_clk) break;
+        {
           // Request received data from dram
           if (req.depart - req.arrive > 1) {
             // Check if this requests accesses the DRAM or is being forwarded.
@@ -2285,6 +2455,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           // Finally, remove this request from the pending queue
           pending.pop_front();
         }
+        if (!m_pimid_bank_parallel) break;
       };
     };
 

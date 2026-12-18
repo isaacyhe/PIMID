@@ -45,16 +45,58 @@
 #ifndef DRAM_EPOCH_REPLAY_H_
 #define DRAM_EPOCH_REPLAY_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
+
+/* (1.14.26): stack union of [start, end] intervals in completion order.
+ * Keeps at most cap segments, dropping the oldest while keeping their length in total; if a
+ * later interval starts before a dropped segment's end, total may be too long but never too
+ * short, so the settlement bound stays a safe upper bound. */
+struct DramOutUnion {
+    static constexpr size_t kMaxSegs = 8192;
+    struct Seg { double s, e; };
+    std::vector<Seg> segs;
+    size_t head = 0;
+    double total = 0.0;
+
+    void add(double s, double e, size_t cap = kMaxSegs) {
+        if (!(e > s)) return;
+        while (segs.size() > head && segs.back().e >= s) {
+            if (segs.back().s < s) s = segs.back().s;
+            if (segs.back().e > e) e = segs.back().e;
+            total -= segs.back().e - segs.back().s;
+            segs.pop_back();
+        }
+        if (head > 0 && head == segs.size()) {
+            segs.clear();
+            head = 0;
+        }
+        segs.push_back({s, e});
+        total += e - s;
+        if (segs.size() - head > cap) {
+            head++;
+            if (head >= cap) {
+                segs.erase(segs.begin(), segs.begin() + (std::ptrdiff_t)head);
+                head = 0;
+            }
+        }
+    }
+
+    void clear() { segs.clear(); head = 0; total = 0.0; }
+};
+
+#ifndef PIMID_UNION_TEST_ONLY
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
-#include <vector>
 #include <atomic>
 #include <deque>
 #include <mutex>
+namespace pimid_hostmap { struct Layout; }   // (1.14.26) external/ramulator/src/addr_mapper/impl/pimid_host_map.h
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -63,6 +105,8 @@
 #include "pum_commands.h"   /* (1.14.19): the PuM command plan (PumPhase) */
 
 namespace Ramulator { class IFrontEnd; class IMemorySystem; class IDRAM; }
+
+uint64_t pimidReplayProgress();   // (1.14.26): the OS-mode stall watchdog's count of replay work (dram_epoch_replay.cpp)
 
 class DramEpochReplay {
   public:
@@ -167,6 +211,7 @@ class DramEpochReplay {
     static void repStringLine(bool on);
     void noteSync(uint32_t core);   // (1.12.189): a message-passing wait just placed the core's clock
     void notePumTraffic(bool write);   // (1.14.20): one PuM copy/transposition line through this replay (counted in the statistics window)
+    void recTotals(uint64_t (&v)[4]);   // (1.14.26): host reads, host writes, PE reads, PE writes recorded so far
     void record(uint64_t epoch, uint64_t stamp, uint32_t unit, uint32_t slot, uint64_t row,
                 uint64_t lineAddr, bool isWrite, uint32_t mi, uint32_t charged = 0, bool tail = false, uint32_t core = ~0u, bool holds = true);   // (1.12.153): charged = the latency the access was priced at (0: bootstrap); (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail; (1.12.189): core = the core that issued it, holds = it waits for the access (not a writeback)
 
@@ -374,13 +419,15 @@ class DramEpochReplay {
      * and direction) and enters the instant the controller can take it; an
      * epoch's requests stay in flight across the epoch boundary, and its
      * measured service latency is final when its last request completes. */
-    struct Waiting { Rec r; uint64_t epoch; uint64_t target; bool out; uint32_t b; uint64_t id; uint64_t feed = 0; bool gated = false; bool pfg = false; uint64_t late = 0; uint64_t queued = 0; };   // queued: the tick it reached its core's queue (REP throttle only)   // (1.12.216): late = released behind the controller's clock by (ticks; see clRelease)   // (1.12.145): feed = the tick the record reached the door
+    struct Waiting { Rec r; uint64_t epoch; uint64_t target; bool out; uint32_t b; uint64_t id; uint64_t feed = 0; bool gated = false; bool pfg = false; uint64_t late = 0; uint64_t queued = 0; uint64_t doorAt = 0; bool behindHost = false; };   // doorAt, behindHost: (1.14.26) joined a door with a host request ahead, at this tick   // queued: the tick it reached its core's queue (REP throttle only)   // (1.12.216): late = released behind the controller's clock by (ticks; see clRelease)   // (1.12.145): feed = the tick the record reached the door
     /* (1.12.189): per core, an epoch's accesses it waits for: the sum of their charges and the length of the union of their
      * charged intervals [stamp, stamp + charge] on the core's clock (their overlap) */
     struct RecAcc { double chg = 0.0, uni = 0.0; bool host = false; double rs = 0.0, re = 0.0; bool ropen = false; };   // (1.12.216): rs, re = the interval still open (an epoch fed in parts)
     static double uniOf(const RecAcc& a) { return a.uni + (a.ropen ? a.re - a.rs : 0.0); }
     struct EpochAcc { std::vector<uint64_t> sum, cnt; uint64_t pend = 0; bool fed = false; std::map<uint32_t, RecAcc> rec; };
     std::map<uint32_t, std::deque<Waiting>> doors_;
+    std::map<uint32_t, uint64_t> doorHost_;                 // (1.14.26): host requests waiting at each door (a count for the report, no timing)
+    uint64_t peBehindHost_ = 0, peBehindHostClk_ = 0;       // (1.14.26): PE requests that joined a door behind a host request, and their ticks there
     uint64_t waitingN_ = 0, nextId_ = 0;
     std::map<uint64_t, EpochAcc> acc_;
     std::set<uint64_t> fedEp_;   // the epochs of acc_ whose fed is set (the newest fed epoch at or before r: one lookup)
@@ -412,6 +459,9 @@ class DramEpochReplay {
         bool rt = false;                      // (1.12.216) a settling core: an access released behind the clock makes it wait
         double repNeed = 0.0;                 // the delays it must have received, by the gate (REP throttle, clRelease)
         uint32_t fence = 0; double fenceT = 0.0;   // (1.13.2): a flush fence it waits for; the tick its writes were done
+        DramOutUnion outUni;                  // (1.14.26): union of [completion - measured, completion] inside the ROI
+        double capDropped = 0.0;              // (1.14.26): cycles dropped by the outstanding-time cap
+        uint64_t capDropN = 0;                // (1.14.26): cap events on this core
     };
     std::map<uint32_t, CoreCL> cl_;
     /* (1.14.19) the PuM records' state.  PumJob is one operation's plan and
@@ -537,6 +587,10 @@ class DramEpochReplay {
     double recCredit_[3] = {0.0, 0.0, 0.0}, recOvChg_[2] = {0.0, 0.0}, recOvUni_[2] = {0.0, 0.0};
     uint64_t recApplied_ = 0, recDelays_ = 0, recBarriers_ = 0, recRefund_ = 0, recAppliedCls_[2] = {0, 0};
     uint64_t recCommDelay_ = 0, recCommRewind_ = 0, recComms_ = 0;   // (1.12.189): applied at message-passing entry
+    bool capOn_ = false;                      // (1.14.26): simulation.dram_settlement_cap (none | outstanding)
+    double capDropCycles_ = 0.0;              // (1.14.26): cycles dropped by the outstanding-time cap
+    uint64_t capDropN_ = 0;                   // (1.14.26): cap events across all cores
+    void capCore(uint32_t core, CoreCL& k);   // (1.14.26): bound an OOO core's balance by its outstanding union
     bool runEndMarked_ = false, keepHist_ = false, settled_ = false; uint64_t settleRun_ = 0;
     double clShiftSum_ = 0.0; uint64_t clShiftN_ = 0;
     /* the closed loop holds a core's records until it can issue them, so an epoch is final only when its last held
@@ -563,6 +617,7 @@ class DramEpochReplay {
     uint64_t doorRecs_ = 0, doorTicks_ = 0, doorMax_ = 0; bool doorReported_ = false;
     /* 1.12.18: one record at a composed Ramulator address */
     void recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, uint32_t ch, bool isWrite, uint32_t mi, uint8_t shadow = 0, uint32_t grp = 0);
+    uint64_t recTot_[4] = {0, 0, 0, 0};   // (1.14.26): requests recorded so far: host reads, host writes, PE reads, PE writes
     /* mpiHost_: the replay of a thread-MPI run (cut mode). Its host records are stamped on the ROI-relative phase
      * grid (hostAccess), so they never fall behind the replay clock, and a host read takes epoch k - lag like every
      * cut-mode read. */
@@ -576,6 +631,7 @@ class DramEpochReplay {
     uint32_t hostMi0_ = ~0u, hostMis_ = 0;     // host interfaces [hostMi0_, hostMi0_ + hostMis_)
     std::vector<double> miTicksPerCycle_;     // DRAM ticks per cycle of each interface's own clock
     std::function<void(uint64_t, uint32_t&, uint32_t&, uint64_t&, uint64_t&)> hostTarget_;
+    std::shared_ptr<pimid_hostmap::Layout> hostMap_;   // (1.14.26) hostOnly with a PimidHost* map: its layout (a record's channel)
     bool hostRoBaRaCoCh_ = false;             // hostOnly: the YAML maps RoBaRaCoCh (channel = low bits above the column access)
 
     void replayEpoch(uint64_t epoch);
@@ -606,6 +662,13 @@ class DramEpochReplay {
     bool winReported_ = false;
     bool winOff_ = false;   // (1.12.276): the activation window removed by configuration (activation_window: off)   // (1.12.273): the activation-window (tFAW) report line
     bool hostDataBus_ = false, hdbReported_ = false;   // (1.12.169): the host data bus (bank-parallel DDR5) and its report line
+    uint32_t hostWriteQueue_ = 0, hostDrainWrites_ = 0, hostDrainReads_ = 0;   // (1.14.26): host/PE arbitration
+    int32_t hostBypassLimit_ = -1;
+    uint32_t doorKey(const Rec& r) const {   // (1.14.26): separate host/PE doors when hostWriteQueue_ > 0
+      if (hostDataBus_ && hostWriteQueue_ > 0)
+        return r.ch * 4u + (isHostMi(r.mi) ? 2u : 0u) + (r.wr ? 1u : 0u);
+      return r.ch * 2u + (r.wr ? 1u : 0u);
+    }
     std::map<uint32_t, std::pair<uint32_t, uint64_t>> grpLat_;   // host request -> (copies outstanding, slowest latency)
     std::vector<int> counts_;     // Ramulator level counts (channel first, column last)
     int rowIdx_ = -1, colIdx_ = -1, bankIdx_ = -1;
@@ -726,6 +789,7 @@ class DramEpochReplay {
     bool traceGz_ = false;
     void* traceGzCookie_ = nullptr;
     void traceFlush();
+    static const uint64_t kTraceRowMax = 20000000;   // (1.14.26): requests the trace takes; its last lines say when it stopped there
     uint64_t traceSeq_ = 0, traceRows_ = 0, traceRoiRows_ = 0, traceNext_ = 0;
     std::map<uint64_t, std::string> traceDoneRows_;   // finished rows waiting for the earlier ones (written in entry order)
     double traceTckNs_ = 0.0;
@@ -817,6 +881,7 @@ class DramEpochReplay {
     bool closeArmed_ = false, closeSnapped_ = false;
     uint64_t closeTick_ = 0;        // DRAM tick of the ROI end (cut mode)
     uint64_t closeLate_ = 0;        // ticks the clock already stood past the end when the end became known
+    uint64_t closeHeldH_ = 0, closeHeldP_ = 0, closeInCtl_ = 0;   // (1.14.26): host and PE requests waiting, and requests in the controller, at the ROI end
     uint64_t pastEndRecs_ = 0;      // records issued at a stamp past the ROI end (counted as requests)
     uint64_t snapTicks_ = 0, snapIdle_ = 0, snapRefreshes_ = 0, snapBankW_ = 0, snapBankO_ = 0;
     uint64_t snapPdC_ = 0, snapPdX_ = 0;   // 1.12.19
@@ -853,5 +918,6 @@ class DramEpochReplay {
   public:
     void notePriced(bool byReplay) { if (byReplay) rawPriced_.fetch_add(1, std::memory_order_relaxed); else rawBoot_.fetch_add(1, std::memory_order_relaxed); }
 };
+#endif  // !PIMID_UNION_TEST_ONLY
 
 #endif  // DRAM_EPOCH_REPLAY_H_

@@ -3794,6 +3794,7 @@ static const char* kSchemaPaths[] = {
     "memory.controller.bandwidth", "memory.controller.bound_latency", "memory.controller.ramulator_config", "memory.controller.type",
     "memory.controller.write_high_watermark", "memory.controller.write_low_watermark",   // 1.12.18 (write drain)
     "memory.controller.host_interleave_bytes",   // (1.12.282)
+    "memory.row_policy.host_policy",   // (1.14.26)
     "memory.dram.ddr5_speed_grade", "memory.dram.device_width", "memory.dram.ddr3_variant", "memory.dram.trfc_basis", "memory.row_policy.host_idle_timeout_clocks", "memory.row_policy.host_closed_mode", "memory.energy.read_energy_nj", "memory.energy.write_energy_nj",
     "memory.organization.bank_groups", "memory.organization.banks_per_group", "memory.local_path", "memory.write_buffer_entries", "memory.power.static_power_mw",
     "memory.timing.read_latency_ns", "memory.timing.subarray_read_ns", "memory.timing.subarray_write_ns", "memory.timing.write_latency_ns",
@@ -3811,7 +3812,7 @@ static const char* kSchemaPaths[] = {
     "noc.levels.<level>.output_buffer_depth", "noc.levels.<level>.router_bypass", "noc.levels.<level>.router_latency", "noc.levels.<level>.router_pipeline", "noc.levels.<level>.topology",
     "noc.levels.<level>.virtual_channels_per_vn", "noc.levels.<level>.virtual_networks",
     "pim.mapping.map", "pim.mapping.mem_orgs_per_pe", "pim.mapping.mode", "pim.mapping.pes_per_mem_org", "pim.mc.activation_window", "pim.mc.bandwidth_mbs", "pim.mc.bank_parallel.activate_commands", "pim.mc.bank_parallel.bank_column_cycle", "pim.mc.bank_parallel.channel_is_device", "pim.mc.bank_parallel.column_commands", "pim.mc.chip_bus_timing", "pim.mc.chip_internal_width_bits", "pim.mc.clock_gear", "pim.mc.epoch_replay",   // (1.14.22): bank_column_cycle, chip_bus_timing, chip_internal_width_bits
-    "pim.mc.groups", "pim.mc.host_data_bus", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
+    "pim.mc.groups", "pim.mc.host_bypass_limit", "pim.mc.host_data_bus", "pim.mc.host_drain_reads", "pim.mc.host_drain_writes", "pim.mc.host_write_queue", "pim.mc.local_latency", "pim.mc.pes_per_mc", "pim.mc.pg", "pim.mc.placement", "pim.mc.type",
     "pim.pe.access_factor", "pim.pe.arch_fp_regs", "pim.pe.arch_int_regs", "pim.pe.bit_serial", "pim.pe.branch_predictor", "pim.pe.compute_factor", "pim.pe.core_type", "pim.pe.count", "pim.pe.element_bits",
     "pim.pe.energy_factor", "pim.pe.floating_point", "pim.pe.fp_emulation_cycles", "pim.pe.frequency_mhz", "pim.pe.imem_bytes", "pim.pe.isa", "pim.pe.isa_profile", "pim.pe.isa_profile.file",
     "pim.pe.isa_profile.in_order", "pim.pe.isa_profile.ooo", "pim.pe.issue_width", "pim.pe.lanes",
@@ -3848,7 +3849,7 @@ static const char* kSchemaPaths[] = {
     "power.models.host_uncore_load", "power.host_uncore.load_w_per_mb_llc",   // (1.12.154): host uncore rise under load
     "power.models.coherence_directory", "power.models.nondram_array_system",   // 1.12.18
     "noc.single_path_as_link",   // (1.12.231): the detailed DRAM tree's two-attachment nodes as links
-    "noc.levels_from_part", "noc.bus_load_pricing", "noc.bus_line_bursts", "noc.bus_wait_lagged", "noc.bus_wait_uniform", "noc.bus_refresh", "noc.det_price_integrated_backlog", "noc.det_late_load_next_epoch", "noc.det_unpriced_start", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
+    "noc.levels_from_part", "noc.bus_load_pricing", "noc.bus_line_bursts", "noc.bus_wait_lagged", "noc.bus_wait_uniform", "noc.bus_refresh", "noc.det_bus_data_first", "noc.det_price_integrated_backlog", "noc.det_late_load_next_epoch", "noc.det_unpriced_start", "noc.levels.<level>.kind",   // (1.14.21): the part record's shared buses; a level's kind (bus or router)
     "noc.fabric_clock_mhz",      // (1.12.236): the clock domain of the detailed DRAM tree's network
     "noc.mpi_pair_window_epochs",   // (1.12.237): thread-MPI per-pair pricing window, in epochs
     "power.models.passthrough_as_wire", "power.models.sharer_bits_from_children",   // 1.12.18
@@ -3859,7 +3860,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.det_feedback_damping", "simulation.det_load_pricing", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.dram_trace_out", "simulation.dram_trace_commit", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.det_feedback_damping", "simulation.det_load_pricing", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.dram_settlement_cap", "simulation.dram_trace_out", "simulation.dram_trace_commit", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -3907,7 +3908,7 @@ static const char* kSchemaPaths[] = {
     "system.hosts[].cache.l3_slice_kb", "system.hosts[].cache.l3_slicing",
     "system.hosts[].cache.l3_ways", "system.hosts[].core_type", "system.hosts[].floating_point", "system.hosts[].fp_emulation_cycles", "system.hosts[].frequency_mhz", "system.hosts[].issue_width",
     "system.hosts[].mem.bandwidth_gbs", "system.hosts[].mem.capacity_gb", "system.hosts[].mem.channels", "system.hosts[].mem.technology", "system.hosts[].memory.bandwidth_mbs",
-    "system.hosts[].memory.channels", "system.hosts[].memory.dram_replay", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
+    "system.hosts[].memory.channels", "system.hosts[].memory.dram_replay", "system.hosts[].memory.address_map", "system.hosts[].memory.row_policy", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
     "system.hosts[].memory.host_path.phy_ns", "system.hosts[].memory.latency_adder_ns", "system.hosts[].memory.technology", "system.hosts[].memory.topology", "system.hosts[].name", "system.hosts[].noc.hop_cycles",
     "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].preset",
     "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus", "system.hosts[].os_config.event_cycles", "system.hosts[].os_config.wake_cost",
@@ -4077,6 +4078,12 @@ static bool mpiCopyEngine(const std::string& mode, const std::string& type, int 
     return mode != "pe" && peHasMsgEngine(type, spmBytes, staging);
 }
 
+/* (1.14.26): a stacked part, from its part record (stack_dies): its channels fold into the chip tier. A part whose chips per rank merely
+ * equal its channel count (DDR5 x16; DDR4 x8 with 8 channels) is not one. */
+static bool partStacked(const std::string& tech) {
+    return pimid::params::hasDramPartRecord(tech) && pimid::params::dramPartRecord(tech).stack_dies > 0;
+}
+
 struct UnifiedConfig {
     // Simulation dimensions
     std::string method;  // "exec", "trace", or "trace-gen"
@@ -4120,6 +4127,7 @@ struct UnifiedConfig {
     int subarray_height = 0;                    // rows per subarray; 0 = per-tech default
     int bg_per_chip_override = 0;                // bank-groups/chip; 0 = per-tech JEDEC default
     int banks_per_bg_override = 0;              // banks/bank-group; 0 = per-tech JEDEC default
+    bool org_override_acted = false;            // (1.14.26) true when override differs from preset
     int memory_latency_override;  // -1 means auto-derive from tech
     int ports_per_bank = 1;       // Physical RW ports per bank (SRAM multiport, DRAM/NVM = 1)
     // DRAM device width (x4/x8/x16). Empty = use the technology's JEDEC default.
@@ -4143,6 +4151,11 @@ struct UnifiedConfig {
      * to 2048 = chunks of that size over the bank groups first, then the banks, then the ranks and channels.
      * -1 = auto: the technology's part record (params/dram/<tech>.yaml host_interleave_bytes; hostInterleaveOf) */
     int host_interleave_bytes = -1;
+    /* (1.14.26): memory.row_policy.host_policy -- the row policy of host requests on this memory's controller (auto |
+     * open | closed | timeout): auto = the technology's (RamulatorWrapper::hostRowPolicyName). A host's own memory
+     * takes system.hosts[].memory.row_policy. */
+    std::string row_policy_host_policy = "auto";
+    std::string ramulator_addr_mapper_yaml;   // (1.14.26) the host-only YAML's AddrMapper block; "" = RoBaRaCoCh
     std::string row_policy_host_closed_mode = "auto_precharge";
     int mem_bank_kb = 0;           // 1.11.107: memory.bank_kb as given (0 = not given: 64 KB); the run's bank unit is g_bank_unit_bytes
     int sram_cell_type = 0;        // (1.12.253): memory.sram_cell_type (0 hp, 1 lstp, 2 lop); the run's is g_sram_cell_type
@@ -4526,14 +4539,15 @@ struct UnifiedConfig {
     bool noc_bus_wait_lagged = false;   // (1.14.24): true = the analytical bus wait table of 1.14.23 (the previous phase's mean wait)
     bool noc_bus_wait_uniform = false;   // (1.14.24): true = every access through an analytical bus pays the bus's one wait, as 1.14.23
     bool noc_bus_refresh = true;   // (1.14.24): every bus of both network models idle tRFC each tREFI (false: no refresh on the buses, as 1.14.23)
+    bool noc_det_bus_data_first = true;   // (1.14.25): a detailed bus grants data bursts first; a flit that starts none does not take its cycle (false: as 1.14.24)
     bool noc_det_old[3] = {false, false, false};   // (1.14.24): the detailed model's load pricing as 1.14.23: integrated backlog, late load in the next epoch, unpriced start
     /* (1.14.23): the chips a line spreads over in lock step on a level inside the chip: at a placement above the chip on a
      * standard with ranks of several chips (DDR3, DDR4, DDR5, LPDDR5), a PE's line moves rank-wide, each chip its share;
      * at a chip-split placement (SUBARRAY .. CHIP) every chip is its own and the line is all on one chip */
     int busLockStepChips() const {
         const bool rank_level = (memory_tech == "DDR3" || memory_tech == "DDR4" || memory_tech == "DDR5" || memory_tech == "LPDDR5");
-        const int cpr = hierarchy_chips_per_rank, nch = hierarchy_dram_channels;
-        if (!rank_level || cpr <= 1 || pe_hierarchy_level <= 3 || (nch > 1 && cpr == nch)) return 1;
+        const int cpr = hierarchy_chips_per_rank;
+        if (!rank_level || cpr <= 1 || pe_hierarchy_level <= 3 || partStacked(memory_tech)) return 1;
         return cpr;
     }
     int busLineBurstBits(int lv) const {
@@ -4716,6 +4730,10 @@ struct UnifiedConfig {
      * data bus, turnaround and rank switch at BANK and BANK_GROUP placement on every standard (auto) or on DDR5 only (ddr5). */
     int mc_chip_internal_bits = 0;
     std::string mc_bank_column_cycle = "auto", mc_chip_bus_timing = "auto", mc_host_data_bus = "auto";
+    int mc_host_write_queue = 0;     // (1.14.26): host write queue cap at bank-parallel placement (0 = share write buffer)
+    int mc_host_drain_writes = 16;   // (1.14.26): max host writes per drain turn before returning to reads if reads wait (0 = no limit)
+    int mc_host_drain_reads = 16;    // (1.14.26): max host reads per turn before draining writes above high mark (0 = no limit)
+    int mc_host_bypass_limit = 4;    // (1.14.26): max PE column cmds per chip in a group while a host request waits (-1 = none)
     /* (1.14.22): pim.mc.bank_parallel.column_commands / activate_commands: the run's own lists of the commands whose constraints
      * the bank-parallel controller lifts above the element (unset or auto = the part record's bank_parallel lists; set = the
      * run's list, comma-joined, [] lifts none) */
@@ -4897,6 +4915,7 @@ struct UnifiedConfig {
     bool phase_length_given = false;      // simulation.phase_length set in the YAML
     int dram_epoch_cycles_cfg = 10000;    // simulation.dram_epoch_cycles (the DRAM epoch, in cycles)
     bool dram_epoch_phases_given = false; // simulation.dram_epoch_phases set (the epoch in phases)
+    std::string dram_settlement_cap = "none"; // (1.14.26): simulation.dram_settlement_cap (none | outstanding)
     long long max_instructions;
     int stats_interval;
 
@@ -5246,6 +5265,12 @@ struct UnifiedConfig {
          * false = the M/D/1 host controller (tRCD + tCAS + adder + queue), and
          * the run says so. */
         bool   host_dram_replay = true;
+        /* (1.14.26): the host-only replayed controller's address map, system.hosts[].memory.address_map (auto | bitslice |
+         * fold5 | intel4 | amd_df4; auto = the host preset's memory_controller.address_map; without one the run must name a
+         * map), and
+         * its host row policy, system.hosts[].memory.row_policy (auto | open | closed | timeout; auto = the technology's) */
+        std::string host_address_map = "auto";
+        std::string host_row_policy = "auto";
 
         // SEPARATE host main memory (1.7.4, HANDOFF UNIVERSALITY ADDENDUM).
         // HOST role only; consumed when the paired device sets is_default_mem
@@ -5508,8 +5533,8 @@ static int guestCpuCount(const UnifiedConfig& c) {
 
 static int dramPeChipSplit(const UnifiedConfig& c, const std::string& tech) {
     const bool rank_level = (tech == "DDR3" || tech == "DDR4" || tech == "DDR5" || tech == "LPDDR5");
-    const int cpr = c.hierarchy_chips_per_rank, nch = c.hierarchy_dram_channels;
-    if (!rank_level || cpr <= 1 || c.pe_hierarchy_level < 0 || c.pe_hierarchy_level > 3 || (nch > 1 && cpr == nch)) return 1;
+    const int cpr = c.hierarchy_chips_per_rank;
+    if (!rank_level || cpr <= 1 || c.pe_hierarchy_level < 0 || c.pe_hierarchy_level > 3 || partStacked(tech)) return 1;
     return cpr;
 }
 /* the shared/device array's split for reportSharedMemoryArrayEnergy (set around its device-side calls only) */
@@ -5581,10 +5606,11 @@ static void applyDramKnobs(pimid::RamulatorWrapper& w, const UnifiedConfig& conf
     w.setDeviceWidth(config.dram_device_width);
     if (config.ddr5_speed_grade > 0) w.setDdr5SpeedGrade(config.ddr5_speed_grade);   // 1.11.101: unset -> the record's grade
     w.setTemperatureK(config.temperature_k);
-    w.setRowPolicyKnobs(config.row_policy_host_idle_timeout, config.row_policy_host_closed_mode);   // 1.12.18 (row policy rule)
+    w.setRowPolicyKnobs(config.row_policy_host_idle_timeout, config.row_policy_host_closed_mode, config.row_policy_host_policy);   // 1.12.18 (row policy rule)
     w.setWriteDrainKnobs(config.write_high_watermark, config.write_low_watermark);   // 1.12.18 (write drain)
     w.setTerminationOverridePJPerBit(config.termination_pj_per_bit);
     w.setTopology(config.memory_topology);
+    w.setOrganizationOverride(config.bg_per_chip_override, config.banks_per_bg_override);   // (1.14.26)
 }
 
 
@@ -6829,6 +6855,12 @@ static double referenceLayer0BandwidthGBs() {
  * c / per_die + 1, the base logic die 0 holding the hub. Returns channels
  * per die, 0 when the part is not stacked. A layout needing more dies than
  * the stack has is refused. Printed once. */
+// (1.14.26): channels fold into chips_per_rank only on stacked parts (part record stack_dies > 0).
+static bool isDramChannelFolded(const std::string& tech) {
+    const std::string t = canonicalMemTech(tech);
+    return partStacked(t);
+}
+
 static int stackChannelsPerDie(const UnifiedConfig& config, bool print) {
     static bool printed = false;
     const bool stacked = config.memory_tech.rfind("HBM", 0) == 0;
@@ -7384,7 +7416,8 @@ static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
          * channels into the chip slot (HBM), so the fold follows it. */
         const int chanL = pimid_htree::channelBearingLevel(
             std::max(1, config.hierarchy_dram_channels),
-            config.hierarchy_chips_per_rank);
+            config.hierarchy_chips_per_rank,
+            isDramChannelFolded(tech) ? 1 : 0);
         auto rungOfTreeTier = [&](int t) -> int {
             // folded HBM: the tree's chip-slot tier carries the CHANNEL link
             if (chanL == 3) return (t < 3) ? t : 5;
@@ -7502,7 +7535,7 @@ static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
      * six tiers, and better than ignoring the key. */
     {
         const int chanLevel = pimid_htree::channelBearingLevel(
-            N, config.hierarchy_chips_per_rank);
+            N, config.hierarchy_chips_per_rank, isDramChannelFolded(tech) ? 1 : 0);
         for (int lvl = 0; lvl < 6; ++lvl) {
             const auto& ov = config.network_level_overrides[lvl];
             if (ov.link_width_bits <= 0 && ov.frequency_ghz <= 0.0) continue;
@@ -7745,7 +7778,8 @@ static bool dramHTreeBuilder(const std::string& tech,
      * per-node link), not the ladder's aggregate rung (an HBM chip tier at
      * 1024 b against 64 b per node). */
     {
-        const int chanL_w = pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank);
+        const int chanL_w = pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank,
+                                                             isDramChannelFolded(tech) ? 1 : 0);
         for (int t = 0; t < 7; ++t) {
             const int li = pimid_htree::layerForLevel(t, chanL_w);
             config.htree_tier_width_bits[t] = (li >= 0 && li < 4) ? (int)L[li].width_bits : 0;
@@ -7795,8 +7829,9 @@ static bool dramHTreeBuilder(const std::string& tech,
     int Nbuild = N;
     {
         const int chs = std::max(1, config.hierarchy_dram_channels);
-        if (chs > N && pimid_htree::channelBearingLevel(chs, config.hierarchy_chips_per_rank) ==
-                       pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank))
+        const int cf = isDramChannelFolded(tech) ? 1 : 0;
+        if (chs > N && pimid_htree::channelBearingLevel(chs, config.hierarchy_chips_per_rank, cf) ==
+                       pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank, cf))
             Nbuild = chs;
     }
     pimid_htree::SparseHTree tree = pimid_htree::buildSparseHTree(
@@ -7804,7 +7839,8 @@ static bool dramHTreeBuilder(const std::string& tech,
         config.subarrays_per_bank, config.hierarchy_banks_per_bg,
         config.hierarchy_bg_per_chip, config.hierarchy_chips_per_rank,
         config.hierarchy_ranks_per_channel, layer_w, layer_lat,
-        config.indie_fabric.empty() ? nullptr : &fab, config.htree_top_level, config.htree_full_leaves);
+        config.indie_fabric.empty() ? nullptr : &fab, config.htree_top_level, config.htree_full_leaves,
+        isDramChannelFolded(tech) ? 1 : 0);
     pimid_htree::assignStackDies(tree, stackChannelsPerDie(config, true));   // 1.12.18 (TSV layout)
     /* (1.12.236): a link's fixed latency is the tier walk's for the level of the router it enters going up -- an
      * endpoint's link its router's level, a router's up-link its parent's level -- in fabric cycles. */
@@ -7974,6 +8010,7 @@ static bool dramHTreeBuilder(const std::string& tech,
               << " bursts " << config.busLineBursts(lv);   // (1.14.23)
             if (config.noc_bus_refresh && R.rfc_ns > 0.0 && R.refi_ns > R.rfc_ns)   // (1.14.24): the part's all-bank refresh
                 f << " refi " << cyc(R.refi_ns) << " rfc " << cyc(R.rfc_ns);
+            if (config.noc_det_bus_data_first) f << " datafirst 1";   // (1.14.25)
             f << "\n";
         }
     }
@@ -8106,7 +8143,8 @@ static bool analyticalTreeCensus(const std::string& tech, UnifiedConfig& config)
     /* 1.11.97: the tier widths the detailed path would build, from
      * the same channel-anchored projection of the sourced ladder. */
     {
-        const int chanL = pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank);
+        const int chanL = pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank,
+                                                           isDramChannelFolded(tech) ? 1 : 0);
         auto rungOfTreeTier = [&](int t) -> int { if (chanL == 3) return (t < 3) ? t : 5; return t; };
         int Lw[4] = {0, 0, 0, 0};
         for (int li = 3; li >= 1; --li) {
@@ -8133,7 +8171,8 @@ static bool analyticalTreeCensus(const std::string& tech, UnifiedConfig& config)
         config.subarrays_per_bank, config.hierarchy_banks_per_bg,
         config.hierarchy_bg_per_chip, config.hierarchy_chips_per_rank,
         config.hierarchy_ranks_per_channel, ones, ones,
-        config.indie_fabric.empty() ? nullptr : &fab, config.htree_top_level, config.htree_full_leaves);
+        config.indie_fabric.empty() ? nullptr : &fab, config.htree_top_level, config.htree_full_leaves,
+        isDramChannelFolded(tech) ? 1 : 0);
     pimid_htree::assignStackDies(tree, stackChannelsPerDie(config, true));   // 1.12.18 (TSV layout)
     const long covered = tree.coveredOrgs();
     const long expected = (long)config.total_mem_orgs / std::max(1, config.htree_unit_div);
@@ -8300,28 +8339,17 @@ static bool reportBandwidthScopes(const std::string& tech, int ranks_per_channel
                   << (per_chan_mbs / 1000.0) << " GB/s per controller)"
                   << std::endl;
 
-        /* The invariant that holds for EVERY family:
-         *      aggregate == rank_bus x ranks_per_channel x channels
-         *
-         * Gate 1166C: the first version of this check compared the "channel"
-         * figure against rank x ranks, which is a DDR reading. The
-         * architecture object's channel_databus_bits means something
-         * different per family -- 64 bits (one channel) for DDR, 1024 bits
-         * (the whole STACK, all 16 pseudo-channels) for HBM, where the field
-         * called "rank" is the pseudo-channel. So that field cannot carry a
-         * family-independent test, and comparing it against the per-channel
-         * aggregate reported HBM3 as broken when it was not. The relation
-         * above is the one that is true regardless of what each tier is
-         * named, and it is exactly the relation the speed-bin drift broke. */
-        double expect_agg_mbs = rank_gbs * static_cast<double>(rpc) *
-                                static_cast<double>(nch) * 1000.0;
+        /* The invariant that holds for every family: aggregate == one channel's data bus x channels. Both figures are one
+         * channel's since 1.11.57 (C007). (1.14.26): the ranks of a channel share its data bus, so they do not multiply it;
+         * counting them refused the sourced link ladder of every device with more than one rank per channel. */
+        double expect_agg_mbs = chan_gbs * static_cast<double>(nch) * 1000.0;
         bool agg_ok = expect_agg_mbs > 0.0 &&
                       std::fabs(expect_agg_mbs - agg_mbs) <= 0.02 * agg_mbs;
         if (!agg_ok) {
             std::cerr << "[bw] WARNING: the " << tech << " bandwidth figures do "
-                         "not reconcile. The rank/pseudo-channel bus carries "
-                      << rank_gbs << " GB/s, and with " << rpc << " rank(s) per "
-                         "channel over " << nch << " channel(s) that is "
+                         "not reconcile. One channel's data bus carries "
+                      << chan_gbs << " GB/s (" << rpc << " rank(s) share it), and over "
+                      << nch << " channel(s) that is "
                       << (expect_agg_mbs / 1000.0) << " GB/s aggregate -- but "
                          "the preset reports " << (agg_mbs / 1000.0)
                       << " GB/s. The device M/D/1 cap, the NoC cap and the host "
@@ -9001,6 +9029,25 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                      "group. Remove the key." << std::endl;   // (1.12.247)
         std::exit(2);
     }
+    if (config.bg_per_chip_override > 0 || config.banks_per_bg_override > 0) {   // (1.14.26)
+        pimid::RamulatorWrapper org_q("", tech);
+        applyDramKnobs(org_q, config);
+        org_q.setAnchorQuiet(true);
+        org_q.initialize();
+        const auto& po = org_q.getPresetOrganization();
+        if (po.overridden) {
+            config.org_override_acted = true;
+            const uint64_t density_Mb = po.density_mb * 8ULL;
+            const int banks_per_unit = po.bank_groups * po.banks_per_group * po.channels_in_density;
+            std::cout << "  [config] memory.organization: " << tech << " overridden to "
+                      << po.bank_groups << " bank groups x " << po.banks_per_group << " banks/group ("
+                      << banks_per_unit << " banks/" << (po.per_channel_density ? "channel" : "chip")
+                      << "), density " << density_Mb << " Mb (" << po.density_mb << " MB"
+                      << (po.per_channel_density ? "/channel" : (po.channels_in_density > 1 ? "/device" : "/chip"))
+                      << "); timings remain the preset's (" << org_q.getPresetTiming().preset_name
+                      << "), the refresh time is the density's [(1.14.26)]" << std::endl;
+        }
+    }
     if (config.bg_per_chip_override > 0)  bg_per_chip  = config.bg_per_chip_override;
     if (config.banks_per_bg_override > 0) banks_per_bg = config.banks_per_bg_override;
 
@@ -9246,7 +9293,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * UNFOLDED channel count only -- the HBM3 case Gate 1166B refused (512
      * -> 8192) is the folded one, which stays x1. */
     if (pe_level <= 3) {
-        const bool chan_folded = (chans > 1 && chips_per_rank == chans);
+        const bool chan_folded = isDramChannelFolded(tech);
         slots *= ranks_pc * (chan_folded ? 1 : chans);
     }
     /* 1.12.18 (DDR5 RANK): the same frame at the RANK tier. The tree puts
@@ -9259,7 +9306,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * part (HBM: the channels live in the chip slot under ONE rank, rootFanout
      * = 1) stays x1, as at levels 0-3. One-channel parts are unchanged. */
     else if (pe_level == 4) {
-        const bool chan_folded = (chans > 1 && chips_per_rank == chans);
+        const bool chan_folded = isDramChannelFolded(tech);
         slots *= (chan_folded ? 1 : chans);
     }
 
@@ -10887,6 +10934,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
     out << "        bgPerChip = " << config.hierarchy_bg_per_chip << ";\n";
     out << "        chipsPerRank = " << config.hierarchy_chips_per_rank << ";\n";
     out << "        ranksPerChannel = " << config.hierarchy_ranks_per_channel << ";\n";
+    if (config.org_override_acted) out << "        orgOverridden = 1;\n";   // (1.14.26)
     if (config.htree_top_level != 6) out << "        treeTopLevel = " << config.htree_top_level << ";\n";   // (1.12.247)
     if (config.htree_leaf_level >= 0) out << "        treeLeafLevel = " << config.htree_leaf_level << ";\n";
     if (config.htree_unit_div > 1) out << "        treeUnitDiv = " << config.htree_unit_div << ";\n";
@@ -10970,6 +11018,12 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                                    << " ns, on the replay's clock), and a line waits rather than run into the next (noc.bus_refresh: true)";
             else r << "the part defines no all-bank refresh";
             std::cout << r.str() << " [(1.14.24)]" << std::endl;
+            std::cout << "[noc] detailed bus arbitration: "
+                      << (config.noc_det_bus_data_first
+                              ? "data bursts first: one flit that starts a burst per cycle; a flit that starts none (a read's request, a line's head flit)"
+                                " does not take the bus's cycle, and in a port a burst that may start goes before it (noc.det_bus_data_first: true)"
+                              : "one flit of any kind per cycle, round-robin over the ports and a port's virtual channels (noc.det_bus_data_first: false), as 1.14.24")
+                      << " [(1.14.25)]" << std::endl;
         }
     }
     if (config.route_all_accesses)   // (1.12.258): and the analytical model's path inside a group: the port as Garnet carries it
@@ -10985,6 +11039,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
     out << "        dramChannels = " << config.hierarchy_dram_channels << ";\n";
     out << "        dqBeatBytes = " << dqBeatBytes(config.memory_tech) << ";\n";
     out << "        stackChannelsPerDie = " << stackChannelsPerDie(config, false) << ";\n";   // 1.12.18 (TSV layout)
+    out << "        channelsFolded = " << (isDramChannelFolded(config.memory_tech) ? 1 : 0) << ";\n";   // (1.14.26)
     /* 1.11.98: the live controller serves every element
      * type by epoch replay (dram_epoch_replay.h). On for DRAM technologies
      * unless pim.mc.epoch_replay is false; the Ramulator YAML is the one the
@@ -11046,6 +11101,10 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             out << "        dramChipInternalBits = " << config.mc_chip_internal_bits << ";\n";
             out << "        dramChipBusFull = " << (config.mc_chip_bus_timing == "full" ? "true" : "false") << ";\n";
             out << "        dramHostBusDdr5Only = " << (config.mc_host_data_bus == "ddr5" ? "true" : "false") << ";\n";
+            out << "        dramHostWriteQueue = " << config.mc_host_write_queue << ";\n";
+            out << "        dramHostDrainWrites = " << config.mc_host_drain_writes << ";\n";
+            out << "        dramHostDrainReads = " << config.mc_host_drain_reads << ";\n";
+            out << "        dramHostBypassLimit = \"" << (config.mc_host_bypass_limit < 0 ? std::string("none") : std::to_string(config.mc_host_bypass_limit)) << "\";\n";
             {
                 const int plv = config.pe_hierarchy_level;
                 if (plv >= 0 && plv <= 1)
@@ -11065,11 +11124,17 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                                   ? "full (the run's YAML): PE traffic between the chips of one rank pays the rank switch and the channel data bus"
                                   : "auto: PE traffic between the chips of one rank pays neither the rank switch nor the channel data bus; traffic between ranks keeps both")
                               << " [(1.14.22)]" << std::endl;
-                if (plv >= 0 && plv <= 2 && !mr.columnCmds.empty())
+                if (plv >= 0 && plv <= 2 && !mr.columnCmds.empty()) {
                     std::cout << "  [config] pim.mc.host_data_bus: " << (config.mc_host_data_bus == "ddr5"
                                   ? "ddr5 (the run's YAML): the host's data bus, turnaround and rank switch hold on DDR5 only"
                                   : "auto: the host's data bus, turnaround and rank switch hold on " + config.memory_tech + " as the unfiltered timing table gives them")
                               << " [(1.14.22)]" << std::endl;
+                    std::cout << "  [config] pim.mc.host_write_queue: " << config.mc_host_write_queue
+                              << ", host_drain_writes: " << config.mc_host_drain_writes
+                              << ", host_drain_reads: " << config.mc_host_drain_reads
+                              << ", host_bypass_limit: " << (config.mc_host_bypass_limit < 0 ? std::string("none") : std::to_string(config.mc_host_bypass_limit))
+                              << " [(1.14.26)]" << std::endl;
+                }
             }
         }
         std::cout << "  [mem] device DRAM controller: " << (replay_on ? (mpi_workload
@@ -12542,7 +12607,7 @@ static void writeRamulatorConfigYaml(std::ostream& ofs, const std::string& tech,
      * with the run's knobs applied by the wrapper's own resolvers -- the same
      * pair the energy path prices. The seven per-technology branches that
      * stood here were a third copy of the preset names. */
-    std::string org_p, tim_p;
+    std::string org_p, tim_p, org_ovr_yaml;
     try {
         pimid::RamulatorWrapper rb("", tech);
         applyDramKnobs(rb, config);
@@ -12555,6 +12620,7 @@ static void writeRamulatorConfigYaml(std::ostream& ofs, const std::string& tech,
         }
         org_p = rb.getPresetOrganization().preset_name;
         tim_p = rb.getPresetTiming().preset_name;
+        org_ovr_yaml = pimid::RamulatorWrapper::orgOverrideYaml(tech, rb.getPresetOrganization(), "      ", "\n");   // (1.14.26)
         if (tech == "DDR5")
             std::cout << "  [mem] NOTE: DDR5 is modelled at speed grade " << rb.effectiveDdr5GradeMTs()
                       << (config.ddr5_speed_grade > 0 ? " (memory.dram.ddr5_speed_grade)" : " (the part record's)")
@@ -12569,7 +12635,8 @@ static void writeRamulatorConfigYaml(std::ostream& ofs, const std::string& tech,
      * RamulatorWrapper::rowPolicyYaml (the oracle's makeConfig uses it too). Was: ClosedRowPolicy cap 4
      * for DDR4/DDR5 here and for every technology in the oracle. */
     ofs << "MemorySystem:\n  impl: GenericDRAM\n  clock_ratio: 1\n  DRAM:\n    impl: " << tech << "\n"
-        << "    org:\n      preset: " << org_p << "\n    timing:\n      preset: " << tim_p << "\n"
+        << "    org:\n      preset: " << org_p << "\n" << org_ovr_yaml
+        << "    timing:\n      preset: " << tim_p << "\n"
         << pimid::RamulatorWrapper::recordTimingOverrideYaml(tech, "      ", "\n");   // 1.12.25: the record's tRFC (DDR3)
     if (tech == "DDR5") ofs << "    RFM:\n      BRC: 2\n";
     ofs << "  Controller:\n    impl: Generic\n"
@@ -12578,8 +12645,9 @@ static void writeRamulatorConfigYaml(std::ostream& ofs, const std::string& tech,
         << "    RefreshManager:\n      impl: AllBank\n"
         << pimid::RamulatorWrapper::refreshTemperatureYaml(tech, config.temperature_k, "      ", "\n");   // (1.12.86): refresh at the operating temperature
     ofs << pimid::RamulatorWrapper::rowPolicyYaml(tech, config.row_policy_host_idle_timeout,
-                                                   config.row_policy_host_closed_mode);
-    ofs << "  AddrMapper:\n    impl: RoBaRaCoCh\n";
+                                                   config.row_policy_host_closed_mode, config.row_policy_host_policy);
+    ofs << (config.ramulator_addr_mapper_yaml.empty() ? std::string("  AddrMapper:\n    impl: RoBaRaCoCh\n")
+                                                      : config.ramulator_addr_mapper_yaml);   // (1.14.26) the host-only YAML's map
 }
 /* 1.12.18: the YAML file for a technology under a config's
  * knobs (the device's, or the decoupled host memory's own); returns the path. */
@@ -13661,7 +13729,8 @@ static double mcClockMHzForMcPAT(const std::string& tech, const UnifiedConfig& c
  */
 /* 1.12.18: the link pricing below spans the DRAM die; defined further down. */
 static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
-                                    int effective_banks);
+                                    int effective_banks = 0,
+                                    int bg_override = 0, int bpg_override = 0);
 /* (1.12.150): a flat SRAM / NVM fabric's links span the array's die; defined further down. */
 static double computeNonDramMemAreaMM2(const std::string& tech, int banks,
                                        int tech_node_nm, int line_size,
@@ -13982,7 +14051,8 @@ static std::vector<pimid::McPATWrapper::NoCLevelConfig> buildNoCLevelsForMcPAT(
         if (root_lvl < 0)
             for (int l = 0; l < 7; l++) if (lvl_routers[l] > 0) root_lvl = l;
         const bool link_counts = garnet.level_links_present;
-        const double die_mm2 = computeDramDieAreaMM2(config.memory_tech, false, 0);
+        const double die_mm2 = computeDramDieAreaMM2(config.memory_tech, false, 0,
+                                                     config.bg_per_chip_override, config.banks_per_bg_override);
         const bool stacked_part = config.memory_tech.rfind("HBM", 0) == 0;
         /* a NON-STACKED part's tree links whose parent is the rank,
          * channel or system level leave the DRAM package and ride the DRAM channel (DIMM / board).
@@ -15271,7 +15341,8 @@ static void applyDieProcessNode(pimid::McPATWrapper::SystemConfig& mcfg, const U
 /* PIMID 1.12.18: the logic die's device type (after the corner pricing, which
  * sets the chip's) and the per-die trunk's structure: the DRAM dies holding
  * the device's DRAM-side components and the area of one (the calibrated die). */
-static double computeDramDieAreaMM2(const std::string& memory_tech, bool print, int effective_banks);
+static double computeDramDieAreaMM2(const std::string& memory_tech, bool print, int effective_banks,
+                                    int bg_override, int bpg_override);
 static void applyDieProcessDevice(pimid::McPATWrapper::SystemConfig& mcfg, const UnifiedConfig& config,
                                   const std::string& memory_tech, const std::string& label) {
     if (config.proc_given && config.pm_per_die_process && config.proc_logic_device_type >= 0) {
@@ -15282,7 +15353,8 @@ static void applyDieProcessDevice(pimid::McPATWrapper::SystemConfig& mcfg, const
     }
     if (mcfg.process_family == 1) {
         mcfg.dram_die_count = (config.htree_dram_dies > 0) ? config.htree_dram_dies : 1;
-        mcfg.dram_die_area_mm2 = computeDramDieAreaMM2(memory_tech, false, 0);
+        mcfg.dram_die_area_mm2 = computeDramDieAreaMM2(memory_tech, false, 0,
+                                                       config.bg_per_chip_override, config.banks_per_bg_override);
         if (mcfg.clock_network && mcfg.clock_die_trunk && isPcmTech(memory_tech))
             std::cout << "  [power] " << label << "per-die clock trunk structure: " << mcfg.dram_die_count
                       << " PCM die(s) hold the device's memory-side components; their area is McPAT's area of"
@@ -17749,7 +17821,12 @@ static void runPowerAnalysis(const UnifiedConfig& config,
             const std::string& hmt =
                 (host_node && !host_node->memory_tech.empty()) ? host_node->memory_tech
                                                                : config.host_memory_tech;
-            McPAT::MCTechParams hp = getMCTechParamsForMcPAT(hmt, host_cfg.num_memory_controllers, config);   // 1.11.96
+            UnifiedConfig hcfg = config;
+            if (!sharedMemoryCoupled(config)) {
+                hcfg.bg_per_chip_override = 0;
+                hcfg.banks_per_bg_override = 0;
+            }
+            McPAT::MCTechParams hp = getMCTechParamsForMcPAT(hmt, host_cfg.num_memory_controllers, hcfg);   // 1.11.96
             applyHbmHostPhyEnergy(hp, canonicalMemTech(hmt), "host");   // (1.12.132)
             applyHostMcOrganisation(hp, hmt, host_node, config, "host");   // (1.12.209)
             host_mcpat.setMCTechParams(hp);
@@ -19164,7 +19241,8 @@ static int memorySystemDieCount(const std::string& tech,
 }
 
 static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
-                                    int effective_banks = 0)
+                                    int effective_banks,
+                                    int bg_override, int bpg_override)
 {
     /* 1.11.14: the calibration MOVED INTO the CACTI
      * fork (CACTIWrapper::getCalibratedDieArea). This is now description +
@@ -19177,6 +19255,8 @@ static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
     if (memory_tech.empty() || !is_dram) return 0.0;
     try {
         pimid::RamulatorWrapper ram_oracle("", memory_tech);
+        if (bg_override > 0 || bpg_override > 0)
+            ram_oracle.setOrganizationOverride(bg_override, bpg_override);   // (1.14.26)
         ram_oracle.initialize();
         uint64_t chip_bytes = ram_oracle.getChipSizeMB() * 1024ULL * 1024ULL;
         uint32_t total_banks = ram_oracle.getBanksPerBankGroup()
@@ -19326,7 +19406,7 @@ static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
  * System Total used num_banks, so the two lines of one report could
  * disagree. Both now call this. */
 static int effectiveDramBanks(const std::string& memory_tech,
-                              const UnifiedConfig& config) {
+                              const UnifiedConfig& config, bool device_memory = true) {
     /* 1.12.11 (G5): a non-DRAM array has no bank organisation to read. The oracle below demands a DRAM part record
      * (1.11.101) and exits the run without one, which killed a coupled system whose one shared memory is SRAM
      * (examples/cosim/multi_device.yaml) before reportSharedMemoryArrayEnergy() could reach its own non-DRAM guard.
@@ -19336,10 +19416,11 @@ static int effectiveDramBanks(const std::string& memory_tech,
     try {
         pimid::RamulatorWrapper oracle("", memory_tech);
         applyDramKnobs(oracle, config);   // 1.11.66 (B2): the x16 part has half the bank groups
+        if (!device_memory) oracle.setOrganizationOverride(0, 0);   // (1.14.26): the device's override is not the host memory's
         oracle.initialize();
-        int bpb = (config.banks_per_bg_override > 0)
+        int bpb = (device_memory && config.banks_per_bg_override > 0)
                   ? config.banks_per_bg_override : oracle.getBanksPerBankGroup();
-        int bgc = (config.bg_per_chip_override > 0)
+        int bgc = (device_memory && config.bg_per_chip_override > 0)
                   ? config.bg_per_chip_override : oracle.getBankGroupsPerChip();
         int n = bpb * bgc;
         return (n > 0) ? n : 0;
@@ -19414,7 +19495,8 @@ static double reportSharedMemoryArrayEnergy(const std::string& memory_tech,
                                           const UnifiedConfig* array_config = nullptr,        // 1.12.18: non-DRAM pricing
                                           int array_banks = 0,                                // 1.12.18
                                           const NonDramGateInput& array_gate = NonDramGateInput(),   // 1.12.18
-                                          int array_node_nm = 0)                              // 1.12.18: the owning node's
+                                          int array_node_nm = 0,                              // 1.12.18: the owning node's
+                                          int bg_override = 0, int bpg_override = 0)          // (1.14.26)
 {
     if (memory_tech.empty()) return 0.0;
     uint64_t mem_rd = 0, mem_wr = 0;
@@ -19565,6 +19647,8 @@ static double reportSharedMemoryArrayEnergy(const std::string& memory_tech,
         ram_oracle.setTerminationOverridePJPerBit(termination_pj_per_bit);
         ram_oracle.setTemperatureK(temperature_k);   // 1.11.65: refresh ladder
         ram_oracle.setDdr5SpeedGrade(ddr5_speed_grade);   // 1.11.66
+        if (bg_override > 0 || bpg_override > 0)
+            ram_oracle.setOrganizationOverride(bg_override, bpg_override);   // (1.14.26)
         ram_oracle.initialize();
         /* 1.11.20 (D6 + D13 + D15): same background device scope reports --
          * population-scaled and state-aware. r_idle < 0 means the residency
@@ -19851,7 +19935,7 @@ static double reportSharedMemoryArrayEnergy(const std::string& memory_tech,
                   << " [termination only; driver/PHY informational, not summed])"   // 1.11.91
                   << std::defaultfloat << std::endl;
         computeDramDieAreaMM2(memory_tech, /*print=*/true,
-                              effective_banks);   // 1.11.9; 1.11.52 A008: same org as the total
+                              effective_banks, bg_override, bpg_override);   // 1.11.9; 1.11.52 A008: same org as the total
         /* 1.11.45 (E31): the wattage this report just printed, on the wall
          * clock. Energy terms divide by the same seconds node power uses;
          * background is already a rate. */
@@ -21378,7 +21462,12 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                       << "  (measured, per-node)"
                       << std::endl;
             {
-                McPAT::MCTechParams np = getMCTechParamsForMcPAT(node.memory_tech, mcfg.num_memory_controllers, config,
+                UnifiedConfig ncfg = config;
+                if (node.role == UnifiedConfig::SystemNode::HOST && !sharedMemoryCoupled(config)) {
+                    ncfg.bg_per_chip_override = 0;
+                    ncfg.banks_per_bg_override = 0;
+                }
+                McPAT::MCTechParams np = getMCTechParamsForMcPAT(node.memory_tech, mcfg.num_memory_controllers, ncfg,
                     node.role == UnifiedConfig::SystemNode::DEVICE ? deviceBanksPerController(config, mcfg.num_memory_controllers) : -1);   // 1.11.96
                 if (node.role == UnifiedConfig::SystemNode::HOST)   // (1.12.132)
                     applyHbmHostPhyEnergy(np, canonicalMemTech(node.memory_tech), node.name);
@@ -22011,11 +22100,13 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                                                                  : "the device's replayed controller"},
                                               &config, config.num_banks,       // 1.12.18: same banks as the area
                                               nonDramGate(true, true),
-                                              arrayOwnerNodeNm(tech));         // 1.12.18: the device owns the shared array
+                                              arrayOwnerNodeNm(tech),          // 1.12.18: the device owns the shared array
+                                              config.bg_per_chip_override, config.banks_per_bg_override);
                 s_array_pe_chip_split = 1;   // 1.12.18
                 {
                 double die = computeDramDieAreaMM2(tech, false,
-                                                   effectiveDramBanks(tech, config));
+                                                   effectiveDramBanks(tech, config),
+                                                   config.bg_per_chip_override, config.banks_per_bg_override);
                 if (die <= 0.0)   // 1.11.46 (L242)
                     mem_area_total += computeNonDramMemAreaMM2(
                         tech, config.num_banks, arrayOwnerNodeNm(tech),   // 1.12.18: the owning node's process
@@ -22040,9 +22131,13 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
              * ENERGY is activity-dependent. Area was inside the activity
              * gates below, so an idle memory vanished from System Total area. */
             if (priced_techs.insert(node.memory_tech).second) {
+                const bool is_dev_mem = (node.role == UnifiedConfig::SystemNode::DEVICE &&
+                                         node.device_type != UnifiedConfig::SystemNode::MEMORY_ONLY);
                 double die = computeDramDieAreaMM2(
                     node.memory_tech, false,
-                    effectiveDramBanks(node.memory_tech, config));   // 1.11.52 A007
+                    effectiveDramBanks(node.memory_tech, config, is_dev_mem),
+                    is_dev_mem ? config.bg_per_chip_override : 0,
+                    is_dev_mem ? config.banks_per_bg_override : 0);   // 1.11.52 A007
                 if (die <= 0.0) {   // 1.11.46 (L242): non-DRAM silicon counts too
                     mem_area_total += computeNonDramMemAreaMM2(
                         node.memory_tech, node.banks > 0 ? node.banks : config.num_banks,
@@ -22079,7 +22174,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                                               config.mem_power_down,  // 1.11.45: split flag (1.11.41)
                                               config.dram_device_width,
                                               wall_seconds,
-                                              effectiveDramBanks(node.memory_tech, config),
+                                              effectiveDramBanks(node.memory_tech, config, false),
                                               1,          // 1.11.94: the host memory's own population
                                               host_ch,
                                               config.termination_pj_per_bit,   // 1.11.63
@@ -22132,7 +22227,8 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                                               &config,                          // 1.12.18: same banks as the area
                                               node.banks > 0 ? node.banks : config.num_banks,
                                               nonDramGate(true, false),
-                                              node.tech_node_nm);               // 1.12.18: this node's own process
+                                              node.tech_node_nm,               // 1.12.18: this node's own process
+                                              config.bg_per_chip_override, config.banks_per_bg_override);
                 s_array_pe_chip_split = 1;   // 1.12.18
                 dev_done = true;
             }
@@ -22991,6 +23087,55 @@ static HostPathSplit getHostPathSplit(const std::string& tech_in) {
 // weave-phase multi-domain scheduling artifact; the aggregate single-queue form
 // is the standard M/D/1 memory-BW model and avoids that artifact. The channel
 // count enters as the aggregate multiplier, exactly the PART-A specification.)
+/* (1.14.26): the host-only controller's address map (system.hosts[].memory.address_map; rules and sources in
+ * external/ramulator/src/addr_mapper/impl/pimid_host_map.h): the run's YAML, else the host preset's
+ * memory_controller.address_map; with neither the run stops (no silent default). bitslice of a
+ * power-of-two channel count emits RoBaRaCoCh (as before, bit for bit); of any other count, PimidHostBitslice (RoBaRaCoCh
+ * mapped only the largest power of two of channels below the count). */
+static std::string hostAddrMapperYaml(const UnifiedConfig& config, const UnifiedConfig::SystemNode& host,
+                                      const std::string& tech_u, int channels) {
+    std::string map = host.host_address_map, src = "system.hosts[" + host.name + "].memory.address_map";
+    if (map.empty() || map == "auto") {
+        map.clear();
+        if (!host.host_preset.empty() && !host.preset.address_map.empty()) {
+            map = host.preset.address_map; src = "the host preset " + host.host_preset;
+        } else {   // no silent choice: the maps differ in how a stream's lines spread over channels and banks
+            std::cerr << "[config] FATAL: host '" << host.name << "' has its own " << tech_u << " memory and no CPU preset that gives its address map. "
+                      << "Name the map in system.hosts[].memory.address_map: intel4 (Intel client form), amd_df4 (AMD Zen 4 server, DDR4/DDR5), "
+                      << "fold5 (bank and channel bits XOR'd with row bits) or bitslice (linear, what 1.14.25 and earlier used)" << std::endl;
+            std::exit(2);
+        }
+    }
+    const int n = std::max(1, channels);
+    const bool p2 = (n & (n - 1)) == 0;
+    std::string y;
+    if (map == "fold5") {
+        y = "  AddrMapper:\n    impl: PimidHostFold5\n";
+    } else if (map == "intel4") {
+        y = "  AddrMapper:\n    impl: PimidHostIntel4\n";
+    } else if (map == "amd_df4") {
+        if (tech_u != "DDR4" && tech_u != "DDR5") {
+            std::cerr << "[config] FATAL: host memory address map amd_df4 (" << src << ") is a DDR4/DDR5 map; the host memory is "
+                      << tech_u << std::endl;
+            std::exit(2);
+        }
+        const int sub = (tech_u == "DDR5") ? 2 : 1;   // DDR5: two 32-bit sub-channels per memory controller; a host channel is one
+        const int u = n / sub;
+        if (n % sub != 0 || !(u == 1 || u == 2 || u == 3 || u == 4 || u == 5 || u == 6 || u == 8 || u == 10 || u == 12)) {
+            std::cerr << "[config] FATAL: host memory address map amd_df4 (" << src << "): " << n << " channel(s) = " << u
+                      << " memory controller(s); the AMD decoder has one-socket modes for 1, 2, 3, 4, 5, 6, 8, 10 and 12 (16 is a two-socket"
+                      << " mode: no published one-socket decode)" << std::endl;
+            std::exit(2);
+        }
+        y = "  AddrMapper:\n    impl: PimidHostAmdDf4\n    umc_subchannels: " + std::to_string(sub) +
+            "\n    hash_64k: true\n    hash_2m: true\n    hash_1g: true\n";
+    } else if (!p2) {
+        y = "  AddrMapper:\n    impl: PimidHostBitslice\n";
+    }
+    std::cout << "  [config] host memory address map: " << map << " (" << src << "), " << n << " channel(s)"
+              << (y.empty() ? std::string(": RoBaRaCoCh") : std::string()) << std::endl;
+    return y;
+}
 static void emitHostMemBlock(std::ostream& out, const UnifiedConfig& config,
                              const UnifiedConfig::SystemNode& host) {
     double host_freq = (host.frequency_mhz > 0.0) ? host.frequency_mhz
@@ -23137,7 +23282,11 @@ static void emitHostMemBlock(std::ostream& out, const UnifiedConfig& config,
                 UnifiedConfig hc = config;
                 hc.ddr5_speed_grade = hostDdr5Grade(host, config);
                 hc.dram_device_width = "";
+                hc.bg_per_chip_override = 0;     // (1.14.26): host's separate memory must not get device's org override
+                hc.banks_per_bg_override = 0;    // (1.14.26)
                 const std::string tech_u = canonicalMemTech(host.memory_tech);
+                hc.ramulator_addr_mapper_yaml = hostAddrMapperYaml(config, host, tech_u, (int)bw.channels);   // (1.14.26)
+                if (host.host_row_policy != "auto") hc.row_policy_host_policy = host.host_row_policy;   // (1.14.26)
                 const std::string path = writeRamulatorYamlFile(hc, tech_u,
                     "/tmp/pimid_ramulator_host_" + std::to_string(getpid()) + ".yaml");
                 out << "        hostReplayConfigFile = \"" << path << "\";\n";
@@ -25552,6 +25701,39 @@ static int parseDevicePimBlock(YAML::Node root, UnifiedConfig& config, const Dev
             config.mc_chip_internal_bits = yamlInt(mc["chip_internal_width_bits"], config.mc_chip_internal_bits, sc.pfx + "pim.mc.chip_internal_width_bits");
             config.mc_chip_bus_timing = yamlString(mc["chip_bus_timing"], config.mc_chip_bus_timing, sc.pfx + "pim.mc.chip_bus_timing");
             config.mc_host_data_bus = yamlString(mc["host_data_bus"], config.mc_host_data_bus, sc.pfx + "pim.mc.host_data_bus");
+            config.mc_host_write_queue = yamlInt(mc["host_write_queue"], config.mc_host_write_queue, sc.pfx + "pim.mc.host_write_queue");   // (1.14.26)
+            config.mc_host_drain_writes = yamlInt(mc["host_drain_writes"], config.mc_host_drain_writes, sc.pfx + "pim.mc.host_drain_writes");
+            config.mc_host_drain_reads = yamlInt(mc["host_drain_reads"], config.mc_host_drain_reads, sc.pfx + "pim.mc.host_drain_reads");
+            if (mc["host_bypass_limit"].IsDefined()) {
+                const YAML::Node bl = mc["host_bypass_limit"];
+                if (bl.IsScalar() && bl.Scalar() == "none") {
+                    config.mc_host_bypass_limit = -1;
+                } else {
+                    int v = 0;
+                    if (!bl.IsScalar() || !YAML::convert<int>::decode(bl, v) || v < 0) {
+                        std::cerr << "Error: " << sc.pfx << "pim.mc.host_bypass_limit = "
+                                  << (bl.IsScalar() ? "'" + bl.Scalar() + "'" : "(not a scalar)")
+                                  << "; allowed values: none or an integer >= 0." << std::endl;
+                        return 1;
+                    }
+                    config.mc_host_bypass_limit = v;
+                }
+            }
+            if (config.mc_host_write_queue < 0) {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.host_write_queue = " << config.mc_host_write_queue
+                          << "; allowed values: an integer >= 0 (0 = share the whole write buffer)." << std::endl;
+                return 1;
+            }
+            if (config.mc_host_drain_writes < 0) {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.host_drain_writes = " << config.mc_host_drain_writes
+                          << "; allowed values: an integer >= 0 (0 = no limit)." << std::endl;
+                return 1;
+            }
+            if (config.mc_host_drain_reads < 0) {
+                std::cerr << "Error: " << sc.pfx << "pim.mc.host_drain_reads = " << config.mc_host_drain_reads
+                          << "; allowed values: an integer >= 0 (0 = no limit)." << std::endl;
+                return 1;
+            }
             if (config.mc_bank_column_cycle != "auto" && config.mc_bank_column_cycle != "lift") {
                 std::cerr << "Error: " << sc.pfx << "pim.mc.bank_parallel.bank_column_cycle = '" << config.mc_bank_column_cycle
                           << "'; one of auto (the part record's own_column_cycle: an element that owns a bank keeps the column cycle"
@@ -25950,6 +26132,10 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
         if (root["noc"]["bus_refresh"] && !yamlBool(root["noc"]["bus_refresh"], true, sc.pfx + "noc.bus_refresh")) {   // (1.14.24)
             config.noc_bus_refresh = false;
             std::cout << "[config] NOTE: noc.bus_refresh = false: no refresh on the buses of either network model, as 1.14.23" << std::endl;
+        }
+        if (root["noc"]["det_bus_data_first"] && !yamlBool(root["noc"]["det_bus_data_first"], true, sc.pfx + "noc.det_bus_data_first")) {   // (1.14.25)
+            config.noc_det_bus_data_first = false;
+            std::cout << "[config] NOTE: noc.det_bus_data_first = false: a detailed bus grants one flit of any kind per cycle, as 1.14.24" << std::endl;
         }
         if (root["noc"]["bus_wait_lagged"] && yamlBool(root["noc"]["bus_wait_lagged"], false, sc.pfx + "noc.bus_wait_lagged")) {   // (1.14.24)
             config.noc_bus_wait_lagged = true;
@@ -26464,10 +26650,22 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
         // Optional JEDEC-org overrides (0/absent = per-tech JEDEC default).
         if (root["memory"]["organization"]) {
             auto org = root["memory"]["organization"];
-            if (org["bank_groups"])
-                config.bg_per_chip_override = org["bank_groups"].as<int>();
-            if (org["banks_per_group"])
-                config.banks_per_bg_override = org["banks_per_group"].as<int>();
+            if (org["bank_groups"]) {
+                config.bg_per_chip_override = yamlInt(org["bank_groups"], config.bg_per_chip_override, sc.pfx + "memory.organization.bank_groups");
+                if (config.bg_per_chip_override < 0) {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "memory.organization.bank_groups = "
+                              << config.bg_per_chip_override << " must be >= 0 (0 = preset default)." << std::endl;
+                    std::exit(2);
+                }
+            }
+            if (org["banks_per_group"]) {
+                config.banks_per_bg_override = yamlInt(org["banks_per_group"], config.banks_per_bg_override, sc.pfx + "memory.organization.banks_per_group");
+                if (config.banks_per_bg_override < 0) {
+                    std::cerr << "[config] FATAL: " << sc.pfx << "memory.organization.banks_per_group = "
+                              << config.banks_per_bg_override << " must be >= 0 (0 = preset default)." << std::endl;
+                    std::exit(2);
+                }
+            }
         }
         if (root["memory"]["local_path"]) {   // (1.12.258)
             std::string lp = yamlString(root["memory"]["local_path"], config.local_path, sc.pfx + "memory.local_path");
@@ -26518,6 +26716,15 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
                     yamlInt(rp["host_idle_timeout_clocks"], config.row_policy_host_idle_timeout, sc.pfx + "memory.row_policy.host_idle_timeout_clocks");
                 if (config.row_policy_host_idle_timeout < 1) {
                     std::cerr << "[config] FATAL: memory.row_policy.host_idle_timeout_clocks must be >= 1 memory clock" << std::endl;
+                    std::exit(2);
+                }
+            }
+            if (rp["host_policy"]) {   // (1.14.26)
+                config.row_policy_host_policy =
+                    yamlString(rp["host_policy"], config.row_policy_host_policy, sc.pfx + "memory.row_policy.host_policy");
+                const std::string& v = config.row_policy_host_policy;
+                if (v != "auto" && v != "open" && v != "closed" && v != "timeout") {
+                    std::cerr << "[config] FATAL: memory.row_policy.host_policy must be auto, open, closed or timeout" << std::endl;
                     std::exit(2);
                 }
             }
@@ -27194,6 +27401,10 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         config.mc_activate_cmds_set = d.mc_activate_cmds_set; config.mc_activate_cmds = d.mc_activate_cmds;
         config.mc_chip_bus_timing = d.mc_chip_bus_timing;
         config.mc_host_data_bus = d.mc_host_data_bus;
+        config.mc_host_write_queue = d.mc_host_write_queue;   // (1.14.26)
+        config.mc_host_drain_writes = d.mc_host_drain_writes;
+        config.mc_host_drain_reads = d.mc_host_drain_reads;
+        config.mc_host_bypass_limit = d.mc_host_bypass_limit;
         config.pes_per_mc_user_set = d.pes_per_mc_user_set;
         config.pe_mc_local_latency = d.pe_mc_local_latency;
         config.pe_mc_bandwidth_mbs = d.pe_mc_bandwidth_mbs;
@@ -27985,6 +28196,16 @@ int main(int argc, char** argv) {
                     int pw = yamlInt(yaml_cfg["simulation"]["dram_price_window"], 8, "simulation.dram_price_window");
                     if (pw < 1) { std::cerr << "Error: simulation.dram_price_window must be >= 1" << std::endl; return 1; }
                     setenv("PIMID_DRAM_PRICE_WINDOW", std::to_string(pw).c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["dram_settlement_cap"]) {   // (1.14.26): none (default) | outstanding
+                    std::string sc = yamlString(yaml_cfg["simulation"]["dram_settlement_cap"], "none", "simulation.dram_settlement_cap");
+                    for (auto& ch : sc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (sc != "outstanding" && sc != "none") {
+                        std::cerr << "[config] FATAL: simulation.dram_settlement_cap must be outstanding or none (got " << sc << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    config.dram_settlement_cap = sc;
+                    setenv("PIMID_DRAM_SETTLEMENT_CAP", sc.c_str(), 1);
                 }
                 if (yaml_cfg["simulation"]["det_epoch_phases"]) {
                     int ep = yamlInt(yaml_cfg["simulation"]["det_epoch_phases"], 1, "simulation.det_epoch_phases");   // (1.12.187): default 1 (was 4)
@@ -29189,6 +29410,23 @@ int main(int argc, char** argv) {
                                 yamlDouble(h["memory"]["latency_adder_ns"], node.mem_latency_adder_ns, hpath + ".memory.latency_adder_ns");
                             node.host_dram_replay =   // 1.12.18
                                 yamlBool(h["memory"]["dram_replay"], node.host_dram_replay, hpath + ".memory.dram_replay");
+                            node.host_address_map =   // (1.14.26)
+                                yamlString(h["memory"]["address_map"], node.host_address_map, hpath + ".memory.address_map");
+                            node.host_row_policy =   // (1.14.26)
+                                yamlString(h["memory"]["row_policy"], node.host_row_policy, hpath + ".memory.row_policy");
+                            {
+                                const std::string& am = node.host_address_map; const std::string& rp = node.host_row_policy;
+                                if (am != "auto" && am != "bitslice" && am != "fold5" && am != "intel4" && am != "amd_df4") {
+                                    std::cerr << "[config] FATAL: " << hpath << ".memory.address_map = " << am
+                                              << ": auto (the host preset's map), bitslice, fold5, intel4 or amd_df4" << std::endl;
+                                    std::exit(2);
+                                }
+                                if (rp != "auto" && rp != "open" && rp != "closed" && rp != "timeout") {
+                                    std::cerr << "[config] FATAL: " << hpath << ".memory.row_policy = " << rp
+                                              << ": auto (the technology's), open, closed or timeout" << std::endl;
+                                    std::exit(2);
+                                }
+                            }
                             // Host-path DECOMPOSITION overrides (1.7.2). Partial
                             // override merges over the per-tech default split.
                             if (h["memory"]["host_path"]) {

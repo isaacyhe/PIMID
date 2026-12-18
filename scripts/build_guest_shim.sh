@@ -17,7 +17,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-REF="13.3.0-6ubuntu2~24.04.1"
+REF="13.3.0-6ubuntu2~24.04.2"
 CXX="${CXX:-c++}"
 CHECK=0; [ "${1:-}" = "--check" ] && CHECK=1
 

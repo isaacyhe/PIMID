@@ -991,6 +991,15 @@ bool loadHostPreset(const std::string& name, HostPreset& out, std::string& error
             }
         }
     }
+    if (const YAML::Node mc = n["memory_controller"]) {   // (1.14.26) optional: the host memory's address map
+        if (mc["address_map"]) {
+            try { out.address_map = mc["address_map"].as<std::string>(); }
+            catch (const std::exception&) { error = "host preset " + out.file + ": memory_controller.address_map is not a string"; return false; }
+            if (out.address_map != "bitslice" && out.address_map != "fold5" && out.address_map != "intel4" && out.address_map != "amd_df4") {
+                error = "host preset " + out.file + ": memory_controller.address_map '" + out.address_map + "' is not bitslice, fold5, intel4 or amd_df4"; return false;
+            }
+        }
+    }
     return loadHostCacheSection(n["host"], "host preset " + out.file, out.host, error);
 }
 

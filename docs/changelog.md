@@ -6,6 +6,145 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.26 -- A host and processing elements that share the banks, and devices with several ranks
+
+Five groups of fixes. (1) Where a host shares the processing elements' arrays, its clock was mixed with the device's, and
+nothing limited how long either side could hold the banks. (2) A host with its own memory decoded every address with
+linear slices, whatever the processor. (3) A device with more than one rank per channel ran on placeholder link figures.
+(4) A DDR5 x16 device had half its banks. (5) Where elements read their own banks in parallel, the DRAM controller finished
+at most one read per clock and channel, and one chip's refresh stopped the whole channel. **Group 5 changes results with
+processing elements below the channel, in every version since 1.12.17: rerun them.** The refresh part reaches DDR3, DDR4, DDR5
+and LPDDR5. The read part can reach any technology where more than one element of a channel finishes a read in one clock.
+Elements at the channel or above, and hosts with their own memory, keep their results.
+- **The host's clock on shared arrays.** With a host and a device on different clocks, the replay added host cycles to
+  device cycles in the host's stall balance, in the throttle's and a fence's waits, and in the window the run is measured
+  over. A host triad on a device at 500 MHz reported 39.5 GB/s, above the 38.4 GB/s peak of its DRAM. Every quantity is now
+  taken to one clock first. A host on the device's own clock keeps its results.
+- **Who goes first on shared banks** (`BANK` and `BANK_GROUP` placement).
+  - `pim.mc.host_bypass_limit` (default `4`): at most this many column commands of processing elements pass a waiting
+    host request at a bank. Without a limit, elements that stream open rows held the host back almost without end.
+    A lower limit gives the host more of the banks and the elements less, so report it with such a run. `none` restores
+    1.14.25.
+  - `pim.mc.host_drain_writes` and `pim.mc.host_drain_reads` (default `16`): while the other direction waits, the host
+    turns after this many writes or reads. The write-back of dirty lines at a kernel launch held the host's reads until
+    all of it was done. `0` restores 1.14.25.
+  - `pim.mc.host_write_queue` (default `0`, off): a write queue of the host's own.
+  - The run reports the turns, the refusals, the holds, the host's longest wait and the requests not served when the
+    region of interest ended.
+- **The address map of a host with its own memory** (`system.hosts[].memory.address_map`): `bitslice` (the linear slices
+  of 1.14.25), `fold5`, `intel4` or `amd_df4`. The Xeon w9-3575X preset uses `intel4` and the EPYC 9684X preset
+  `amd_df4`. **A host with its own memory and no preset must now name its map**, or the run stops and lists them.
+  `system.hosts[].memory.row_policy` and `memory.row_policy.host_policy` set the row policy. `tests/hostmap/` checks each
+  map against an independent reference.
+- **Devices with more than one rank per channel.** The check of a part's bandwidth figures at load multiplied a channel's
+  data bus by its ranks, which share it. It failed for every device with two or more ranks, and the run used the
+  placeholder table for the widths, bandwidths and latencies of the hierarchy levels, with a warning. Such devices now keep
+  their part's figures.
+- **DDR5 x16.** A part whose chips per rank equal its channels was taken for a stacked part. DDR5 x16 (2 and 2) then had 32
+  banks for processing elements instead of 64, and the replay ran the two chips of a rank in lock step. A part is now
+  stacked when its record says so.
+- **Reads that finish together.** With elements below the channel each bank serves its own element, and no shared data bus
+  limits them. The controller still handed back at most one finished read per clock and channel, so all elements of a channel
+  together got one column read per clock. 256 elements that read only their own DDR4 x8 bank needed about 1.7 us a line. Every
+  finished read now leaves in its own clock.
+- **A refresh holds its own chip.** Where each chip serves its own elements, the chips' refreshes were issued one behind the
+  other and stopped every bank of the channel: 0.47 us in every 7.8 us with 32 chips on a channel, 0.93 us with 64. A refresh
+  now waits for and holds back its own chip, or its own rank where the chips of a rank work together. Refreshes that address a
+  whole channel (HBM, GDDR6) are unchanged.
+- The DRAM request trace ends after 20,000,000 requests (2,000,000 before), and its last line says so.
+- **`memory.organization.bank_groups` and `banks_per_group`** changed the in-memory hierarchy only. The DRAM controller now
+  gets the same bank counts and the density that follows. A count its standard cannot express is refused with the counts
+  that work.
+- **System mode.** The stall watchdog counts the DRAM replay's work after the region of interest as progress: a long drain was
+  reported as a deadlock and the run ended without results. `zsim_sys_mark` also prints the DRAM reads and writes the host
+  and the processing elements have sent.
+- `simulation.dram_settlement_cap` (default `none`, off): bounds an out-of-order core's stall credit by the time it had a
+  request outstanding.
+
+- **Known limits** (measured with this release).
+  - On DDR4, the refresh windows of the detailed network's buses slide against the DRAM controller's by 0.62 ns per
+    refresh period: the period is rounded up to a whole network cycle (7,800.0 ns for 7,799.4 ns). The parts whose period is a
+    whole number of cycles are not affected.
+  - The detailed network replays each phase's packets at their recorded times. Those times carry the latencies charged
+    before, so under load the measured latency follows the real one late. Against a separate closed-loop check, run
+    times of loaded devices with DRAM were between 18 % too short and 47 % too long (longest on DDR5 with two ranks),
+    and up to 2.6 times too long there in programs with barriers. Networks over SRAM without a DRAM device (mesh, torus,
+    ring, crossbar, bus, trees) ran 32 to 106 % too slow when saturated, and up to three times too slow in programs with
+    barriers. This holds for every earlier version. The analytical network does not use this replay.
+  - A detailed network of routers has 4 virtual channels by default, and a virtual channel takes its next packet only
+    after the credit for the last one is back. Under saturation its links then carry 9 to 64 % less than their width
+    allows (DDR4 least, HBM3 most); networks with shared buses lose 0 to 27 %. At light load the difference is at most
+    0.5 %. Set a higher number of virtual channels for saturated studies.
+  - On a detailed network with the part's shared buses (`noc.levels_from_part: true`) one direction can hold back the
+    other: while stores keep coming, a read that needs the bus to turn may wait until they end. Seen with stores only,
+    on DDR5; not with reads and stores mixed.
+  - The limits of 1.14.25 on the bus checks stand.
+
+**Data impact (measured by the release check against 1.14.25).** Of the 271 runs of the bus checks, 258 change. With one
+rank per channel, 192 of 214 stay within 1 % in run time; the largest changes are -9.2 % and +6.4 %, both on DDR5
+networks of routers. With several ranks per channel, 34 of 57 change by more than 5 %: -43 % (DDR4, analytical, 8 lines
+in flight) to +12 % (DDR4, detailed, 8 lines in flight across every chip of a rank). Most are faster, because the
+elements now get every finished read and the part's own link figures. The slower ones are runs in which all elements
+walk the same units in the same order, or the detailed network's replay (see the limits). In system mode, a host and
+elements that share the banks take 17.5 % longer, because the host's clock is now converted; a host with its own memory
+on the `intel4` map runs 3.6 to 3.7 % faster. Device-only kernels change by less than 2 %.
+
+## 1.14.25 -- A detailed bus spends its cycles on data bursts
+
+The detailed model's bus routers granted one flit of any kind per cycle, and an input port offered the flit of one
+virtual channel a cycle, in turn. A line message's head flit and a read's request flit took a bus cycle as a data burst
+does. With 256-bit flits, as on the HBM3 bus checks, a 64-byte line message is three flits and its head starts no
+burst. On a bus at its column rate, a port's turn could go to a head flit while a burst waited behind it. On one bank
+group of HBM3 at 6.4 Gb/s every third or fourth burst started a cycle late, and the bus check carried 0.93 of the bound
+with refresh (the column rate times 1 - tRFC / tREFI), where the analytical model carries 1.00. Across bank groups,
+where a line brings four flits through the chip bus in the four cycles of its two bursts, it carried 0.84. Now a
+detailed bus grants data bursts first. The results of runs with shared buses (`noc.levels_from_part`) on the detailed
+network move where a bus is saturated. The analytical model and networks without buses keep their results. The key
+restores 1.14.24.
+- **Data bursts first** (`noc.det_bus_data_first`, default `true`, detailed model).
+  - A flit that starts no data burst (a read's request, a write's acknowledgement, a line message's head flit) does not
+    take the bus's cycle. The bus grants one flit that starts a burst per cycle, and the other flits go on the outputs
+    still free. The bus holds data bursts only, as the analytical calendar books them: a message's header and the
+    command path are not on the data wires.
+  - In an input port, a burst that may start goes before a flit that starts none.
+  - On the bus checks, against the bound with refresh:
+    - HBM3, one bank group: 0.929 to 1.002 (reads) and 0.945 to 0.989 (writes). Across bank groups: 0.844 to 0.921.
+    - DDR4-2400 across bank groups: 0.969 to 0.981. The other cells at the column rate move by 0.6 % or less.
+    - The rank cells move by -4.7 % to +2.9 % in their steady rate over the four starts (two seeds, two start delays):
+      DDR4-2400 by -0.8 % to +2.9 %, DDR5-4800 by -4.7 % to +2.0 %, slower in most starts (see the limits). The load
+      points move by 1.3 % or less.
+    - The low-load cells (think 16000) move by 0.002 % or less of the run time. Their means without the ROI's first
+      5 us and last 50 us are the same to 0.1 ns.
+    - With several lines in flight per element (`bus_mb --inflight`) the run time moves by -16.2 % (HBM3 across bank
+      groups, 4 lines) to +10.5 % (DDR5-4800, every chip of a rank, 8 lines): DDR4-2400 -7.6 % (every chip of a
+      rank) and +1.1 % (two ranks), DDR5-4800 +3.4 % (two ranks).
+  - `false`: one flit of any kind per cycle, round-robin over the ports and a port's virtual channels, as 1.14.24. The
+    run prints the rule in force in its `[noc] detailed bus arbitration` line, and the DRAM trace's `# buses:` line
+    describes it.
+
+- **Known limits on the bus checks** (measured with this release).
+  - The bound with refresh idles a bus for tRFC only. Both network models do the same. Neither idles the bus for the
+    precharge before each all-bank refresh or the activation after it, about (tRP + tRCD) / tREFI: 0.3 % on DDR4-2400
+    and 0.8 % on HBM3. A DRAM simulator that issues those commands reaches a little less.
+  - On HBM3 across bank groups the detailed model carries 0.92 of the bound with refresh and the analytical model 1.00.
+    On the chip bus, 17 % of the bursts still start a cycle late, and the bus is idle 0.12 of the time around the
+    refresh windows, against tRFC / tREFI = 0.09.
+  - The same-bank-group write cells of DDR5-4800 at think 800 and 1250 sit 0.1 to 0.4 % above the write bound with
+    refresh (0.0 to 0.3 % with 1.14.24).
+  - On the DDR5-4800 rank cells the detailed model's price sets the result. With 8 lines in flight across every chip
+    of a rank, the measured base falls from 89 to 31 cycles, but the price is at its cap in 99 % of the epochs, the
+    cap follows the backlog booked on the lanes, which is 37 % larger, and the elements issue 10 % fewer requests: the
+    run takes 10.5 % longer. The DRAM's own time per request falls from 211 to 195 ns, and the latency charged to an
+    element rises from 5.0 to 5.4 us. Without lines in flight the price swings between epochs (a third of them nearly
+    idle, with either arbitration), and the rank cells move by -4.7 % to +2.0 %.
+  - The low-load item of 1.14.24 stands with the same figures.
+
+**Data impact (measured by the release check against 1.14.24).** Of the 271 runs of the bus checks, every run of the analytical network and of a
+network without buses is the same, run time and DRAM trace. The runs of the detailed network with buses move as listed
+above: at one access in flight by -7.2 % (HBM3, one bank group) to +3.8 % (DDR5-4800, every chip of a rank). The release's
+other checks (sweeps, small kernels, the RISC-V and Arm cells, system mode) are the same. The cells with two ranks in this
+entry ran on the placeholder link figures that 1.14.26 corrects.
+
 ## 1.14.24 -- A saturated shared bus is priced at the wait whose queue it keeps
 
 Both network models price a shared bus's waits one step late: the analytical model from the previous phase, the
