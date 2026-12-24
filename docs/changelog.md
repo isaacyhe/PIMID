@@ -6,7 +6,7 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
-## 1.14.27 -- in development (draft: not released)
+## 1.14.27 -- A host core's lines in flight are bounded, and new defaults for networks, hosts and co-simulation
 
 Fixes that change results by default.
 - Host cores with the L2 prefetchers (releases since 1.12.189): the superqueue did not bound a core's lines in flight. An
