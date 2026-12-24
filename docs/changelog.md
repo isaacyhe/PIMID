@@ -6,6 +6,166 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.27 -- in development (draft: not released)
+
+Fixes that change results by default.
+- Host cores with the L2 prefetchers (releases since 1.12.189): the superqueue did not bound a core's lines in flight. An
+  entry booked by a request that is later in time was taken for a free one and overwritten, and a request that missed the
+  L2 never waited for an entry. A booking is now kept until its line has arrived, and a miss waits for a free entry. One
+  core of a Xeon Silver 4410T, 31 measured points (1 to 16 streams of lines, four distances between the streams), mean
+  bandwidth error of 1.14.27 without and with this fix: writing 36 and 14 %, reading 8 and 8 %. Its loaded points (2 to 9
+  cores): bandwidth 9.8 and 9.0 %, latency 4.3 and 4.5 %; those of a Xeon w9-3575X (4 to 43 cores): bandwidth 13.9 and
+  14.0 %, latency 6.8 and 8.0 %. 19 host programs on 4 and 16 cores: 15 within 0.1 % of the run time without it, the others up to
+  0.9 % longer. Runs without host L2 prefetchers do not change. Known limit: a wait for a refresh can still be charged to an
+  out-of-order core more than once, which the missing bound used to hide. A host described with few entries (16 to 32) can
+  get less memory bandwidth than before, and less than such a processor has.
+- Detailed network, shared DRAM buses (`noc.levels_from_part`, releases since 1.14.24): only a line's first data burst
+  was held back when the line would have run into the part's refresh. A later burst, delayed by other lines, could start
+  just before the refresh and run into it, so a saturated DDR4 or DDR5 bus carried one burst per tREFI more than fits:
+  0.01 to 0.24 % above the standard's limit. Every burst now has to end before the refresh. Run times of saturated bus
+  cells change by up to 0.4 %; networks without buses, and runs with `noc.bus_refresh: false`, do not change.
+
+- Channels with more than one rank: a write after a read of another rank could start before the read's data had left the
+  bus and the ranks had switched (DDR4-2400: the two bursts overlapped by two clocks). The DRAM tables now keep the read
+  latency, the burst and the rank switch between them, and the write preamble on DDR5; LPDDR5's write-to-read spacing
+  between ranks is corrected in the same way. Only runs that mix reads and writes over several ranks change.
+
+- Full system: an element launched inside the timed region waited the whole time before its launch a second time, so the
+  waits of repeated launches doubled from launch to launch. A program with 10 launches on 4 elements reported 32 times the
+  elements' real time. An element now starts at its launch. Only runs that launch elements inside the timed region change.
+- Full system with a host and elements of different clocks: after a join, an element's clock could stand up to some phases
+  off the common time, which shifted the waits that follow. Run times change by 0.1 % or less in the runs compared.
+- User mode, a region whose host works between or after offloads (`zsim_work_begin` / `zsim_work_end`): the element that an
+  offload had left held the DRAM replay back for the rest of the region, so the host's reads were priced from partial
+  measurements (in a test loop 40 % above what they measured), and a later offload started at the time of the first one.
+  The thread now goes on, on the host or on an element, at the time where it stopped, and a region that ends on the
+  host ends at the host's time. The run times of the test regions moved by -9 to +1 %. Regions with one offload that fills them
+  do not change.
+- A host run with an x4 device was refused for the detailed network even when the device itself chose the analytical model.
+
+- A run with a host dropped these settings of its device without a message: `noc.flit_size_bits`, the `noc.bus_*` keys,
+  `memory.local_path`, `memory.write_buffer_entries` and `pim.pe.pum.*`. They now take effect, so such a run changes when
+  its configuration sets one of them.
+- DRAM replay: the chips of a rank are banks of their own also where a rank has as many chips as the part has channels. A
+  DDR5 x16 device replayed its two chips in step, with 16 banks in place of 32.
+- Host memory with several channels, on the parts that place host data by 4 KB pages (DDR3, DDR4, LPDDR5, GDDR6, HBM2,
+  HBM3): pages now go to the channels in turn. Before, threads that moved together all waited on one channel.
+- The host's `CLFLUSH`, `CLFLUSHOPT` and `CLWB` act on the modelled caches (`system.hosts[].cache_flush: model`, the
+  default; `ignore` is the previous behaviour). Only programs that use these instructions change.
+- Power and area of a host's own memory did not follow `system.hosts[].memory.channels`: the timing used the key, the power
+  the part record's count, and a run without a device one channel only. A host with 16 DDR5 channels reported the background
+  power, dies and area of one channel (now 16 times as much), and the register and interface power of two (now 8 times). A
+  DDR5 host without a device and without the key reported half of its two channels. The controllers are now counted for all
+  channels. Run times do not change, nor do systems whose device is the host's memory, nor a host beside a device that does not set the key.
+- A host without a device on DDR3, DDR4, DDR5 or LPDDR5: an activation was priced at one eighth of the rank's
+  energy, since 1.12.18. The activation energy of such runs is now 8 times as much. Their refresh power is now the count of the
+  replayed controller in place of the datasheet's rate (the same within 1 % in the runs compared), and the memory controller
+  is charged for those commands. Systems with a device do not change.
+- The `zen4-epyc-9684x` host preset has one 96 MB L3 per 8 cores, as the processor does, in place of one for all cores.
+
+New defaults. They change results; the value in brackets gives the previous behaviour.
+- Detailed network: `simulation.det_closed_loop: true` [`false`]. An access is replayed when the one it waited for has returned,
+  and the elements' clocks follow. In 35 loaded test runs 30 are within 5 % of a separate driver, 6 before
+  ([network.md](network.md#closed-loop-replay)). Runs with `pim.relay` keep the previous replay.
+- Detailed network: `noc.vc_reuse: queue` [`credit`]. A virtual channel takes the next packet as soon as the last one has been
+  sent. Loaded router networks carry more: 30 of 30 test points agree with BookSim2 within 3 %, 7 before.
+- Analytical network with shared buses: `noc.bus_wait_update: phase` [`traffic`]. The bus waits are followed through pauses.
+- Co-simulations whose device runs slower than its host: `simulation.cosim_epoch: phase` [`cycles`]. The memory replay's epoch
+  is one host phase, so the host is priced from recent traffic.
+- Hosts: `memory.idle_reference: service` [`array`]. The fixed memory-path latency no longer holds the data burst and the
+  refresh wait that the replayed controller measures as well. An idle DDR5 access becomes about 14 ns shorter.
+- Out-of-order hosts: `branch_predictor: ltage` [`pag`], the published L-TAGE (Seznec, 2007), in time, power and area. The
+  previous predictor mispredicts the exit of every loop of more than about 18 steps.
+- Out-of-order hosts with a replayed memory of their own: `memory.load_order: dependence` [`stamps`]. A load whose address comes
+  from an earlier miss reaches the controller after that miss has returned. On a 16-channel DDR5 host the latency of a pointer
+  chain falls from 111.2 to 110.0 ns when idle, and from 354 to 312 ns while 43 other cores load the memory.
+- Full system: `guest_page_size: true` in `params/os/default.yaml` [`false`, or `PIMID_SYS_TLB_GUEST_PAGE_SIZE=0`]. A TLB entry
+  covers the page the guest maps (4 KB, 2 MB or 1 GB), not always 4 KB.
+- Power and area: the default branch predictor (`pag`) was priced with 180 Kbit of storage, since each row was rounded up to
+  whole bytes. It is priced with the 68 Kbit it has. In the runs compared, the area of a 4-core host falls by 0.1 % and its power by
+  0.2 %; a device with 16 in-order elements loses 3.5 % of its area and 0.7 % of its power. The previous value cannot be
+  selected; run times do not change.
+
+What the new defaults move, measured against 1.14.26 (checksums are the same everywhere):
+- Unchanged run times: 33 device runs with x86, AArch64 and RISC-V elements on the analytical network, the device cells of the
+  reproduction set, and 80 runs over technology nodes from 7 to 90 nm, whose power and area are unchanged too.
+- 15 co-simulations with 1 or 8 elements on DDR5: run times by -5.5 to +3.4 %, the host's power by -0.4 %, the device's by -2 to
+  +5 %, its network's by up to 12 %.
+- The seven host, co-simulation and full-system runs of the reproduction set: -0.4 to -30 %. The runs that moved by 17 to 30 %
+  are shorter than 0.5 million cycles; `det_closed_loop` alone moves the two host programs, and several defaults together
+  the OpenMP co-simulation and the full-system run with elements. A shorter run has the higher power.
+- Nine larger runs of 16 to 404 million cycles: seven within 0.3 %; a gemv co-simulation -1.8 %; a graph search on a
+  16-core HBM3 host -6.9 %.
+- Writing out the previous values gives the run times of 1.14.26 to the cycle in the 15 and seven runs above and in the gemv
+  co-simulation. In the graph search 0.6 of the 6.9 % remain: the host's pages now go to the HBM3 channels in turn (see above).
+
+New keys; each default keeps the previous behaviour.
+- `system.hosts[].late_prefetch: arrival`: a core that waits for a fill buffer no longer delays a line that a prefetch is
+  already bringing. The default, `shifted`, keeps that overcharge of earlier releases. With `arrival` a load behind a saturated
+  memory channel waits longer, since the other cores fill the channel's queue sooner.
+- `pim.relay` (off unless `enabled: true`): the elements of a memory send each other messages of up to 64 bytes through a
+  mailbox in their own bank. With `carrier: chip`, a relay in each rank's buffer chip gathers them over the rank's data wires,
+  which it shares with the host (the host goes first), and writes them to the destination banks; with `carrier: host`, host
+  threads of the program carry them. A program uses the calls of `misc/hooks/pimid_msg.h`. Every other key is required and
+  has no default. Runs without the section do not change.
+- `system.hosts[].store_read_skip: {from_load, share}`: ordinary stores of an out-of-order host that continue a run of fully
+  written lines can leave out the read of their line when the host memory is busy. Both values come from the configuration
+  and have no default; without the section every store that misses the caches reads its line, as before.
+- `system.hosts[].nt_stores: model`: the host's streaming stores write whole lines around the caches through the fill
+  buffers. With the default, `ordinary`, a streaming store is timed as an ordinary store (see the fixes below).
+- `system.hosts[].memory.ranks_per_channel` (default 1): ranks of a host's own memory, with their refreshes in turn.
+- DDR5-4000 as a speed grade (`memory.dram.ddr5_speed_grade: 4000`), its currents scaled from the 4800 column by data rate,
+  and `system.hosts[].memory.ddr5_speed_grade`, the grade of a host's own memory.
+- The blocks that hold the cores' timing events come from the simulator's heap in groups. Each 64 KB block, aligned to 64 KB,
+  used to take almost twice its size, and a run with many busy host cores could end with `Out of global heap memory`.
+  No result changes.
+- `memory.dram.timing_clocks`: named timing values in place of those of the device's DRAM preset.
+- `noc.bus_timing: burst`: the shared buses space transfers by their burst only, a comparison arm.
+- `noc.link_flits_per_cycle: auto`: a link wider than a flit carries several flits per tick.
+- Shared DRAM buses in the detailed model: `noc.bus_channels` (more virtual channels at a bus, in the simulation only),
+  `noc.bus_starve_clocks` with `noc.bus_run_lines` (a bound on how long one direction waits for the other),
+  `noc.bus_arbitration: least_recent`, and `noc.det_bus_lane_state: calendar` or `path` (bursts booked ahead).
+- `memory.channels`: how many channels of the part a device has.
+- `noc.levels.<level>.latency_ns`: a level's latency in nanoseconds.
+- `implementation`: clock, energy, latency and area of elements and links from a synthesis and place-and-route table.
+- `system.hosts[].cache.l3_cores_per_group`: one L3 per group of cores; `system.hosts[].cache.l3_index_hash`: the L3 picks a
+  line's set by a hash of its address.
+- `simulation.validity_report` (on): a run ends with lines that name the validation records of the parameters it read
+  ([validity.md](validity.md)); no record ships yet. `scripts/pimid-check` reruns the frozen checks ([validation.md](validation.md)).
+- `system.hosts[].cache.l2_pair_prefetch: next`: the host's L2 fetches the next line after a miss, instead of the other
+  line of the 128-byte pair. The default is unchanged.
+- `system.hosts[].sw_prefetch: model`: the software prefetch instructions of an x86 host core (`PREFETCHT0`, `PREFETCHT1`,
+  `PREFETCHT2`, `PREFETCHNTA`) bring their line into the L1D. With the default, `ignore`, they have no effect, as before. Those
+  of processing elements and of AArch64 guests (`PRFM`) have no effect in any setting.
+- `noc.private_paths`: analytical network; every element gets its own path at the narrowest bus's rate, a comparison arm.
+- `memory.dram.timetable`: the phases of another user of a channel's wires, and whether the host or that user waits.
+
+Fixed:
+- Co-simulations whose PEs sit at the chip level or below could stop with "Failed to send refresh!" (1.14.26). The refresh
+  of one chip closed a row that a host request was still opening on the rank's other chips, in turns and without end.
+  Such a refresh now waits until the request has its data. Runs that finished could lose time to the same conflict; each
+  run now reports how many rows a refresh closed under a waiting request, and the longest wait of a refresh.
+- A region of interest shorter than one simulation step (`simulation.phase_length`, 10,000 cycles by default) went unnoticed,
+  although its run time can be far off: a message-passing host program reported 3,003 cycles at the default and 10,235 to
+  13,699 with steps of 1,000 and 500. Such a run now prints a `[roi] WARNING` line. Run times do not change.
+- User mode: a workload that aborted or had a memory fault inside the timed region while its other threads or ranks
+  computed hung the run. It now ends at once with exit status 3 and a message that names the signal, and nothing is priced.
+  This needs QEMU rebuilt with patch 0020 (`scripts/build_qemu.sh`). Run times do not change.
+- User mode simulates up to 2,048 guest threads. A program with more than 256 hung, and one with more than 2,048 now stops
+  with a message. The simulator's heap grows with the host's cores; a host with many cores could run out of it.
+- `simulation.dram_trace_out` traces a host memory of its own too; a run with a host alone ignored the key.
+- `memory.latency` never changed the accesses of processing elements, and nothing said so. A run that sets it now prints a
+  warning that names the key that does, `pim.mc.local_latency`. Run times do not change.
+- x86 streaming stores (`MOVNTI`, `MOVNTPS`/`MOVNTPD`, `MOVNTDQ`, `MOVNTQ` and their VEX forms) were decoded as vector
+  operations with a load. The store still reached the caches and the memory, but the core did not wait for it, so a loop
+  that writes with streaming stores could run faster than the memory allows. They are now stores like any other, as the
+  description of `nt_stores: ordinary` says. This changes the run times of programs that execute them, among them large
+  `memcpy` and `memset` calls of the C library; other programs do not change.
+- Streaming stores timed as ordinary stores and software prefetches without effect went unnoticed. A run now counts them in
+  the region of interest and, when there are any, prints one `[isa] WARNING` line for each kind with the count and the key
+  that models it, if one does. With `nt_stores: model` or `sw_prefetch: model` that kind is no longer counted, also not where
+  a processing element executes it. Run times do not change.
+
 ## 1.14.26 -- A host and processing elements that share the banks, and devices with several ranks
 
 Five groups of fixes. (1) Where a host shares the processing elements' arrays, its clock was mixed with the device's, and

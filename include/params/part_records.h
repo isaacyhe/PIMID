@@ -299,6 +299,10 @@ struct HostCacheLevelRecord { int kb = -1; int ways = -1; int cycles = -1; doubl
 struct HostCacheRecord {
     HostCacheLevelRecord l1d, l1i, l2, l3;
     bool l3_non_inclusive = false;   // host.l3.inclusion: non-inclusive (the L2s' evictions fill it) or inclusive
+    int l3_cores_per_group = 0;      // host.l3.cores_per_group (optional): the cores that share one L3; 0 = every core
+    int l3_index_hash = 0;           // host.l3.index_hash (optional, 1.14.27): 0 none (the low address bits pick a line's set), 1 h3 (a hash of the address)
+    double l3_other_group_ns = -1.0; // host.l3.other_group_ns: what a line takes longer from another group's L3
+    int l2_pair_prefetch = -1;       // host.l2.pair_prefetch (optional): the L2 completes 128-byte blocks; 1 yes, 0 no, 2 it fetches the next line instead, -1 the core record's host_prefetch.spatial
 };
 struct CacheRecord {
     std::string file, record;

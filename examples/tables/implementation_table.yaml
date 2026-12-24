@@ -1,0 +1,27 @@
+# Example table for the block implementation: (1.14.27): what a synthesis and place-and-route run of one PE design gives. Use it with
+#
+#   implementation:
+#     source: spr
+#     table: examples/tables/implementation_table.yaml
+#
+# The values are placeholders to show the format, not results. Format and rules: docs/yaml_reference.md ("implementation"); the
+# entries of `components` are those of power.component_table (docs/power.md).
+description: placeholder numbers for one design point
+design: example_pe
+standard: DDR4
+pe_type: alu_core
+isa: x86_64
+kit: 22 nm example kit
+corner: typical, 0.8 V, 25 C
+source: the tools and versions of your own run
+
+timing:
+  pe_clock_mhz: 500
+  links:
+    - { level: bank, latency_ns: 1.2 }
+    - { level: chip, latency_ns: 3.0 }
+
+components:
+  - { component: pe.alu_core.logic, area_mm2: 0.0040, leakage_mw: 0.30, dynamic_energy_pj: 1.8, event: instruction, source: "post-route report" }
+  - { component: pe.alu_core.sram, area_mm2: 0.0032, leakage_mw: 0.12, dynamic_energy_pj: 0.9, event: access, source: "SRAM macro datasheet" }
+  - { component: noc.link, level: chip, dynamic_energy_pj: 0.35, event: flit, source: "extracted wire model" }

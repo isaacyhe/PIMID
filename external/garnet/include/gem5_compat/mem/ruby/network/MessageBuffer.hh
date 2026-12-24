@@ -111,8 +111,8 @@ public:
     void enqueue(MsgPtr msg, Tick current_time, Tick delta) {
         Tick ready_time = current_time + delta;
 
-        if (ordered_) {
-            // Ordered - add at back
+        if (ordered_ || buffer_.empty() || buffer_.back().ready_time <= ready_time) {
+            // Ordered, or not earlier than the last one - add at back
             buffer_.push_back({msg, ready_time});
         } else {
             // Unordered - insert by ready time

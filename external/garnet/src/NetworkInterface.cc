@@ -96,6 +96,7 @@ NetworkInterface::addOutPort(NetworkLink *out_link,
     // the logic within outport and inport.
     if (niOutVcs.size() == 0) {
         m_vc_per_vnet = consumerVcs;
+        m_vc_use = 2 * (int)out_link->classUse();   // (1.14.27): an endpoint on a router takes the router's own VCs only
         int m_num_vcs = consumerVcs * m_virtual_networks;
         niOutVcs.resize(m_num_vcs);
         outVcState.reserve(m_num_vcs);
@@ -109,6 +110,7 @@ NetworkInterface::addOutPort(NetworkLink *out_link,
                 else outVcState.back().setDepth((int)out_link->vcDepth());
             }
         }
+        initNiBitmasks();
 
         // Reset VC Per VNET for input links already instantiated
         for (auto &iPort: inPorts) {
@@ -301,10 +303,11 @@ NetworkInterface::wakeup()
     DPRINTF(RubyNetwork, "Number of input ports: %d\n", inPorts.size());
     for (auto &iPort: inPorts) {
         NetworkLink *inNetLink = iPort->inNetLink();
-        if (inNetLink->isReady(curTick())) {
+        const uint32_t k_in = iPort->flitsPerCycle();
+        for (uint32_t n = 0; n < k_in && inNetLink->isReady(curTick()); ++n) {
             flit *t_flit = inNetLink->consumeLink();
             DPRINTF(RubyNetwork, "Recieved flit:%s\n", *t_flit);
-            assert(t_flit->m_width == iPort->bitWidth());
+            assert(t_flit->m_width == iPort->flitBitWidth());
 
             int vnet = t_flit->get_vnet();
             t_flit->set_dequeue_time(curTick());
@@ -360,12 +363,16 @@ NetworkInterface::wakeup()
 
     for (auto &oPort: outPorts) {
         CreditLink *inCreditLink = oPort->inCreditLink();
-        if (inCreditLink->isReady(curTick())) {
+        const uint32_t k_out = oPort->flitsPerCycle();
+        for (uint32_t n = 0; n < k_out && inCreditLink->isReady(curTick()); ++n) {
             Credit *t_credit = (Credit*) inCreditLink->consumeLink();
-            outVcState[t_credit->get_vc()].increment_credit();
-            if (t_credit->is_free_signal()) {
-                outVcState[t_credit->get_vc()].setState(IDLE_,
+            const int cvc = t_credit->get_vc();
+            outVcState[cvc].increment_credit();
+            m_ni_credit_words[(size_t)(cvc >> 6)] |= (1ULL << (cvc & 63));
+            if (t_credit->is_free_signal() && !g_vcQueue) {
+                outVcState[cvc].setState(IDLE_,
                     curTick());
+                m_ni_idle_count[get_vnet(cvc)]++;
             }
             delete t_credit;
         }
@@ -486,11 +493,11 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
     OutputPort *oPort = getOutportForVnet(vnet);
     assert(oPort);
     int num_flits = (int)divCeil((float) m_net_ptr->MessageSizeType_to_int(
-        net_msg_ptr->getMessageSize()), (float)oPort->bitWidth());
+        net_msg_ptr->getMessageSize()), (float)oPort->flitBitWidth());
 
     DPRINTF(RubyNetwork, "Message Size:%d vnet:%d bitWidth:%d\n",
         m_net_ptr->MessageSizeType_to_int(net_msg_ptr->getMessageSize()),
-        vnet, oPort->bitWidth());
+        vnet, oPort->flitBitWidth());
 
     // loop to convert all multicast messages into unicast messages
     for (int ctr = 0; ctr < dest_nodes.size(); ctr++) {
@@ -554,12 +561,16 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
                 i, vc, vnet, route, num_flits, new_msg_ptr,
                 m_net_ptr->MessageSizeType_to_int(
                 net_msg_ptr->getMessageSize()),
-                oPort->bitWidth(), curTick());
+                oPort->flitBitWidth(), curTick());
 
             fl->set_src_delay(curTick() - msg_ptr->getTime());
             niOutVcs[vc].insert(fl);
         }
 
+        m_ni_nonempty_words[(size_t)(vc >> 6)] |= (1ULL << (vc & 63));
+        if (outVcState[vc].has_credit()) m_ni_credit_words[(size_t)(vc >> 6)] |= (1ULL << (vc & 63));
+        else m_ni_credit_words[(size_t)(vc >> 6)] &= ~(1ULL << (vc & 63));
+        m_ni_idle_count[vnet]--;
         m_ni_out_vcs_enqueue_time[vc] = curTick();
         outVcState[vc].setState(ACTIVE_, curTick());
     }
@@ -570,10 +581,17 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
 int
 NetworkInterface::calculateVC(int vnet)
 {
-    for (int i = 0; i < m_vc_per_vnet; i++) {
+    if (m_ni_idle_count[vnet] <= 0) {
+        vc_busy_counter[vnet] += 1;
+        if (vc_busy_counter[vnet] > m_deadlock_threshold)
+            vc_busy_counter[vnet] = m_deadlock_threshold;
+        return -1;
+    }
+    const int use = m_vc_use > 0 ? std::min(m_vc_use, m_vc_per_vnet) : m_vc_per_vnet;   // (1.14.27)
+    for (int i = 0; i < use; i++) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;
-        if (m_vc_allocator[vnet] == m_vc_per_vnet)
+        if (m_vc_allocator[vnet] >= use)
             m_vc_allocator[vnet] = 0;
 
         if (outVcState[(vnet*m_vc_per_vnet) + delta].isInState(
@@ -600,60 +618,88 @@ NetworkInterface::calculateVC(int vnet)
 void
 NetworkInterface::scheduleOutputPort(OutputPort *oPort)
 {
-   int vc = oPort->vcRoundRobin();
+   const int nv = (int)niOutVcs.size();
+   const int nw = (int)m_ni_nonempty_words.size();
+   if (nv <= 0) return;
+   const uint32_t k_out = oPort->flitsPerCycle();
+   for (uint32_t sent = 0; sent < k_out; ++sent) {
+       bool sentOne = false;
+       int start = oPort->vcRoundRobin() + 1;
+       if (start >= nv) start = 0;
 
-   for (int i = 0; i < niOutVcs.size(); i++) {
-       vc++;
-       if (vc == niOutVcs.size())
-           vc = 0;
+       auto tryWord = [&](int w, uint64_t mask) -> bool {
+           uint64_t bits = m_ni_nonempty_words[(size_t)w] & m_ni_credit_words[(size_t)w] & mask;
+           while (bits) {
+               const int b = __builtin_ctzll(bits);
+               bits &= bits - 1;
+               const int vc = (w << 6) | b;
+               if (vc >= nv) continue;
 
-       int t_vnet = get_vnet(vc);
-       if (oPort->isVnetSupported(t_vnet)) {
-           // model buffer backpressure
-           if (niOutVcs[vc].isReady(curTick()) &&
-               outVcState[vc].has_credit()) {
+               int t_vnet = get_vnet(vc);
+               if (oPort->isVnetSupported(t_vnet) &&
+                   niOutVcs[vc].isReady(curTick()) &&
+                   outVcState[vc].has_credit()) {
 
-               bool is_candidate_vc = true;
-               int vc_base = t_vnet * m_vc_per_vnet;
+                   bool is_candidate_vc = true;
+                   int vc_base = t_vnet * m_vc_per_vnet;
 
-               if (m_net_ptr->isVNetOrdered(t_vnet)) {
-                   for (int vc_offset = 0; vc_offset < m_vc_per_vnet;
-                        vc_offset++) {
-                       int t_vc = vc_base + vc_offset;
-                       if (niOutVcs[t_vc].isReady(curTick())) {
-                           if (m_ni_out_vcs_enqueue_time[t_vc] <
-                               m_ni_out_vcs_enqueue_time[vc]) {
-                               is_candidate_vc = false;
-                               break;
+                   if (m_net_ptr->isVNetOrdered(t_vnet)) {
+                       for (int vc_offset = 0; vc_offset < m_vc_per_vnet;
+                            vc_offset++) {
+                           int t_vc = vc_base + vc_offset;
+                           if (niOutVcs[t_vc].isReady(curTick())) {
+                               if (m_ni_out_vcs_enqueue_time[t_vc] <
+                                   m_ni_out_vcs_enqueue_time[vc]) {
+                                   is_candidate_vc = false;
+                                   break;
+                               }
                            }
                        }
                    }
+                   if (!is_candidate_vc)
+                       continue;
+
+                   oPort->vcRoundRobin(vc);
+
+                   outVcState[vc].decrement_credit();
+                   if (!outVcState[vc].has_credit()) {
+                       m_ni_credit_words[(size_t)(vc >> 6)] &= ~(1ULL << (vc & 63));
+                   }
+
+                   flit *t_flit = niOutVcs[vc].getTopFlit();
+                   if (niOutVcs[vc].isEmpty()) {
+                       m_ni_nonempty_words[(size_t)(vc >> 6)] &= ~(1ULL << (vc & 63));
+                   }
+                   t_flit->set_time(clockEdge(Cycles(1)));
+
+                   scheduleFlit(t_flit);
+
+                   if (t_flit->get_type() == TAIL_ ||
+                      t_flit->get_type() == HEAD_TAIL_) {
+                       m_ni_out_vcs_enqueue_time[vc] = Tick(INFINITE_);
+                       if (g_vcQueue) {
+                           outVcState[vc].setState(IDLE_, curTick());
+                           m_ni_idle_count[t_vnet]++;
+                       }
+                   }
+
+                   sentOne = true;
+                   return true;
                }
-               if (!is_candidate_vc)
-                   continue;
-
-               // Update the round robin arbiter
-               oPort->vcRoundRobin(vc);
-
-               outVcState[vc].decrement_credit();
-
-               // Just removing the top flit
-               flit *t_flit = niOutVcs[vc].getTopFlit();
-               t_flit->set_time(clockEdge(Cycles(1)));
-
-               // Scheduling the flit
-               scheduleFlit(t_flit);
-
-               if (t_flit->get_type() == TAIL_ ||
-                  t_flit->get_type() == HEAD_TAIL_) {
-                   m_ni_out_vcs_enqueue_time[vc] = Tick(INFINITE_);
-               }
-
-               // Done with this port, continue to schedule
-               // other ports
-               return;
            }
+           return false;
+       };
+
+       const int w0 = start >> 6;
+       const int b0 = start & 63;
+       bool done = tryWord(w0, (~0ULL) << b0);
+       if (!done) {
+           for (int w = w0 + 1; w < nw && !done; ++w) done = tryWord(w, ~0ULL);
+           for (int w = 0; w < w0 && !done; ++w) done = tryWord(w, ~0ULL);
+           if (!done && b0 > 0) tryWord(w0, (1ULL << b0) - 1);
        }
+       if (!sentOne)
+           break;
    }
 }
 

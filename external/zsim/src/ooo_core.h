@@ -30,6 +30,7 @@
 #include <atomic>
 #include <queue>
 #include <string>
+#include "ltage.h"
 #include "core.h"
 #include "g_std/g_multimap.h"
 #include "memory_hierarchy.h"
@@ -485,6 +486,8 @@ class CycleQueue {
         inline uint64_t minAllocCycle() {
             return buf[idx];
         }
+        uint64_t allocCycleAhead(uint32_t k) const { return buf[(idx + k) % sz]; }   // (1.14.27): with k entries already taken and not yet left
+        uint32_t size() const { return sz; }
 
         /* (1.14.20) The cold start's empty queue (see ReorderBuffer::clear) */
         void clear() { for (uint32_t i = 0; i < SZ; i++) buf[i] = 0; idx = 0; }
@@ -499,6 +502,37 @@ class CycleQueue {
 };
 
 struct BblInfo;
+
+/* (1.14.27) Streaming (non-temporal) stores of a host core (system.hosts[].nt_stores: model). Intel 64 and IA-32
+ * Architectures Software Developer's Manual, volume 1, 10.4.6.2, and volume 3, 11.3.1: the stores of one line gather in a
+ * write-combining buffer -- one of the L1D's fill buffers -- and go to memory without the line being read; a buffer that
+ * holds a whole line leaves at once, another one when its buffer is needed, when the core touches the line otherwise, or at
+ * a fence or a locked instruction. Cached copies of the line are dropped. The buffer is free again once the memory
+ * controller has accepted the write, and a fence waits for that. */
+struct NtStores {
+    struct Buf { Address line; uint64_t mask; uint64_t start; uint64_t last; };
+    Buf open[64];
+    uint32_t openN = 0;
+    uint8_t code[256];          // of the block's recorded stores: 0, or 0x80 | 0x10 (the instruction has more) | log2 of the bytes
+    uint64_t lastDone = 0;      // every streaming write sent so far has been accepted by then
+    CycleQueue<64> own;         // the buffers of a core whose record gives no L1D fill buffers
+    uint64_t nStores = 0, nFull = 0, nPartial = 0, nDropped = 0, nPartialWhy[3] = {0, 0, 0};   // why a partial line left: room, a fence or lock, touched
+    NtStores() { memset(code, 0, sizeof(code)); own.setSize(10); }
+};
+void pimidDumpNtStoreSummary();
+struct StoreSkip;   // (1.14.27): store_skip.h
+/* (1.14.27) Software prefetches of a host core (system.hosts[].sw_prefetch: model): a load that retires at once. It takes a load port, a
+ * load-queue entry while it is dispatched and, when its line is not in the L1D, a fill buffer until the line arrives. A later access to
+ * the line waits for the rest of the way. */
+struct SwPrefetch {
+    struct Ent { Address line; uint64_t resp, iss; uint32_t tag; };
+    Address addr[256];          // of the block's prefetches; -1: not mapped, or an operand that is not followed
+    uint32_t n = 0, idx = 0;
+    Ent fly[64];                // prefetched lines no access has used yet
+    uint32_t flyN = 0, seq = 0;
+    uint64_t nExec = 0, nNoAddr = 0, nHere = 0, nMiss = 0, nUsed = 0, nLate = 0, nEvicted = 0;
+};
+void pimidDumpSwPrefetchSummary();
 
 /* (1.14.20) The ooo table as this translation unit's core code reads it (the debug check compares it with the
  * decoder's). */
@@ -543,17 +577,28 @@ class OOOCore : public Core {
         uint32_t loads;
         uint32_t stores;
         /* System mode (the plugin under qemu-system; never set in user mode). A TLB miss the plugin noted for an access
-         * of the current block, by kind ([0] loads, [1] stores) and position: the access starts tlbLat cycles late; a
+         * of the current block, by kind ([0] loads, [1] stores, [2] software prefetches) and position: the access starts tlbLat cycles late; a
          * page walk (tlbIsWalk) waits for one of tlbWalkers page walkers and reads its leaf page-table entry's line
          * (tlbPte, a guest-physical address; 0 = not read) through the cache hierarchy. */
-        uint32_t tlbLat[2][256];
-        uint64_t tlbPte[2][256];
-        uint8_t tlbIsWalk[2][256];
+        uint32_t tlbLat[3][256];
+        uint64_t tlbPte[3][256];
+        uint8_t tlbIsWalk[3][256];
         uint32_t tlbNotes;             // notes in the current block
         uint32_t tlbWalkers;           // page walks in flight at most (0 = no limit)
         uint64_t tlbWalkerFree[8];
         uint64_t tlbMissStart(uint32_t kind, uint32_t i, uint64_t t);
         uint64_t repLineAccess(Address a, uint64_t dc, bool store);
+        uint64_t ntStore(Address a, uint8_t code, uint64_t dc);   // (1.14.27): see NtStores
+        uint64_t skipStore(Address a, uint8_t code, uint64_t cycle);   // (1.14.27): an ordinary store under store_read_skip; as l1d->store
+        uint64_t skipLoad(Address a, uint64_t cycle, uint64_t resp);   // (1.14.27): a load may need a claimed line's bytes
+        uint64_t skipLate(uint64_t line, uint64_t cycle, uint32_t why);
+        inline uint64_t storeL1(Address a, uint32_t i, uint64_t cycle);
+        inline uint64_t loadL1(Address a, uint64_t cycle);
+        void ntClose(uint32_t b, uint64_t cycle, uint32_t why);   // why a partial line leaves: 0 room, 1 fence or lock, 2 touched
+        void ntDrain(uint64_t cycle) { while (nt->openN) ntClose(0, cycle, 1); }
+        inline void ntTouch(Address a, uint64_t cycle);
+        void swPrefetch(Address a, uint64_t cycle);              // (1.14.27): see SwPrefetch
+        uint64_t swPfUse(Address a, uint64_t cycle, uint64_t resp, bool missed, bool load);
         /* System mode: the line accesses of a REP string (drained after the decoded uops) each hold a load- or
          * store-queue entry and a ROB entry until the line arrives; at most repFillsMax of their line fills are in flight,
          * and a missing line arrives at most repPace cycles after the previous one (repCursor). repFillsMax 0: they hold
@@ -598,6 +643,10 @@ class OOOCore : public Core {
         // Since this is close enough, we'll leave it as is for now. Feel free to reverse-engineer the real thing...
         // UPDATE: Now pht index is XOR-folded BSHR. This has 6656 bytes total -- not negligible, but not ridiculous.
         BranchPredictorPAg<11, 18, 14> branchPred;
+        LTage* ltage = nullptr;   // (1.14.27) branchPredictor = "ltage": it predicts in place of branchPred, whose write counts it keeps
+        inline bool predictCond(Address pc, bool taken) {
+            return likely(!ltage) ? branchPred.predict(pc, taken) : ltage->predict(pc, taken, branchPred.histWrites, branchPred.phtWrites);
+        }
 
         /* PIMID 1.11.97: wrong-path fetch depth derived from the
          * core record (params/core/default.yaml, ooo.*), emitted by PIMID as
@@ -616,6 +665,11 @@ class OOOCore : public Core {
          * any restart (REDIRECT_REFILL_CYCLES, ooo_core.cpp): 17 - 9 = 8 at
          * the record default. The ctor refuses a penalty below R. */
         uint32_t redirectGap;
+        struct MissRef { const void* inst = nullptr; uint64_t seq = 0, done = 0, work = 0; };   // done: its value's cycle; work: the latencies of the uops on the way since
+        MissRef* regMiss = nullptr;   // (1.14.27) load_order: dependence: per register the miss its value came from last; nullptr otherwise
+        SwPrefetch* swpf = nullptr;   // (1.14.27): nullptr unless the core models software prefetches
+        StoreSkip* sk = nullptr;   // (1.14.27): nullptr unless the core's stores may skip their line's read
+        NtStores* nt = nullptr;   // (1.14.27): nullptr unless the core models streaming stores
 
     public:
         /* system mode: the guest-physical address of a wrong-path fetch. The branch targets the plugin feeds are
@@ -764,7 +818,7 @@ class OOOCore : public Core {
          * fillBuffers, storeBuffer): the defaults are the Westmere-class core this model began with (128 / 32 / 32 / 36,
          * no fill-buffer limit, a store held in the ROB until its line is written); a host core is sized from the core
          * record (ooo_host). */
-        struct Sizes { uint32_t rob = 128, lq = 32, sq = 32, window = 36, fillBuffers = 0; bool storeBuffer = false; };
+        struct Sizes { uint32_t rob = 128, lq = 32, sq = 32, window = 36, fillBuffers = 0; bool storeBuffer = false; bool ntStores = false; bool ltage = false; bool depLoads = false; bool swPrefetch = false; double skipFrom = -1.0, skipShare = -1.0; };
         OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
                 uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes,
                 const char* _isaProfile);
@@ -806,8 +860,9 @@ class OOOCore : public Core {
          * decode cursor move together. Was the empty default. */
         void addDelay(uint32_t cycles) override;
         /* system mode: a TLB miss for the access the plugin hands over next (see tlbLat) */
-        void tlbMissNote(bool store, uint32_t lat, bool walk, uint64_t pte, uint32_t walkers) {
-            const uint32_t i = store ? stores : loads;
+        void tlbMissNote(uint32_t store, uint32_t lat, bool walk, uint64_t pte, uint32_t walkers) {   // 0 a load, 1 a store, 2 a software prefetch
+            if (store == 2 && !swpf) return;
+            const uint32_t i = store == 2 ? swpf->n : store ? stores : loads;
             if (i >= 256 || !lat) return;
             tlbLat[store][i] = lat; tlbIsWalk[store][i] = walk ? 1 : 0; tlbPte[store][i] = pte;
             tlbWalkers = walkers > 8 ? 8 : walkers;
@@ -837,6 +892,7 @@ class OOOCore : public Core {
         void cutHoldWait(uint64_t t) override;   // (1.12.188), ooo_core.cpp
         void heldPhase() override;               // (1.12.216), ooo_core.cpp
         bool behindPhase() const override { return curCycle > phaseEndCycle; }   // (1.12.216), see core.h
+        uint64_t pimidPhaseEnd() const override { return phaseEndCycle; }
 
         InstrFuncPtrs GetFuncPtrs();
 
@@ -846,11 +902,13 @@ class OOOCore : public Core {
          * what an OS-mode core, which has not run before the region, starts with (drainPipeline, ooo_core.cpp). */
         void coldReset() override {
             branchPred.coldReset(); indirPred.coldReset();
+            if (ltage) ltage->coldReset();
             drainPending_.store(true, std::memory_order_relaxed);
         }
         void warmBranch(uint32_t kind, uint64_t pc, uint64_t target, uint64_t retAddr) override {
+            if (ltage && kind > CF_COND_T) ltage->other(pc);
             switch (kind) {
-                case CF_COND_NT: case CF_COND_T: branchPred.predict(pc, kind == CF_COND_T); break;
+                case CF_COND_NT: case CF_COND_T: predictCond(pc, kind == CF_COND_T); break;
                 case CF_DIR_CALL: indirPred.push(retAddr); break;
                 case CF_IND_CALL: indirPred.indirect(pc, target); indirPred.push(retAddr); break;
                 case CF_IND_JMP: indirPred.indirect(pc, target); break;
@@ -927,6 +985,7 @@ class OOOCore : public Core {
 
         static void LoadFunc(THREADID tid, ADDRINT addr);
         static void StoreFunc(THREADID tid, ADDRINT addr);
+        static void FlushFunc(THREADID tid, ADDRINT addr, uint8_t kind);
         static void PredLoadFunc(THREADID tid, ADDRINT addr, BOOL pred);
         static void PredStoreFunc(THREADID tid, ADDRINT addr, BOOL pred);
         static void BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo);

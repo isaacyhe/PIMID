@@ -198,8 +198,11 @@ class HostFabricPort : public MemObject {
 
         uint64_t access(MemReq& req) {
             if (__builtin_expect(t_pimidWarm, 0)) return next->access(req);   // functional warming (see warmPassThrough)
+            return carry(req, next->access(req));
+        }
+        uint64_t writeAround(MemReq& req) override { return carry(req, next->writeAround(req)); }   // (1.14.27): its data crosses the fabric
+        uint64_t carry(MemReq& req, uint64_t resp) {
             const Address line = req.lineAddr;
-            uint64_t resp = next->access(req);
             uint32_t a, b;
             if (memSide) {
                 a = fab->l3Present() ? fab->sliceStop(line) : fab->coreStopOf(req.childId);

@@ -352,3 +352,91 @@ uint64_t MESITopCC::processInval(Address lineAddr, uint32_t lineId, InvType type
     }
 }
 
+uint64_t MESIBottomCC::flushWriteback(Address lineAddr, uint64_t cycle, uint32_t srcId) {
+    MESIState wbState = M;
+    MemReq req = {lineAddr, PUTX, selfId, &wbState, cycle, &ccLock, M, srcId, 0 /*no flags*/};
+    return pimidParentAccess(parents[getParentId(lineAddr)], req);
+}
+
+uint64_t MESIBottomCC::writeAround(const MemReq& up, uint32_t lat) {   // (1.14.27)
+    MESIState st = M;
+    const uint32_t p = getParentId(up.lineAddr);
+    MemReq req = {up.lineAddr, PUTX, selfId, &st, up.cycle + lat, &ccLock, M, up.srcId, 0 /*no flags*/};
+    return parents[p]->writeAround(req) + parentRTTs[p];
+}
+
+void MESITopCC::cleanSharers(Address lineAddr, uint32_t lineId, bool* dirty) {
+    bool anyDirty = false;
+    Entry* e = &array[lineId];
+    if (!e->isEmpty()) {
+        uint32_t numChildren = children.size();
+        for (uint32_t c = 0; c < numChildren; c++) {
+            if (e->sharers[c]) {
+                bool cDirty = false;
+                children[c]->cleanLine(lineAddr, &cDirty);
+                if (cDirty) anyDirty = true;
+            }
+        }
+    }
+    if (dirty) *dirty = anyDirty;
+}
+
+void MESITopCC::cleanAllChildren(Address lineAddr, bool* dirty) {
+    bool anyDirty = false;
+    uint32_t numChildren = children.size();
+    for (uint32_t c = 0; c < numChildren; c++) {
+        bool cDirty = false;
+        children[c]->cleanLine(lineAddr, &cDirty);
+        if (cDirty) anyDirty = true;
+    }
+    if (dirty) *dirty = anyDirty;
+}
+
+void MESICC::flushLine(Address lineAddr, uint32_t lineId, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* modified, bool suppressWriteback) {
+    bool dirty = false;
+    if (invalidate) {
+        bool lowerLevelWb = false;
+        if (tcc) tcc->flushSharers(lineAddr, lineId, &lowerLevelWb, cycle, srcId);
+        dirty = lowerLevelWb || (bcc && bcc->isDirty(lineId));
+        if (bcc) {
+            if (dirty && !suppressWriteback) {
+                bcc->processEviction(lineAddr, lineId, lowerLevelWb, cycle, srcId);
+            } else {
+                bcc->setInvalid(lineId);
+            }
+        }
+    } else {
+        bool childDirty = false;
+        bool selfDirty = false;
+        if (tcc) tcc->cleanSharers(lineAddr, lineId, &childDirty);
+        if (bcc) bcc->lineClean(lineId, &selfDirty);
+        dirty = childDirty || selfDirty;
+        if (dirty && !suppressWriteback && bcc) {
+            bcc->flushWriteback(lineAddr, cycle, srcId);
+        }
+    }
+    if (modified) *modified = dirty;
+}
+
+void MESITerminalCC::flushLine(Address lineAddr, uint32_t lineId, bool invalidate, uint64_t cycle, uint32_t srcId,
+                               bool* modified, bool suppressWriteback) {
+    bool dirty = false;
+    if (invalidate) {
+        dirty = bcc && bcc->isDirty(lineId);
+        if (bcc) {
+            if (dirty && !suppressWriteback) {
+                bcc->processEviction(lineAddr, lineId, false, cycle, srcId);
+            } else {
+                bcc->setInvalid(lineId);
+            }
+        }
+    } else {
+        if (bcc) bcc->lineClean(lineId, &dirty);
+        if (dirty && !suppressWriteback && bcc) {
+            bcc->flushWriteback(lineAddr, cycle, srcId);
+        }
+    }
+    if (modified) *modified = dirty;
+}
+

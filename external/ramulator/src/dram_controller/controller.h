@@ -1,6 +1,7 @@
 #ifndef RAMULATOR_CONTROLLER_CONTROLLER_H
 #define RAMULATOR_CONTROLLER_CONTROLLER_H
 
+#include <functional>
 #include <vector>
 #include <deque>
 #include <array>
@@ -54,6 +55,7 @@ class IDRAMController : public Clocked<IDRAMController> {
      * 
      */
     virtual bool priority_send(Request& req) = 0;
+    virtual void pimid_maintenance_state(std::ostream&) {}   // PIMID (1.14.27): what waits, for the message when a refresh finds no room
 
     /* PIMID 1.11.98: this controller's cumulative row
      * hits, misses (bank closed) and conflicts (another row open) and the
@@ -86,6 +88,18 @@ class IDRAMController : public Clocked<IDRAMController> {
      * [3,4] read drain turns/cmds, [5,6] write drain turns/cmds, [7,8] bypass holds/lapses,
      * [9,10] max wait in clocks of host reads/writes (arrive to column command), [11] the clock the longest read wait ended */
     virtual void pimid_hdb_arb_totals(std::array<uint64_t, 12>& /*v*/) const {}
+    virtual void pimid_refresh_totals(std::array<uint64_t, 10>& /*v*/) const {}   // PIMID (1.14.27): refreshes against requests
+    /* PIMID (1.14.27): a timetable of another user of the channel's wires (memory.dram.timetable): phases of (clocks, unit clocks),
+     * policy 1 observe, 2 hold, 3 yield, start in clocks from now. false: this controller has none. Totals: [0] start asked,
+     * [1] begun, [2] done (clocks from the arming, -1 = not yet), [3] clocks it ran, [4] stopped, [5] stops, [6] ran while a host
+     * request was in service, [7] waited for requests in service before it began, [8] clocks of [1]..[2] with a host request in
+     * service, [9], [10] the same since [0] (all, in service), [11] host requests served between [1] and [2], [12] phases done */
+    virtual bool pimid_timetable(const std::vector<std::array<double, 2>>& /*phases*/, int /*policy*/, int64_t /*startClocks*/) { return false; }
+    virtual bool pimid_timetable_totals(std::array<int64_t, 13>& /*v*/) const { return false; }
+    /* PIMID (1.14.27): bursts of a rank's relay that read no bank (state registers): they take the rank's wires only; cb at the last.
+     * Totals: column reads, writes, chip activates, state bursts, clocks a relay request yielded to the host */
+    virtual bool pimid_relay_state(const AddrVec_t& /*a*/, int /*bursts*/, std::function<void()> /*cb*/) { return false; }
+    virtual void pimid_relay_totals(std::array<uint64_t, 5>& /*v*/) const {}
     /* PIMID (1.14.22): the column-command spacing probe (generic_dram_controller.cpp pimid_col_probe), merged over controllers */
     virtual void pimid_col_probe(std::array<int64_t, 8>& /*v*/) const {}
     /* PIMID 1.12.20: precharge power-down -- unit-cycles spent in power-down (an open interval counted to now),

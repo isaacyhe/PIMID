@@ -30,6 +30,9 @@
  */
 
 
+#include <algorithm>
+#include <cmath>
+
 #include "NetworkLink.hh"
 
 #include "gem5_compat/base/trace.hh"
@@ -55,6 +58,9 @@ NetworkLink::NetworkLink(const Params &p)
     int num_vnets = (p.supported_vnets).size();
     mVnets.resize(num_vnets);
     bitWidth = p.width;
+    m_flits_per_cycle = p.flits_per_cycle > 0 ? p.flits_per_cycle : 1;
+    m_flit_width = p.flit_width > 0 ? p.flit_width : p.width;
+    m_rate = p.rate;   // (1.14.27)
     m_vc_depth = p.vc_depth;   // (1.12.233)
     m_vc_depth_exact = p.vc_depth_exact;   // (1.12.233)
     for (int i = 0; i < num_vnets; i++) {
@@ -95,8 +101,20 @@ NetworkLink::wakeup()
     // link delivers fewer flits/cycle -> real throughput contention + credit
     // backpressure. Applies to DATA (network) links only; credit links
     // (m_type == NUM_LINK_TYPES_) stay at 1 cycle.
-    if (link_srcQueue->isReady(curTick())) {
+    /* (1.14.27): a rated link (topology file, "rate <bits per cycle>") passes a flit of F bits in F / rate cycles: the next one
+     * starts when it has passed, the fraction of a cycle is carried over, and the flit arrives when its last bit does. Flits wait in
+     * the sender's output queue, which its credits bound; no virtual channel is held for the wait. */
+    const double now = (double)(uint64_t)curCycle();
+    uint32_t sent = 0;
+    while (sent < m_flits_per_cycle && link_srcQueue->isReady(curTick())) {
+        if (m_rate > 0 && m_free_at >= now + 1) break;
         flit *t_flit = link_srcQueue->getTopFlit();
+        Cycles lat = m_latency;
+        if (m_rate > 0) {
+            const double c = t_flit->m_width / m_rate;
+            m_free_at = std::max(m_free_at, now) + c;
+            lat = Cycles((uint64_t)m_latency + (uint64_t)std::max(0.0, std::ceil(c - 1e-9) - 1));
+        }
         DPRINTF(RubyNetwork, "Transmission will finish at %ld :%s\n",
                 clockEdge(m_latency), *t_flit);
         if (m_type != NUM_LINK_TYPES_) {
@@ -104,21 +122,22 @@ NetworkLink::wakeup()
             // old approach held the upstream VC for K cycles and deadlocked
             // converging hubs (single-channel DRAM: 16 banks -> one channel-DQ).
             // Bandwidth is now modeled by NI-side FLIT COUNT (a lower-bandwidth
-            // tech splits each access into more flits); links pass one flit per
-            // cycle and never pin a VC. Only vnet membership is asserted.
+            // tech splits each access into more flits); links wider than a flit
+            // pass up to m_flits_per_cycle flits per tick and never pin a VC.
             assert((std::find(mVnets.begin(), mVnets.end(),
                 t_flit->get_vnet()) != mVnets.end()) ||
                 (mVnets.size() == 0));
         }
-        t_flit->set_time(clockEdge(m_latency));
+        t_flit->set_time(clockEdge(lat));
         linkBuffer.insert(t_flit);
-        link_consumer->scheduleEventAbsolute(clockEdge(m_latency));
+        link_consumer->scheduleEventAbsolute(clockEdge(lat));
         m_link_utilized++;
         m_vc_load[t_flit->get_vc()]++;
+        sent++;
     }
 
     if (!link_srcQueue->isEmpty()) {
-        scheduleEvent(Cycles(1));
+        scheduleEvent(Cycles(m_rate > 0 && m_free_at >= now + 1 ? (uint64_t)(m_free_at - now) : 1));
     }
 }
 

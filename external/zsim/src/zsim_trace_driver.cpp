@@ -29,6 +29,7 @@
 /* ZSim headers (compiled with ZSIM_USE_QEMU, no Pin dependency) */
 #include "alu_core.h"
 #include "null_core.h"
+#include "cache.h"         // 1.14.27: the flush summary at the end of a run
 #include "constants.h"
 #include "contention_sim.h"
 #include "core.h"
@@ -112,6 +113,7 @@ enum PimidEventType : uint16_t {
     EVT_MEM_READ        = 0x0001,
     EVT_MEM_WRITE       = 0x0002,
     EVT_MEM_ATOMIC      = 0x0003,
+    EVT_MEM_FLUSH       = 0x0004,
     EVT_PIM_COMPUTE     = 0x0010,
     EVT_PIM_GATHER      = 0x0011,
     EVT_PIM_SCATTER     = 0x0012,
@@ -390,6 +392,7 @@ void SimEnd() {
     }
 
     if (zinfo->sched) zinfo->sched->notifyTermination();
+    pimidDumpFlushSummary();
 }
 
 /* ---- NOP function pointers (for unscheduled threads) ---- */
@@ -400,9 +403,10 @@ static void NopBbl(THREADID, ADDRINT, BblInfo*) {}
 static void NopBranch(THREADID, ADDRINT, BOOL, ADDRINT, ADDRINT) {}
 static void NopPredLoad(THREADID, ADDRINT, BOOL) {}
 static void NopPredStore(THREADID, ADDRINT, BOOL) {}
+static void NopFlush(THREADID, ADDRINT, uint8_t) {}
 
 static InstrFuncPtrs nopPtrs = {NopLoad, NopStore, NopBbl, NopBranch,
-                                 NopPredLoad, NopPredStore, FPTR_NOP, {0}};
+                                 NopPredLoad, NopPredStore, FPTR_NOP, NopFlush};
 
 /* ---- Join function pointers ---- */
 
@@ -423,8 +427,13 @@ static void JoinBbl(THREADID tid, ADDRINT addr, BblInfo* bbl) {
     fPtrs[tid].bblPtr(tid, addr, bbl);
 }
 
+static void JoinFlush(THREADID tid, ADDRINT addr, uint8_t kind) {
+    Join(tid);
+    if (fPtrs[tid].flushPtr) fPtrs[tid].flushPtr(tid, addr, kind);
+}
+
 static InstrFuncPtrs joinPtrs = {JoinLoad, JoinStore, JoinBbl, NopBranch,
-                                  NopPredLoad, NopPredStore, FPTR_JOIN, {0}};
+                                  NopPredLoad, NopPredStore, FPTR_JOIN, JoinFlush};
 
 /* 1.11.100: the execution path's phase barrier, driven by ONE host
  * thread. Every thread stays joined to its core; a core that crosses the
@@ -704,6 +713,16 @@ static void dispatchEvent(const PimidTraceEvent& event) {
             g_memReads++;
             g_memWrites++;
             break;
+
+        case EVT_MEM_FLUSH: {
+            const uint8_t fk = (event.aux_data == isaprofile::FK_CLFLUSH ||
+                                event.aux_data == isaprofile::FK_CLFLUSHOPT ||
+                                event.aux_data == isaprofile::FK_CLWB)
+                               ? (uint8_t)event.aux_data
+                               : (uint8_t)isaprofile::FK_CLFLUSHOPT;
+            if (fPtrs[tid].flushPtr) fPtrs[tid].flushPtr(tid, event.address, fk);
+            break;
+        }
 
         case EVT_COMPUTE_INT:
         case EVT_COMPUTE_FP:

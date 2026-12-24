@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "cache.h"
+#include "hash.h"
 #include "locks.h"
 #include "pad.h"
 #include "stats.h"
@@ -59,6 +60,13 @@
  *     L2 is the primary cache), and a line requested for writing leaves this
  *     cache (the writer's L2 holds the only copy).
  *
+ * Split over groups of children (groupChildren > 0; AMD's server parts: each core complex die has its own L3): one data
+ * array of the configured size per group, and the one snoop filter for all of them also records the groups whose array
+ * holds the line. A child's evictions go into its own group's array. A request its own group cannot serve is served by
+ * another group that holds the line, otherLat cycles later: a read leaves a shared copy there, a write takes the line from
+ * every other holder. The line's state with respect to memory is the snoop filter's alone; a line leaves the chip (written
+ * back when dirty) when its last holder, child or array, gives it up. Point 3 applies within a group.
+ *
  * One access makes at most one memory request (a read, or the write-back of the
  * data-array victim of a fill), so one access never leaves two timing records. */
 class NonInclusiveCache : public Cache {
@@ -68,15 +76,20 @@ class NonInclusiveCache : public Cache {
             uint32_t numSharers;   // 0: a free slot
             uint8_t exclusive;
             uint8_t mem;           // the line's state with respect to memory (S, E or M)
+            uint32_t groups;       // split L3: the groups whose data array holds the line (0 without a split)
             bool isExclusive() const { return numSharers == 1 && exclusive; }
+            bool live() const { return numSharers || groups; }
         };
 
         // data array
         uint32_t dWays, dSets;
+        uint32_t dGroups, groupChildren, otherLat;   // the data arrays (one per group), the children of a group, a line's extra cycles from another group
         Address* dTag;
         uint8_t* dState;    // I: invalid; S or E: clean; M: dirty with respect to memory
         uint64_t* dStamp;   // LRU
         uint64_t dClock;
+        HashFamily* dHash = nullptr;   // (1.14.27) cache.l3_index_hash h3: a line's set is an H3 hash of its address (none: its low bits)
+        uint32_t dSet(Address lineAddr) const { return (uint32_t)((dHash ? dHash->hash(0, lineAddr) : lineAddr) & (dSets - 1)); }
 
         // snoop filter: an open-addressing hash table (linear probing, backward-shift deletion), sharers as bit words
         SFEntry* sfTab;
@@ -102,13 +115,19 @@ class NonInclusiveCache : public Cache {
         Counter profDataEvict, profDataWB, profRace;
         Counter profGETNextLevelLat, profGETNetLat;
         Counter profSFLookup, profSFUpdate;
+        Counter profOtherHit, profOtherClean, profOtherInv;
+        Counter profOtherLat;          // cycles from request to answer of the other-group hits
+        VectorCounter profOtherHitBy;  // those hits by requesting child   // split L3 only
 
         uint32_t getParentId(Address lineAddr) const;
 
-        int32_t dLookup(Address lineAddr) const;
+        int32_t dLookup(Address lineAddr, uint32_t group = 0) const;
         void dTouch(uint32_t id) { dStamp[id] = ++dClock; }
         void dDrop(uint32_t id) { dTag[id] = 0; dState[id] = I; dStamp[id] = 0; }
         void dFill(Address lineAddr, MESIState st, uint64_t cycle, uint32_t srcId);   // write a line into the data array
+
+        void splitFill(Address lineAddr, uint32_t group, bool dirty, uint64_t cycle, uint32_t srcId);   // into a group's array; may erase another line's entry
+        uint64_t splitAccess(MemReq& req);
 
         uint64_t sfHome(Address a) const { return (a * 0x9E3779B97F4A7C15ull) >> sfShift; }
         int64_t sfFind(Address a) const;
@@ -122,15 +141,20 @@ class NonInclusiveCache : public Cache {
         uint64_t sendInvalidates(Address lineAddr, uint64_t slot, InvType type, bool* reqWriteback, uint64_t cycle, uint32_t srcId);
 
     public:
-        NonInclusiveCache(uint32_t _numLines, uint32_t _ways, uint32_t _accLat, uint32_t _invLat, const g_string& _name);
+        NonInclusiveCache(uint32_t _numLines, uint32_t _ways, uint32_t _accLat, uint32_t _invLat, const g_string& _name,
+                          uint32_t _groups = 1, uint32_t _groupChildren = 0, uint32_t _otherLat = 0);
 
         void setParents(uint32_t _childId, const g_vector<MemObject*>& parents, Network* network);
         void setChildren(const g_vector<BaseCache*>& children, Network* network);
+        void setIndexHash() { dHash = new H3HashFamily(1, 32, 0xC0FFEE1234ull); }   // (1.14.27): before the first access
         void initStats(AggregateStat* parentStat);
 
         uint64_t access(MemReq& req);
         uint64_t invalidate(const InvReq& req);
         uint64_t flushDirtyLines(std::unordered_set<Address>& distinctDirty, std::vector<Address>* order = nullptr);
+        bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* found, bool* modified, bool suppressWriteback = false) override;
+        uint64_t writeAround(MemReq& req) override;   // (1.14.27)
         uint64_t coldReset() override;   // MemObject::coldReset: the data array and the snoop filter as built
 };
 

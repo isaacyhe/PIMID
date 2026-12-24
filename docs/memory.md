@@ -33,6 +33,8 @@ Per-technology JEDEC organization (channels, banks, timings) drives both the
 memory timing and the device-internal network shape -- see
 [dram_specs.md](dram_specs.md) and [network.md](network.md).
 
+**Device channel count (1.14.27).** `memory.channels` (or `system.devices[].memory.channels`) sets the number of channels on the device memory, defaulting to the part record's `channels`. On unstacked parts it accepts 1, 2, 4, ... times the part record's `channels`, scaling capacity, aggregate bandwidth, placement slots, generated internal-network channel fanout, array and PHY power/area, host-device `dram_channel` link bandwidth, and the replayed Ramulator2 controller together; stacked parts (where the part record defines `stack_dies > 0`) accept only the part record's own `channels`, and non-DRAM parts accept only `1`, while total host CPUs and processing elements stay within the 2048-element limit.
+
 **Both memories are replayed controllers (1.12.18).** The device
 memory's interfaces (since 1.11.98) and, in a co-simulation, the host memory
 controller record every DRAM access per epoch and replay it through a
@@ -304,7 +306,13 @@ Finer placement = more PEs, each local to a smaller slice, and a deeper, more
 parallel device network. Coarser placement funnels more PEs through shared
 datapaths, so they contend more. The detailed model charges this contention for
 real -- including cross-rank contention under message-passing (see
-[network.md](network.md)).
+[network.md](network.md)). Under shared DRAM buses, `noc.det_bus_lane_state`
+((1.14.27)) selects how detailed bus lanes track spacing: `last_burst` (default)
+tracks only the last granted burst per lane; `calendar` keeps per-lane burst
+calendars on the simulated axis so earlier-base batches can use idle holes; and
+`path` reserves every bus on a data line's route in one step at injection,
+bounded by the configured intermediate router buffer capacities while holding
+unscheduled waits at the source so virtual channels never stall independent lines.
 
 At `SUBARRAY` placement on DRAM, each placement unit is one subarray of its
 bank: its rows lie in that unit's own subarray of the bank (`subarray *
@@ -332,7 +340,7 @@ initialises lives with that thread's PE, and data one thread initialises for
 all (a serial setup loop) lives with that one PE. Until 1.12.17 pages were
 placed by address, in blocks of `pages_per_unit` pages across all units,
 whoever used them; placement-dependent results of 1.12.17 and earlier are not
-comparable. A page no PE has touched is the host's own and is spread over all units (1.12.146): page by page, or ((1.12.282)) in chunks of `host_interleave_bytes` over the bank groups first, then the banks, ranks and channels, as a host memory controller interleaves consecutive lines. The technology's part record sets it (DDR5 256 B, the others page by page); `memory.controller.host_interleave_bytes` overrides. Page by page, a host stream's lines sit in one bank group: on DDR5 consecutive column commands then pay tCCD_L (tCCD_L_WR for writes) and a host write drain is one bank group's. Capacity is not enforced: a PE that touches more pages than its
+comparable. A page no PE has touched is the host's own and is spread over all units (1.12.146): page by page, consecutive pages on different channels first (1.14.27), or ((1.12.282)) in chunks of `host_interleave_bytes` over the bank groups first, then the banks, ranks and channels, as a host memory controller interleaves consecutive lines. The technology's part record sets it (DDR5 256 B, the others page by page); `memory.controller.host_interleave_bytes` overrides. Page by page, a host stream's lines sit in one bank group: on DDR5 consecutive column commands then pay tCCD_L (tCCD_L_WR for writes) and a host write drain is one bank group's. Capacity is not enforced: a PE that touches more pages than its
 units hold wraps around within them, as the address map did. Each PE
 interface reports `ftPages`, the pages it first touched inside the ROI (pages
 claimed during setup are not counted there).

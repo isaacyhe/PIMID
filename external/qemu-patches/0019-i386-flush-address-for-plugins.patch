@@ -1,0 +1,41 @@
+PIMID: probe the operand byte of CLFLUSH, CLFLUSHOPT and CLWB for plugin address delivery
+
+QEMU translates CLFLUSH (0F AE /7), CLFLUSHOPT (66 0F AE /7) and CLWB
+(66 0F AE /6) via group15_mem/group15_mem_66 as NOP with a memory operand
+(X86_TYPE_M, X86_SIZE_b). Because X86_TYPE_M has X86_OP_SKIP, no TCG
+memory op is emitted, so TCG plugins receive no memory callback and no
+effective address for these instructions, and unmapped addresses are not
+checked.
+
+Change those three entries to X86_OP_ENTRYr(NOP, EM,b, ...) so disas_insn
+computes the segmented effective address into A0 via gen_lea_modrm and
+emits a 1-byte probe load into the dead scratch temp T0 via gen_load
+(MO_8). Functionally the instructions remain no-ops (no architectural
+register, flag or memory state is modified), unmapped or invalid
+addresses fault like a 1-byte load in both user and system mode, blocks
+compiled without plugins emit no plugin callback, and TCG plugins receive
+one 1-byte read memory callback with the target address. CLDEMOTE,
+PREFETCH and hint NOPs are untouched.
+
+Applies on top of patch 0018 (PIMID 1.14.27). Apply inside external/qemu:
+    git apply ../qemu-patches/0019-i386-flush-address-for-plugins.patch
+
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -484,12 +484,12 @@ static void decode_group15(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
+         [4] = X86_OP_ENTRYw(XSAVE,      M,y, cpuid(XSAVE) p_00),
+         [5] = X86_OP_ENTRYr(XRSTOR,     M,y, cpuid(XSAVE) p_00),
+         [6] = X86_OP_ENTRYw(XSAVEOPT,   M,b, cpuid(XSAVEOPT) p_00),
+-        [7] = X86_OP_ENTRYw(NOP,        M,b, cpuid(CLFLUSH) p_00),
++        [7] = X86_OP_ENTRYr(NOP,        EM,b, cpuid(CLFLUSH) p_00),
+     };
+ 
+     static const X86OpEntry group15_mem_66[8] = {
+-        [6] = X86_OP_ENTRYw(NOP,        M,b, cpuid(CLWB)),
+-        [7] = X86_OP_ENTRYw(NOP,        M,b, cpuid(CLFLUSHOPT)),
++        [6] = X86_OP_ENTRYr(NOP,        EM,b, cpuid(CLWB)),
++        [7] = X86_OP_ENTRYr(NOP,        EM,b, cpuid(CLFLUSHOPT)),
+     };
+ 
+     uint8_t modrm = get_modrm(s, env);

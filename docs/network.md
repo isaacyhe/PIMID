@@ -96,8 +96,10 @@ credit-based flow control, deadlock-free routing.
   latency + the receiving router's pipe stages + the credit latency + 1 (a
   network interface receives in one stage and, as a sender, reads its
   credits one cycle late) -- and never less than the network's depth (one
-  full data packet). Rate limits then come only from the flit count at the
-  port width and from contention at the routers. The tree runs 4 VCs per
+  full data packet). With `noc.vc_reuse: queue` (the default) rate limits come only
+  from the flit count at the port width and from contention at the routers;
+  with `credit` short packets can also wait for a free VC (see
+  [Virtual-channel reuse](#virtual-channel-reuse)). The tree runs 4 VCs per
   vnet by default, 2 per up/down class, so a packet can follow the one ahead
   of it on a link before that one's tail has freed its VC downstream (with
   one VC per class back-to-back short packets ran at about 5/8 of the link
@@ -387,6 +389,28 @@ both given with 0 < min < max (`injection_rate_step` defaults to 0.02).
 `power` (bool) turns power analysis on or off for the synthetic run; absent,
 it follows `power.enabled` and the `--power` / `--no-power` flags.
 
+### Scheduled transfers
+
+`synthetic.pattern: schedule` sends the transfers of a file (`synthetic.schedule_file`) through the detailed network, phase by phase.
+It times a collective, or any fixed communication plan, on a given network: no element computes, no bank is accessed, no host runs.
+
+```
+phase ring_step0 15      # a phase, with an optional fixed time in ns that adds to its own
+send 0 1 4096            # source endpoint, destination endpoint, bytes (a multiple of 64)
+send 1 2 4096
+phase ring_step1
+send 0 1 4096
+```
+
+A line `endpoints_per_rank <n>` before the first phase says which rank an endpoint belongs to (endpoints 0 to n-1 are rank 0, and so on).
+Each message is then read data of its source's rank for a DRAM bus on its way, which spaces bursts of different ranks and stops for
+refresh (a `bus` level of the topology file). Without it a bus passes the messages without those rules.
+
+All transfers of a phase start together. The next phase starts when the last message of the phase has arrived. A message carries 64
+bytes and no header; a source with several transfers sends their messages in turn. The run prints each phase's network time, the total
+with the fixed times, and whether every source-destination pair received its bytes; it ends with an error when one did not. The network is
+`noc.topology`, with `noc.topology_file` for `CUSTOM`. Power is not priced for this pattern.
+
 ## Per-level and bridge overrides
 
 When PEs sit deep inside a DRAM device (`placement: BANK` or `SUBARRAY`),
@@ -548,6 +572,7 @@ generated tree above); a hand-written file is used as written.
 | `endpoints <M>` | count | The endpoints (network interfaces), ids `0 .. M-1`. Absent: one per router. |
 | `ext <ep> <router> [latency] [width] [span]` | latency cycles (`-1` or absent: `noc.link_latency`), width bits (`0` or absent: `noc.flit_size_bits`), `span` as for `int` | Endpoint `ep`'s link to its router. The endpoint cuts a message into flits of this width. |
 | `int <src> <dst> [weight] [latency] [width] [span]` | weight (default 1, the routing cost), latency, width as for `ext`; `span`: the link stands in for nodes that are not routers (written by the DRAM-tree writer, after the latency and width) | One direction of a router-to-router link; give both directions for a two-way link. The link carries one flit per cycle and returns credits over its own latency; a `span` link returns them in one cycle. |
+| `... rate <bits>` | bits per network cycle, a decimal number above 0, as the last field of an `ext` line (both directions) or an `int` line | The link moves this many bits per cycle: a flit of F bits holds it for F / rate cycles (the fraction carries over to the next flit) and arrives after that time plus the link's latency. Detailed network only. Refused together with `linkrate auto` or with a bus that books its bursts ahead (`noc.det_bus_lane_state`). A line without it: one flit per cycle. |
 | `buffers rtt` | - | Every link's receiving buffer per virtual channel holds the link's credit round trip (link latency + the receiving router's pipeline stages + credit latency + 1), so an uncontended link carries one flit per cycle. Written by the DRAM-tree writer unless `noc.buffers_per_vc` is given. A file without it follows the network's rule all the same ([Buffer depth](#buffer-depth)). |
 | `rlevel <router> <level> [branch]` | level `0` subarray, `1` bank, `2` bank group, `3` chip, `4` rank, `5` channel, `6` system; branch `1` = two or more router children | The hierarchy level of a router: what `pipe` lines and the per-level traffic counts are keyed by. |
 | `rlinkw <router> <bits>` | width bits | The width of a router's link to its parent, for the link-occupancy floor and the link power. |
@@ -577,6 +602,78 @@ pipe 1 3
 
 A packet between the two endpoints crosses routers 1, 0 and 2: 3 + 1 + 3
 router cycles, plus the four links.
+
+### Closed-loop replay
+
+`simulation.det_closed_loop: true` (the default since 1.14.27) replays the detailed
+network's traffic as the PEs issue it. With `false`, a phase's packets are
+injected at their recorded times, which carry the latencies charged before, so
+under load the measured latency follows the charged one with a lag. With `true`,
+an access enters the network when the access it waited for has returned, plus
+the PE's own time between the two, and the network runs on from phase to phase.
+
+An access is charged at once, and its replay comes at the next phase barrier:
+
+- **The charge.** The path's unloaded latency (the lowest any message of the
+  same path length and class has measured), the memory's own time, and half of
+  the wait beyond them that the PE's last replayed accesses met. A wait longer
+  than half a phase counts in full only when the one before it was as long.
+- **The settlement.** At each phase barrier a PE's clock moves by what the
+  replay says it is behind: the actual minus the recorded issue time of its
+  last access, or, when its accesses still wait in the replay, the replay's
+  time minus the recorded time of the oldest of them. A PE that was charged too
+  much gets it back from its next charges. What is still open at the end of
+  the region moves the reported run time.
+
+The half is a chosen value. The wait is known only after the phase it was
+measured in, so a full charge is too high when the load falls, and a PE that
+reaches a barrier of the program late delays all the others, which nothing
+gives back. With no charge for the wait the PEs' clocks run far ahead of the
+replay, and some loaded cases come out too fast.
+
+On a device whose DRAM is replayed, the DRAM controller's replay runs inside
+this loop, on the same clock. An access reaches the controller when the network
+has delivered its request, and its reply leaves when the controller is done
+with it, so bank conflicts, refresh and the turns between reads and writes are
+the controller's own. A store holds its PE until the controller has taken it
+into its write queue. The accesses of a PE to its own bank do not cross the
+network; they reach the controller at their recorded times.
+
+Programs on message passing do not run the controller in the loop yet. There a
+bank serves one access after the other, each for the mean time the controller
+measured for that PE unit, reads and writes apart, and waiting reads first. The
+mean does not follow the order the controller chooses: with reads and writes
+mixed on loaded banks the rate differs by up to 9 % from the controller's.
+
+**Measured accuracy.** 35 synthetic runs on OpenMP devices (reads on DDR4, DDR5
+and HBM3 with shared buses and with routers, the flat topologies, and programs
+with barriers) were compared with a separate driver. The driver issues the same
+accesses into the same network code and moves every PE by what each access
+really took; it serves each DRAM access in one fixed time. In the closed loop, the run
+time was within 5 % of the driver's in 30 of the 35 runs (median 3.5 %, largest
+10.0 %). Without it, 6 runs were (median 34 %, largest 200 %). The five runs
+outside 5 % all use router networks.
+
+An access is replayed in its PE's own order. The replay does not know the
+program's barriers: a PE's wait there is taken from its recorded time.
+
+### Virtual-channel reuse
+
+A packet holds one virtual channel (VC) of a link. `noc.vc_reuse` sets when
+the sender may give that VC to the next packet:
+
+- `credit` (earlier releases): when the credit of the packet's tail has come back.
+  The receiver's VC then never holds two packets, and a link carries at most
+  (VCs of the packet's class) x (flits per packet) in one credit round trip,
+  whatever the buffer depth. On the generated DRAM tree, with 4 VCs (2 per
+  up/down class) and replies of 2 or 3 flits, this limit is below the link
+  rate on links into one busy chip.
+- `queue` (the default since 1.14.27): when the tail has been sent and the receiver's VC has a free
+  buffer. Packets queue in the VC in order, and each is routed when it
+  reaches the front. The up/down classes and the orders of the flat
+  topologies are kept, so the networks stay free of deadlock.
+
+Both use the same VCs and buffers, and the power model prices them the same.
 
 ### Buffer depth
 
@@ -692,12 +789,25 @@ the capacity of whole-cycle spacings (333, 250); the report prints its totals in
   that starts a burst per cycle, round-robin over its input ports, and holds the first flit of a burst until the spacing allows
   it; a burst of another port that is allowed goes first. A flit that starts no burst (a read's request, a write's
   acknowledgement, a line message's head flit) does not take the bus's cycle, and in a port a burst that may start goes before
-  it (1.14.25, `noc.det_bus_data_first`, default `true`). `false` grants one flit of any kind per cycle, round-robin over the
+  it (1.14.0, `noc.det_bus_data_first`, default `true`). `false` grants one flit of any kind per cycle, round-robin over the
   ports and a port's virtual channels, as 1.14.24: there a port's turn could go to a head flit while a burst waited behind it,
   and on HBM3, where a line is 3 flits and its head starts no burst, a bank group carried 0.93 of its column rate. The analytical calendar books each burst in the
   earliest slot at or after its arrival that keeps the spacing to both neighbours, so a burst can fill a hole before one booked
   earlier; the bursts of one phase are booked in the order (arrival, element, count). The memory controller (FR-FCFS) reorders as
   well. An outside reference that serves in arrival order (FCFS) is not like for like.
+- *Ports (detailed):* `noc.bus_arbitration: round_robin` (default) looks for the next burst from the port after the one last
+  served. Both directions share the pointer: a read that comes down through the first port sets it back, so the writes start
+  again from the first ports. Where the bus turns often (`noc.bus_starve_clocks`, below) the last ports then wait far longer
+  than the first. `least_recent` serves the port longest unserved first (a matrix arbiter), whichever direction went in
+  between. Use it with `noc.bus_starve_clocks`.
+- *Turns (detailed):* after a write burst the next write may start sooner than a read, so while writes keep coming a read that
+  waits never gets the bus, and the same holds the other way round. `noc.bus_starve_clocks: N` bounds this as a DDR
+  controller does: a direction that has waited N DRAM clocks only for the turn is critical, and no line of the other direction
+  starts until `noc.bus_run_lines` lines of it (default 15) have started or none is waiting. The rule and its values are the
+  register description of a shipping controller (UDDRC_PERFWR1 and UDDRC_PERFLPR1, Microchip SAMA7D65 manual; the same block
+  in AMD UG1087, Zynq UltraScale+): a queue goes critical after 127 clocks of the controller, 254 DRAM clocks where the
+  controller runs at half the DRAM clock, and is then served for up to 15 transactions. The controller's preference for reads is
+  not modelled. The default `0` sets no bound: a PE's read can then wait until the stores of the other PEs end. The analytical calendar has no such case (a burst takes the next hole).
 - *State across replays (detailed):* the network clock restarts at each replay batch, and the spans of two batches can overlap
   on the simulated axis. The last burst of each bus (its time, kind and rank) is kept on the simulated axis across batches, so
   the next batch finds the bus as busy as it was and no two bursts start closer than their spacing, whichever batch they belong

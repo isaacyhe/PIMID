@@ -1375,7 +1375,7 @@ uint64_t McPATWrapper::inputFingerprint() const {
     for (uint64_t v : per_core_instrs_) f(v);
     f(meas_indir_);     f(meas_ras_);
     f(meas_direct_);    f(meas_direct_present_ ? 1 : 0);   // (1.12.32)
-    f(config_.l2_instances);  f(config_.has_branch_predictor);
+    f(config_.l2_instances);  f(config_.has_branch_predictor); f(config_.bp_ltage ? 1 : 0);
     f(meas_uops_);      f(meas_branches_); f(meas_mispred_);
     f(meas_bp_hist_writes_); f(meas_bp_pht_writes_); f(meas_bp_writes_present_);   // 1.11.97
     f(config_.commit_width);                                                       // 1.11.97
@@ -4420,14 +4420,21 @@ std::string McPATWrapper::generateXMLConfig() const {
             xml << "        <param name=\"prediction_width\" value=\"1\"/>\n";
             /* level 1: 2048 histories x 18 bits; level 2: the pattern table,
              * 16384 x 2-bit counters (local_predictor_l2_entries, fork
-             * 1.11.93). No global table, no chooser: 0 = not built. */
-            xml << "        <param name=\"local_predictor_size\" value=\"18,2\"/>\n";
-            xml << "        <param name=\"local_predictor_entries\" value=\"2048\"/>\n";
-            xml << "        <param name=\"local_predictor_l2_entries\" value=\"16384\"/>\n";
-            xml << "        <param name=\"global_predictor_entries\" value=\"0\"/>\n";
-            xml << "        <param name=\"global_predictor_bits\" value=\"0\"/>\n";
-            xml << "        <param name=\"chooser_predictor_entries\" value=\"0\"/>\n";
-            xml << "        <param name=\"chooser_predictor_bits\" value=\"0\"/>\n";
+             * 1.11.93). No global table, no chooser: 0 = not built.
+             * (1.14.27) McPAT rounds a row up to whole bytes, so 18-bit and 2-bit rows were priced as 24 and 8 bits, 180 Kbit in
+             * all. The same bits in full rows: 1536 x 24 (2048 x 18) and 4096 x 8 (16384 x 2), 68 Kbit. */
+            /* (1.14.27) L-TAGE (zsim ltage.h; Seznec 2007, Table 1) on McPAT's four tables, each as large as its part and
+             * as wide as what one prediction reads of it. Local 1 and 2: the base table's 16K prediction and 4K hysteresis
+             * bits, 8 to a row. Global: the 12 tagged tables (221.5 Kbit), read together, 186 bits a prediction. Chooser:
+             * the loop predictor, 64 sets of 4 x 52 bits. The writes of the last two are McPAT's own estimate. */
+            const bool lt = config_.bp_ltage;
+            xml << "        <param name=\"local_predictor_size\" value=\"" << (lt ? "8,8" : "18,8") << "\"/>\n";
+            xml << "        <param name=\"local_predictor_entries\" value=\"" << (lt ? 2048 : 1536) << "\"/>\n";
+            xml << "        <param name=\"local_predictor_l2_entries\" value=\"" << (lt ? 512 : 4096) << "\"/>\n";
+            xml << "        <param name=\"global_predictor_entries\" value=\"" << (lt ? 1181 : 0) << "\"/>\n";
+            xml << "        <param name=\"global_predictor_bits\" value=\"" << (lt ? 186 : 0) << "\"/>\n";
+            xml << "        <param name=\"chooser_predictor_entries\" value=\"" << (lt ? 64 : 0) << "\"/>\n";
+            xml << "        <param name=\"chooser_predictor_bits\" value=\"" << (lt ? 208 : 0) << "\"/>\n";
             xml << "      </component>\n";
             /* BTB_config = capacity bytes, line bytes, associativity, banks,
              * throughput, latency: 512 entries x one 8-byte target =

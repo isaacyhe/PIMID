@@ -217,6 +217,7 @@ class ALUCore : public Core {
         uint64_t getPhaseCycles() const;
         uint64_t getCycles() const {return curCycle;}
         bool behindPhase() const override { return curCycle > phaseEndCycle; }   // (1.12.216), see core.h
+        uint64_t pimidPhaseEnd() const override { return phaseEndCycle; }
 
         void contextSwitch(int32_t gid);
         virtual void join();
@@ -307,6 +308,7 @@ class ALUCore : public Core {
 
         static void LoadFunc(THREADID tid, ADDRINT addr);
         static void StoreFunc(THREADID tid, ADDRINT addr);
+        static void FlushFunc(THREADID, ADDRINT, uint8_t) {}
         static void BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo);
         static void PredLoadFunc(THREADID tid, ADDRINT addr, BOOL pred);
         static void PredStoreFunc(THREADID tid, ADDRINT addr, BOOL pred);

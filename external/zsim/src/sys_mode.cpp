@@ -92,6 +92,7 @@ bool sysLoadParams(SysParams& p, std::string& error) {
         {"tlb", "walk_cycles", "PIMID_SYS_TLB_WALK_CYCLES", Field::U32, &p.tlbWalkCycles},
         {"tlb", "walkers", "PIMID_SYS_TLB_WALKERS", Field::U32, &p.tlbWalkers},
         {"tlb", "read_leaf_entry", "PIMID_SYS_TLB_READ_LEAF_ENTRY", Field::BOOL, &p.tlbReadLeafEntry},
+        {"tlb", "guest_page_size", "PIMID_SYS_TLB_GUEST_PAGE_SIZE", Field::BOOL, &p.tlbGuestPageSize},   // (1.14.27)
         {"rep_strings", "per_line", "PIMID_SYS_REP_PER_LINE", Field::BOOL, &p.repPerLine},
         {"rep_strings", "fills_in_flight", "PIMID_SYS_REP_FILLS_IN_FLIGHT", Field::U32, &p.repFillsInFlight},
         {"rep_strings", "pace_cycles", "PIMID_SYS_REP_PACE_CYCLES", Field::U32, &p.repPaceCycles},
@@ -242,8 +243,9 @@ std::vector<std::string> sysParamsText(const SysParams& p) {
     out.push_back(b);
     if (p.tlbOn)
         snprintf(b, sizeof(b), "[system] TLB per CPU: L1 data and instruction %u x %u, second level %u x %u; second-level hit %u, page walk %u cycles;"
-                 " %u page walkers%s; leaf entry read through the caches: %s", p.tlbL1Sets, p.tlbL1Ways, p.tlbL2Sets, p.tlbL2Ways,
-                 p.tlbL2HitCycles, p.tlbWalkCycles, p.tlbWalkers, p.tlbWalkers ? "" : " (no limit)", p.tlbReadLeafEntry ? "yes" : "no");
+                 " %u page walkers%s; leaf entry read through the caches: %s; user pages: %s", p.tlbL1Sets, p.tlbL1Ways, p.tlbL2Sets, p.tlbL2Ways,
+                 p.tlbL2HitCycles, p.tlbWalkCycles, p.tlbWalkers, p.tlbWalkers ? "" : " (no limit)", p.tlbReadLeafEntry ? "yes" : "no",
+                 p.tlbGuestPageSize ? "the guest's page sizes" : "4 KB each, whatever the guest maps");
     else snprintf(b, sizeof(b), "[system] TLB per CPU: off");
     out.push_back(b);
     if (p.cswitchOn)
@@ -369,7 +371,32 @@ void SysTlb::dropNonGlobal(Level& L) {
     for (Way& w : L.w) if (w.tag && !((w.tag - 1) & 1)) w.tag = 0;
 }
 
+bool SysTlb::probe(Level& L, uint64_t key, uint64_t now) {
+    Way* s = &L.w[(size_t)((key >> 1) & (L.sets - 1)) * L.ways];
+    for (uint32_t w = 0; w < L.ways; w++) if (s[w].tag == key + 1) { s[w].stamp = now; return true; }
+    return false;
+}
+/* (1.14.27) a user address with tlb.guest_page_size: an entry covers the page the guest's page table maps, so the lookup tries each
+ * size that was ever filled; the walk tells the size */
+uint32_t SysTlb::accessSized(uint64_t va, bool insn, bool* walk) {
+    uint64_t k[3] = {keyOf(va), 0, 0};
+    int n = 1;
+    if (large_[0]) k[n++] = largeKey(va, 21);
+    if (large_[1]) k[n++] = largeKey(va, 30);
+    Level& l1 = insn ? i1_ : d1_;
+    for (int i = 0; i < n; i++) if (probe(l1, k[i], now_)) return 0;
+    nL1Miss++;
+    for (int i = 0; i < n; i++) if (probe(l2_, k[i], now_)) { find(l1, k[i]); cycles += l2Cyc_; return l2Cyc_; }
+    const uint32_t bits = leafBits_(vcpu_, va);
+    const uint64_t key = bits == 12 ? k[0] : largeKey(va, bits);
+    if (bits != 12) large_[bits == 21 ? 0 : 1] = true;
+    find(l1, key); find(l2_, key);
+    nWalk++; *walk = true;
+    cycles += l2Cyc_ + walkCyc_;
+    return l2Cyc_ + walkCyc_;
+}
 uint32_t SysTlb::access(uint64_t va, bool insn, bool* walk) {
+    if (leafBits_ && isUser(va)) { now_++; *walk = false; return accessSized(va, insn, walk); }   // (1.14.27)
     const uint64_t key = keyOf(va);
     now_++;
     *walk = false;
@@ -391,4 +418,8 @@ void SysTlb::flushNonGlobal() { dropNonGlobal(d1_); dropNonGlobal(i1_); dropNonG
 void SysTlb::dropPage(uint64_t va) {
     const uint64_t key = keyOf(va);
     drop(d1_, key); drop(i1_, key); drop(l2_, key);
+    if (leafBits_ && isUser(va)) for (const uint32_t bits : {21u, 30u}) {   // (1.14.27)
+        const uint64_t k = largeKey(va, bits);
+        drop(d1_, k); drop(i1_, k); drop(l2_, k);
+    }
 }

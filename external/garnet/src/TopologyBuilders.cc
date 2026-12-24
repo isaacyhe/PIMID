@@ -109,7 +109,10 @@ TopologyBuilders::makeIntLink(uint32_t id,
                               Cycles latency,
                               uint32_t vcs_per_vnet, uint32_t virt_nets,
                               uint32_t width, long credit_latency,
-                              uint32_t vc_depth, bool vc_depth_exact)
+                              uint32_t vc_depth, bool vc_depth_exact,
+                              uint32_t cfg_vc_depth,
+                              uint32_t flits_per_cycle,
+                              uint32_t flit_width, uint32_t class_use, double rate)
 {
     const Cycles cred_lat = (credit_latency >= 0) ? Cycles(credit_latency) : latency;   // (1.12.231)
     // (1.12.233): no depth given: with the policy's rtt, the round trip into a router of the policy's stages
@@ -118,6 +121,9 @@ TopologyBuilders::makeIntLink(uint32_t id,
     NetworkLinkParams nlp;
     nlp.vc_depth = vc_depth;   // (1.12.233)
     nlp.vc_depth_exact = vc_depth_exact;   // (1.12.233)
+    nlp.flits_per_cycle = flits_per_cycle;
+    nlp.rate = rate;   // (1.14.27)
+    nlp.flit_width = flit_width;
     nlp.name = "int_net_link" + std::to_string(id);
     nlp.link_id = id * 2;
     nlp.link_latency = latency;
@@ -126,6 +132,8 @@ TopologyBuilders::makeIntLink(uint32_t id,
     nlp.width = width;
 
     CreditLinkParams clp;
+    clp.flits_per_cycle = flits_per_cycle;
+    clp.flit_width = flit_width;
     clp.name = "int_cred_link" + std::to_string(id);
     clp.link_id = id * 2 + 1;
     clp.link_latency = cred_lat;
@@ -145,6 +153,8 @@ TopologyBuilders::makeIntLink(uint32_t id,
     gilp.src_outport = src_outport;
     gilp.dst_inport = dst_inport;
     gilp.network_link = new NetworkLink(nlp);
+    if (cfg_vc_depth > 0) gilp.network_link->setCfgVcDepth(cfg_vc_depth);
+    gilp.network_link->setClassUse(class_use);   // (1.14.27)
     gilp.credit_link = new CreditLink(clp);
 
     return new GarnetIntLink(gilp);
@@ -159,7 +169,10 @@ TopologyBuilders::makeExtLink(uint32_t id,
                               uint32_t vcs_per_vnet, uint32_t virt_nets,
                               uint32_t width, long credit_latency,
                               uint32_t depth_in, uint32_t depth_out,
-                              bool in_exact, bool out_exact)
+                              bool in_exact, bool out_exact,
+                              uint32_t cfg_depth_in, uint32_t cfg_depth_out,
+                              uint32_t flits_per_cycle,
+                              uint32_t flit_width, uint32_t class_use, double rate)
 {
     const Cycles cred_lat = (credit_latency >= 0) ? Cycles(credit_latency) : latency;   // (1.12.231)
     // (1.12.233): no depth given: with the policy's rtt, the round trips (the NI sends one cycle late; it receives in 1 stage)
@@ -174,6 +187,9 @@ TopologyBuilders::makeExtLink(uint32_t id,
     nlp_in.link_latency = latency;
     nlp_in.vc_depth = depth_in;     // (1.12.233)
     nlp_in.vc_depth_exact = in_exact;   // (1.12.233)
+    nlp_in.flits_per_cycle = flits_per_cycle;
+    nlp_in.rate = rate;   // (1.14.27)
+    nlp_in.flit_width = flit_width;
     nlp_in.vcs_per_vnet = vcs_per_vnet;
     nlp_in.virt_nets = virt_nets;
     nlp_in.width = width;
@@ -182,6 +198,8 @@ TopologyBuilders::makeExtLink(uint32_t id,
     clp_in.name = "ext_cred_link_in" + std::to_string(id);
     clp_in.link_id = 10000 + id * 4 + 1;
     clp_in.link_latency = cred_lat;
+    clp_in.flits_per_cycle = flits_per_cycle;
+    clp_in.flit_width = flit_width;
     clp_in.vcs_per_vnet = vcs_per_vnet;
     clp_in.virt_nets = virt_nets;
     clp_in.width = width;
@@ -192,6 +210,9 @@ TopologyBuilders::makeExtLink(uint32_t id,
     nlp_out.link_latency = latency;
     nlp_out.vc_depth = depth_out;   // (1.12.233)
     nlp_out.vc_depth_exact = out_exact;   // (1.12.233)
+    nlp_out.flits_per_cycle = flits_per_cycle;
+    nlp_out.rate = rate;   // (1.14.27)
+    nlp_out.flit_width = flit_width;
     nlp_out.vcs_per_vnet = vcs_per_vnet;
     nlp_out.virt_nets = virt_nets;
     nlp_out.width = width;
@@ -200,6 +221,8 @@ TopologyBuilders::makeExtLink(uint32_t id,
     clp_out.name = "ext_cred_link_out" + std::to_string(id);
     clp_out.link_id = 10000 + id * 4 + 3;
     clp_out.link_latency = cred_lat;
+    clp_out.flits_per_cycle = flits_per_cycle;
+    clp_out.flit_width = flit_width;
     clp_out.vcs_per_vnet = vcs_per_vnet;
     clp_out.virt_nets = virt_nets;
     clp_out.width = width;
@@ -213,7 +236,13 @@ TopologyBuilders::makeExtLink(uint32_t id,
     gelp.channel_width = width;
     gelp.ext_node = ext_node;
     gelp.int_node = int_node;
-    gelp.network_links = { new NetworkLink(nlp_in), new NetworkLink(nlp_out) };
+    auto* nl_in = new NetworkLink(nlp_in);
+    auto* nl_out = new NetworkLink(nlp_out);
+    nl_in->setClassUse(class_use);   // (1.14.27)
+    nl_out->setClassUse(class_use);
+    if (cfg_depth_in > 0) nl_in->setCfgVcDepth(cfg_depth_in);
+    if (cfg_depth_out > 0) nl_out->setCfgVcDepth(cfg_depth_out);
+    gelp.network_links = { nl_in, nl_out };
     gelp.credit_links  = { new CreditLink(clp_in),  new CreditLink(clp_out)  };
 
     return new GarnetExtLink(gelp);
@@ -744,6 +773,7 @@ TopologyBuilders::buildHTree(uint32_t num_endpoints,
  *   endpoints <M>                                endpoint count
  *   ext <ep> <router> [latency] [width]          an endpoint's link to its router
  *   int <src> <dst> [weight] [latency] [width]   one direction of a router-to-router link
+ *   ... rate <bits per network cycle>            at the end of an ext line (both directions) or an int line (1.14.27)
  *   rlevel <router> <level> [branch]             the hierarchy level of a router (0 subarray .. 6 system)
  *   pipe <level> <stages>                        pipeline stages of every router at that level
  * A router's stages are its pipeline depth in cycles (Garnet's router latency); a router without a pipe line takes
@@ -760,6 +790,24 @@ namespace {
     throw std::runtime_error(os.str());
 }
 
+/* (1.14.27): take "rate <number>" off the end of an ext or int line; 0 = the line gives none */
+double topoRate(const std::string& file, int lineno, std::string& line)
+{
+    std::istringstream ws(line);
+    std::vector<std::string> tok;
+    for (std::string w; ws >> w;) tok.push_back(w);
+    size_t k = 0;
+    while (k < tok.size() && tok[k] != "rate") k++;
+    if (k == tok.size()) return 0;
+    char* end = nullptr;
+    const double v = (k + 2 == tok.size()) ? std::strtod(tok[k + 1].c_str(), &end) : 0;
+    if (k + 2 != tok.size() || !end || *end != '\0' || !std::isfinite(v) || v <= 0)
+        topoFail(file, lineno, "expected 'rate <bits per network cycle>', a number above 0, at the end of the line, got '" + line + "'");
+    line.clear();
+    for (size_t i = 0; i < k; i++) line += tok[i] + " ";
+    return v;
+}
+
 bool topoInt(const std::string& s, long& v)
 {
     if (s.empty()) return false;
@@ -771,8 +819,8 @@ bool topoInt(const std::string& s, long& v)
 /* (1.12.231): a trailing "span" word marks a link the DRAM-tree writer built
  * in place of nodes that are not routers: its credits return in one
  * cycle (a link has no buffer of its own to free along the way). */
-struct TopoExtEntry { uint32_t endpoint; uint32_t router; long latency; uint32_t width; bool span = false; };
-struct TopoIntEntry { uint32_t src; uint32_t dst; int weight; long latency; uint32_t width; bool span = false; };
+struct TopoExtEntry { uint32_t endpoint; uint32_t router; long latency; uint32_t width; bool span = false; double rate = 0; };
+struct TopoIntEntry { uint32_t src; uint32_t dst; int weight; long latency; uint32_t width; bool span = false; double rate = 0; };
 struct TopoParsed {
     uint32_t num_routers = 0, num_endpoints = 0;
     std::vector<TopoExtEntry> ext_entries;
@@ -782,6 +830,9 @@ struct TopoParsed {
      * user gave noc.buffers_per_vc), so an uncontended link carries one flit
      * per cycle. A file without it keeps the network's depth. */
     bool rtt_buffers = false;
+    bool linkrate_auto = false;
+    int rate_line = 0;           // (1.14.27): the first line that gives a rate (0: none)
+    uint32_t bus_channels = 0;   // (1.14.27): VCs per virtual network of every link with a DRAM bus at one end (0: as the routers)
     std::map<uint32_t, int> router_level;                  // (1.12.230): rlevel lines
     std::map<int, std::pair<long, int>> pipe_of_level;     // (1.12.230): pipe lines: level -> (stages, line)
     std::set<int> bus_levels;                              // (1.12.259): bus lines: the levels whose routers are shared buses
@@ -820,8 +871,19 @@ void topoParse(const std::string& filename, TopoParsed& t)
             iss >> num_endpoints;
         } else if (token == "buffers") {   // (1.12.233)
             std::string kw; if (iss >> kw && kw == "rtt") rtt_buffers = true;
+        } else if (token == "buschannels") {   // (1.14.27): noc.bus_channels
+            std::string sv; long v = 0;
+            if (!(iss >> sv) || !topoInt(sv, v) || v < 1) topoFail(filename, lineno, "expected 'buschannels N', got '" + line + "'");
+            t.bus_channels = (uint32_t)v;
+        } else if (token == "linkrate") {
+            std::string kw, extra;
+            if (!(iss >> kw) || (kw != "auto" && kw != "1") || (iss >> extra))
+                topoFail(filename, lineno, "expected 'linkrate auto|1', got '" + line + "'");
+            t.linkrate_auto = (kw == "auto");
         } else if (token == "ext") {
             TopoExtEntry e; e.latency = -1; e.width = 0;
+            e.rate = topoRate(filename, lineno, line);   // (1.14.27)
+            if (e.rate > 0) { if (!t.rate_line) t.rate_line = lineno; iss.clear(); iss.str(line); iss >> token; }
             iss >> e.endpoint >> e.router;
             // optional per-link latency / width; guarded so an absent field
             // inherits the global (C++11 >> zeroes the target on failure).
@@ -833,6 +895,8 @@ void topoParse(const std::string& filename, TopoParsed& t)
         } else if (token == "int") {
             TopoIntEntry e;
             e.weight = 1; e.latency = -1; e.width = 0;
+            e.rate = topoRate(filename, lineno, line);   // (1.14.27)
+            if (e.rate > 0) { if (!t.rate_line) t.rate_line = lineno; iss.clear(); iss.str(line); iss >> token; }
             iss >> e.src >> e.dst;
             int wt; long lat; uint32_t w;
             if (iss >> wt)  e.weight = wt;
@@ -868,6 +932,10 @@ void topoParse(const std::string& filename, TopoParsed& t)
                 else if (k == "bursts") r.bursts = (int)(v > 0 ? v : 1);   // (1.14.23)
                 else if (k == "refi") r.refi = v; else if (k == "rfc") r.rfc = v;   // (1.14.24): the part's all-bank refresh
                 else if (k == "datafirst") r.dataFirst = v != 0;   // (1.14.25): noc.det_bus_data_first
+                else if (k == "starve") r.starve = v;                 // (1.14.27): noc.bus_starve_clocks
+                else if (k == "runlines") r.runLines = (int)(v > 0 ? v : 1);   // (1.14.27): noc.bus_run_lines
+                else if (k == "calendar") r.calendar = v != 0;     // (1.14.27): noc.det_bus_lane_state
+                else if (k == "path") r.path = v != 0;             // (1.14.27): noc.det_bus_lane_state: path
                 else topoFail(filename, lineno, "bus " + slv + ": unknown field '" + k + "'");
             }
         } else if (token == "pipe") {
@@ -892,6 +960,11 @@ void topoParse(const std::string& filename, TopoParsed& t)
     if (num_routers == 0) {
         throw std::runtime_error("Topology file missing 'routers' count");
     }
+    if (t.rate_line && t.linkrate_auto)   // (1.14.27)
+        topoFail(filename, t.rate_line, "a link's rate and 'linkrate auto' exclude each other (both say what a link moves per cycle)");
+    for (const auto& br : t.bus_rules)
+        if (t.rate_line && (br.second.calendar || br.second.path))
+            topoFail(filename, t.rate_line, "a link's rate and a bus that books its bursts ahead (calendar, path) exclude each other (it books by the links' widths)");
     /* (1.12.230): a pipe line sets the stages of every router the rlevel lines put at its level; a level no router
      * sits at is refused (the line would set nothing). */
     for (const auto& kv : pipe_of_level) {
@@ -1020,22 +1093,150 @@ TopologyBuilders::buildFromFile(const std::string& filename,
 
     result.topology->setName("CUSTOM (" + filename + ")");
 
-    if (!t.bus_levels.empty() && !is_tree)   // (1.12.259)
-        throw std::runtime_error("Topology file " + filename + ": a 'bus' line needs a rooted tree (its routers take "
-                                 "the tree's up/down VC classes)");
+    if (!is_tree)   // (1.14.27): a bus in another graph has no up and down classes; its booking modes were built for the tree
+        for (const auto& br : t.bus_rules)
+            if (br.second.calendar || br.second.path)
+                throw std::runtime_error("Topology file " + filename + ": a bus that books its bursts ahead (calendar, path) needs a rooted tree");
+
+    /* (1.14.27): in path mode, give each VC class enough VCs so a booked line never blocks for lack of a VC
+     * (lines that can stream through a port at once + lines the store chain can hold) and a depth of at least
+     * one line's flits, while preserving the configured VCs/depths for store capacity calculation. */
+    bool is_path = false;
+    for (const auto& kv : t.bus_rules) {
+        if (kv.second.on && kv.second.path) { is_path = true; break; }
+    }
+    const uint32_t data_flits = std::max(1u, s_depth.packet);   // path mode
+    /* linkrate auto: a flit is as wide as the narrowest link of the file, for every message, so no link is faster than its
+     * width; a wider one passes floor(width / flit) flits per tick. (`width` is the network's own figure, the widest level's
+     * in a DRAM network.) Without it a message is cut by the width of its source's own link. */
+    uint32_t flit_w = 0;
+    if (t.linkrate_auto) {
+        flit_w = UINT32_MAX;
+        for (const auto& e : ext_entries) flit_w = std::min(flit_w, e.width > 0 ? e.width : width);
+        for (const auto& e : int_entries) flit_w = std::min(flit_w, e.width > 0 ? e.width : width);
+        if (flit_w == 0 || flit_w == UINT32_MAX) flit_w = std::max(1u, width);
+    }
+    auto linkRate = [&](uint32_t eff_w) -> uint32_t { return flit_w ? std::max(1u, eff_w / flit_w) : 1u; };
+    const uint32_t line_flits = flit_w ? (std::max(1u, s_depth.data_bits) + flit_w - 1) / flit_w : data_flits;
+    auto wideMinDepth = [&](uint32_t k, Cycles L, Cycles Lc, Cycles p, uint32_t extra) -> uint32_t {
+        const uint32_t rt = (uint32_t)(uint64_t(L) + uint64_t(Lc) + uint64_t(p) + 1 + extra);
+        return std::min(k * rt, line_flits);
+    };
+    const uint32_t fallback_cfg_d = s_depth.cfg_buffers_per_vc > 0
+        ? s_depth.cfg_buffers_per_vc
+        : (s_depth.floor > 0 ? s_depth.floor : 2u);
+    uint32_t eff_vcs_per_vnet = vcs_per_vnet;
+    result.bus_path_mode = is_path;
+    result.cfg_vcs_per_vnet = vcs_per_vnet;
+    result.cfg_buffers_per_vc = fallback_cfg_d;
+    if (is_path) {
+        const uint32_t cfg_up = (vcs_per_vnet <= 1) ? vcs_per_vnet : vcs_per_vnet / 2;
+        const uint32_t cfg_dn = (vcs_per_vnet <= 1) ? vcs_per_vnet : vcs_per_vnet - cfg_up;
+        const uint32_t cfg_class_vcs = std::max(cfg_up, cfg_dn);
+        uint32_t max_cfg_d = fallback_cfg_d;
+        for (const auto& e : ext_entries) {
+            Cycles eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
+            uint32_t eff_w = (e.width > 0) ? e.width : width;
+            const uint32_t k = linkRate(eff_w);
+            const Cycles cred = e.span ? Cycles(1) : eff_lat;
+            const int x_in = (e.router < num_routers) ? explicitIn(e.router) : 0;
+            uint32_t d_in = x_in ? (uint32_t)x_in : (any_rtt && e.router < num_routers
+                                 ? rtt(eff_lat, cred, router_stages[e.router], 1) : 0);
+            if (k > 1 && !s_depth.fixed && x_in == 0 && e.router < num_routers)
+                d_in = std::max(d_in, wideMinDepth(k, eff_lat, cred, router_stages[e.router], 1));
+            const uint32_t cfg_d = d_in > 0 ? d_in : fallback_cfg_d;
+            if (cfg_d > max_cfg_d) max_cfg_d = cfg_d;
+        }
+        for (const auto& e : int_entries) {
+            Cycles eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
+            uint32_t eff_w = (e.width > 0) ? e.width : width;
+            const uint32_t k = linkRate(eff_w);
+            const Cycles cred = e.span ? Cycles(1) : eff_lat;
+            int x = (e.dst < num_routers) ? explicitIn(e.dst) : 0;
+            if (!x && e.src < num_routers) x = explicitOut(e.src);
+            uint32_t d = x ? (uint32_t)x : (any_rtt && e.dst < num_routers ? rtt(eff_lat, cred, router_stages[e.dst], 0) : 0);
+            if (k > 1 && !s_depth.fixed && x == 0 && e.dst < num_routers)
+                d = std::max(d, wideMinDepth(k, eff_lat, cred, router_stages[e.dst], 0));
+            const uint32_t cfg_d = d > 0 ? d : fallback_cfg_d;
+            if (cfg_d > max_cfg_d) max_cfg_d = cfg_d;
+        }
+        uint32_t max_pipe = 1;
+        for (uint32_t i = 0; i < num_routers; ++i) {
+            if ((uint32_t)router_stages[i] > max_pipe) max_pipe = (uint32_t)router_stages[i];
+        }
+        // Longest non-bus chain in the tree + 1 = max routers in one store chain
+        std::vector<char> has_rules(num_routers, 0);
+        std::vector<std::vector<uint32_t>> adj(num_routers);
+        for (uint32_t i = 0; i < num_routers; ++i) {
+            auto br = t.bus_rules.find(lvlOf(i));
+            if (br != t.bus_rules.end() && br->second.on) has_rules[i] = 1;
+        }
+        std::vector<uint32_t> in_deg(num_routers, 0);
+        for (const auto& e : ext_entries) {
+            if (e.router < num_routers) in_deg[e.router]++;
+        }
+        for (const auto& e : int_entries) {
+            if (e.src < num_routers && e.dst < num_routers) {
+                adj[e.src].push_back(e.dst);
+                in_deg[e.dst]++;
+            }
+        }
+        uint32_t max_bus_fanin = 1;
+        for (uint32_t i = 0; i < num_routers; ++i) {
+            if (has_rules[i] && in_deg[i] > max_bus_fanin) max_bus_fanin = in_deg[i];
+        }
+        int max_nonbus_path = 0;
+        std::vector<char> vis(num_routers, 0);
+        for (uint32_t i = 0; i < num_routers; ++i) {
+            if (has_rules[i] || vis[i]) continue;
+            auto bfsFar = [&](uint32_t start) -> std::pair<uint32_t, int> {
+                std::vector<int> dist(num_routers, -1);
+                std::vector<uint32_t> q;
+                q.push_back(start); dist[start] = 0;
+                uint32_t best = start; int bestd = 0;
+                for (size_t h = 0; h < q.size(); ++h) {
+                    uint32_t u = q[h]; vis[u] = 1;
+                    for (uint32_t v : adj[u]) {
+                        if (!has_rules[v] && dist[v] == -1) {
+                            dist[v] = dist[u] + 1;
+                            q.push_back(v);
+                            if (dist[v] > bestd) { bestd = dist[v]; best = v; }
+                        }
+                    }
+                }
+                return {best, bestd};
+            };
+            auto p1 = bfsFar(i);
+            auto p2 = bfsFar(p1.first);
+            if (p2.second + 1 > max_nonbus_path) max_nonbus_path = p2.second + 1;
+        }
+        const uint32_t max_seg_hops = (uint32_t)(1 + max_nonbus_path);
+        const uint32_t store_lines = (max_bus_fanin + max_seg_hops) * cfg_class_vcs * max_cfg_d;
+        const uint32_t stream_lines = max_pipe + data_flits + cfg_class_vcs;
+        const uint32_t v_class = store_lines + stream_lines;
+        eff_vcs_per_vnet = 2u * v_class;
+    }
+    /* (1.14.27, noc.bus_channels): a DRAM bus is scheduled and has no virtual channels; the lines that wait for a later bus must not keep
+     * another line from a free one. Every link with a bus at one end gets bus_channels VCs, in the simulation only (the configured count
+     * stays in area and power); a link between two routers lets its sender take no more than the configured VCs of a class. */
+    const bool more_vcs = !is_path && is_tree && t.bus_channels > vcs_per_vnet && vcs_per_vnet >= 2;
+    if (more_vcs) eff_vcs_per_vnet = t.bus_channels + (t.bus_channels & 1u);
+    auto onBus = [&](uint32_t r) { if (r >= num_routers) return false; auto br = t.bus_rules.find(lvlOf(r)); return br != t.bus_rules.end() && br->second.on; };
+    auto classUse = [&](bool bus) -> uint32_t { return (more_vcs && !bus) ? vcs_per_vnet / 2 : 0u; };
+
     for (uint32_t i = 0; i < num_routers; i++) {
-        if (is_tree && t.bus_levels.count(lvlOf(i))) {
+        if (t.bus_levels.count(lvlOf(i))) {
             /* (1.12.259): a router of a bus level is a shared bus: one transfer per cycle over all its ports
              * (BusArbiter), in the tree's up/down VC classes, its pipe and buffers as the level's routers'. */
             GarnetRouterParams rp;
             rp.name = "tree_bus" + std::to_string(i);
             rp.router_id = i;
-            rp.vcs_per_vnet = vcs_per_vnet;
+            rp.vcs_per_vnet = eff_vcs_per_vnet;
             rp.virt_nets = virt_nets;
             rp.latency = router_stages[i];
-            rp.width = width;
+            rp.width = flit_w ? flit_w : width;
             BusArbiter* bus = new BusArbiter(rp);
-            bus->setUpDown(true);
+            bus->setUpDown(is_tree);
             { auto br = t.bus_rules.find(lvlOf(i)); if (br != t.bus_rules.end()) bus->setDramRules(br->second); }   // (1.14.21)
             result.routers.push_back(bus);
         } else if (is_tree) {
@@ -1043,28 +1244,32 @@ TopologyBuilders::buildFromFile(const std::string& filename,
             GarnetRouterParams rp;
             rp.name = "tree_router" + std::to_string(i);
             rp.router_id = i;
-            rp.vcs_per_vnet = vcs_per_vnet;
+            rp.vcs_per_vnet = eff_vcs_per_vnet;
             rp.virt_nets = virt_nets;
             rp.latency = router_stages[i];   // (1.12.233)
-            rp.width = width;
+            rp.width = flit_w ? flit_w : width;
             result.routers.push_back(new TreeRouter(rp));
         } else {
             result.routers.push_back(
-                makeRouter(i, vcs_per_vnet, virt_nets, router_stages[i], width));   // (1.12.233)
+                makeRouter(i, eff_vcs_per_vnet, virt_nets, router_stages[i], flit_w ? flit_w : width));   // (1.12.233)
         }
     }
 
     for (uint32_t i = 0; i < num_endpoints; i++) {
-        result.nis.push_back(makeNI(i, vcs_per_vnet, virt_nets));
+        result.nis.push_back(makeNI(i, eff_vcs_per_vnet, virt_nets));
     }
 
     // External links
     if (ext_entries.empty()) {
         for (uint32_t i = 0; i < num_endpoints; i++) {
             uint32_t router_id = i % num_routers;
+            const uint32_t eff_d = is_path ? std::max(fallback_cfg_d, data_flits) : 0;
             GarnetExtLink* elink = makeExtLink(i, i, router_id,
                                                link_latency,
-                                               vcs_per_vnet, virt_nets, width);
+                                               eff_vcs_per_vnet, virt_nets, width,
+                                               -1, eff_d, eff_d, is_path, is_path,
+                                               fallback_cfg_d, fallback_cfg_d,
+                                               1, flit_w, classUse(onBus(router_id)));
             result.ext_links.push_back(elink);
             result.topology->addExternalLink(elink);
         }
@@ -1073,17 +1278,32 @@ TopologyBuilders::buildFromFile(const std::string& filename,
         for (auto& e : ext_entries) {
             Cycles  eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
             uint32_t eff_w  = (e.width   >  0) ? e.width           : width;
+            const uint32_t k = linkRate(eff_w);
             const Cycles cred = e.span ? Cycles(1) : eff_lat;   // (1.12.233)
             const int x_in = (e.router < num_routers) ? explicitIn(e.router) : 0;    // (1.12.233): explicit, by level
             const int x_out = (e.router < num_routers) ? explicitOut(e.router) : 0;
-            const uint32_t d_in  = x_in ? (uint32_t)x_in : (any_rtt && e.router < num_routers
+            uint32_t d_in  = x_in ? (uint32_t)x_in : (any_rtt && e.router < num_routers
                                  ? rtt(eff_lat, cred, router_stages[e.router], 1) : 0);   // NI sends, the router receives
-            const uint32_t d_out = x_out ? (uint32_t)x_out : (any_rtt ? rtt(eff_lat, cred, Cycles(1), 0) : 0);   // the router sends, the NI receives
+            uint32_t d_out = x_out ? (uint32_t)x_out : (any_rtt ? rtt(eff_lat, cred, Cycles(1), 0) : 0);   // the router sends, the NI receives
+            if (k > 1 && !s_depth.fixed) {
+                if (x_in == 0 && e.router < num_routers)
+                    d_in = std::max(d_in, wideMinDepth(k, eff_lat, cred, router_stages[e.router], 1));
+                if (x_out == 0)
+                    d_out = std::max(d_out, wideMinDepth(k, eff_lat, cred, Cycles(1), 0));
+            }
             if (d_in && !result.in_depth.empty()) result.in_depth[e.router].push_back(d_in);
+            const uint32_t cfg_d_in = d_in > 0 ? d_in : fallback_cfg_d;
+            const uint32_t cfg_d_out = d_out > 0 ? d_out : fallback_cfg_d;
+            const uint32_t eff_d_in = is_path ? std::max(cfg_d_in, data_flits) : d_in;
+            const uint32_t eff_d_out = is_path ? std::max(cfg_d_out, data_flits) : d_out;
             GarnetExtLink* elink = makeExtLink(ext_id++, e.endpoint, e.router,
                                                eff_lat,
-                                               vcs_per_vnet, virt_nets, eff_w,
-                                               e.span ? 1 : -1, d_in, d_out, x_in > 0, x_out > 0);   // (1.12.233)
+                                               eff_vcs_per_vnet, virt_nets, eff_w,
+                                               e.span ? 1 : -1, eff_d_in, eff_d_out,
+                                               is_path ? true : (x_in > 0),
+                                               is_path ? true : (x_out > 0),
+                                               cfg_d_in, cfg_d_out,
+                                               k, flit_w, classUse(onBus(e.router)), e.rate);   // (1.12.233)
             result.ext_links.push_back(elink);
             result.topology->addExternalLink(elink);
         }
@@ -1109,15 +1329,21 @@ TopologyBuilders::buildFromFile(const std::string& filename,
         }
         Cycles  eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
         uint32_t eff_w  = (e.width   >  0) ? e.width           : width;
+        const uint32_t k = linkRate(eff_w);
         const Cycles cred = e.span ? Cycles(1) : eff_lat;   // (1.12.233)
         int x = (e.dst < num_routers) ? explicitIn(e.dst) : 0;       // (1.12.233): the receiver's level first,
         if (!x && e.src < num_routers) x = explicitOut(e.src);       // then the sender's
-        const uint32_t d = x ? (uint32_t)x : (any_rtt && e.dst < num_routers ? rtt(eff_lat, cred, router_stages[e.dst], 0) : 0);
+        uint32_t d = x ? (uint32_t)x : (any_rtt && e.dst < num_routers ? rtt(eff_lat, cred, router_stages[e.dst], 0) : 0);
+        if (k > 1 && !s_depth.fixed && x == 0 && e.dst < num_routers)
+            d = std::max(d, wideMinDepth(k, eff_lat, cred, router_stages[e.dst], 0));
         if (d && !result.in_depth.empty() && e.dst < num_routers) result.in_depth[e.dst].push_back(d);
+        const uint32_t cfg_d = d > 0 ? d : fallback_cfg_d;
+        const uint32_t eff_d = is_path ? std::max(cfg_d, data_flits) : d;
         GarnetIntLink* link = makeIntLink(int_id++,
             e.src, e.dst, src_port, dst_port,
-            eff_lat, vcs_per_vnet, virt_nets, eff_w,
-            e.span ? 1 : -1, d, x > 0);   // (1.12.233)
+            eff_lat, eff_vcs_per_vnet, virt_nets, eff_w,
+            e.span ? 1 : -1, eff_d, is_path ? true : (x > 0), cfg_d,
+            k, flit_w, classUse(onBus(e.src) || onBus(e.dst)), e.rate);   // (1.12.233)
         result.int_links.push_back(link);
         result.topology->addInternalLink(link);
     }

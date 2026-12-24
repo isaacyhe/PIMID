@@ -44,6 +44,16 @@ namespace garnet
 
 // All common enums and typedefs go here
 
+/* (1.14.27) noc.vc_reuse: queue. false: an output VC is free again when the credit of the last packet's tail has come back (one packet
+ * per VC in the receiver's buffer). true: it is free as soon as that tail has been sent and the buffer has room; packets queue in the
+ * receiver's VC, and the next one is routed when it reaches the front. One setting for every network of the process, set before traffic. */
+inline bool g_vcQueue = false;
+
+/* (1.14.27) noc.bus_arbitration: least_recent. false: a shared bus serves its ports round-robin from the one after the last served. With one
+ * pointer for both directions a read that comes down sets it back to the first port below, so where the bus turns often the writes of the
+ * high ports starve. true: the port longest unserved goes first. One setting for every bus of the process, set before traffic. */
+inline bool g_busLeastRecent = false;
+
 enum flit_type {HEAD_, BODY_, TAIL_, HEAD_TAIL_,
                 CREDIT_, NUM_FLIT_TYPE_};
 enum VC_state_type {IDLE_, VC_AB_, ACTIVE_, NUM_VC_STATE_TYPE_};

@@ -67,6 +67,10 @@ class NetworkLink : public ClockedObject, public Consumer
     link_type getType() { return m_type; }
     void print(std::ostream& out) const {}
     int get_id() const { return m_id; }
+    Cycles get_latency() const { return m_latency; }
+    uint32_t get_bit_width() const { return bitWidth; }
+    uint32_t flitsPerCycle() const { return m_flits_per_cycle; }
+    uint32_t flitBitWidth() const { return m_flit_width > 0 ? m_flit_width : bitWidth; }
     flitBuffer *getBuffer() { return &linkBuffer;}
     virtual void wakeup();
 
@@ -74,6 +78,10 @@ class NetworkLink : public ClockedObject, public Consumer
     // (1.12.233): credits per VC of the buffer this link feeds; 0 = the network's
     uint32_t vcDepth() const { return m_vc_depth; }
     bool vcDepthExact() const { return m_vc_depth_exact; }   // (1.12.233): an explicit depth
+    uint32_t cfgVcDepth() const { return m_cfg_vc_depth; }   // (1.14.27): configured depth before path expansion
+    void setCfgVcDepth(uint32_t d) { m_cfg_vc_depth = d; }
+    uint32_t classUse() const { return m_class_use; }   // (1.14.27, noc.bus_channels): the VCs of an up or down class the sender may take (0: all)
+    void setClassUse(uint32_t u) { m_class_use = u; }
     const std::vector<unsigned int> & getVcLoad() const { return m_vc_load; }
 
     inline bool isReady(Tick curTime)
@@ -96,6 +104,7 @@ class NetworkLink : public ClockedObject, public Consumer
     {
         clearSchedule();
         linkBuffer.clearAndDelete();
+        m_free_at = 0;
         // Note: link_srcQueue is a pointer to another object's buffer
         // (e.g., NI's outFlitQueue or InputUnit's creditQueue).
         // It is reset by its owner -- we only clear our own linkBuffer.
@@ -103,8 +112,14 @@ class NetworkLink : public ClockedObject, public Consumer
 
     std::vector<int> mVnets;
     uint32_t bitWidth;
+    uint32_t m_flits_per_cycle = 1;
+    uint32_t m_flit_width = 0;
     uint32_t m_vc_depth = 0;   // (1.12.233)
     bool m_vc_depth_exact = false;   // (1.12.233)
+    uint32_t m_class_use = 0;
+    double m_rate = 0;               // (1.14.27): bits per cycle of a rated link (a topology file's "rate"), 0: none
+    double m_free_at = 0;            // (1.14.27): the cycle, with its fraction, at which a rated link has passed its last flit
+    uint32_t m_cfg_vc_depth = 0;     // (1.14.27)
 
   private:
     const int m_id;

@@ -72,12 +72,11 @@ CrossbarSwitch::wakeup()
 
     for (int idx = 0; idx < switchBuffers.size(); idx++) {
         auto& switch_buffer = switchBuffers[idx];
-        if (!switch_buffer.isReady(curTick())) {
-            continue;
-        }
-
-        flit *t_flit = switch_buffer.peekTopFlit();
-        if (t_flit->is_stage(ST_, curTick())) {
+        while (switch_buffer.isReady(curTick())) {
+            flit *t_flit = switch_buffer.peekTopFlit();
+            if (!t_flit->is_stage(ST_, curTick())) {
+                break;
+            }
             int outport = t_flit->get_outport();
 
             Tick nextEdge = m_router->clockEdge(Cycles(1));
@@ -91,7 +90,6 @@ CrossbarSwitch::wakeup()
             m_router->getOutputUnit(outport)->insert_flit(t_flit);
             switch_buffer.getTopFlit();
             m_crossbar_activity++;
-        } else {
         }
     }
 }

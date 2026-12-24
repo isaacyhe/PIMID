@@ -23,10 +23,13 @@
  * this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <atomic>
+
 #include "cache.h"
 #include "hash.h"
 
 #include "event_recorder.h"
+#include "isa_profile.h"
 #include "timing_event.h"
 #include "zsim.h"
 
@@ -36,6 +39,126 @@
 g_vector<Cache*>& zsimAllCaches() {
     static g_vector<Cache*> caches;
     return caches;
+}
+
+std::vector<BaseCache*>& zsimHostLlcs() {
+    static std::vector<BaseCache*> llcs;
+    return llcs;
+}
+
+uint32_t g_hostCacheFlush = 1;
+CoreFlushBuf g_coreFlushBuf[MAX_THREADS];
+
+namespace {
+lock_t g_hostFlushMultiLock = 0;
+std::atomic<uint64_t> g_flushCntClflush{0};
+std::atomic<uint64_t> g_flushCntClflushopt{0};
+std::atomic<uint64_t> g_flushCntClwb{0};
+std::atomic<uint64_t> g_flushCntModified{0};
+std::atomic<uint64_t> g_flushCntClean{0};
+std::atomic<uint32_t> g_flushWarnOldEmu{0};
+}
+
+void pimidRegisterHostLlc(BaseCache* c) {
+    if (!c) return;
+    auto& llcs = zsimHostLlcs();
+    for (BaseCache* existing : llcs) {
+        if (existing == c) return;
+    }
+    llcs.push_back(c);
+}
+
+void pimidCountFlushOp(uint8_t kind) {
+    switch (kind) {
+        case isaprofile::FK_CLFLUSH:    g_flushCntClflush.fetch_add(1, std::memory_order_relaxed); break;
+        case isaprofile::FK_CLFLUSHOPT: g_flushCntClflushopt.fetch_add(1, std::memory_order_relaxed); break;
+        case isaprofile::FK_CLWB:       g_flushCntClwb.fetch_add(1, std::memory_order_relaxed); break;
+        default: break;
+    }
+}
+
+void pimidFlushHostLine(Address lineAddr, uint8_t kind, uint64_t cycle, uint32_t srcId) {
+    pimidCountFlushOp(kind);
+    if (!g_hostCacheFlush) {
+        g_flushCntClean.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const bool invalidate = (kind != isaprofile::FK_CLWB);
+    auto& llcs = zsimHostLlcs();
+    bool anyModified = false;
+    if (llcs.size() == 1) {
+        bool found = false, mod = false;
+        llcs[0]->flushLine(lineAddr, invalidate, cycle, srcId, &found, &mod, false);
+        anyModified = mod;
+    } else if (llcs.size() > 1) {
+        futex_lock(&g_hostFlushMultiLock);
+        for (BaseCache* llc : llcs) {
+            bool found = false, mod = false;
+            llc->flushLine(lineAddr, invalidate, cycle, srcId, &found, &mod, anyModified);
+            if (mod) anyModified = true;
+        }
+        futex_unlock(&g_hostFlushMultiLock);
+    }
+    if (anyModified) g_flushCntModified.fetch_add(1, std::memory_order_relaxed);
+    else g_flushCntClean.fetch_add(1, std::memory_order_relaxed);
+}
+
+/* (1.14.27) A streaming store writes `lineAddr` in memory: no host cache keeps a copy. A modified copy is written back
+ * first, unless the store overwrites the whole line. Returns whether a copy was modified. */
+bool pimidDropHostLine(Address lineAddr, uint64_t cycle, uint32_t srcId, bool overwritten) {
+    auto& llcs = zsimHostLlcs();
+    bool anyModified = false;
+    if (llcs.size() > 1) futex_lock(&g_hostFlushMultiLock);
+    for (BaseCache* llc : llcs) {
+        bool found = false, mod = false;
+        llc->flushLine(lineAddr, true, cycle, srcId, &found, &mod, overwritten || anyModified);
+        if (mod) anyModified = true;
+    }
+    if (llcs.size() > 1) futex_unlock(&g_hostFlushMultiLock);
+    return anyModified;
+}
+
+void pimidWarmFlushLine(Address lineAddr, uint8_t kind) {
+    if (!g_hostCacheFlush) return;
+    const bool invalidate = (kind != isaprofile::FK_CLWB);
+    const bool prevWarm = t_pimidWarm;
+    t_pimidWarm = true;
+    auto& llcs = zsimHostLlcs();
+    if (llcs.size() == 1) {
+        bool found = false, mod = false;
+        llcs[0]->flushLine(lineAddr, invalidate, 0, 0, &found, &mod, false);
+    } else if (llcs.size() > 1) {
+        futex_lock(&g_hostFlushMultiLock);
+        bool anyModified = false;
+        for (BaseCache* llc : llcs) {
+            bool found = false, mod = false;
+            llc->flushLine(lineAddr, invalidate, 0, 0, &found, &mod, anyModified);
+            if (mod) anyModified = true;
+        }
+        futex_unlock(&g_hostFlushMultiLock);
+    }
+    t_pimidWarm = prevWarm;
+}
+
+void pimidWarnMissingFlushAddrOnce() {
+    if (g_flushWarnOldEmu.exchange(1, std::memory_order_relaxed) == 0) {
+        info("Host cache flush executed without an emulator address; "
+             "host caches left untouched (rebuild QEMU with the flush-address patch to model them)");
+    }
+}
+
+void pimidDumpFlushSummary() {
+    const uint64_t nClflush = g_flushCntClflush.load(std::memory_order_relaxed);
+    const uint64_t nClflushopt = g_flushCntClflushopt.load(std::memory_order_relaxed);
+    const uint64_t nClwb = g_flushCntClwb.load(std::memory_order_relaxed);
+    const uint64_t total = nClflush + nClflushopt + nClwb;
+    if (total == 0) return;
+    const uint64_t nMod = g_flushCntModified.load(std::memory_order_relaxed);
+    const uint64_t nClean = g_flushCntClean.load(std::memory_order_relaxed);
+    info("Host cache flushes: clflush=%llu clflushopt=%llu clwb=%llu modified=%llu clean=%llu%s",
+         (unsigned long long)nClflush, (unsigned long long)nClflushopt, (unsigned long long)nClwb,
+         (unsigned long long)nMod, (unsigned long long)nClean,
+         g_hostCacheFlush ? "" : " (ignored)");
 }
 
 Cache::Cache(uint32_t _numLines, CC* _cc, CacheArray* _array, ReplPolicy* _rp, uint32_t _accLat, uint32_t _invLat, const g_string& _name)
@@ -207,4 +330,37 @@ uint64_t Cache::finishInvalidate(const InvReq& req) {
     trace(Cache, "[%s] Invalidate end 0x%lx type %s lineId %d, reqWriteback %d, latency %ld", name.c_str(), req.lineAddr, InvTypeName(req.type), lineId, *req.writeback, respCycle - req.cycle);
 
     return respCycle;
+}
+
+void Cache::cleanLine(Address lineAddr, bool* dirty) {
+    bool isDirty = false;
+    cc->flushLock();
+    int32_t lineId = array->lookup(lineAddr, nullptr, false);
+    if (lineId != -1 && cc->isValid(lineId)) {
+        cc->lineClean((uint32_t)lineId, &isDirty);
+    }
+    cc->flushUnlock();
+    bool childDirty = false;
+    cc->cleanAllChildren(lineAddr, &childDirty);
+    if (dirty) *dirty = isDirty || childDirty;
+}
+
+uint64_t Cache::writeAround(MemReq& req) { return cc->writeAround(req, accLat); }
+
+bool Cache::flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                      bool* found, bool* modified, bool suppressWriteback) {
+    cc->flushLineLock();
+    int32_t lineId = array->lookup(lineAddr, nullptr, false);
+    if (lineId == -1 || !cc->isValid(lineId)) {
+        cc->flushLineUnlock();
+        if (found) *found = false;
+        if (modified) *modified = false;
+        return false;
+    }
+    bool mod = false;
+    cc->flushLine(lineAddr, (uint32_t)lineId, invalidate, cycle, srcId, &mod, suppressWriteback);
+    cc->flushLineUnlock();
+    if (found) *found = true;
+    if (modified) *modified = mod;
+    return true;
 }

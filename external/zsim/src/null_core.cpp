@@ -75,11 +75,12 @@ void NullCore::join() {
 //Static class functions: Function pointers and trampolines
 
 InstrFuncPtrs NullCore::GetFuncPtrs() {
-    return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};
+    return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, FlushFunc};
 }
 
 void NullCore::LoadFunc(THREADID tid, ADDRINT addr) {}
 void NullCore::StoreFunc(THREADID tid, ADDRINT addr) {}
+void NullCore::FlushFunc(THREADID tid, ADDRINT addr, uint8_t kind) {}
 void NullCore::PredLoadFunc(THREADID tid, ADDRINT addr, BOOL pred) {}
 void NullCore::PredStoreFunc(THREADID tid, ADDRINT addr, BOOL pred) {}
 

@@ -33,6 +33,8 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_NETWORKINTERFACE_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_NETWORKINTERFACE_HH__
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <sstream>
 #include <vector>
@@ -91,6 +93,11 @@ class NetworkInterface : public ClockedObject, public Consumer
         assert(oPort);
         return oPort->routerID();
     }
+    NetworkLink* getOutNetLink(int vnet)
+    {
+        OutputPort *oPort = getOutportForVnet(vnet);
+        return oPort ? oPort->outNetLink() : nullptr;
+    }
 
     // Diagnostic: print this NI's live flow-control state (stall queue, inbound
     // link readiness, outgoing credit queue, injection queue, inbound credit
@@ -111,6 +118,8 @@ class NetworkInterface : public ClockedObject, public Consumer
 
               _routerID = routerID;
               _bitWidth = outLink->bitWidth;
+              _flitBitWidth = outLink->flitBitWidth();
+              _flitsPerCycle = outLink->flitsPerCycle();
               _vcRoundRobin = 0;
 
           }
@@ -142,6 +151,16 @@ class NetworkInterface : public ClockedObject, public Consumer
           uint32_t bitWidth()
           {
               return _bitWidth;
+          }
+
+          uint32_t flitBitWidth() const
+          {
+              return _flitBitWidth;
+          }
+
+          uint32_t flitsPerCycle() const
+          {
+              return _flitsPerCycle;
           }
 
           bool isVnetSupported(int pVnet)
@@ -192,6 +211,8 @@ class NetworkInterface : public ClockedObject, public Consumer
 
           int _routerID;
           uint32_t _bitWidth;
+          uint32_t _flitBitWidth;
+          uint32_t _flitsPerCycle;
     };
 
     class InputPort
@@ -205,6 +226,8 @@ class NetworkInterface : public ClockedObject, public Consumer
               _inNetLink = inLink;
               _outCreditLink = creditLink;
               _bitWidth = inLink->bitWidth;
+              _flitBitWidth = inLink->flitBitWidth();
+              _flitsPerCycle = inLink->flitsPerCycle();
           }
 
           flitBuffer *
@@ -250,6 +273,16 @@ class NetworkInterface : public ClockedObject, public Consumer
               return _bitWidth;
           }
 
+          uint32_t flitBitWidth() const
+          {
+              return _flitBitWidth;
+          }
+
+          uint32_t flitsPerCycle() const
+          {
+              return _flitsPerCycle;
+          }
+
           std::string
           printVnets()
           {
@@ -271,8 +304,29 @@ class NetworkInterface : public ClockedObject, public Consumer
           NetworkLink *_inNetLink;
           CreditLink *_outCreditLink;
           uint32_t _bitWidth;
+          uint32_t _flitBitWidth;
+          uint32_t _flitsPerCycle;
     };
 
+
+    bool allVcsIdleAndCreditsFull(Tick curTime)
+    {
+        for (auto& vc : outVcState) {
+            if (!vc.isInState(IDLE_, curTime)) return false;
+            if (vc.get_credit_count() != vc.get_max_credit_count()) return false;
+        }
+        for (auto& buf : niOutVcs) {
+            if (!buf.isEmpty()) return false;
+        }
+        for (auto* oPort : outPorts) {
+            if (!oPort->outFlitQueue()->isEmpty()) return false;
+        }
+        for (auto* iPort : inPorts) {
+            if (!iPort->m_stall_queue.empty()) return false;
+            if (!iPort->outCreditQueue()->isEmpty()) return false;
+        }
+        return true;
+    }
 
     // Reset all NI state (VCs, credits, buffers, counters) to initial values.
     // Used during network state reset between phases.
@@ -289,6 +343,7 @@ class NetworkInterface : public ClockedObject, public Consumer
         for (auto& buf : niOutVcs) {
             buf.clearAndDelete();
         }
+        initNiBitmasks();
 
         // Reset enqueue times
         for (auto& t : m_ni_out_vcs_enqueue_time) {
@@ -332,6 +387,7 @@ class NetworkInterface : public ClockedObject, public Consumer
     const NodeID m_id;
     const int m_virtual_networks;
     int m_vc_per_vnet;
+    int m_vc_use = 0;   // (1.14.27): the VCs of a virtual network it may take (0: all)
     std::vector<int> m_vc_allocator;
     std::vector<OutputPort *> outPorts;
     std::vector<InputPort *> inPorts;
@@ -343,6 +399,19 @@ class NetworkInterface : public ClockedObject, public Consumer
     // Input Flit Buffers
     // The flit buffers which will serve the Consumer
     std::vector<flitBuffer>  niOutVcs;
+    std::vector<int> m_ni_idle_count;
+    std::vector<uint64_t> m_ni_nonempty_words;
+    std::vector<uint64_t> m_ni_credit_words;
+    void initNiBitmasks()
+    {
+        const int nv = (int)niOutVcs.size();
+        m_ni_idle_count.assign(m_virtual_networks, m_vc_per_vnet);
+        m_ni_nonempty_words.assign((size_t)((nv + 63) / 64), 0ULL);
+        m_ni_credit_words.assign((size_t)((nv + 63) / 64), ~0ULL);
+        if (nv > 0 && (nv & 63) != 0) {
+            m_ni_credit_words.back() = (1ULL << (nv & 63)) - 1;
+        }
+    }
     /* On-demand wakeup bodies (see NetworkInterface::wakeup): the previous wakeup changed nothing */
     uint64_t m_sends = 0;           // flits handed to an output link (scheduleFlit)
     bool sameAsLast_ = false;

@@ -48,6 +48,11 @@ int zsim_synthetic_traffic_ex(const char* topology, const char* routing,
                               SyntheticTrafficResult* outResult);
 // (1.12.233): the synthetic network's buffers at each link's credit round trip (on) or at buffersPerVc (off, the default)
 void zsim_synthetic_traffic_buffers_rtt(bool on);
+void zsim_synthetic_traffic_vc_queue(bool on);   // (1.14.27): noc.vc_reuse: queue
+// (1.14.27): synthetic.pattern: schedule: the transfers of a file, phase by phase, through the detailed network. Returns 0 when every byte arrived.
+int zsim_schedule_traffic(const char* scheduleFile, const char* topology, const char* routing, const char* topologyFile,
+                          uint32_t rows, uint32_t cols, uint32_t routerLat, uint32_t linkLat,
+                          uint32_t vcsPerVnet, uint32_t buffersPerVc, double clockMhz, uint32_t flitSizeBits);
 #endif
 
 #endif

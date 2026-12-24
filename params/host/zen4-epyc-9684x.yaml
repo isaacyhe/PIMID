@@ -7,7 +7,7 @@
 # frequency_mhz 3700: the processor's maximum boost clock (AMD product page for the EPYC 9684X: base 2.55 GHz, boost up
 #   to 3.7 GHz); one busy core runs there (Chips and Cheese, "Genoa-X: Server V-Cache Round 2": "a very stable clock
 #   speed of 3.7GHz").
-# l3_kb 98304: the L3 one core shares, that of its core complex: 32 MB plus 64 MB of stacked 3D V-Cache per die, 96 MB
+# l3_kb 98304: the size of one L3, the one a core shares, that of its core complex: 32 MB plus 64 MB of stacked 3D V-Cache per die, 96 MB
 #   (AMD product page: 1152 MB of L3 over 12 dies). The simulator builds a power-of-two number of sets: at 96 MB that
 #   is 12 or 24 ways, and the run builds 12 (the nearest to the 16 below) and says so.
 # l1d 32 KB, 8-way, 4 cycles: AMD, "AMD Ryzen Processor Software Optimization", GDC 2024 (Zen 4: 32 KB 8-way data
@@ -20,7 +20,14 @@
 #   2023, as reported by Chips and Cheese, Genoa-X article): 54 cycles at 3.7 GHz = 14.6 ns. AMD fills the L3 only with
 #   lines evicted from the L2 (Chips and Cheese, Zen 4 Part 2: a victim cache), which is the record's non-inclusive L3.
 #   slice_kb 12288 is the 96 MB shared by the complex's 8 cores, per core; it applies only when a configuration builds
-#   the L3 per core (this preset gives the total).
+#   the L3 per core (this preset gives the size of one L3).
+# l3 cores_per_group 8: the 8 cores of a core complex die share its L3, and a processor has one such L3 per die (AMD product
+#   page: 96 cores on 12 dies; the Linux cache topology of a 9684X: 12 groups of 8 cores, 98,304 KB each). A host with more
+#   than 8 cores gets one 96 MB L3 per 8 cores.
+# l3 other_group_ns 52.6: what a line held by another die takes longer than one from the own L3: measured on an EPYC 9684X
+#   at 3.68 GHz with a pointer chase on 2 MB pages: 70.2 ns through 16 MB that a core of another die has just written, less
+#   17.6 ns through 16 MB in the own L3. A clean line comes from the other die's L3 too (48 MB another die has just read:
+#   74.5 ns; memory: 105.8 ns).
 # system_mode (read only with os: linux; handed to the plugin's os record fields as PIMID_SYS_* variables):
 #   tlb: the L1 data TLB has 72 entries, fully associative (1 set x 72 ways), and the L2 TLB 3072, 24-way (128 sets x 24
 #     ways) (Chips and Cheese, Zen 4 Part 2: "Zen 4 increases the L1 DTLB's size from 64 entries to 72", "The L2 TLB sees
@@ -35,7 +42,7 @@ host:
   l1d: { kb: 32,   ways: 8,  load_to_use_cycles: 4 }
   l1i: { kb: 32,   ways: 8 }
   l2:  { kb: 1024, ways: 8,  load_to_use_cycles: 14 }
-  l3:  { slice_kb: 12288, ways: 16, load_to_use_ns: 14.6, inclusion: non-inclusive }
+  l3:  { slice_kb: 12288, ways: 16, load_to_use_ns: 14.6, inclusion: non-inclusive, cores_per_group: 8, other_group_ns: 52.6 }
 system_mode:
   tlb: { l1_sets: 1, l1_ways: 72, l2_sets: 128, l2_ways: 24 }
   user_instruction_cycles: { iret: 132, xsave: 189, xrstor: 443, verw: 8 }

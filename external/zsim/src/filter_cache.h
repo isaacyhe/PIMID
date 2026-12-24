@@ -83,6 +83,14 @@ class FilterCache : public Cache {
             srcId = id;
         }
 
+        uint32_t getSourceId() const {
+            return srcId;
+        }
+
+        Address toLineAddr(Address vAddr) const {
+            return procMask | (vAddr >> lineBits);
+        }
+
         void setFlags(uint32_t flags) {
             reqFlags = flags;
         }
@@ -146,6 +154,14 @@ class FilterCache : public Cache {
          * access to tell a line request to the next level from a hit in the filter (a line still on its way included) */
         uint64_t nReplace = 0;
         uint64_t replaceCount() const { return nReplace; }
+        /* (1.14.27) a software prefetch: a load's request, marked so that no core waits for its record */
+        uint64_t prefetch(Address vAddr, uint64_t curCycle) {
+            const uint32_t f = reqFlags;
+            reqFlags = f | MemReq::PF_TRAFFIC;
+            const uint64_t r = load(vAddr, curCycle);
+            reqFlags = f;
+            return r;
+        }
         uint64_t replace(Address vLineAddr, uint32_t idx, bool isLoad, uint64_t curCycle) {
             nReplace++;
             Address pLineAddr = procMask | vLineAddr;
@@ -174,7 +190,8 @@ class FilterCache : public Cache {
             Cache::startInvalidate();  // grabs cache's downLock
             futex_lock(&filterLock);
             uint32_t idx = req.lineAddr & setMask; //works because of how virtual<->physical is done...
-            if ((filterArray[idx].rdAddr | procMask) == req.lineAddr) { //FIXME: If another process calls invalidate(), procMask will not match even though we may be doing a capacity-induced invalidation!
+            if (((filterArray[idx].rdAddr | procMask) == req.lineAddr) ||
+                ((filterArray[idx].wrAddr | procMask) == req.lineAddr)) { //FIXME: If another process calls invalidate(), procMask will not match even though we may be doing a capacity-induced invalidation!
                 filterArray[idx].wrAddr = -1L;
                 filterArray[idx].rdAddr = -1L;
             }
@@ -250,6 +267,40 @@ class FilterCache : public Cache {
             for (uint32_t i = 0; i < numSets; i++) filterArray[i].wrAddr = -1L;
             futex_unlock(&filterLock);
             return cleaned;
+        }
+
+        void cleanLine(Address lineAddr, bool* dirty) override {
+            bool cacheDirty = false;
+            Cache::cleanLine(lineAddr, &cacheDirty);
+            bool filterDirty = false;
+            futex_lock(&filterLock);
+            uint32_t idx = lineAddr & setMask;
+            if ((filterArray[idx].wrAddr | procMask) == lineAddr) {
+                filterArray[idx].wrAddr = -1L;
+                filterDirty = true;
+            }
+            futex_unlock(&filterLock);
+            if (dirty) *dirty = cacheDirty || filterDirty;
+        }
+
+        bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* found, bool* modified, bool suppressWriteback = false) override {
+            bool cacheFound = false;
+            bool cacheMod = false;
+            Cache::flushLine(lineAddr, invalidate, cycle, srcId, &cacheFound, &cacheMod, suppressWriteback);
+            bool filterDirty = false;
+            futex_lock(&filterLock);
+            uint32_t idx = lineAddr & setMask;
+            if (((filterArray[idx].rdAddr | procMask) == lineAddr) ||
+                ((filterArray[idx].wrAddr | procMask) == lineAddr)) {
+                if ((filterArray[idx].wrAddr | procMask) == lineAddr) filterDirty = true;
+                filterArray[idx].wrAddr = -1L;
+                if (invalidate) filterArray[idx].rdAddr = -1L;
+            }
+            futex_unlock(&filterLock);
+            if (found) *found = cacheFound;
+            if (modified) *modified = cacheMod || filterDirty;
+            return cacheFound;
         }
 };
 

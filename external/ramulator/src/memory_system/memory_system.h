@@ -93,7 +93,12 @@ class IMemorySystem : public TopLevel<IMemorySystem> {
     virtual bool pimid_cmd_totals(uint64_t& /*activates*/) { return false; };
     virtual bool pimid_chip_totals(uint64_t& /*shadowActs*/, uint64_t& /*caWaits*/, uint64_t& /*caCmds*/, uint64_t& /*caActs*/) { return false; };
     virtual bool pimid_hdb_totals(uint64_t& /*cmds*/, uint64_t& /*burstClocks*/) { return false; };   // PIMID (1.12.169): host data bus
+    virtual bool pimid_refresh_totals(std::array<uint64_t, 10>& /*v*/) { return false; };   // PIMID (1.14.27): refreshes against requests
     virtual bool pimid_hdb_arb_totals(std::array<uint64_t, 12>& /*v*/) { return false; };   // PIMID (1.14.26): host/PE arbitration counters
+    virtual bool pimid_timetable(const std::vector<std::array<double, 2>>& /*phases*/, int /*policy*/, int64_t /*startClocks*/) { return false; }   // PIMID (1.14.27): see IDRAMController
+    virtual bool pimid_timetable_totals(std::vector<std::array<int64_t, 13>>& /*perChannel*/) { return false; }
+    virtual bool pimid_relay_state(uint64_t /*addr*/, int /*bursts*/, std::function<void()> /*cb*/) { return false; }   // PIMID (1.14.27): see IDRAMController
+    virtual bool pimid_relay_totals(std::array<uint64_t, 5>& /*v*/) { return false; }
     virtual bool pimid_col_probe(std::array<int64_t, 8>& /*v*/) { return false; };   // PIMID (1.14.22): the column-command probe
     virtual bool pimid_win_totals(uint64_t& /*probed*/, uint64_t& /*kept*/, uint64_t& /*acts*/, uint64_t& /*cycles*/,
                                   uint64_t& /*maxd*/, uint64_t& /*brk*/) { return false; };   // PIMID (1.12.273): the activation window

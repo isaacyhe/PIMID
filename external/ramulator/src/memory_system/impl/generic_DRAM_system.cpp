@@ -113,6 +113,31 @@ class GenericDRAMSystem final : public IMemorySystem, public Implementation {
       for (auto controller : m_controllers) controller->pimid_hdb_totals(cmds, burstClocks);
       return true;
     }
+    bool pimid_refresh_totals(std::array<uint64_t, 10>& v) override {   // PIMID (1.14.27)
+      for (auto controller : m_controllers) controller->pimid_refresh_totals(v);
+      return true;
+    }
+    bool pimid_timetable(const std::vector<std::array<double, 2>>& phases, int policy, int64_t startClocks) override {   // PIMID (1.14.27)
+      bool ok = !m_controllers.empty();
+      for (auto controller : m_controllers) ok = controller->pimid_timetable(phases, policy, startClocks) && ok;
+      return ok;
+    }
+    bool pimid_relay_state(uint64_t addr, int bursts, std::function<void()> cb) override {   // PIMID (1.14.27)
+      if (!m_dram || !m_addr_mapper) return false;
+      Request req((Addr_t)addr, Request::Type::Read);
+      m_addr_mapper->apply(req);
+      const int ch = req.addr_vec.empty() ? -1 : req.addr_vec[0];
+      return ch >= 0 && ch < (int)m_controllers.size() && m_controllers[(size_t)ch]->pimid_relay_state(req.addr_vec, bursts, cb);
+    }
+    bool pimid_relay_totals(std::array<uint64_t, 5>& v) override {
+      v.fill(0);
+      for (auto controller : m_controllers) controller->pimid_relay_totals(v);
+      return true;
+    }
+    bool pimid_timetable_totals(std::vector<std::array<int64_t, 13>>& v) override {
+      for (auto controller : m_controllers) { std::array<int64_t, 13> a{}; if (controller->pimid_timetable_totals(a)) v.push_back(a); }
+      return !v.empty();
+    }
     bool pimid_hdb_arb_totals(std::array<uint64_t, 12>& v) override {   // PIMID (1.14.26): host/PE arbitration counters
       v.fill(0);
       for (auto controller : m_controllers) controller->pimid_hdb_arb_totals(v);

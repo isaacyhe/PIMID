@@ -32,6 +32,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_ROUTER_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_ROUTER_HH__
 
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -158,6 +159,9 @@ class Router : public BasicRouter, public Consumer
     // Used during network state reset between phases.
     void resetState();
 
+    void setFlitArriveObserver(std::function<void(int, flit*)> cb) { m_flit_observer = std::move(cb); }
+    void notifyFlitArrive(flit* f) { if (m_flit_observer) m_flit_observer(m_id, f); }
+
   private:
     Cycles m_latency;
     uint32_t m_virtual_networks, m_vc_per_vnet, m_num_vcs;
@@ -184,6 +188,7 @@ class Router : public BasicRouter, public Consumer
     statistics::Scalar m_sw_output_arbiter_activity;
 
     statistics::Scalar m_crossbar_activity;
+    std::function<void(int, flit*)> m_flit_observer;
 };
 
 } // namespace garnet

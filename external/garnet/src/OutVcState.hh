@@ -49,6 +49,7 @@ class OutVcState
     OutVcState(int id, GarnetNetwork *network_ptr, uint32_t consumerVcs);
 
     int get_credit_count()          { return m_credit_count; }
+    int get_max_credit_count() const { return m_max_credit_count; }
     VC_state_type getState() const  { return m_vc_state; }
     Tick getStateTime() const       { return m_time; }
     inline bool has_credit()       { return (m_credit_count > 0); }

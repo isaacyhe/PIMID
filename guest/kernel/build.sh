@@ -160,7 +160,7 @@ else
   "${MK[@]}" -C "$KSRC" O="$KOBJ" olddefconfig
   if ! cmp -s "$CONFIG" "$KOBJ/.config"; then
     echo "build.sh: olddefconfig changed $(basename "$CONFIG") with this toolchain:" >&2
-    diff "$CONFIG" "$KOBJ/.config" | sed 's/^/  /' | head -20 >&2
+    diff "$CONFIG" "$KOBJ/.config" | sed 's/^/  /' | head -20 >&2 || true   # diff ends with 1 when they differ: no error here
     if [ $ALLOW_TC = 0 ]; then
       echo "build.sh: the recorded toolchain is in $(basename "$CONFIG") (CONFIG_CC_VERSION_TEXT); use it, or pass --allow-toolchain-mismatch" >&2
       exit 1

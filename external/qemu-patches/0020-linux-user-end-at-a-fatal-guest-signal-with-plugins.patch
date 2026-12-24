@@ -1,0 +1,60 @@
+PIMID: end the process at once when the guest dies by a signal while a plugin is loaded
+
+When a guest thread aborts or has a memory fault the guest does not handle,
+QEMU's dump_core_and_abort() first stops all other vCPUs to write a core file
+and then runs the plugins' exit hook; both wait until every other vCPU has left
+its translation block. PIMID's plugin schedules the vCPUs: at a phase's end
+they wait inside its callbacks until every thread has arrived, the dying one
+included. The two waits blocked each other, and the run hung instead of ending
+with an error (a message-passing rank that aborts; an OpenMP thread that does
+while the others compute).
+
+With this patch, and a plugin that watches translation blocks loaded, QEMU
+prints its "uncaught target signal" line and ends by that signal at once,
+without a core file and without the plugin's exit hook. PIMID reports the run as
+void. Without a plugin nothing changes; a signal the guest handles is delivered
+as before.
+
+Applies to QEMU v11.1.2 (PIMID 1.14.27). Apply inside external/qemu, after 0019:
+    git apply ../qemu-patches/0020-linux-user-end-at-a-fatal-guest-signal-with-plugins.patch
+
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -38,6 +38,9 @@
+ #include "user/safe-syscall.h"
+ #include "user/signal.h"
+ #include "tcg/tcg.h"
++#ifdef CONFIG_PLUGIN
++#include "qemu/plugin.h"
++#endif
+ 
+ /* target_siginfo_t must fit in gdbstub's siginfo save area. */
+ QEMU_BUILD_BUG_ON(sizeof(target_siginfo_t) > MAX_SIGINFO_LENGTH);
+@@ -825,6 +828,26 @@
+         host_sig = target_to_host_signal(target_sig);
+     }
+     trace_user_dump_core_and_abort(env, target_sig, host_sig);
++
++#ifdef CONFIG_PLUGIN
++    /*
++     * PIMID: both stop_all_tasks() and preexit_cleanup() wait until every
++     * other vCPU has left its block. With a plugin that schedules the vCPUs
++     * they wait inside its callbacks for this one, so the process never ended.
++     * The run is void: end the process by the signal at once.
++     */
++    if (cpu->plugin_state &&
++        test_bit(QEMU_PLUGIN_EV_VCPU_TB_TRANS, cpu->plugin_state->event_mask)) {
++        struct rlimit nocore;
++        if (getrlimit(RLIMIT_CORE, &nocore) == 0) {
++            nocore.rlim_cur = 0;
++            setrlimit(RLIMIT_CORE, &nocore);    /* QEMU's memory, not the guest's */
++        }
++        (void) fprintf(stderr, "qemu: uncaught target signal %d (%s) - the guest ends here\n",
++                       target_sig, strsignal(host_sig));
++        die_with_signal(host_sig);
++    }
++#endif
+     gdb_signalled(env, target_sig);
+ 
+     /* dump core if supported by target binary format */

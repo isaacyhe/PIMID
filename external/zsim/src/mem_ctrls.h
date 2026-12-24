@@ -49,6 +49,8 @@ class SimpleMemory : public MemObject {
         uint64_t lastPhase;
         double maxRequestsPerCycle;
         double smoothedPhaseAccesses;
+        double phaseLoad = 0.0;   // (1.14.27): the last measured phase's traffic over the peak, not smoothed (store_read_skip)
+        double loadSum = 0.0, loadMax = 0.0; uint64_t loadN = 0;
         uint32_t zeroLoadLatency;
         uint32_t curLatency;
 
@@ -104,6 +106,9 @@ class SimpleMemory : public MemObject {
         DqDataStats& dqData() { return dqStats; }
         /* 1.12.18: access(), telling the caller whether the replay priced it */
         uint64_t accessPriced(MemReq& req, bool* byReplay);
+        /* (1.14.27): the read of a line whose store had skipped it (store_skip.h); returns when the data is there */
+        uint64_t lateRead(Address lineAddr, uint64_t cycle, uint32_t srcId);
+        static void dumpLoad();
         /* 1.12.18: (bug 7) one coherence-flush writeback of line lineAddr
          * (controller-local, after the address split) issued at host cycle
          * `cycle` by core srcId: recorded on the replayed controller when the

@@ -1,3 +1,7 @@
+#include <deque>
+#include <functional>
+#include <map>
+#include <iostream>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +30,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
 
     float m_wr_low_watermark;
     float m_wr_high_watermark;
+    bool m_ref_holds_rank = false;   // PIMID (1.14.27)
     bool  m_is_write_mode = false;
 
     /* PIMID 1.12.17: bank-parallel mode for processing elements placed below the
@@ -92,7 +97,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       u.n++; u.last = now;
     }
     void cp_note(const Request& r, int cmd) {
-      if (!m_pimid_colprobe || (r.source_id == 1 || r.source_id == 3) || cmd < 0 || cmd >= (int)m_cp_col.size() || !m_cp_col[cmd]) return;
+      if (!m_pimid_colprobe || (r.source_id == 1 || r.source_id == 3 || r.source_id == 8) || cmd < 0 || cmd >= (int)m_cp_col.size() || !m_cp_col[cmd]) return;
       size_t f = 0, fr = 0;
       for (int l = 0; l <= (int)m_cp_radix.size() - 1; l++) {
         if (r.addr_vec[l] < 0) return;
@@ -135,11 +140,148 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     std::vector<int> m_bp_max;                   // (1.14.26): [group] max across chips
     std::vector<Clk_t> m_bp_hold_since;          // (1.14.26): [group] first clock in HOLD (-1 = not held)
     static bool pimid_is_host(const Request& r) { return r.source_id == 1 || r.source_id == 3; }
+    /* PIMID (1.14.27): a RELAY in the buffer chip of each rank (pim.relay) reads and writes the banks of its rank over the rank's own
+     * data wires, chips to buffer chip. Its requests carry source_id 8 and drive one bank of every chip in lock step, as a host request
+     * does. On those wires host and relay bursts keep the standard's same-rank column spacing and turnaround (the rules captured for the
+     * host data bus at the rank and below); the channel's bus and the rank-to-rank gap bind host bursts only, so the relays of one
+     * channel work side by side. Host first: a relay request that has not opened its row, and every further burst of its row, waits
+     * while a host request of its rank waits for service. Bursts without a bank (rl_state: the controllers' state registers) take the
+     * wires only. */
+    bool m_rl_on = false;
+    const char* m_rl_dbg = std::getenv("PIMID_RELAY_DEBUG");
+    std::vector<std::vector<std::vector<Clk_t>>> m_rl_last;   // as m_hdb_last, of the relay's column commands
+    std::vector<std::array<int, 3>> m_rl_hw;                  // by rank: host requests held [read, write, active]
+    std::vector<std::array<int, 3>> m_rl_hb;                  // by bank of a rank: the same
+    struct RlState { int left = 0; std::function<void()> cb; };
+    std::vector<std::deque<RlState>> m_rl_st;                 // by rank
+    size_t m_rl_stn = 0;
+    int m_rl_rd = -1;
+    uint64_t s_rl_rd = 0, s_rl_wr = 0, s_rl_acts = 0, s_rl_state = 0, s_rl_yields = 0;
+    static bool pimid_is_relay(const Request& r) { return r.source_id == 8; }
+    int rl_rank(const AddrVec_t& a) const { return hdb_node(m_pimid_rank_lv, a); }
+    bool rl_host_waits(int k) const { return m_rl_hw[k][2] > 0 || m_rl_hw[k][m_hdb_wm ? 1 : 0] > 0; }
+    bool rl_blocked(const Request& r) {
+      if (!m_rl_on || !pimid_is_relay(r)) return false;
+      const int k = rl_rank(r.addr_vec);
+      if (k < 0 || !rl_host_waits(k)) return false;
+      if (r.command == r.final_command) {   // its row is open: a host request that needs this bank cannot have it before the transfer has gone, so the transfer goes on
+        const int g = hdb_node(m_bank_addr_idx, r.addr_vec);
+        if (g >= 0 && g < (int)m_rl_hb.size() && (m_rl_hb[g][2] > 0 || m_rl_hb[g][m_hdb_wm ? 1 : 0] > 0)) return false;
+      }
+      s_rl_yields++;
+      return true;
+    }
+    Clk_t rl_ready_at(const AddrVec_t& a, int cmd) const {   // a relay column command
+      Clk_t t = 0;
+      for (const auto& e : m_hdb_cons[cmd]) {
+        if (e.sib || e.lvl < m_pimid_rank_lv) continue;
+        const int n = hdb_node(e.lvl, a);
+        if (n < 0) continue;
+        t = std::max(t, std::max(m_hdb_last[e.lvl][e.prev][n], m_rl_last[e.lvl][e.prev][n]) + e.val);
+      }
+      return t;
+    }
+    void rl_note(const AddrVec_t& a, int cmd) {
+      for (int l = m_pimid_rank_lv; l <= m_hdb_top; l++) {
+        auto& v = m_rl_last[l][cmd];
+        if (v.empty()) continue;
+        const int n = hdb_node(l, a);
+        if (n >= 0) v[n] = m_clk;
+      }
+    }
+    void rl_tick() {   // the bursts without a bank
+      for (int k = 0; k < (int)m_rl_st.size(); k++) {
+        if (m_rl_st[k].empty() || rl_host_waits(k)) continue;
+        Clk_t t = 0;
+        for (const auto& e : m_hdb_cons[m_rl_rd]) {
+          if (e.sib || e.lvl != m_pimid_rank_lv) continue;
+          t = std::max(t, std::max(m_hdb_last[e.lvl][e.prev][k], m_rl_last[e.lvl][e.prev][k]) + e.val);
+        }
+        if (m_clk < t) continue;
+        if (!m_rl_last[m_pimid_rank_lv][m_rl_rd].empty()) m_rl_last[m_pimid_rank_lv][m_rl_rd][k] = m_clk;
+        s_rl_state++;
+        RlState& q = m_rl_st[k].front();
+        if (--q.left <= 0) { auto cb = q.cb; m_rl_st[k].pop_front(); m_rl_stn--; if (cb) cb(); }
+      }
+    }
+    /* PIMID (1.14.27): a TIMETABLE of another user of this channel's wires (memory.dram.timetable), for example transfers
+     * between processing elements over the chips' own wires, which this controller does not time itself. It is a list of
+     * phases (clocks, and the unit: the largest piece that cannot be cut). It starts at m_tt_at, at the first clock with no
+     * host request in service. Policies: 1 observe (nothing changes; host service is counted), 2 hold (no host request
+     * starts until the table is done), 3 yield (the host goes first: the table stops at the end of its unit when a host
+     * request waits and goes on when none waits and none is in service). In service = a request's first command to the end
+     * of its data burst. Maintenance (refresh) is not held and does not stop the table. */
+    struct TtPhase { double ck, unit; };
+    std::vector<TtPhase> m_tt;
+    int m_tt_policy = 0;
+    Clk_t m_tt_at = -1, m_tt_begin = -1, m_tt_end = -1, m_tt_busy = 0, m_tt_t0 = 0;
+    bool m_tt_run = false, m_tt_closed = false, m_tt_edge = true;   // edge: the next clock starts a unit
+    size_t m_tt_ph = 0;
+    double m_tt_pos = 0, m_tt_upos = 0;   // clocks done in the phase and in the unit
+    int m_tt_open = 0;                    // host requests with a command out and their burst not yet issued
+    int m_tt_wl = 0;
+    uint64_t s_tt_ran = 0, s_tt_stopped = 0, s_tt_stops = 0, s_tt_overlap = 0, s_tt_wait0 = 0;
+    uint64_t s_tt_win_serv = 0, s_tt_all = 0, s_tt_all_serv = 0, s_tt_reqs = 0, s_tt_win_reqs = 0;
+    bool tt_waiting() const {
+      for (int b = 0; b < 3; b++) if (m_hdb_hc[b][0] + m_hdb_hc[b][1] > 0) return true;
+      return false;
+    }
+    void tt_advance() {   // one clock of the table
+      s_tt_ran++;
+      m_tt_pos += 1.0; m_tt_upos += 1.0;
+      m_tt_edge = false;
+      const double eps = 1e-6;
+      while (m_tt_ph < m_tt.size()) {
+        const TtPhase& p = m_tt[m_tt_ph];
+        if (m_tt_pos >= p.ck - eps) { m_tt_pos -= p.ck; if (m_tt_pos < 0) m_tt_pos = 0; m_tt_upos = m_tt_pos; m_tt_ph++; m_tt_edge = true; continue; }
+        if (m_tt_upos >= p.unit - eps) { m_tt_upos -= p.unit; if (m_tt_upos < 0) m_tt_upos = 0; m_tt_edge = true; continue; }
+        break;
+      }
+      if (m_tt_ph >= m_tt.size()) { m_tt_end = m_clk + 1; m_tt_run = false; m_tt_closed = false; }
+    }
+    void tt_tick() {
+      if (m_tt_policy == 0 || m_tt_at < 0 || m_clk < m_tt_at) return;
+      const bool serv = m_tt_open > 0 || m_clk < m_tt_busy;
+      s_tt_all++; if (serv) s_tt_all_serv++;
+      if (m_tt_end >= 0) { m_tt_closed = false; return; }
+      if (m_tt_begin < 0) {
+        if (m_tt_policy >= 2 && serv) { m_tt_closed = true; s_tt_wait0++; return; }
+        m_tt_begin = m_clk; m_tt_run = true; s_tt_reqs = 0;
+      }
+      if (serv) s_tt_win_serv++;
+      if (m_tt_policy == 3) {
+        if (m_tt_run) { if (m_tt_edge && tt_waiting()) { m_tt_run = false; s_tt_stops++; } }
+        else if (!serv && !tt_waiting()) m_tt_run = true;
+        if (!m_tt_run) { m_tt_closed = false; s_tt_stopped++; return; }
+      }
+      m_tt_closed = m_tt_policy >= 2;
+      if (serv) s_tt_overlap++;
+      tt_advance();
+      if (m_tt_end >= 0) { s_tt_win_reqs = s_tt_reqs; return; }
+    }
+    void tt_first(const Request& r) { if (m_tt_policy && pimid_is_host(r)) m_tt_open++; }   // the request's first command
+    void tt_last(const Request& r) {                                                        // its column command
+      if (!m_tt_policy || !pimid_is_host(r)) return;
+      m_tt_open--; s_tt_reqs++;
+      const Clk_t e = m_clk + (r.type_id == Request::Type::Write ? (Clk_t)(m_tt_wl + m_hdb_burst) : (Clk_t)m_dram->m_read_latency);
+      if (e > m_tt_busy) m_tt_busy = e;
+    }
+    std::vector<int> m_bp_rl;                    // (1.14.27): [group] relay requests that wait: the elements' bypass limit holds for them too
     void hdb_count(ReqBuffer* b, const Request& r, int d) {
+      if (m_rl_on && m_hdb_bp_on && pimid_is_relay(r) && (b == &m_read_buffer || b == &m_write_buffer || b == &m_active_buffer)) {
+        const int g = hdb_node(m_bank_addr_idx, r.addr_vec);
+        if (g >= 0 && g < m_bp_groups) m_bp_rl[g] += d;
+        return;
+      }
       if (!m_pimid_hdb || !pimid_is_host(r)) return;
       const int bi = (b == &m_read_buffer) ? 0 : (b == &m_write_buffer) ? 1 : (b == &m_active_buffer) ? 2 : -1;
       if (bi >= 0) {
         m_hdb_hc[bi][r.type_id == Request::Type::Write ? 1 : 0] += d;
+        if (m_rl_on) {   // (1.14.27)
+          const int k = rl_rank(r.addr_vec), hb = hdb_node(m_bank_addr_idx, r.addr_vec);
+          if (k >= 0) m_rl_hw[k][bi] += d;
+          if (hb >= 0 && hb < (int)m_rl_hb.size()) m_rl_hb[hb][bi] += d;
+        }
         if (m_hdb_bp_on) {
           const int g = hdb_node(m_bank_addr_idx, r.addr_vec);
           if (g >= 0 && g < m_bp_groups) m_bp_wait[g][bi] += d;
@@ -147,7 +289,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       }
     }
     bool hdb_bp_waiting(int g) const {
-      return m_bp_wait[g][2] > 0 || m_bp_wait[g][m_hdb_wm ? 1 : 0] > 0;
+      return m_bp_wait[g][2] > 0 || m_bp_wait[g][m_hdb_wm ? 1 : 0] > 0 || (m_rl_on && m_bp_rl[g] > 0);
     }
     bool hdb_bp_held(int g) const {
       return hdb_bp_waiting(g) && m_bp_max[g] >= m_hdb_bypass_limit;
@@ -210,6 +352,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
      * has opened its row (the active buffer) is exempt: it finishes, so a row is never held by a request the mode keeps
      * waiting (a held row would hold a bank-scoped precharge and, behind it, the refresh). */
     bool hdb_dir_blocked(const Request& r, bool active) const {
+      if (m_tt_closed && pimid_is_host(r)) return !active && !r.is_stat_updated;   // (1.14.27): the timetable has the wires; a request in service finishes
       return m_pimid_hdb && !active && pimid_is_host(r) && ((r.type_id == Request::Type::Write) != m_hdb_wm);
     }
     bool hdb_host(const Request& r, int cmd) const {
@@ -217,6 +360,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     }
     /* the first clock the host data bus takes command cmd of r (-1: the bus does not bind it) */
     Clk_t hdb_ready_at(const Request& r, int cmd) const {
+      if (m_rl_on && pimid_is_relay(r)) return (cmd >= 0 && cmd < (int)m_hdb_col.size() && m_hdb_col[cmd]) ? rl_ready_at(r.addr_vec, cmd) : (Clk_t)-1;   // (1.14.27)
       if (!hdb_host(r, cmd)) return (Clk_t)-1;
       const int bn = hdb_node(m_hdb_buslv, r.addr_vec);   // (1.14.22): this request's bus
       Clk_t t = (bn >= 0 && bn < (int)m_hdb_freeu.size()) ? m_hdb_freeu[bn] : 0;
@@ -228,9 +372,10 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         const int c = m_hdb_radix[e.lvl], base = (n / c) * c;   // the siblings: the other nodes under the same parent
         for (int s = base; s < base + c; s++) if (s != n && last[s] + e.val > t) t = last[s] + e.val;
       }
+      if (m_rl_on) t = std::max(t, rl_ready_at(r.addr_vec, cmd));   // (1.14.27): its rank's wires after the relay's bursts
       return t;
     }
-    bool hdb_blocks(const Request& r, int cmd) const { return hdb_host(r, cmd) && m_clk < hdb_ready_at(r, cmd); }
+    bool hdb_blocks(const Request& r, int cmd) const { return (hdb_host(r, cmd) || (m_rl_on && pimid_is_relay(r))) && m_clk < hdb_ready_at(r, cmd); }
     /* PIMID (1.12.151): LOCK-STEP host requests at the chip split. The replay sends a host request ONCE (chip 0's
      * address, source_id 1/3) and sets pimid_lockstep_chips; the controller drives every chip of the rank with it
      * as a DIMM controller does: one queue entry (buffer capacity, write-drain watermarks, scheduler), and each
@@ -964,7 +1109,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       subTimingViol += s_pum_sub_timing_viol;
     }
 
-    bool pimid_ls(const Request& r) const { return m_pimid_ls > 1 && (r.source_id == 1 || r.source_id == 3); }
+    bool pimid_ls(const Request& r) const { return m_pimid_ls > 1 && (r.source_id == 1 || r.source_id == 3 || r.source_id == 8); }   // (1.14.27): 8 = a rank's relay
     int ls_chip0(const AddrVec_t& a) const { return (a[m_pimid_rank_lv] / m_pimid_ls) * m_pimid_ls; }
     int ls_stage(int cmd) const {
       const auto& m = m_dram->m_command_meta(cmd);
@@ -1016,7 +1161,47 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       for (int c = 0; c < m_pimid_ls; c++) if (m_ls_sel[c] && pimid_close_blocked(m_ls_a[c], self)) return true;
       return false;
     }
+    /* PIMID (1.14.27): a closing maintenance command of one rank (the precharge-all before its refresh) against the LOCK-STEP host
+     * requests of the active buffer. Such a request needs its row open on every chip of the rank at once. Since 1.14.26 each
+     * chip's refresh is its own, so the precharge-all of one chip could close the row while the request was still opening
+     * another chip's, in turns and without end: no read finished, no refresh started, and the maintenance queue overflowed.
+     * The request keeps its chips; a waiting refresh lets no new request into the rank, so the refresh follows at once. */
+    bool ls_active_holds(const AddrVec_t& a) {
+      if (m_pimid_ls <= 1 || m_pimid_rank_lv < 0 || a[m_pimid_rank_lv] < 0) return false;
+      for (auto e = m_active_buffer.begin(); e != m_active_buffer.end(); ++e) {
+        if (!pimid_ls(*e)) continue;
+        m_ls_tmp = e->addr_vec; m_ls_tmp[m_pimid_rank_lv] = ls_chip0(e->addr_vec) + a[m_pimid_rank_lv] % m_pimid_ls;
+        if (pimid_same_bank(m_ls_tmp, a)) return true;
+      }
+      return false;
+    }
+    /* (1.14.27): what refreshes and requests cost each other: refreshes, the sum and the longest of their waits in the queue,
+     * times a precharge-all was held back; then rows a refresh's precharge closed under a request of the active buffer, and the
+     * clocks from there to that request's column command, for lock-step host requests, other host requests and PE requests */
+    std::array<uint64_t, 10> s_rf = {};
+    void rf_before_issue(const Request& r, bool maintenance) {
+      const auto& meta = m_dram->m_command_meta(r.command);
+      if (maintenance) {
+        if (meta.is_refreshing) {
+          if (r.arrive >= 0) { const uint64_t w = (uint64_t)(m_clk - r.arrive); s_rf[0]++; s_rf[1] += w; if (w > s_rf[2]) s_rf[2] = w; }
+        } else if (meta.is_closing && r.addr_vec[m_bank_addr_idx] == -1) {
+          for (auto e = m_active_buffer.begin(); e != m_active_buffer.end(); ++e) {
+            const bool ls = pimid_ls(*e);
+            if (ls && r.addr_vec[m_pimid_rank_lv] >= 0) {
+              m_ls_tmp = e->addr_vec; m_ls_tmp[m_pimid_rank_lv] = ls_chip0(e->addr_vec) + r.addr_vec[m_pimid_rank_lv] % m_pimid_ls;
+              if (!pimid_same_bank(m_ls_tmp, r.addr_vec)) continue;
+            } else if (!pimid_same_bank(e->addr_vec, r.addr_vec)) continue;
+            s_rf[ls ? 4 : pimid_is_host(*e) ? 6 : 8]++;
+            if (e->pimid_rf_at < 0) e->pimid_rf_at = m_clk;
+          }
+        }
+      } else if (r.pimid_rf_at >= 0 && r.command == r.final_command) {
+        s_rf[pimid_ls(r) ? 5 : pimid_is_host(r) ? 7 : 9] += (uint64_t)(m_clk - r.pimid_rf_at);
+      }
+    }
+    void pimid_refresh_totals(std::array<uint64_t, 10>& v) const override { for (int i = 0; i < 10; i++) if (i == 2) v[i] = std::max(v[i], s_rf[i]); else v[i] += s_rf[i]; }
     void pimid_count_act(int source_id, bool shadow) {   /* PIMID 1.12.18: a chip ACT of the host (1/3) past chip 0 is a "shadow" ACT */
+      if (source_id == 8) { s_pimid_activates++; s_rl_acts++; return; }   // (1.14.27): a relay's, on every chip it drives
       const int sid_ = pimid_sid(source_id);
       s_pimid_activates++; if (shadow || source_id >= 4) s_pimid_shadow_acts++;
       if (sid_ == 1) s_pimid_src_acts++;
@@ -1168,6 +1353,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     void init() override {
       m_wr_low_watermark =  param<float>("wr_low_watermark").desc("Threshold for switching back to read mode.").default_val(0.2f);
       m_wr_high_watermark = param<float>("wr_high_watermark").desc("Threshold for switching to write mode.").default_val(0.8f);
+      m_ref_holds_rank = param<bool>("pimid_refresh_holds_rank").desc("PIMID (1.14.27): a refresh that waits holds the requests of its own rank only.").default_val(false);
       m_pimid_hdb = param<bool>("pimid_host_data_bus").desc("PIMID (1.12.169): host column commands obey the shared data bus (bank-parallel mode).").default_val(false);
       m_hdb_cmds_csv = param<std::string>("pimid_host_data_bus_cmds").desc("PIMID (1.14.22): the standard's column commands the host data bus carries (comma-joined).").default_val(std::string("RD,WR,RDA,WRA"));
       m_hdb_burst_name = param<std::string>("pimid_host_data_bus_burst").desc("PIMID (1.14.22): the timing of one data burst in the standard's table (the part record's network.burst_timing).").default_val(std::string("nBL"));
@@ -1190,6 +1376,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       m_pum_parallel = param<bool>("pimid_pum_parallel").desc("PIMID (1.14.19): pim.pe.pum.subarrays: parallel -- the subarray is the unit of PuM occupancy.").default_val(false);
       m_pum_subarrays = param<int>("pimid_pum_subarrays").desc("PIMID (1.14.19): the part's subarrays per bank (the structural L0 count).").default_val(1);
       m_pimid_host_ca = param<bool>("pimid_host_ca_bus").desc("PIMID 1.12.18: host commands obey the DIMM CA bus.").default_val(false);
+      m_rl_on = param<bool>("pimid_rank_relay").desc("PIMID (1.14.27): a relay in each rank's buffer chip uses the rank's data wires (source_id 8).").default_val(false);
       m_pimid_ls = param<int>("pimid_lockstep_chips").desc("PIMID (1.12.151): chips of a rank a host request (source_id 1/3) drives in lock step (1: none).").default_val(1);
       m_scheduler = create_child_ifce<IScheduler>();
       m_refresh = create_child_ifce<IRefreshManager>();    
@@ -1299,8 +1486,19 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           m_bp_wait.assign((size_t)m_bp_groups, std::array<int, 3>{0, 0, 0});
           m_bp_counts.assign((size_t)m_bp_groups * (size_t)m_pimid_ls, 0);
           m_bp_max.assign((size_t)m_bp_groups, 0);
+          m_bp_rl.assign((size_t)m_bp_groups, 0);
           m_bp_hold_since.assign((size_t)m_bp_groups, (Clk_t)-1);
         }
+      }
+      if (m_rl_on) {   /* (1.14.27): the relays */
+        if (!m_pimid_hdb || m_pimid_ls <= 1 || !m_dram->m_commands.contains("RD"))
+          throw std::runtime_error("pimid_rank_relay: needs the host data bus and lock-step chips (a bank-level placement with per-chip banks)");
+        m_rl_rd = m_dram->m_commands("RD");
+        m_rl_last = m_hdb_last;
+        int ranks = 1; for (int k = 1; k <= m_pimid_rank_lv; k++) ranks *= m_hdb_radix[k];
+        m_rl_hw.assign((size_t)ranks, std::array<int, 3>{0, 0, 0});
+        { int nb = 1; for (int l = 1; l <= m_bank_addr_idx; l++) nb *= m_hdb_radix[l]; m_rl_hb.assign((size_t)nb, std::array<int, 3>{0, 0, 0}); }
+        m_rl_st.resize((size_t)ranks);
       }
       if (m_pimid_colprobe) {   /* (1.14.22): the PE column-command spacing probe: the bank and the rank (chip) of each column command */
         const int ncmd = (int)m_dram->m_commands.size();
@@ -1448,6 +1646,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       req.final_command = m_dram->m_request_translations(req.type_id);
 
       bool is_success = false;
+      if (req.arrive < 0) req.arrive = m_clk;   // PIMID (1.14.27): how long maintenance waits
       is_success = m_priority_buffer.enqueue(req);
       return is_success;
     }
@@ -1499,6 +1698,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           update_request_stats(req_it);
         }
         pimid_choose_autoprecharge(req_it);   // PIMID 1.12.18
+        rf_before_issue(*req_it, buffer == &m_priority_buffer);   // (1.14.27)
         cp_note(*req_it, req_it->command);   // (1.14.22): the bound probe
         pd_issued(req_it->addr_vec);   // PIMID 1.12.19
         if (m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19)
@@ -1716,6 +1916,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       AddrVec_t probe(m_dram->m_levels.size(), 0);
       m_pl_mode = (m_pimid_bank_parallel && m_bank_addr_idx >= 0 && m_dram->m_commands.contains("ACT") &&
                    m_dram->pimid_ready_at(m_dram->m_commands("ACT"), probe) != -2) ? 1 : 0;
+      if (m_rl_on && m_pl_mode == 0) throw std::runtime_error("pimid_rank_relay: the bank-parallel scheduler does not know this standard, and the plain one has no rule for the relays");
       for (int bi = 0; bi < 2; bi++) m_pb[bi].byBank.assign(m_pl_mode == 1 ? n : 0, {});
     }
     int pl_bank_flat(const AddrVec_t& a) const {
@@ -1888,6 +2089,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
           }
           if (!ls_pd_ok()) continue;
           if (hdb_dir_blocked(*it, false)) continue;   // PIMID (1.12.173): the host write drain
+          if (m_rl_on && rl_blocked(*it)) continue;    // (1.14.27): the host goes first on the rank's wires
           if (pimid_ca_host(*it) && m_clk < m_pimid_ca_free) { s_pimid_ca_waits++; continue; }
           if (m_dram->m_command_meta(it->command).is_closing && ls_close_blocked(&(*it))) continue;
         } else {
@@ -1948,9 +2150,10 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       return false;
     }
     void pimid_choose_autoprecharge(ReqBuffer::iterator& req_it) {
-      if (!m_pimid_host_autoprecharge) return;
       const int s = req_it->source_id;
-      if (!(s == 1 || s == 3 || s == 4 || s == 6)) return;
+      const bool relay = m_rl_on && s == 8;   // (1.14.27): a relay's transfer closes its row behind it, whatever the host's row policy
+      if (!m_pimid_host_autoprecharge && !relay) return;
+      if (!(s == 1 || s == 3 || s == 4 || s == 6 || relay)) return;
       if (req_it->command != req_it->final_command) return;   // not the column command yet
       if (!(m_dram->m_commands.contains("RD") && m_dram->m_commands.contains("WR") && m_dram->m_commands.contains("RDA") &&
             m_dram->m_commands.contains("WRA"))) return;   // 1.12.18: the plugin never sets the flag then; belt and braces
@@ -1968,11 +2171,21 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     /* issue req_it from buffer: the same steps as tick() step 4 */
     void pimid_issue(ReqBuffer::iterator req_it, ReqBuffer* buffer) {
       if (req_it->is_stat_updated == false) {
+        if (buffer != &m_priority_buffer) tt_first(*req_it);   // (1.14.27)
         update_request_stats(req_it);
       }
       const bool ls = pimid_ls(*req_it);
       if (ls) req_it->command = ls_group_cmd(*req_it);   // PIMID (1.12.151): the rank-wide command and the chips that take it
+      rf_before_issue(*req_it, buffer == &m_priority_buffer);   // (1.14.27)
       pimid_choose_autoprecharge(req_it);   // PIMID 1.12.18
+      if (m_rl_dbg && (pimid_is_relay(*req_it) || buffer == &m_priority_buffer || req_it->source_id == 0)) {   // PIMID_RELAY_DEBUG=lo:hi
+        static long lo = -1, hi = -1;
+        if (lo < 0) sscanf(m_rl_dbg, "%ld:%ld", &lo, &hi);
+        if ((long)m_clk >= lo && (long)m_clk < hi) {
+          std::string v; for (int x : req_it->addr_vec) v += std::to_string(x) + " ";
+          fprintf(stderr, "RLCMD %ld src %d cmd %s at %s arrive %ld\n", (long)m_clk, req_it->source_id, std::string(m_dram->m_commands(req_it->command)).c_str(), v.c_str(), (long)req_it->arrive);
+        }
+      }
       if (m_dram->m_command_meta(req_it->command).is_refreshing) {   // (1.14.19) the refresh bookkeeping
         s_pum_ref_cmds++;
         if (pum_any_held(req_it->addr_vec)) s_pum_ref_overlap++;
@@ -2011,7 +2224,13 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         s_pimid_ca_cmds++; if (m_dram->m_command_meta(req_it->command).is_opening) s_pimid_ca_acts++;   // (1.12.151): one CA slot per rank-wide command
       }
       cp_note(*req_it, req_it->command);   // (1.14.22): the bound probe
-      if (hdb_host(*req_it, req_it->command)) {
+      if (m_rl_on && pimid_is_relay(*req_it)) {   // (1.14.27): its burst takes the rank's wires
+        if (req_it->command >= 0 && req_it->command < (int)m_hdb_col.size() && m_hdb_col[req_it->command]) {
+          rl_note(req_it->addr_vec, req_it->command);
+          if (req_it->type_id == Request::Type::Write) s_rl_wr++; else s_rl_rd++;
+          if (m_hdb_bp_on) hdb_bp_reset_group(hdb_node(m_bank_addr_idx, req_it->addr_vec));
+        }
+      } else if (hdb_host(*req_it, req_it->command)) {
         { const int bn = hdb_node(m_hdb_buslv, req_it->addr_vec); if (bn >= 0 && bn < (int)m_hdb_freeu.size()) m_hdb_freeu[bn] = m_clk + m_hdb_burst; }   // (1.14.22): the request's own bus
         s_hdb_cmds++;
         if (req_it->type_id == Request::Type::Write) m_hdb_turn_wr++; else m_hdb_turn_rd++;   // (1.14.26)
@@ -2039,6 +2258,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
         }
       }   // PIMID (1.12.169): the burst takes the host data bus
       if (req_it->command == req_it->final_command) {
+        if (buffer != &m_priority_buffer) tt_last(*req_it);   // (1.14.27)
         if (req_it->type_id == Request::Type::Read) {
           req_it->depart = m_clk + m_dram->m_read_latency;
           pending.push_back(*req_it);
@@ -2062,6 +2282,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
     }
 
     void pimid_tick_bank_parallel() {
+      tt_tick();   // PIMID (1.14.27): the timetable's clock, before this clock's commands
       /* PIMID 1.12.18 (write drain): the standard
        * watermark write-drain mode, Ramulator's own set_write_mode: write mode
        * is entered when the write queue holds more than wr_high_watermark x
@@ -2076,6 +2297,7 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
        * 2/3): they all occupy the queue. Bank-parallel mode bypassed this. */
       set_write_mode();
       hdb_set_mode();   // PIMID (1.12.173): the host write drain
+      if (m_rl_stn) rl_tick();   // (1.14.27)
       hdb_bp_tick();    // PIMID (1.14.26): bypass-limit hold safety timer
       if (m_read_buffer.size() == 0 && m_write_buffer.size() == 0 && m_active_buffer.size() == 0 && m_priority_buffer.size() == 0) {
         /* PIMID (1.12.138): every queue is empty. The loop below would find nothing at its first pick and only tell the row
@@ -2134,7 +2356,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
                 for (const auto& k : blocked) if (busy || pimid_same_bank(k, it->addr_vec)) { busy = true; break; }
                 if (!busy) {
                   it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
-                  if (pimid_ready(it->command, it->addr_vec)) { rankIt = it; rankReady = true; }
+                  if (pimid_ready(it->command, it->addr_vec)) {
+                    const bool held = m_dram->m_command_meta(it->command).is_closing && ls_active_holds(it->addr_vec);   // (1.14.27)
+                    if (held) s_rf[3]++;
+                    if (!held) { rankIt = it; rankReady = true; }
+                  }
                 }
               }
               rankWait.push(it->addr_vec);
@@ -2224,6 +2450,22 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       }
     }
 
+    void pimid_maintenance_state(std::ostream& o) override {   // PIMID (1.14.27)
+      auto one = [&](const char* q, Request& q0) {
+        const int pre = m_dram->get_preq_command(q0.final_command, q0.addr_vec);
+        o << "[ramulator]   " << q << ": final " << m_dram->m_commands(q0.final_command) << ", next " << m_dram->m_commands(pre) << ", source " << q0.source_id << ", arrived " << q0.arrive << ", node";
+        for (size_t l = 0; l < q0.addr_vec.size(); l++) o << " " << q0.addr_vec[l];
+        o << ", ready " << (pimid_ready(pre, q0.addr_vec) ? 1 : 0) << (pimid_ls(q0) ? ", lock step" : "") << std::endl; };
+      o << "[ramulator]   clock " << m_clk << "; queues: maintenance " << m_priority_buffer.size() << ", active " << m_active_buffer.size() << ", read " << m_read_buffer.size() << ", write " << m_write_buffer.size()
+        << "; write mode " << m_is_write_mode << std::endl;
+      std::map<std::string, int> kinds; int n = 0;
+      for (auto& q0 : m_priority_buffer) { std::string k(m_dram->m_commands(q0.final_command)); for (size_t l = 0; l < q0.addr_vec.size() && l < 2; l++) k += " " + std::to_string(q0.addr_vec[l]); if (q0.addr_vec[m_bank_addr_idx] != -1) k += " one bank"; kinds[k]++; }
+      for (const auto& k : kinds) o << "[ramulator]   waiting: " << k.first << ": " << k.second << std::endl;
+      for (auto& q0 : m_priority_buffer) { if (n++ >= 24) break; one("maintenance", q0); }
+      n = 0; for (auto& q0 : m_active_buffer) { if (n++ >= 24) break; one("active", q0); }
+      n = 0; for (auto& q0 : m_read_buffer) { if (n++ >= 8) break; one("read", q0); }
+      n = 0; for (auto& q0 : m_write_buffer) { if (n++ >= 8) break; one("write", q0); }
+    }
     /**
      * @brief    Helper function to check if a request is hitting an open row
      * @details
@@ -2324,6 +2566,29 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
       uint64_t c = s_pimid_pd_cycles;
       for (size_t u = 0; u < m_pd_in.size(); u++) if (m_pd_in[u]) c += (uint64_t)(m_clk - m_pd_since[u]);
       pdUnitCycles += c; units += m_pd_in.size(); exits += s_pimid_pd_exits;
+    }
+    bool pimid_relay_state(const AddrVec_t& a, int bursts, std::function<void()> cb) override {   // PIMID (1.14.27)
+      const int k = m_rl_on ? rl_rank(a) : -1;
+      if (k < 0 || bursts <= 0) return false;
+      m_rl_st[k].push_back(RlState{bursts, cb}); m_rl_stn++;
+      return true;
+    }
+    void pimid_relay_totals(std::array<uint64_t, 5>& v) const override { v[0] += s_rl_rd; v[1] += s_rl_wr; v[2] += s_rl_acts; v[3] += s_rl_state; v[4] += s_rl_yields; }
+    bool pimid_timetable(const std::vector<std::array<double, 2>>& phases, int policy, int64_t startClocks) override {   // PIMID (1.14.27)
+      if (!m_pimid_bank_parallel || !m_pimid_hdb) return false;
+      m_tt.clear();
+      for (const auto& p : phases) m_tt.push_back({p[0], p[1]});
+      m_tt_policy = policy; m_tt_t0 = m_clk; m_tt_at = m_clk + (Clk_t)startClocks;
+      m_tt_wl = m_dram->pimid_timing("nCWL"); if (m_tt_wl < 0) m_tt_wl = 0;
+      m_tt_begin = m_tt_end = -1; m_tt_run = m_tt_closed = false; m_tt_edge = true; m_tt_ph = 0; m_tt_pos = m_tt_upos = 0;
+      return true;
+    }
+    bool pimid_timetable_totals(std::array<int64_t, 13>& v) const override {
+      if (!m_tt_policy) return false;
+      const auto rel = [&](Clk_t t) { return t < 0 ? (int64_t)-1 : (int64_t)(t - m_tt_t0); };
+      v = {rel(m_tt_at), rel(m_tt_begin), rel(m_tt_end), (int64_t)s_tt_ran, (int64_t)s_tt_stopped, (int64_t)s_tt_stops, (int64_t)s_tt_overlap, (int64_t)s_tt_wait0,
+           (int64_t)s_tt_win_serv, (int64_t)s_tt_all, (int64_t)s_tt_all_serv, (int64_t)(m_tt_end >= 0 ? s_tt_win_reqs : s_tt_reqs), (int64_t)m_tt_ph};
+      return true;
     }
     void pimid_hdb_totals(uint64_t& cmds, uint64_t& burstClocks) const override {   // PIMID (1.12.169): the host data bus
       cmds += s_hdb_cmds; burstClocks += s_hdb_cmds * (uint64_t)m_hdb_burst;
@@ -2503,7 +2768,23 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
             /* (1.14.19) leave the refresh queued; serve other traffic */
           } else {
             request_found = pimid_ready(req_it->command, req_it->addr_vec);
-            if (!request_found) return false;
+            if (!request_found && !(m_ref_holds_rank && req_it->addr_vec.size() > 1 && req_it->addr_vec[1] >= 0)) return false;
+            if (!request_found) {
+              /* PIMID (1.14.27): the refresh waits for its rank's banks; the other ranks go on, ready requests first, then
+               * the oldest (the scheduler's own rule) */
+              const int held = req_it->addr_vec[1];
+              set_write_mode();
+              auto& buffer = m_is_write_mode ? m_write_buffer : m_read_buffer;
+              auto best = buffer.end();
+              for (auto it = buffer.begin(); it != buffer.end(); ++it) {
+                if (it->addr_vec[1] == held) continue;
+                it->command = m_dram->get_preq_command(it->final_command, it->addr_vec);
+                if (!pimid_ready(it->command, it->addr_vec)) continue;
+                if (best == buffer.end() || it->arrive < best->arrive) best = it;
+              }
+              if (best == buffer.end()) return false;
+              req_it = best; req_buffer = &buffer; request_found = true;
+            }
           }
         }
 

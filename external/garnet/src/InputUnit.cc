@@ -61,6 +61,10 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
     for (int i=0; i < m_num_vcs; i++) {
         virtualChannels.emplace_back();
     }
+    m_packet_open.assign((size_t)m_num_vcs, 0);
+    m_nonempty_words.assign((size_t)((m_num_vcs + 63) / 64), 0ULL);
+    m_blocked_words.assign((size_t)((m_num_vcs + 63) / 64), 0ULL);
+    m_buffered_flits = 0;
 }
 
 /*
@@ -76,31 +80,40 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
 void
 InputUnit::wakeup()
 {
-    flit *t_flit;
-    if (m_in_link->isReady(curTick())) {
-
-        t_flit = m_in_link->consumeLink();
+    const uint32_t k_in = m_in_link->flitsPerCycle();
+    for (uint32_t n = 0; n < k_in && m_in_link->isReady(curTick()); ++n) {
+        flit *t_flit = m_in_link->consumeLink();
         DPRINTF(RubyNetwork, "Router[%d] Consuming:%s Width: %d Flit:%s\n",
         m_router->get_id(), m_in_link->name(),
         m_router->getBitWidth(), *t_flit);
         assert(t_flit->m_width == m_router->getBitWidth());
+        m_router->notifyFlitArrive(t_flit);
         int vc = t_flit->get_vc();
         t_flit->increment_hops(); // for stats
+        {   // (1.14.27): a packet's flits are together in its VC; anything else is an error of the network model, and the run must not go on
+            const auto ty = t_flit->get_type();
+            const bool first = (ty == HEAD_ || ty == HEAD_TAIL_);
+            fatal_if(first == (m_packet_open[(size_t)vc] != 0), "router %d, input %d, virtual channel %d: %s\n", m_router->get_id(), m_id, vc,
+                     first ? "a packet began inside another one" : "a flit without its packet's first flit");
+            m_packet_open[(size_t)vc] = (ty == HEAD_ || ty == BODY_) ? 1 : 0;
+        }
 
         if ((t_flit->get_type() == HEAD_) ||
             (t_flit->get_type() == HEAD_TAIL_)) {
 
-            assert(virtualChannels[vc].get_state() == IDLE_);
-            set_vc_active(vc, curTick());
+            assert(g_vcQueue || virtualChannels[vc].get_state() == IDLE_);
+            if (virtualChannels[vc].get_state() == IDLE_) {   // else (g_vcQueue) behind another packet: routed when it reaches the front
+                set_vc_active(vc, curTick());
 
-            // Route computation for this vc
-            int outport = m_router->route_compute(t_flit->get_route(),
-                m_id, m_direction);
+                // Route computation for this vc
+                int outport = m_router->route_compute(t_flit->get_route(),
+                    m_id, m_direction);
 
-            // Update output port in VC
-            // All flits in this packet will use this output port
-            // The output port field in the flit is updated after it wins SA
-            grant_outport(vc, outport);
+                // Update output port in VC
+                // All flits in this packet will use this output port
+                // The output port field in the flit is updated after it wins SA
+                grant_outport(vc, outport);
+            }
 
         } else {
             assert(virtualChannels[vc].get_state() == ACTIVE_);
@@ -109,6 +122,10 @@ InputUnit::wakeup()
 
         // Buffer the flit
         virtualChannels[vc].insertFlit(t_flit);
+        const uint64_t bit = 1ULL << (vc & 63);
+        m_nonempty_words[vc >> 6] |= bit;
+        m_blocked_words[vc >> 6] &= ~bit;
+        ++m_buffered_flits;
 
         int vnet = vc/m_vc_per_vnet;
         // number of writes same as reads
@@ -132,11 +149,23 @@ InputUnit::wakeup()
             // Wakeup the router in that cycle to perform SA
             m_router->schedule_wakeup(Cycles(wait_time));
         }
-
-        if (m_in_link->isReady(curTick())) {
-            m_router->schedule_wakeup(Cycles(1));
-        }
     }
+
+    if (m_in_link->isReady(curTick())) {
+        m_router->schedule_wakeup(Cycles(1));
+    }
+}
+
+void
+InputUnit::packetLeft(int vc, Tick curTime)
+{
+    flit *next = g_vcQueue ? virtualChannels[vc].peekHead() : nullptr;
+    assert(g_vcQueue || !isReady(vc, curTime));
+    set_vc_idle(vc, curTime);
+    if (!next) return;
+    assert(next->get_type() == HEAD_ || next->get_type() == HEAD_TAIL_);
+    set_vc_active(vc, curTime);
+    grant_outport(vc, m_router->route_compute(next->get_route(), m_id, m_direction));
 }
 
 // Send a credit back to upstream router for this VC.

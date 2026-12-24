@@ -57,6 +57,7 @@ OutputUnit::OutputUnit(int id, PortDirection direction, Router *router,
     for (int i = 0; i < m_num_vcs; i++) {
         outVcState.emplace_back(i, m_router->get_net_ptr(), consumerVcs);
     }
+    initIdleMask();
 }
 
 void
@@ -99,12 +100,7 @@ bool
 OutputUnit::has_free_vc(int vnet)
 {
     int vc_base = vnet*m_vc_per_vnet;
-    for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
-        if (is_vc_idle(vc, curTick()))
-            return true;
-    }
-
-    return false;
+    return findFirstIdleInRange(vc_base, vc_base + m_vc_per_vnet) != -1;
 }
 
 // Assign a free output VC to the winner of Switch Allocation
@@ -112,38 +108,29 @@ int
 OutputUnit::select_free_vc(int vnet)
 {
     int vc_base = vnet*m_vc_per_vnet;
-    for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
-        if (is_vc_idle(vc, curTick())) {
-            outVcState[vc].setState(ACTIVE_, curTick());
-            return vc;
-        }
+    int vc = findFirstIdleInRange(vc_base, vc_base + m_vc_per_vnet);
+    if (vc != -1) {
+        set_vc_state(ACTIVE_, vc, curTick());
     }
-
-    return -1;
+    return vc;
 }
 
 // Dateline support: check if any VC in [vc_lo, vc_hi) is idle
 bool
 OutputUnit::has_free_vc_in_range(int vc_lo, int vc_hi)
 {
-    for (int vc = vc_lo; vc < vc_hi; vc++) {
-        if (is_vc_idle(vc, curTick()))
-            return true;
-    }
-    return false;
+    return findFirstIdleInRange(vc_lo, vc_hi) != -1;
 }
 
 // Dateline support: select a free VC in [vc_lo, vc_hi)
 int
 OutputUnit::select_free_vc_in_range(int vc_lo, int vc_hi)
 {
-    for (int vc = vc_lo; vc < vc_hi; vc++) {
-        if (is_vc_idle(vc, curTick())) {
-            outVcState[vc].setState(ACTIVE_, curTick());
-            return vc;
-        }
+    int vc = findFirstIdleInRange(vc_lo, vc_hi);
+    if (vc != -1) {
+        set_vc_state(ACTIVE_, vc, curTick());
     }
-    return -1;
+    return vc;
 }
 
 /*
@@ -157,18 +144,24 @@ OutputUnit::select_free_vc_in_range(int vc_lo, int vc_hi)
 void
 OutputUnit::wakeup()
 {
-    if (m_credit_link->isReady(curTick())) {
+    const uint32_t k_out = m_credit_link->flitsPerCycle();
+    for (uint32_t n = 0; n < k_out && m_credit_link->isReady(curTick()); ++n) {
         Credit *t_credit = (Credit*) m_credit_link->consumeLink();
         increment_credit(t_credit->get_vc());
+        m_last_credit_tick = curTick();
 
-        if (t_credit->is_free_signal())
+        if (g_vcQueue) {
+            if (outVcState[t_credit->get_vc()].getState() == IDLE_) m_freed = true;
+        } else if (t_credit->is_free_signal()) {
             set_vc_state(IDLE_, t_credit->get_vc(), curTick());
+            m_last_free_tick = curTick();
+        }
 
         delete t_credit;
+    }
 
-        if (m_credit_link->isReady(curTick())) {
-            scheduleEvent(Cycles(1));
-        }
+    if (m_credit_link->isReady(curTick())) {
+        scheduleEvent(Cycles(1));
     }
 }
 

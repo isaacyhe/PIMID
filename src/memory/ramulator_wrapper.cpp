@@ -98,7 +98,7 @@ int RamulatorWrapper::runDdr5GradeMTs() {   // 1.12.18
 
 void RamulatorWrapper::setRunWideKnobs(const std::string& device_width, int ddr5_grade_mtps,
                                        int temperature_k, double termination_pj_per_bit) {
-    if (ddr5_grade_mtps != 0 && ddr5_grade_mtps != 3200 && ddr5_grade_mtps != 4800 && ddr5_grade_mtps != 5600) {   // 1.11.101: 0 = unset, the record's grade
+    if (ddr5_grade_mtps != 0 && ddr5_grade_mtps != 3200 && ddr5_grade_mtps != 4000 && ddr5_grade_mtps != 4800 && ddr5_grade_mtps != 5600) {   // 1.11.101: 0 = unset, the record's grade
         // Same refusal as setDdr5SpeedGrade(): the grade names a part this tree holds.
         RamulatorWrapper probe("", "DDR5");
         probe.setDdr5SpeedGrade(ddr5_grade_mtps);   // prints the FATAL and exits 2
@@ -331,6 +331,56 @@ int RamulatorWrapper::effectiveDdr5GradeMTs() const {
     return gradeOfTimingName(pimid::params::dramPartRecord("DDR5").timing_preset);
 }
 
+/* (1.14.27) memory.dram.timing_clocks: a list of name = clocks. */
+std::vector<std::pair<std::string, int>> RamulatorWrapper::parseTimingClocks(const std::string& list, std::string& err) {
+    std::vector<std::pair<std::string, int>> v;
+    std::stringstream ss(list);
+    std::string t;
+    err.clear();
+    while (std::getline(ss, t, ',')) {
+        t.erase(std::remove_if(t.begin(), t.end(), [](unsigned char c) { return std::isspace(c); }), t.end());
+        const size_t q = t.find('=');
+        const std::string name = t.substr(0, q), val = q == std::string::npos ? "" : t.substr(q + 1);
+        if (name.empty() || val.empty() || val.size() > 6 || val.find_first_not_of("0123456789") != std::string::npos || std::stoi(val) < 1) {
+            err = "'" + t + "' is not name=clocks (a whole number, at least 1)";
+            return v;
+        }
+        for (const auto& e : v) if (e.first == name) { err = name + " is given twice"; return v; }
+        v.emplace_back(name, std::stoi(val));
+    }
+    if (v.empty()) err = "the list is empty";
+    return v;
+}
+
+static std::vector<std::pair<std::string, int>> timingClocksOf(const std::string& list) {
+    std::string err;
+    return list.empty() ? std::vector<std::pair<std::string, int>>() : RamulatorWrapper::parseTimingClocks(list, err);
+}
+
+std::string RamulatorWrapper::timingClocksYaml(const std::string& list, const std::string& before, const std::string& after) {
+    std::ostringstream o;
+    for (const auto& kv : timingClocksOf(list)) o << before << kv.first << ": " << kv.second << after;
+    return o.str();
+}
+
+void RamulatorWrapper::setTimingClocks(const std::string& list) {
+    if (timing_clocks_ == list) return;
+    timing_clocks_ = list;
+    resolvePresetTiming();
+    if (config_path_.empty() && !config_yaml_.empty()) parseConfiguration();
+}
+
+int RamulatorWrapper::getLiveTiming(const std::string& name) const {
+    if (ramulator_memory_system_) return Ramulator::pimid_probe::liveTiming(ramulator_memory_system_.get(), name.c_str());
+    try {
+        YAML::Node cfg = YAML::Load(config_yaml_);
+        std::shared_ptr<Ramulator::IMemorySystem> sys(Ramulator::Factory::create_memory_system(cfg));
+        return Ramulator::pimid_probe::liveTiming(sys.get(), name.c_str());
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+
 void RamulatorWrapper::resolvePresetTiming() {
     std::string dt = dram_type_;
     std::transform(dt.begin(), dt.end(), dt.begin(), ::toupper);
@@ -339,7 +389,7 @@ void RamulatorWrapper::resolvePresetTiming() {
     if (dt == "DDR5") {
         const int g = effectiveDdr5GradeMTs();
         ddr5_grade_mtps_ = g;   // the grade every downstream key (energy row, org capacity) reads
-        name = (g == 5600) ? "DDR5_5600B" : (g == 4800) ? "DDR5_4800B" : (g == 3200) ? "DDR5_3200AN" : rec.timing_preset;
+        name = (g == 5600) ? "DDR5_5600B" : (g == 4800) ? "DDR5_4800B" : (g == 4000) ? "DDR5_4000B" : (g == 3200) ? "DDR5_3200AN" : rec.timing_preset;
     }
     if (name == "DDR3_1600K") {
         /* 1.12.38: the record's default bin. DDR3.cpp timing_presets, row "DDR3_1600K":
@@ -362,6 +412,9 @@ void RamulatorWrapper::resolvePresetTiming() {
     } else if (name == "DDR5_4800B") {
         preset_timing_ = makePresetTiming("DDR5_4800B", "external/ramulator/src/dram/impl/DDR5.cpp timing_presets",
                                           4800, 8, 40, 39, 39, 77, 416, 2, /*nWTR*/ 24);
+    } else if (name == "DDR5_4000B") {   // (1.14.27)
+        preset_timing_ = makePresetTiming("DDR5_4000B", "external/ramulator/src/dram/impl/DDR5.cpp timing_presets",
+                                          4000, 8, 32, 32, 32, 64, 500, 2, /*nWTR*/ 20);
     } else if (name == "DDR5_3200AN") {
         // DDR5.cpp, row "DDR5_3200AN": nBL 8, nCL/nRCD/nRP 24, nRAS 52, tCK 625
         preset_timing_ = makePresetTiming("DDR5_3200AN", "external/ramulator/src/dram/impl/DDR5.cpp timing_presets",
@@ -393,6 +446,12 @@ void RamulatorWrapper::resolvePresetTiming() {
                      "Ramulator's or name a transcribed preset; nothing is substituted." << std::endl;
         std::exit(2);
     }
+    for (const auto& kv : timingClocksOf(timing_clocks_)) {   // (1.14.27) memory.dram.timing_clocks
+        if (kv.first == "nCL") preset_timing_.nCL = kv.second;
+        else if (kv.first == "nRCD" || kv.first == "nRCDRD") preset_timing_.nRCD = kv.second;
+        else if (kv.first == "nRP" || kv.first == "nRPpb") preset_timing_.nRP = kv.second;
+        else if (kv.first == "nRAS") preset_timing_.nRAS = kv.second;
+    }
 }
 
 void RamulatorWrapper::resolvePresetOrganization() {
@@ -406,7 +465,7 @@ void RamulatorWrapper::resolvePresetOrganization() {
         /* every grade is the 16 Gb Micron MT60B die: 4800 and 5600 are its two addenda; since (1.12.141) 3200 runs the same 16 Gb organisation, matching its row, which is derived from the 4800
          * column (until then 3200 selected the 8 Gb part, 1.11.66). */
         const int g = effectiveDdr5GradeMTs();
-        if (g == 3200 || g == 4800 || g == 5600) cap_gb = 16;
+        if (g == 3200 || g == 4000 || g == 4800 || g == 5600) cap_gb = 16;
     }
     const std::string name = (dt == "HBM2" || dt == "HBM3") ? rec.organization_preset
                            : (dt == "LPDDR5") ? rec.organization_preset   // 1.12.44: the record's (was the literal LPDDR5_8Gb_x16)
@@ -1498,12 +1557,12 @@ void RamulatorWrapper::setDdr5SpeedGrade(int mtps) {
      * pass the literal 4800, which equalled the record by coincidence; with the record at 5600 it would have
      * silently priced a 4800 run at 5600, or the default at 4800). */
     if (mtps == 0) { ddr5_grade_mtps_ = s_run_knobs_set_ ? s_run_ddr5_grade_mtps_ : 0; return; }
-    if (mtps != 3200 && mtps != 4800 && mtps != 5600) {
+    if (mtps != 3200 && mtps != 4000 && mtps != 4800 && mtps != 5600) {
         std::cerr << "[mem] FATAL: memory.dram.ddr5_speed_grade = " << mtps
-                  << " is not one of 3200 / 4800 / 5600 -- the three grades for "
+                  << " is not one of 3200 / 4000 / 4800 / 5600 -- the grades for "
                      "which this tree holds a timing bin (JESD79-5D Tables 283 / 287 "
                      "/ 289) AND a matching IDD row (Micron MT60B Rev A = 4800B, "
-                     "Rev D = 5600B; the 3200 row "
+                     "Rev D = 5600B; the 3200 and 4000 rows "
                   << (pimid::debugChecks() ? "DERIVED" : "scaled") << " from the 4800 column by data rate)."
                   << std::endl;
         std::exit(2);
@@ -1704,6 +1763,45 @@ void RamulatorWrapper::setOrganizationOverride(int bank_groups, int banks_per_gr
     }
 }
 
+void RamulatorWrapper::setChannels(int channels) {
+    if (channels < 0) {
+        std::cerr << "[config] FATAL: memory.channels = " << channels
+                  << " is not allowed; give a positive whole number." << std::endl;
+        std::exit(2);
+    }
+    if (channels > 0) {
+        std::string dt = dram_type_;
+        std::transform(dt.begin(), dt.end(), dt.begin(), ::toupper);
+        if (pimid::params::hasDramPartRecord(dt)) {
+            const pimid::params::DramPartRecord& rec = pimid::params::dramPartRecord(dt);
+            if (rec.stack_dies > 0) {
+                if (channels != rec.channels) {
+                    std::cerr << "[config] FATAL: memory.channels = " << channels
+                              << " is not allowed for " << dt
+                              << " (stacked part: " << rec.stack_dies
+                              << " dies); allowed value: " << rec.channels << "." << std::endl;
+                    std::exit(2);
+                }
+            } else if (rec.channels > 0 && (channels < rec.channels || channels % rec.channels != 0)) {
+                std::cerr << "[config] FATAL: memory.channels = " << channels
+                          << " is not allowed for " << dt
+                          << "; allowed values: whole multiples of " << rec.channels
+                          << " (" << rec.channels << ", " << (2 * rec.channels) << ", ...)." << std::endl;
+                std::exit(2);
+            }
+        }
+    }
+    if (channels_override_ == channels) return;
+    channels_override_ = channels;
+    if (config_path_.empty() && !config_yaml_.empty()) {
+        parseConfiguration();
+    }
+    applyPresetDensityToArchitecture();
+    if (config_path_.empty() && !config_yaml_.empty()) {
+        derivePresetCapacityAndBandwidth();
+    }
+}
+
 void RamulatorWrapper::setDeviceWidth(const std::string& w) {
     device_width_ = w;
     applyDeviceWidthToArchitecture();  // no-op until dram_arch_ exists
@@ -1875,7 +1973,8 @@ void RamulatorWrapper::parseConfiguration() {
                    "  DRAM:\n    impl: " + dram_impl + "\n    org:\n      preset: " + org_preset +
                    "\n      channel_width: " + cw +
                    orgOverrideYaml(dram_impl, preset_org_, "\n      ", "") +   // (1.14.26)
-                   "\n    timing:\n      preset: " + timing_preset + recordTimingOverrideYaml(dram_impl, "\n      ", "") + rfm +   // 1.12.19
+                   "\n    timing:\n      preset: " + timing_preset + recordTimingOverrideYaml(dram_impl, "\n      ", "") +
+                   timingClocksYaml(timing_clocks_, "\n      ", "") + rfm +   // 1.12.19
                    "\n  Controller:\n    impl: Generic\n" + writeDrainYaml(wr_high_, wr_low_) +   // 1.12.18 (write drain)
                    "    Scheduler:\n      impl: FRFCFS\n"
                    "    RefreshManager:\n      impl: AllBank\n"
@@ -1941,7 +2040,8 @@ void RamulatorWrapper::parseConfiguration() {
         {
             const pimid::params::DramPartRecord& rec = pimid::params::dramPartRecord(dt);
             config_yaml_ = makeConfig(dt, preset_org_.preset_name, preset_timing_.preset_name);
-            channels_ = static_cast<uint32_t>(rec.channels); ranks_per_channel_ = 1;
+            channels_ = static_cast<uint32_t>(channels_override_ > 0 ? channels_override_ : rec.channels);
+            ranks_per_channel_ = 1;
             (void)sayPresetRate;
         }
 
@@ -2137,6 +2237,10 @@ RamulatorWrapper::BusTimingCk RamulatorWrapper::getBusTiming(const std::string& 
             any = true;
             if (a != c && !turnaround_level.empty()) {   // the standard keeps this turnaround at another level (LPDDR5: the rank): the bus carries it too
                 const int t = Ramulator::pimid_probe::columnGap(sys, turnaround_level.c_str(), cmd[a], cmd[c], false);
+                if (t > b.gap[a][c]) b.gap[a][c] = t;
+            }
+            if (a == c && !switch_level.empty() && !timing_clocks_.empty()) {   // (1.14.27): two bursts of one rank also keep that rank's column spacing
+                const int t = Ramulator::pimid_probe::columnGap(sys, switch_level.c_str(), cmd[a], cmd[c], false);
                 if (t > b.gap[a][c]) b.gap[a][c] = t;
             }
             if (!switch_level.empty()) {
@@ -3184,6 +3288,7 @@ int RamulatorWrapper::getTimingCycles(const std::string& name) const {
     const bool hbm3 = p.find("HBM3") == 0, hbm2 = p.find("HBM2") == 0;
     const bool ddr5 = p.find("DDR5") == 0, ddr4 = p.find("DDR4") == 0;
     const bool lp5 = p.find("LPDDR5") == 0, gddr6 = p.find("GDDR6") == 0;
+    for (const auto& kv : timingClocksOf(timing_clocks_)) if (kv.first == name) return kv.second;   // (1.14.27)
     if (name == "nRRDS" || name == "nRRD") {
         if (hbm3) return 5;
         if (hbm2) return 4;

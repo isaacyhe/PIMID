@@ -257,6 +257,14 @@ on the PIM side only. Defaults: `flush_fixed_ns: 200`,
 channels). The footprint has no default: it is measured, and a configured
 `footprint_bytes` is refused (above).
 
+For explicit guest cache-maintenance instructions (`CLFLUSH`, `CLFLUSHOPT`,
+`CLWB`, 1.14.27), `system.hosts[].cache_flush` controls per-line host cache
+modelling (`model`, default, or `ignore`): `CLFLUSH`/`CLFLUSHOPT` invalidate the
+target line across all host cache levels and write back a modified copy once to
+host memory; `CLWB` writes back once and leaves the line clean in place. At
+exit, if at least one flush instruction executed, one summary line reports the
+per-instruction counts and how many flushed modified vs. clean lines.
+
 ### 3. Host network -- the analytic host fabric
 
 The host fabric is configured under `system.hosts[].noc`. It is analytic, one

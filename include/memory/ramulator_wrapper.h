@@ -3,6 +3,8 @@
 
 #include "common/types.h"
 #include "power/cacti_io_wrapper.h"   // CactiIOWrapper::DramTopology
+#include <vector>
+#include <utility>
 #include <string>
 #include <memory>
 #include <functional>
@@ -242,6 +244,15 @@ public:
     void setDdr5SpeedGrade(int mtps);
     /* (1.14.26): memory.organization.{bank_groups, banks_per_group} override (0 = keep preset). */
     void setOrganizationOverride(int bank_groups, int banks_per_group);
+    /* (1.14.27): memory.dram.timing_clocks, "nRRDS=7, nFAW=36": timing values of the DRAM standard in place of the preset's, in
+     * memory clocks, by the names of the standard's table in Ramulator2; "" = keep the preset. */
+    void setTimingClocks(const std::string& list);
+    static std::vector<std::pair<std::string, int>> parseTimingClocks(const std::string& list, std::string& err);
+    static std::string timingClocksYaml(const std::string& list, const std::string& before, const std::string& after);
+    /* (1.14.27): the value of one timing in the part Ramulator2 instantiates from this configuration; -1 = it has none by that name. */
+    int getLiveTiming(const std::string& name) const;
+    /* (1.14.27): memory.channels override (0 = keep part record's channels). */
+    void setChannels(int channels);
     /* (1.14.26): validate and apply org override onto a resolved base preset; false + err if invalid. */
     static bool applyOrganizationOverride(const std::string& dram_impl,
                                           PresetOrganization& org,
@@ -766,6 +777,8 @@ private:
     std::string device_width_;
     int bg_per_chip_override_ = 0;   // (1.14.26) memory.organization.bank_groups; 0 = preset
     int banks_per_bg_override_ = 0;  // (1.14.26) memory.organization.banks_per_group; 0 = preset
+    int channels_override_ = 0;      // (1.14.27) memory.channels; 0 = part record default
+    std::string timing_clocks_;      // (1.14.27) memory.dram.timing_clocks; "" = preset
     /* 1.11.59: which device width is currently STAMPED on
      * dram_arch_, in bits. 0 = the factory object's own organization. It is
      * reset to 0 wherever a fresh architecture object is built, so applying a

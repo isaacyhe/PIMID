@@ -155,6 +155,8 @@ struct Decoded {
      * emitted; the cores drain the actual QEMU-delivered accesses at serial
      * L1 throughput and classify them as expected rep traffic). */
     uint8_t  strKind;
+    uint8_t  swPf;         /* (1.14.27) a software prefetch (g_x86SwPrefetch) */
+    uint8_t  ntBytes;      /* (1.14.27) a streaming store: the bytes it writes; 0 otherwise (g_x86NtStores) */
     bool     repPrefixed;
     /* resolved register ids (SB_NONE if absent) */
     uint16_t regId;        /* ModRM.reg operand */
@@ -256,8 +258,84 @@ static inline bool decodeGroupAE(Decoded& d, bool vex, bool p66, bool pF2, bool 
     if (!kind) return false;
     d.cls = C_NOP;               /* an integer-side instruction for the mix census */
     d.fenceKind = kind;
-    d.mem = mem;                 /* the flushes and the fences touch no delivered access */
+    d.mem = mem;                 /* (1.14.27) flushes get a separate flush address callback; fences get no access */
     return true;
+}
+
+static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d);
+
+/* (1.14.27): non-zero FK_CLFLUSH/FK_CLFLUSHOPT/FK_CLWB iff `b[0..len)` is a cache flush instruction. */
+static inline uint8_t flushKindOf(const uint8_t* b, uint32_t len) {
+    Decoded d;
+    decodeOne(b, len, d);
+    return (d.fenceKind == isaprofile::FK_CLFLUSH ||
+            d.fenceKind == isaprofile::FK_CLFLUSHOPT ||
+            d.fenceKind == isaprofile::FK_CLWB) ? d.fenceKind : 0;
+}
+
+/* (1.14.27) instructions the cores time as something else, found by their bytes whatever the keys say: 1 a streaming store (MOVNTI,
+ * MOVNTPS/PD/SS/SD, MOVNTDQ, MOVNTQ and the VEX forms), 2 PREFETCHNTA/T0/T1/T2, 3 PREFETCH/PREFETCHW (0F 0D); 0 any other */
+static inline uint8_t silentKind(const uint8_t* b, uint32_t len) {
+    uint32_t i = 0; bool f2 = false, f3 = false, vex = false;
+    for (; i < len; i++) {
+        const uint8_t c = b[i];
+        if (c == 0xF2) f2 = true; else if (c == 0xF3) f3 = true;
+        else if (!(c == 0x66 || c == 0xF0 || c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65 || c == 0x67)) break;
+    }
+    if (i < len && (b[i] & 0xF0) == 0x40) i++;                                     // REX
+    if (i + 2 < len && b[i] == 0xC5) { i += 2; vex = true; }                       // map 0F
+    else if (i + 3 < len && b[i] == 0xC4 && (b[i + 1] & 0x1F) == 1) { i += 3; vex = true; }
+    else if (i + 1 < len && b[i] == 0x0F) i++;
+    else return 0;
+    if (i + 1 >= len || (b[i + 1] >> 6) == 3) return 0;                            // a memory operand
+    const uint8_t op = b[i];
+    if (op == 0x2B || op == 0xE7) return (op == 0xE7 && (f2 || f3)) ? 0 : 1;
+    if (vex) return 0;
+    if (op == 0xC3) return (f2 || f3) ? 0 : 1;
+    if (op == 0x18) return ((b[i + 1] >> 3) & 7) <= 3 ? 2 : 0;
+    return op == 0x0D ? 3 : 0;
+}
+
+/* (1.14.27) the bytes a streaming store writes (4, 8, 16, 32); 0 for any other instruction */
+static inline uint32_t ntStoreBytesOf(const uint8_t* b, uint32_t len) {
+    if (!g_x86NtStores) return 0;
+    Decoded d;
+    decodeOne(b, len, d);
+    return d.ntBytes;
+}
+
+/* (1.14.27) the operand of a software prefetch: the translator reports no access for it, so the plugin computes the address */
+struct PfEa { bool pf = false, known = false, rip = false; int8_t base = -1, index = -1; uint8_t scale = 0; int32_t disp = 0; };
+static inline PfEa swPrefetchEa(const uint8_t* b, uint32_t len) {
+    PfEa e;
+    if (!g_x86SwPrefetch) return e;
+    Decoded d;
+    decodeOne(b, len, d);
+    if (!d.swPf) return e;
+    e.pf = true;
+    uint32_t i = 0; int rex = 0; bool odd = false;   // a segment base or a 32-bit address: not followed
+    for (; i < len; i++) {
+        const uint8_t c = b[i];
+        if (c == 0x64 || c == 0x65 || c == 0x67) odd = true;
+        else if (!(c == 0x66 || c == 0xF2 || c == 0xF3 || c == 0xF0 || c == 0x2E || c == 0x36 || c == 0x3E || c == 0x26)) break;
+    }
+    if (i < len && (b[i] & 0xF0) == 0x40) rex = b[i++];
+    i += 2;                                          // 0F 18, 0F 0D
+    if (odd || i >= len) return e;
+    const uint8_t m = b[i++], mod = m >> 6, rm = m & 7;
+    bool d32 = mod == 2;
+    if (rm == 4) {
+        if (i >= len) return e;
+        const uint8_t s = b[i++];
+        const int x = ((s >> 3) & 7) | (rex & 2 ? 8 : 0);
+        if (x != 4) { e.index = (int8_t)x; e.scale = s >> 6; }
+        if ((s & 7) == 5 && mod == 0) d32 = true; else e.base = (int8_t)((s & 7) | (rex & 1 ? 8 : 0));
+    } else if (rm == 5 && mod == 0) { e.rip = true; d32 = true; }
+    else e.base = (int8_t)(rm | (rex & 1 ? 8 : 0));
+    if (d32) { if (i + 4 > len) return e; e.disp = (int32_t)((uint32_t)b[i] | (uint32_t)b[i + 1] << 8 | (uint32_t)b[i + 2] << 16 | (uint32_t)b[i + 3] << 24); }
+    else if (mod == 1) { if (i >= len) return e; e.disp = (int8_t)b[i]; }
+    e.known = true;
+    return e;
 }
 
 /* ==================================================================== *
@@ -644,6 +722,21 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
     if (map == 0x0F) {
         /* (1.14.20) the 0F AE group: fences, flushes, XSAVE/XRSTOR, LDMXCSR/STMXCSR */
         if (op == 0xAE && decodeGroupAE(d, vex, p66, pF2, pF3, memOperand, reg & 7)) return hasModrm;
+        /* (1.14.27) streaming stores: MOVNTI (0F C3), MOVNTPS and MOVNTPD (NP and 66 0F 2B; F3 and F2: MOVNTSS and
+         * MOVNTSD), MOVNTDQ (66 0F E7), MOVNTQ (NP 0F E7) and the VEX forms. Always a store: without the key they are the
+         * micro-ops of the ordinary store, so the core waits for them as for any other; only the key sets ntBytes */
+        if (memOperand) {
+            uint8_t nb = 0;
+            if (op == 0xC3 && !vex && !p66 && !pF2 && !pF3) nb = (rex & 8) ? 8 : 4;
+            else if (op == 0x2B) nb = pF3 ? 4 : pF2 ? 8 : (vexL ? 32 : 16);
+            else if (op == 0xE7 && !pF2 && !pF3) nb = p66 ? (vexL ? 32 : 16) : 8;
+            if (nb) {
+                if (op == 0xC3) { setRegIds(RF_GPR, RF_GPR); d.cls = C_MOV; }
+                else { setRegIds(RF_VEC, RF_VEC); d.cls = C_VECMOV; }
+                d.isPureMove = true; d.regIsSrc = true; d.rmIsDst = true; d.mem = MEM_STORE; d.ntBytes = g_x86NtStores ? nb : 0;
+                return hasModrm;
+            }
+        }
         /* SSE / two-byte forms. Pick register file: most of these are vector. */
         switch (op) {
             case 0x10: case 0x28: case 0x6F:  /* movss/sd/ups/upd, movaps/apd, movdqa/u : RM */
@@ -761,7 +854,9 @@ static inline bool decodeOne(const uint8_t* b, uint32_t len, Decoded& d) {
              * QEMU does not raise a memory callback for these, so NO mem uop. */
             case 0x18: case 0x19: case 0x1A: case 0x1B:
             case 0x1C: case 0x1D: case 0x1E:
-                d.cls = C_NOP; return hasModrm;
+                d.cls = C_NOP;
+                if (g_x86SwPrefetch && op == 0x18 && memOperand && (reg & 7) <= 3) d.swPf = 1;   /* (1.14.27) PREFETCHNTA, T0, T1, T2 */
+                return hasModrm;
             case 0x77:                         /* emms */
                 d.cls = C_NOP; return false;
             /* --- SSE2 packed-integer logic (cheap) --- */
@@ -1201,6 +1296,10 @@ static inline void emitFenceUops(const Decoded& d, std::vector<DynUop>& v,
 static inline void emitUops(const Decoded& d, std::vector<DynUop>& v,
                             uint32_t decCycle, uint32_t& loads, uint32_t& stores) {
     if (d.fenceKind) { emitFenceUops(d, v, decCycle, loads, stores); return; }   /* (1.14.20) */
+    if (d.swPf) {   /* (1.14.27) no delivered access belongs to it: the block's load count leaves it out */
+        pushUop(v, UOP_LOAD, d.baseId, d.indexId, SB_NONE, SB_NONE, 0, PORTS_LOAD, 0, decCycle, SB_NONE, isaprofile::LOAD, 0, false, kSwPrefetchKind);
+        return;
+    }
     ClassInfo ci = classInfo(d.cls);
     const uint8_t pcls = profileClass(d);
     const uint16_t LT = REG_LOAD_TEMP;    /* per-instruction load temp */

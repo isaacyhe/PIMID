@@ -25,7 +25,10 @@
 
 #include "mem_ctrls.h"
 #include "dram_epoch_replay.h"   // 1.12.18
+#include "store_skip.h"   // (1.14.27)
 #include "zsim.h"
+
+static SimpleMemory* s_loadMem = nullptr;   // (1.14.27): the host memory whose load store_read_skip asks for
 
 SimpleMemory::SimpleMemory(uint32_t requestSize, uint32_t megacyclesPerSecond, uint32_t megabytesPerSecond, uint32_t _zeroLoadLatency, g_string& _name)
     : zeroLoadLatency(_zeroLoadLatency), name(_name)
@@ -49,6 +52,11 @@ void SimpleMemory::updateLatency() {
     uint32_t phaseCycles = (zinfo->numPhases - lastPhase)*(zinfo->phaseLength);
     if (phaseCycles < 10000) return; //Skip with short phases
 
+    if (g_storeSkip) {   // (1.14.27)
+        phaseLoad = ((double)curPhaseAccesses / (double)phaseCycles) / maxRequestsPerCycle;
+        loadSum += phaseLoad; loadN++; if (phaseLoad > loadMax) loadMax = phaseLoad;
+        s_loadMem = this;
+    }
     smoothedPhaseAccesses =  (curPhaseAccesses*0.5) + (smoothedPhaseAccesses*0.5);
     double requestsPerCycle = smoothedPhaseAccesses/((double)phaseCycles);
     double load = requestsPerCycle/maxRequestsPerCycle;
@@ -90,6 +98,17 @@ uint64_t SimpleMemory::access(MemReq& req) {
     return accessPriced(req, nullptr);
 }
 
+uint64_t SimpleMemory::lateRead(Address lineAddr, uint64_t cycle, uint32_t srcId) {   // (1.14.27)
+    MESIState st = I;
+    MemReq req = {lineAddr, GETS, 0, &st, cycle, nullptr, I, srcId, (uint32_t)MemReq::PF_TRAFFIC};
+    return accessPriced(req, nullptr);
+}
+
+void SimpleMemory::dumpLoad() {   // (1.14.27)
+    if (s_loadMem && s_loadMem->loadN) info("Host memory traffic over its peak, by phase: mean %.3f, largest %.3f, over %llu measured phases (what store_read_skip.from_load is compared with)",
+                                            s_loadMem->loadSum / (double)s_loadMem->loadN, s_loadMem->loadMax, (unsigned long long)s_loadMem->loadN);
+}
+
 uint64_t SimpleMemory::accessPriced(MemReq& req, bool* byReplay) {
     if (byReplay) *byReplay = false;
     if (zinfo->numPhases > lastPhase) {
@@ -113,6 +132,13 @@ uint64_t SimpleMemory::accessPriced(MemReq& req, bool* byReplay) {
      * read of the guest line) need the line's own address. Identical when the
      * controller is not split. */
     const Address gLine = globalLine(req.lineAddr);
+    if (unlikely(StoreSkip::cur() != nullptr) && (req.type == GETX || (req.type == GETS && req.is(MemReq::PF_TRAFFIC)))) {   // (1.14.27): store_skip.h
+        if (StoreSkip::cur()->take(gLine, req.lineAddr, req.type == GETX, phaseLoad, this)) {
+            *req.state = (req.type == GETX) ? M : (req.is(MemReq::NOEXCL) ? S : E);
+            if (byReplay) *byReplay = true;   // nothing to add in the weave phase
+            return req.cycle;
+        }
+    }
     if (hostReplay && req.type != PUTS) {
         DramEpochReplay::setHostPrefetch(req.is(MemReq::PF_TRAFFIC));   // the record is a prefetch: no core waits for it
         const uint32_t v = hostReplay->hostAccess(hostReplayMi, gLine, req.cycle, req.srcId, req.type == PUTX);

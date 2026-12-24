@@ -75,6 +75,14 @@ static const uint8_t FUSE_MICRO = 0x01;
 static const uint8_t FUSE_MACRO = 0x02;
 static const uint8_t FUSE_STORE_UNFUSED = 0x04;
 
+/* (1.14.27) 1: the x86 decoder takes MOVNTI, MOVNTPS/PD, MOVNTDQ and MOVNTQ as stores and the host's out-of-order
+ * cores model them as streaming stores (system.hosts[].nt_stores: model). 0: decoded as ordinary stores. */
+extern uint32_t g_x86NtStores;
+/* (1.14.27) set before any translation: PREFETCHh and PREFETCHW decode as a load micro-op of the kind kSwPrefetchKind, which an out-of-order host
+ * core models (system.hosts[].sw_prefetch: model) and every other core skips. 0: no-ops, as before. */
+extern uint32_t g_x86SwPrefetch;
+static const uint8_t kSwPrefetchKind = 0x7F;
+
 struct DynBbl {
     uint64_t addr;
     uint32_t uops;

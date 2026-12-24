@@ -84,6 +84,9 @@ class DDR5 : public IDRAM, public Implementation {
        * nCCDL_WR2 Max(16nCK,10ns) -> 24 / 28; the WTR terms Max(4nCK,2.5ns)
        * -> 6 / 7 and Max(16nCK,10ns) -> 24 / 28. Fixed in nCK at every
        * speed: nBL 8, nPPD 2, nCCDS 8, nRRDS 8, nFAW 32 (1K) / 40 (2K). */
+      /* PIMID (1.14.27): DDR5-4000, B bin (32-32-32: tAA/tRCD/tRP 16.000 ns, tRAS 32, tRC 48), by the rules above at
+       * tCK 500 ps: nRAS 64, nRC 64+32, nWR 60, nRTP 15, nCCDL 10, nCCDL_WR2 20, the WTR terms 5 and 20, nRRDL 10. */
+      {"DDR5_4000B",   {4000,   8,  32,  32,   32,   64,   96,   60,   15,  30,  2,    8,     8,     30+8+5,   10,     20,    30+8+20,   8,   -1,   -1,  -1,   -1,   -1,    -1,     -1,    -1,   -1,   -1,     -1,     -1,    2,   500}},
       {"DDR5_4800B",   {4800,   8,  40,  39,   39,   77,  116,   72,   18,  38,  2,    8,     8,     38+8+6,   12,     24,    38+8+24,   8,   -1,   -1,  -1,   -1,   -1,    -1,     -1,    -1,   -1,   -1,     -1,     -1,    2,   416}},
       {"DDR5_5600B",   {5600,   8,  46,  45,   45,   90,  135,   84,   21,  44,  2,    8,     8,     44+8+7,   14,     28,    44+8+28,   8,   -1,   -1,  -1,   -1,   -1,    -1,     -1,    -1,   -1,   -1,     -1,     -1,    2,   357}},
     };
@@ -503,6 +506,7 @@ class DDR5 : public IDRAM, public Implementation {
           case 3200:  return 0;
           case 4800:  return 1;   // 1.11.66
           case 5600:  return 2;   // 1.11.66
+          case 4000:  return 3;   // PIMID (1.14.27)
           default:    return -1;
         }
       }(m_timing_vals("rate"));
@@ -514,11 +518,11 @@ class DDR5 : public IDRAM, public Implementation {
        * 0.625 ns both terms are 8 nCK. CONFIRMED-NORMATIVE -- the identity
        * floor and the standard's value coincide, and the old caveat that the
        * real part is slower is WITHDRAWN. */
-      constexpr int nRRDL_TABLE[3][3] = {
-      // 3200  4800  5600   -- tRRD_L = Max(8nCK, 5ns): 8 / 12 / 14 (T334 p.449, T335 p.450, T336 p.451)
-        { 8,   12,   14 },  // x4  (1K page)
-        { 8,   12,   14 },  // x8  (1K page)
-        { 8,   12,   14 },  // x16 (2K page; same formula)
+      constexpr int nRRDL_TABLE[3][4] = {
+      // 3200  4800  5600  4000   -- tRRD_L = Max(8nCK, 5ns): 8 / 12 / 14 (T334 p.449, T335 p.450, T336 p.451)
+        { 8,   12,   14,   10 },  // x4  (1K page)
+        { 8,   12,   14,   10 },  // x8  (1K page)
+        { 8,   12,   14,   10 },  // x16 (2K page; same formula)
       };
       /* 1.11.64 (JESD79-5D): the x4 and x16 rows were SWAPPED relative to
        * the standard's page-size keying. Tables 4-7 printed p.7 give page
@@ -529,13 +533,13 @@ class DDR5 : public IDRAM, public Implementation {
        * orgs, 8 nCK more permissive than the standard allows. x8 (the org
        * every shipped preset uses) was correct, so no shipped result moved
        * before this fix; a hand-written x16 org would have. */
-      constexpr int nFAW_TABLE[3][3] = {
+      constexpr int nFAW_TABLE[3][4] = {
       // 3200  4800  5600   -- tFAW(1K) = Max(32nCK, ns) and tFAW(2K) = Max(40nCK, ns); the ns
       //                      floors (20/13.333/11.428 and 25/16.666/14.285) are exactly 32 / 40 tCK
       //                      at each speed, so the nCK term binds everywhere (T334/T335/T336)
-        { 32,   32,   32 },  // x4  -- 1KB page
-        { 32,   32,   32 },  // x8  -- 1KB page
-        { 40,   40,   40 },  // x16 -- 2KB page
+        { 32,   32,   32,   32 },  // x4  -- 1KB page
+        { 32,   32,   32,   32 },  // x8  -- 1KB page
+        { 40,   40,   40,   40 },  // x16 -- 2KB page
       };
 
       if (dq_id != -1 && rate_id != -1) {
@@ -544,9 +548,9 @@ class DDR5 : public IDRAM, public Implementation {
       }
 
       // tCCD_L_WR2 (with RMW) table
-      constexpr int nCCD_L_WR2_TABLE[3] = {
+      constexpr int nCCD_L_WR2_TABLE[4] = {
       // 3200  4800  5600   -- tCCD_L_WR = Max(32nCK, 20ns): 32 / 48 / 56
-        32,   48,   56,
+        32,   48,   56,   40,   // 4000: 20 ns
       };
       if (dq_id == 0) {
         m_timing_vals("nCCDL_WR") = nCCD_L_WR2_TABLE[rate_id];
@@ -676,7 +680,10 @@ class DDR5 : public IDRAM, public Implementation {
           /// WR <-> RD, Minimum Read after Write
           {.level = "rank", .preceding = {"WR", "WRA"}, .following = {"RD", "RDA"}, .latency = V("nCCDS_WTR")},
           /// CAS <-> CAS between sibling ranks, nCS (rank switching) is needed for new DQS
-          {.level = "rank", .preceding = {"RD", "RDA"}, .following = {"RD", "RDA", "WR", "WRA"}, .latency = V("nBL") + V("nCS"), .is_sibling = true},
+          {.level = "rank", .preceding = {"RD", "RDA"}, .following = {"RD", "RDA"}, .latency = V("nBL") + V("nCS"), .is_sibling = true},
+          /// RD -> WR in another rank: the write data (WL after the WRITE) must follow the read burst (RL + BL after the READ) and the
+          /// rank switch, and its preamble (tWPRE = 2 tCK, as within the rank), so the WRITE waits RL + BL + nCS - WL (was BL + nCS, a spacing of the bursts taken for one of the commands).
+          {.level = "rank", .preceding = {"RD", "RDA"}, .following = {"WR", "WRA"}, .latency = V("nCL") + V("nBL") + V("nCS") - V("nCWL") + 2, .is_sibling = true},
           /// WR -> RD in another rank: the read data (RL after the READ) must follow the write burst (WL + BL after the
           /// WRITE) and the rank switch, so the READ waits WL + BL + nCS - RL (was RL + BL + nCS - WL, the sign of RL - WL
           /// reversed). One rank per channel never reaches it.

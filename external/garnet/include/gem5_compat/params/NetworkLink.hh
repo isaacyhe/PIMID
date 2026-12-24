@@ -21,6 +21,9 @@ struct NetworkLinkParams : public ClockedObject::Params {
     uint32_t width = 128;  // bits (link width)
     uint32_t vc_depth = 0;  // (1.12.233): credits per VC of the buffer this link feeds (0 = the network's)
     bool vc_depth_exact = false;  // (1.12.233): vc_depth is an explicit setting: used as given, even below the network's
+    uint32_t flits_per_cycle = 1; // flits (or credits) passed per tick: max(1, floor(link_width / flit_width))
+    uint32_t flit_width = 0;      // network flit width in bits (0 = use width)
+    double rate = 0;              // (1.14.27): bits per network cycle the link moves (0 = one flit per cycle, or flits_per_cycle)
     std::vector<int> supported_vnets = {0, 1, 2};  // Supported virtual networks
 };
 

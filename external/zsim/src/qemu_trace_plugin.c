@@ -50,6 +50,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 /* Event types (subset used for tracing) */
 #define EVT_MEM_READ    0x0001
 #define EVT_MEM_WRITE   0x0002
+#define EVT_MEM_FLUSH   0x0004
 #define EVT_COMPUTE_INT 0x0030
 #define EVT_BARRIER     0x0040
 
@@ -170,6 +171,46 @@ static void emit_roi_event(unsigned int vcpu_index, uint64_t op) {
  * CMPS) between block callbacks. More than that means the patch is missing, and trace generation stops. */
 static int rep_string_tag;
 static uint32_t rep_mem_since_bbl[MAX_VCPUS];
+static int flush_tag_clflush;
+static int flush_tag_clflushopt;
+static int flush_tag_clwb;
+
+static uint8_t flushKindOf(const uint8_t *b, size_t n) {
+    size_t i = 0;
+    bool p66 = false, pF23 = false;
+    while (i < n) {
+        uint8_t c = b[i];
+        if (c == 0x66) { p66 = true; i++; continue; }
+        if (c == 0xF2 || c == 0xF3) { pF23 = true; i++; continue; }
+        if (c == 0x67 || c == 0xF0 || c == 0x26 || c == 0x2E ||
+            c == 0x36 || c == 0x3E || c == 0x64 || c == 0x65 ||
+            (c >= 0x40 && c <= 0x4F)) {
+            i++;
+            continue;
+        }
+        break;
+    }
+    if (pF23 || i + 3 > n) return 0;
+    if (b[i] != 0x0F || b[i + 1] != 0xAE) return 0;
+    uint8_t modrm = b[i + 2];
+    if ((modrm >> 6) == 3) return 0;
+    uint8_t ext = (modrm >> 3) & 7;
+    if (p66) {
+        if (ext == 6) return 6; /* FK_CLWB */
+        if (ext == 7) return 5; /* FK_CLFLUSHOPT */
+    } else if (ext == 7) {
+        return 4; /* FK_CLFLUSH */
+    }
+    return 0;
+}
+
+static uint8_t flushTagKind(const void *userdata) {
+    if (userdata == &flush_tag_clflush) return 4;
+    if (userdata == &flush_tag_clflushopt) return 5;
+    if (userdata == &flush_tag_clwb) return 6;
+    return 0;
+}
+
 static bool isRepString(const uint8_t* b, size_t n) {
     bool rep = false;
     for (size_t i = 0; i < n; i++) {
@@ -265,8 +306,14 @@ static void mem_cb(unsigned int vcpu_index,
     evt.address = vaddr;
     evt.pe_id = vcpu_index;
     evt.size = qemu_plugin_mem_size(info);
-    evt.aux_data = evt.size;
-    evt.event_type = qemu_plugin_mem_is_store(info) ? EVT_MEM_WRITE : EVT_MEM_READ;
+    uint8_t fk = flushTagKind(userdata);
+    if (fk) {
+        evt.aux_data = fk;
+        evt.event_type = EVT_MEM_FLUSH;
+    } else {
+        evt.aux_data = evt.size;
+        evt.event_type = qemu_plugin_mem_is_store(info) ? EVT_MEM_WRITE : EVT_MEM_READ;
+    }
     if (atomic_load(&thread_domain[idx]) == DOMAIN_DEVICE) {
         evt.flags |= FLAG_DEVICE_DOMAIN;
     }
@@ -541,9 +588,18 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         }
 
         /* Register memory callback for every instruction */
+        void *mem_ud = NULL;
+        if (isRepString(bytes, insn_sz)) {
+            mem_ud = (void *)&rep_string_tag;
+        } else {
+            uint8_t fk = flushKindOf(bytes, insn_sz);
+            if (fk == 4) mem_ud = (void *)&flush_tag_clflush;
+            else if (fk == 5) mem_ud = (void *)&flush_tag_clflushopt;
+            else if (fk == 6) mem_ud = (void *)&flush_tag_clwb;
+        }
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS,
-            QEMU_PLUGIN_MEM_RW, isRepString(bytes, insn_sz) ? (void *)&rep_string_tag : NULL);
+            QEMU_PLUGIN_MEM_RW, mem_ud);
     }
 
     /* If the TB ends with a mov $imm, %rcx that wasn't consumed by an xchg
@@ -654,6 +710,10 @@ static void plugin_exit(void *userdata) {
     if (!atomic_load(&guest_exit_seen) && !atomic_load(&guest_ran)) {   /* (1.12.115): and it never ran */
         fprintf(stderr, "[guest] FATAL: the guest QEMU exited before the workload ran (a launch error is printed above); "
                         "nothing was traced\n");
+    } else if (!atomic_load(&guest_exit_seen)) {   /* (1.14.27): as the ZSim plugin: no exit call, so a signal ended the guest */
+        fprintf(stderr, "[guest] FATAL: the workload was ended by a signal (an abort or a memory fault; QEMU names it above), not by its own "
+                        "exit: the trace is incomplete (exit 123)\n");
+        _exit(123);
     } else if (atomic_load(&guest_exit_status) == 0 && getenv("PIMID_ROI_EXPECTED") && roi_transition_count == 0) {
         fprintf(stderr, "[guest] FATAL: the workload carries ROI markers but its ROI never opened; nothing was traced (exit 124)\n");
         _exit(124);

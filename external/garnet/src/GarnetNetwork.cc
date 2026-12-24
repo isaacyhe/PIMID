@@ -44,6 +44,7 @@
 #include "gem5_compat/mem/ruby/common/NetDest.hh"
 #include "gem5_compat/mem/ruby/network/MessageBuffer.hh"
 #include "CommonTypes.hh"
+#include "BusArbiter.hh"
 #include "CreditLink.hh"
 #include "GarnetLink.hh"
 #include "NetworkInterface.hh"
@@ -890,6 +891,234 @@ GarnetNetwork::resetNetworkState()
 
     // 8. Reset global tick to 0
     gem5::setCurTick(0);
+}
+
+bool
+GarnetNetwork::initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc)
+{
+    m_busPath.clear();
+    m_busPathCache.clear();
+    m_storeIdx.clear();
+    m_portIdx.clear();
+    m_niPortIdx.clear();
+    m_linkDst.clear();
+    m_busPathOn = false;
+
+    bool anyPath = false;
+    for (auto* r : m_routers) {
+        auto* ba = dynamic_cast<BusArbiter*>(r);
+        if (ba && ba->hasDramRules() && ba->dramPath()) {
+            anyPath = true;
+            break;
+        }
+    }
+    if (!anyPath) return false;
+
+    const uint32_t upVcs = (cfgVcsPerVnet <= 1) ? cfgVcsPerVnet : cfgVcsPerVnet / 2;
+    const uint32_t dnVcs = (cfgVcsPerVnet <= 1) ? cfgVcsPerVnet : cfgVcsPerVnet - upVcs;
+
+    m_storeIdx.resize(m_routers.size());
+    m_portIdx.resize(m_routers.size());
+    m_niPortIdx.resize(m_nis.size(), -1);
+    for (size_t niIdx = 0; niIdx < m_nis.size(); ++niIdx) {
+        const uint32_t niVcs = !m_routers.empty() && m_routers[0]
+            ? m_routers[0]->get_vc_per_vnet()
+            : m_max_vcs_per_vnet;
+        m_niPortIdx[niIdx] = m_busPath.addPort(-1, (int)niIdx, 0, (int)niVcs);
+    }
+    for (size_t rIdx = 0; rIdx < m_routers.size(); ++rIdx) {
+        Router* r = m_routers[rIdx];
+        if (!r) continue;
+        if (auto* ba = dynamic_cast<BusArbiter*>(r)) {
+            if (ba->hasDramRules()) {
+                const auto& dr = ba->dramRules();
+                BusPath::BusSpec bs;
+                bs.routerId = r->get_id();
+                bs.level = dr.level;
+                bs.bursts = dr.bursts;
+                bs.lanes = dr.lanes;
+                for (int i = 0; i < 2; ++i) {
+                    for (int j = 0; j < 2; ++j) {
+                        bs.rules.gap[i][j] = dr.gap[i][j];
+                        bs.rules.swgap[i][j] = dr.swgap[i][j];
+                    }
+                }
+                bs.rules.occ = dr.occ;
+                bs.refi = dr.refi;
+                bs.rfc = dr.rfc;
+                m_busPath.addBus(bs);
+            }
+        }
+        const int nin = r->get_num_inports();
+        const uint32_t effVcs = r->get_vc_per_vnet();
+        const int effUp = (effVcs <= 1) ? (int)effVcs : (int)(effVcs / 2);
+        const int effDn = (effVcs <= 1) ? (int)effVcs : (int)(effVcs - (uint32_t)effUp);
+        m_storeIdx[rIdx].resize((size_t)nin, {-1, -1});
+        m_portIdx[rIdx].resize((size_t)nin, {-1, -1});
+        for (int ip = 0; ip < nin; ++ip) {
+            NetworkLink* nl = r->getInputUnit(ip)->inLink();
+            if (nl) m_linkDst[nl] = {(int)rIdx, ip};
+            const uint32_t flitsPerVc = (nl && nl->cfgVcDepth() > 0)
+                ? nl->cfgVcDepth()
+                : (cfgBuffersPerVc > 0 ? cfgBuffersPerVc : 1u);
+            const int sUp = m_busPath.addStore(r->get_id(), ip, 0, (int)(upVcs * flitsPerVc));
+            const int sDn = m_busPath.addStore(r->get_id(), ip, 1, (int)(dnVcs * flitsPerVc));
+            m_storeIdx[rIdx][(size_t)ip] = {sUp, sDn};
+            const int pUp = m_busPath.addPort(r->get_id(), ip, 0, effUp);
+            const int pDn = m_busPath.addPort(r->get_id(), ip, 1, effDn);
+            m_portIdx[rIdx][(size_t)ip] = {pUp, pDn};
+        }
+    }
+
+    m_busPath.rebaseStats();
+    m_busPathOn = true;
+    return true;
+}
+
+const GarnetNetwork::BusPathCacheEntry&
+GarnetNetwork::getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp)
+{
+    const uint64_t key = ((uint64_t)srcEp << 32) | (uint64_t)dstEp;
+    auto it = m_busPathCache.find(key);
+    if (it != m_busPathCache.end()) return it->second;
+
+    BusPathCacheEntry entry;
+    const int vnet = 0;
+    const NodeID localSrc = getLocalNodeID(srcEp);
+    const NodeID localDst = getLocalNodeID(dstEp);
+    if (localSrc < m_nis.size() && localDst < m_nis.size() && srcEp != dstEp) {
+        NetworkInterface* ni = m_nis[localSrc];
+        NetworkLink* extIn = ni ? ni->getOutNetLink(vnet) : nullptr;
+        const int srcRouter = get_router_id(srcEp, vnet);
+        const int dstRouter = get_router_id(dstEp, vnet);
+        if (extIn && srcRouter >= 0 && (size_t)srcRouter < m_routers.size() &&
+            dstRouter >= 0 && (size_t)dstRouter < m_routers.size()) {
+            auto ldIt = m_linkDst.find(extIn);
+            if (ldIt != m_linkDst.end()) {
+                int r = ldIt->second.first;
+                int inport = ldIt->second.second;
+                int curClass = 0;
+                int64_t delay = 1 + (int64_t)(uint64_t)extIn->get_latency()
+                                  + (int64_t)(uint64_t)m_routers[(size_t)r]->get_pipe_stages();
+                int64_t prevBusDelay = 0;
+                int lastBus = -1;
+                int prevStartBus = -1;
+                int64_t prevStartOff = 1;
+                std::vector<int> segStores;
+
+                if (localSrc < m_niPortIdx.size() && m_niPortIdx[localSrc] >= 0) {
+                    entry.route.ports.push_back({m_niPortIdx[localSrc], -1, 1, -1, 1});
+                }
+
+                RouteInfo ri;
+                ri.vnet = vnet;
+                ri.net_dest.add(dstEp);
+                ri.src_ni = (int)srcEp;
+                ri.src_router = srcRouter;
+                ri.dest_ni = (int)dstEp;
+                ri.dest_router = dstRouter;
+
+                for (size_t steps = 0; steps <= m_routers.size(); ++steps) {
+                    const int busIdx = m_busPath.busIndexForRouter(m_routers[(size_t)r]->get_id());
+                    int curBus = lastBus;
+                    int64_t curEndOff = (lastBus < 0) ? delay : (delay - prevBusDelay);
+                    if (busIdx >= 0) {
+                        BusPath::RouteHop hop;
+                        hop.busIdx = busIdx;
+                        curBus = (int)entry.route.hops.size();
+                        curEndOff = 0;
+                        if (entry.routerIds.empty()) {
+                            entry.route.injToBus0 = delay;
+                            hop.off = 0;
+                            const auto& sp0 = m_storeIdx[(size_t)r][(size_t)inport];
+                            hop.stores.push_back(curClass == 0 ? sp0.first : sp0.second);
+                        } else {
+                            hop.off = delay - prevBusDelay;
+                            hop.stores.assign(segStores.rbegin(), segStores.rend());
+                        }
+                        prevBusDelay = delay;
+                        segStores.clear();
+                        entry.route.hops.push_back(std::move(hop));
+                        entry.routerIds.push_back(m_routers[(size_t)r]->get_id());
+                    }
+                    const auto& pp = m_portIdx[(size_t)r][(size_t)inport];
+                    entry.route.ports.push_back({
+                        curClass == 0 ? pp.first : pp.second,
+                        prevStartBus, prevStartOff, curBus, curEndOff});
+                    if (busIdx >= 0) {
+                        lastBus = curBus;
+                        prevStartBus = curBus;
+                        prevStartOff = 0;
+                    } else {
+                        prevStartBus = curBus;
+                        prevStartOff = curEndOff;
+                    }
+                    if (r == dstRouter) break;
+
+                    const int outport = m_routers[(size_t)r]->route_compute(
+                        ri, inport, m_routers[(size_t)r]->getInportDirection(inport));
+                    const bool down = (m_routers[(size_t)r]->getOutportDirection(outport) == "Down");
+                    const bool localIn = (m_routers[(size_t)r]->getInputUnit(inport)->get_direction() == "Local");
+                    const int nextClass = down ? 1 : (localIn ? 0 : curClass);
+                    NetworkLink* outLink = m_routers[(size_t)r]->getOutputUnit(outport)->outLink();
+                    auto nxIt = outLink ? m_linkDst.find(outLink) : m_linkDst.end();
+                    if (nxIt == m_linkDst.end()) {
+                        entry.routerIds.clear();
+                        entry.route.hops.clear();
+                        entry.route.ports.clear();
+                        break;
+                    }
+                    const int rNext = nxIt->second.first;
+                    const int ipNext = nxIt->second.second;
+                    delay += (int64_t)(uint64_t)outLink->get_latency()
+                           + (int64_t)(uint64_t)m_routers[(size_t)rNext]->get_pipe_stages();
+                    if (!entry.routerIds.empty()) {
+                        const auto& sp = m_storeIdx[(size_t)rNext][(size_t)ipNext];
+                        segStores.push_back(nextClass == 0 ? sp.first : sp.second);
+                    }
+                    r = rNext;
+                    inport = ipNext;
+                    curClass = nextClass;
+                }
+            }
+        }
+    }
+    entry.hasBus = !entry.route.hops.empty();
+    auto res = m_busPathCache.emplace(key, std::move(entry));
+    return res.first->second;
+}
+
+bool
+GarnetNetwork::bookBusPath(uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
+                           int dir, int grp, int lane, int flits,
+                           std::shared_ptr<const SimpleMessage::BusSchedule>& outSched,
+                           uint64_t& outEnqTick)
+{
+    outSched.reset();
+    outEnqTick = dueTick;
+    if (!m_busPathOn) return false;
+
+    const BusPathCacheEntry& entry = getOrBuildBusPath_(srcEp, dstEp);
+    if (!entry.hasBus) return false;
+
+    thread_local std::vector<std::vector<uint64_t>> outTicks;
+    if (!m_busPath.reserve(entry.route, (int64_t)dueTick, flits, dir, grp, outTicks, lane)) {
+        return false;
+    }
+
+    auto sched = std::make_shared<SimpleMessage::BusSchedule>();
+    const size_t K = entry.routerIds.size();
+    sched->hops.resize(K);
+    for (size_t k = 0; k < K; ++k) {
+        sched->hops[k].routerId = entry.routerIds[k];
+        sched->hops[k].ticks = std::move(outTicks[k]);
+    }
+    const uint64_t x00 = sched->hops[0].ticks[0];
+    outEnqTick = (x00 >= (uint64_t)entry.route.injToBus0)
+        ? (x00 - (uint64_t)entry.route.injToBus0)
+        : 0;
+    outSched = std::move(sched);
+    return true;
 }
 
 } // namespace garnet

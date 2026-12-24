@@ -6,8 +6,10 @@
 #ifndef __GARNET_COMPAT_MEM_RUBY_SLICC_INTERFACE_MESSAGE_HH__
 #define __GARNET_COMPAT_MEM_RUBY_SLICC_INTERFACE_MESSAGE_HH__
 
+#include <cstdint>
 #include <iostream>
 #include <memory>
+#include <vector>
 
 #include "base/types.hh"
 #include "../common/MachineID.hh"
@@ -84,6 +86,9 @@ public:
         return MessageSizeType::Control; // Default control message
     }
 
+    virtual uint32_t getBusTag() const { return 0; }
+    virtual bool hasBusSchedule() const { return false; }
+
     // Functional access (for debugging)
     virtual bool functionalRead(Packet* pkt) { return false; }
     virtual bool functionalRead(Packet* pkt, WriteMask& mask) { return false; }
@@ -137,10 +142,29 @@ public:
      * 2 write data), bits 8-15 the rank the burst belongs to plus one (0 = unknown), bits 16-23 the independent lane
      * (pseudo-channel) of the bus it uses. 0 = a message no bus rule applies to. */
     void setBusTag(uint32_t t) { busTag_ = t; }
-    uint32_t getBusTag() const { return busTag_; }
+    uint32_t getBusTag() const override { return busTag_; }
+
+    /* (1.14.27): end-to-end bus path reservation schedule (router id -> crossing ticks per flit). */
+    struct BusSchedule {
+        struct Hop {
+            int routerId = -1;
+            std::vector<uint64_t> ticks;
+        };
+        std::vector<Hop> hops;
+        const std::vector<uint64_t>* forRouter(int rid) const {
+            for (const auto& h : hops) {
+                if (h.routerId == rid) return &h.ticks;
+            }
+            return nullptr;
+        }
+    };
+    void setBusSchedule(std::shared_ptr<const BusSchedule> s) { busSched_ = std::move(s); }
+    const std::shared_ptr<const BusSchedule>& getBusSchedule() const { return busSched_; }
+    bool hasBusSchedule() const override { return busSched_ != nullptr; }
 
 private:
     uint32_t busTag_ = 0;
+    std::shared_ptr<const BusSchedule> busSched_;
     NodeID src_;
     NetDest dest_;
     MessageSizeType sizeType_;

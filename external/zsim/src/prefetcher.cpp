@@ -24,6 +24,8 @@
  */
 
 #include "prefetcher.h"
+#include "cache.h"
+#include "fixed_wait.h"
 #include "bithacks.h"
 #include "dram_epoch_replay.h"
 #include "event_recorder.h"
@@ -213,6 +215,8 @@ void L2StreamPrefetcher::setParents(uint32_t _childId, const g_vector<MemObject*
     if (parents.size() != 1) panic("%s: must have one parent", name.c_str());
     if (network) panic("%s: network not handled", name.c_str());
     parent = parents[0];
+    l2 = dynamic_cast<const Cache*>(parent);
+    if (!l2) panic("%s: its parent must be the L2 cache", name.c_str());
     parentHitLat = parent->getAccessLatency();
 }
 
@@ -234,23 +238,35 @@ void L2StreamPrefetcher::initStats(AggregateStat* parentStat) {
     profDroppedQueue.init("dropQ", "Prefetches not issued: every L2 outstanding-request entry held"); s->append(&profDroppedQueue);
     profStreamsDetected.init("streams", "Streams detected"); s->append(&profStreamsDetected);
     profSpatial.init("spatial", "Pair-line (spatial) prefetches issued"); s->append(&profSpatial);
+    profWaitQueue.init("waitQ", "Requests that waited for a free L2 outstanding-request entry"); s->append(&profWaitQueue);
+    profWaitQueueCycles.init("waitQCyc", "Cycles they waited"); s->append(&profWaitQueueCycles);
+    profLost.init("lostQ", "Bookings overwritten while still needed"); s->append(&profLost);
     parentStat->append(s);
 }
 
 uint32_t L2StreamPrefetcher::inFlight(uint64_t t) const {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < p.queue; i++) n += (slots[i].start <= t && t < slots[i].end) ? 1 : 0;
+    for (uint32_t i = 0; i < p.queue + OVER; i++) n += (slots[i].start <= t && t < slots[i].end) ? 1 : 0;
     return n;
 }
 
+uint64_t L2StreamPrefetcher::freeFrom(uint64_t t) const {
+    while (inFlight(t) >= p.queue) {   // on to the next end of a booking held at t
+        uint64_t first = ~0ull;
+        for (uint32_t i = 0; i < p.queue + OVER; i++) if (slots[i].start <= t && t < slots[i].end && slots[i].end < first) first = slots[i].end;
+        t = first;
+    }
+    return t;
+}
+
 void L2StreamPrefetcher::takeSlot(uint64_t start, uint64_t end) {
-    // a free entry at `start`, else the one that frees first (a demand is never refused: the L1D's fill
-    // buffers bound the demand misses; only prefetches are dropped when the entries are held)
+    // an entry whose booking ended by `start` (a later request's booking is kept; see OVER), else the one that frees first
     uint32_t best = 0; uint64_t bestEnd = ~0ull;
-    for (uint32_t i = 0; i < p.queue; i++) {
-        if (!(slots[i].start <= start && start < slots[i].end)) { best = i; break; }
+    for (uint32_t i = 0; i < p.queue + OVER; i++) {
+        if (slots[i].end <= start) { best = i; bestEnd = 0; break; }
         if (slots[i].end < bestEnd) { bestEnd = slots[i].end; best = i; }
     }
+    if (bestEnd) profLost.inc();
     slots[best].start = start; slots[best].end = end;
 }
 
@@ -276,7 +292,7 @@ uint64_t L2StreamPrefetcher::coldReset() {
         for (uint32_t pos = 0; pos < 64; pos++) if (e.pending[pos]) forget(e, pos);
         e = Stream();
     }
-    for (uint32_t i = 0; i < MAX_QUEUE; i++) slots[i] = Slot();
+    for (uint32_t i = 0; i < MAX_QUEUE + OVER; i++) slots[i] = Slot();
     timestamp = 0;
     return 0;
 }
@@ -294,7 +310,9 @@ bool L2StreamPrefetcher::issue(MemReq& req, uint64_t reqCycle, uint64_t lineAddr
     if (++tagSeq == 0) tagSeq = 1;
     const uint32_t tag = tagSeq;   // the replay's record of it, if it reaches memory, carries it (unique per core)
     DramEpochReplay::setPrefetchTag(tag);
+    FixedWait::cyc = 0;
     const uint64_t pfResp = parent->access(pfReq);
+    const uint64_t pfHold = FixedWait::cyc;   // (1.14.27)
     DramEpochReplay::setPrefetchTag(0);
     assert(state == I);  // a prefetch gives the requester no permissions
     EventRecorder* evRec = (req.srcId < zinfo->numCores) ? zinfo->eventRecorders[req.srcId] : nullptr;
@@ -309,7 +327,7 @@ bool L2StreamPrefetcher::issue(MemReq& req, uint64_t reqCycle, uint64_t lineAddr
         profIssuedFetched.inc();
         takeSlot(reqCycle, pfResp);
         const uint32_t pos = lineAddr & 63;
-        owner.pending[pos] = true; owner.resp[pos] = pfResp; owner.iss[pos] = reqCycle; owner.tag[pos] = tag;
+        owner.pending[pos] = true; owner.resp[pos] = pfResp; owner.iss[pos] = reqCycle; owner.tag[pos] = tag; owner.hold[pos] = pfHold;
     }
     return true;
 }
@@ -330,9 +348,14 @@ uint64_t L2StreamPrefetcher::access(MemReq& req) {
     profAccesses.inc();
     core = req.srcId;
     if (req.srcId < PF_MAX_CORES) g_pfSuperqueue[req.srcId] = (uint16_t)p.queue;
+    if (!l2->holds(req.lineAddr)) {   // (1.14.27): it will miss the L2: it goes on once a superqueue entry is free
+        const uint64_t t = freeFrom(req.cycle);
+        if (t > req.cycle) { profWaitQueue.inc(); profWaitQueueCycles.inc(t - req.cycle); req.cycle = t; }
+    }
     const uint64_t reqCycle = req.cycle;
     const uint64_t lineAddr = req.lineAddr;
     uint64_t respCycle = parent->access(req);
+    uint64_t fixedWait = FixedWait::cyc;   // (1.14.27): the demand's own; the prefetches below set theirs
     const bool l2Miss = respCycle > reqCycle + parentHitLat;
     if (l2Miss) profDemandL2Miss.inc();
 
@@ -353,8 +376,13 @@ uint64_t L2StreamPrefetcher::access(MemReq& req) {
         if (!l2Miss) {
             profUseful.inc();
             const uint64_t hit = respCycle;   // without the wait: an L2 hit
-            if (e.resp[pos] > respCycle) { profLate.inc(); respCycle = e.resp[pos]; }
-            DramEpochReplay::prefetchConsumed(e.tag[pos], req.srcId, hit, e.resp[pos], e.iss[pos]);   // settled against the replayed arrival
+            if (e.resp[pos] > respCycle) {
+                profLate.inc();
+                fixedWait = FixedWait::all() ? e.resp[pos] - respCycle : std::min(e.hold[pos], e.resp[pos] - respCycle);   // (1.14.27)
+                respCycle = e.resp[pos];
+            }
+            if (req.flags & MemReq::PF_TRAFFIC) forget(e, (uint32_t)pos);   // (1.14.27): a software prefetch found it; no core waits here
+            else DramEpochReplay::prefetchConsumed(e.tag[pos], req.srcId, hit, e.resp[pos], e.iss[pos]);   // settled against the replayed arrival
             e.tag[pos] = 0;
         } else {
             forget(e, (uint32_t)pos);
@@ -408,9 +436,9 @@ uint64_t L2StreamPrefetcher::access(MemReq& req) {
             next += s->dir;
         }
     }
-    // 4. Spatial: a line the L2 fetched is completed with its pair line (128-byte aligned block).
-    if (p.spatial && l2Miss) {
-        const uint32_t pair = (uint32_t)pos ^ 1u;
+    // 4. Spatial: a line the L2 fetched is completed with its pair line (128-byte aligned block), or followed by the next line of the page.
+    if (p.spatial && l2Miss && !(p.nextLine && pos == 63)) {
+        const uint32_t pair = p.nextLine ? (uint32_t)pos + 1u : (uint32_t)pos ^ 1u;
         if (!isPending(page, pair)) (void)issue(req, reqCycle, (page << 6) | (uint64_t)pair, *home, recs, nrec, true);
     }
 
@@ -443,5 +471,6 @@ uint64_t L2StreamPrefetcher::access(MemReq& req) {
     }
 
     req.childId = origChildId;
+    FixedWait::cyc = fixedWait;
     return respCycle;
 }

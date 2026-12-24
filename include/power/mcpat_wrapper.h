@@ -696,6 +696,7 @@ public:
          * structure itself is zsim's, fixed at compile time, and
          * is described in the wrapper next to its file:line citations. */
         bool has_branch_predictor = false;
+        bool bp_ltage = false;   // (1.14.27) the host's predictor is the published L-TAGE (zsim ltage.h), not the PAg
         double subarray_pitch_factor = 1.0;  // extra area factor at SUBARRAY placement
         // 1.11.3: which CACTI table the DRAM generation class maps to (22 or
         // 32); selects the per-class hp/comm-dram factor set.

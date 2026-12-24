@@ -96,10 +96,11 @@ class SlabAlloc {
         Slab* curSlab;
         g_vector<Slab*> freeList;
         uint32_t liveSlabs;
+        uint32_t groupSlabs;  // slabs the next request to the heap takes
         zsim_mutex freeLock;  // used because slab frees may be concurrent
 
     public:
-        SlabAlloc() : curSlab(nullptr), liveSlabs(0) {
+        SlabAlloc() : curSlab(nullptr), liveSlabs(0), groupSlabs(1) {
             allocSlab();
         }
 
@@ -126,9 +127,14 @@ class SlabAlloc {
                 assert(curSlab);
             } else {
                 assert(sizeof(Slab) == SLAB_SIZE);
-                curSlab = gm_memalign<Slab>(sizeof(Slab));
+                /* (1.14.27): the heap keeps a header between two pieces, so a single slab aligned to its own size lost
+                 * nearly another slab of room. Slabs come in groups that grow to 16; a core that needs few takes few. */
+                const uint32_t n = groupSlabs;
+                if (liveSlabs && groupSlabs < 16) groupSlabs *= 2;
+                curSlab = gm_memalign<Slab>(sizeof(Slab), n);
                 assert((((uintptr_t)curSlab) & SLAB_MASK) == (uintptr_t)curSlab);
-                curSlab->init(this);  // NOTE: Slab is POD
+                for (uint32_t i = 0; i < n; i++) curSlab[i].init(this);  // NOTE: Slab is POD
+                for (uint32_t i = n; i > 1; i--) freeList.push_back(curSlab + i - 1);
             }
             liveSlabs++;
             //info("allocated slab %p, %d live, %ld in freeList", curSlab, liveSlabs, freeList.size());

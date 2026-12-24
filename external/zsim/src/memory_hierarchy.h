@@ -145,6 +145,10 @@ class MemObject : public GlobAlloc {
          * any other object (a memory controller, a router to memory) is not called at all, and the requester takes the
          * state a memory would give it (pimidWarmMemState). */
         virtual bool warmPassThrough() const { return false; }
+        /* (1.14.27) A write that allocates in no cache (a host core's streaming store, PUTX). A cache, or a port or
+         * prefetcher between two caches, passes it on with its own access time added; a memory controller, or a router
+         * to one, takes it as it takes a line written back. */
+        virtual uint64_t writeAround(MemReq& req) { return access(req); }
 };
 
 /* Functional warming: true on the thread that feeds an untimed access into the caches (OS mode, roi_start: warm) */
@@ -175,6 +179,17 @@ class BaseCache : public MemObject {
         virtual void setParents(uint32_t _childId, const g_vector<MemObject*>& parents, Network* network) = 0;
         virtual void setChildren(const g_vector<BaseCache*>& children, Network* network) = 0;
         virtual uint64_t invalidate(const InvReq& req) = 0;
+        virtual void cleanLine(Address lineAddr, bool* dirty) {
+            (void)lineAddr;
+            if (dirty) *dirty = false;
+        }
+        virtual bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                               bool* found, bool* modified, bool suppressWriteback = false) {
+            (void)lineAddr; (void)invalidate; (void)cycle; (void)srcId; (void)suppressWriteback;
+            if (found) *found = false;
+            if (modified) *modified = false;
+            return false;
+        }
         bool warmPassThrough() const override { return true; }
 
         // Virtual type checks for use without RTTI (Pin 4.x requires -fno-rtti)

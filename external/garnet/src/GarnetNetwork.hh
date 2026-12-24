@@ -32,12 +32,18 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_GARNETNETWORK_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_GARNETNETWORK_HH__
 
+#include <cstdint>
 #include <iostream>
+#include <memory>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gem5_compat/base/statistics.hh"
 #include "gem5_compat/mem/ruby/network/Network.hh"
 #include "gem5_compat/mem/ruby/network/fault_model/FaultModel.hh"
+#include "gem5_compat/mem/ruby/slicc_interface/Message.hh"
+#include "BusPath.hh"
 #include "CommonTypes.hh"
 #include "gem5_compat/params/GarnetNetwork.hh"
 
@@ -181,6 +187,22 @@ class GarnetNetwork : public Network
     void update_traffic_distribution(RouteInfo route);
     int getNextPacketID() { return m_next_packet_id++; }
 
+    // (1.14.27): end-to-end DRAM bus path reservation (path mode)
+    bool initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc);
+    bool hasBusPath() const { return m_busPathOn; }
+    void setBusPathBatch(uint64_t base, double ratio) { m_busPath.setAxis(base, ratio); }
+    void pruneBusPath(uint64_t base) { m_busPath.prune(base); }
+    void clearBusPath() { m_busPath.clear(); }
+    void rebaseBusPathStats() { m_busPath.rebaseStats(); }
+    BusPath::Stats busPathStats() const { return m_busPath.stats(); }
+    double busPathLaneWork(int routerId, int lane, double last) const {
+        return m_busPath.laneWork(m_busPath.busIndexForRouter(routerId), lane, last);
+    }
+    bool bookBusPath(uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
+                     int dir, int grp, int lane, int flits,
+                     std::shared_ptr<const SimpleMessage::BusSchedule>& outSched,
+                     uint64_t& outEnqTick);
+
   protected:
     // Configuration
     int m_num_rows;
@@ -243,6 +265,20 @@ class GarnetNetwork : public Network
     std::vector<CreditLink *> m_creditlinks; // All credit links in the network
     std::vector<NetworkInterface *> m_nis;   // All NI's in Network
     int m_next_packet_id; // static vairable for packet id allocation
+
+    struct BusPathCacheEntry {
+        bool hasBus = false;
+        BusPath::Route route;
+        std::vector<int> routerIds;
+    };
+    bool m_busPathOn = false;
+    BusPath m_busPath;
+    std::vector<std::vector<std::pair<int, int>>> m_storeIdx; // [router][inport] -> {upStore, dnStore}
+    std::vector<std::vector<std::pair<int, int>>> m_portIdx;  // [router][inport] -> {upPort, dnPort}
+    std::vector<int> m_niPortIdx;
+    std::unordered_map<const NetworkLink*, std::pair<int, int>> m_linkDst;
+    std::unordered_map<uint64_t, BusPathCacheEntry> m_busPathCache;
+    const BusPathCacheEntry& getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp);
 };
 
 inline std::ostream&

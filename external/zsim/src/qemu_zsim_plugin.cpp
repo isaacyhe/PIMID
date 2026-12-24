@@ -73,6 +73,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "stats.h"
 #include "cache.h"   // 1.11.40 (N7): zsimAllCaches; 1.11.57 (D001-D003): flushDirtyLines
 #include "zsim.h"
+#include "store_skip.h"
+#include "mem_ctrls.h"
 #include "dram_epoch_replay.h"   // 1.11.98
 #include "pum_model.h"           // (1.14.19): the PuM command model
 #include "pe_memory_interface.h"  // 1.12.18: singleProcCut / cutRoiRel
@@ -122,6 +124,14 @@ Core* cores[MAX_THREADS];
  * wait resumed / a thread attaches); EXITED is sticky, since a finished ROI
  * never resumes. */
 static std::atomic<uint32_t> g_coreRoiState[MAX_THREADS];
+/* (1.14.27) user-mode co-simulation, several offloads in one region (WORK_BEGIN / WORK_END). The thread's work is serial over the cores
+ * it moves between, so the next core goes on where the last one stopped, on the records' axis (PEMemoryInterface::cutRoiRel):
+ *  - g_spAxisAt[t]: where thread t's next core starts (0: none);  - g_spDoorbellAt: the axis' place of the latest doorbell;
+ *  - g_spHostLast: the host core that went on after the latest offload (~0u: the region's last work is the device's);
+ *  - g_spPeLeft: the PE the thread came back from. */
+static uint64_t g_spAxisAt[MAX_THREADS];
+static uint64_t g_spDoorbellAt = 0;
+static uint32_t g_spHostLast = ~0u, g_spPeLeft = ~0u;
 InstrFuncPtrs fPtrs[MAX_THREADS] ATTR_LINE_ALIGNED;
 
 /* tid->cid mapping */
@@ -201,11 +211,10 @@ static std::unordered_map<uint64_t, std::pair<uint16_t*, uint32_t>> g_tbApproxCa
 static std::atomic<uint64_t> g_brDynCount{0};
 
 /* Per-vcpu -> ZSim THREADID mapping. The per-vCPU tables have one slot per ZSim thread (a vCPU's tid is its index).
- * MAX_VCPUS is the bound the code checks: 256 guest threads in user mode, as always; in system mode every slot (the
- * guest's CPUs and the PE device's CPUs), set at install. */
+ * A vCPU past them stops the run (getOrAssignTid). (Through 1.14.26 user mode checked 256 and left later threads out of
+ * the simulation: the run hung.) */
 #define MAX_VCPU_SLOTS MAX_THREADS
-static uint32_t g_maxVcpus = 256;
-#define MAX_VCPUS g_maxVcpus
+#define MAX_VCPUS ((uint32_t)MAX_VCPU_SLOTS)
 static uint32_t vcpuToTid[MAX_VCPU_SLOTS];
 
 /* ---- system mode (sys_mode.h): the plugin is loaded by qemu-system and a guest kernel runs in the simulation ----
@@ -258,6 +267,8 @@ static void sysRegNote(const char* name, struct qemu_plugin_register* h) {
 }
 /* a halted CPU that left the consistent cut (per thread): its next join re-bases its clock (Join) */
 static std::atomic<uint8_t> g_sysHaltLeft[MAX_THREADS];
+static uint64_t g_sysRoiGpc = ~0ull;                      // (1.14.27): the phase clock at the region's begin
+static std::atomic<uint64_t> g_sysAxisN{0}, g_sysAxisCyc{0};   // elements placed on it at a join; cycles they were behind
 static std::atomic<uint64_t> g_sysHaltCutN{0}, g_sysHaltJoinN{0}, g_sysRebaseN{0}, g_sysRebaseCyc{0};
 /* system mode: a halted guest CPU's clock catches up on its wake. g_sysWakeAt[tid]: the time of the latest interrupt that
  * woke the CPU (the waker's clock when a guest CPU raised it, else the phase clock: a timer, or the skip while every
@@ -343,6 +354,7 @@ static bool in_zsim[MAX_VCPU_SLOTS];
 
 /* ROI state -- set by mov $op, %rcx + xchg %rcx, %rcx (zsim_hooks.h magic ops) */
 static std::atomic<bool> in_roi{true};              /* true = record; default on for non-ROI workloads */
+static std::atomic<bool> g_roi_begin_seen{false};   // (1.12.115): a ROI_BEGIN marker executed (any mode)
 static void roiRebaseTrafficCounters(const char* where);   // 1.11.90, defined below
 static void rtRoiSnapshot();   // 1.12.18: PIM runtime primitives, defined below
 static void rtPrintStats();
@@ -529,6 +541,7 @@ static inline void snapshotRoiBaseCyc() {
      * relative clock (the floor-free cross-rank axis). The max across cores is
      * the running core's baseline (idle cores sit near 0 in a 1-thread rank). */
     zinfo->hierarchy.mpiNocRoiBase = maxBase;
+    if (g_sysMode) g_sysRoiGpc = maxBase;   // (1.14.27)
     // 1.9.0 thread-MPI: capture the ROI-baseline global phase so epochs key
     // ROI-relative -- the wall-dependent pre-ROI phase count cannot then shift the
     // ROI epoch boundaries. Set BEFORE mpiNocBaselined so the flag gates cleanly.
@@ -583,11 +596,13 @@ static void roiRegionStart() {
          (unsigned long)objs, (unsigned long)dirty, nc, g_sysMode ? ", every TLB emptied" : "");
 }
 
+static void relayCreate();   // (1.14.27): pim.relay
 static void roiRebaseTrafficCounters(const char* where) {
     const bool regionStart = !g_roiStartDone;
     roiRegionStart();   // simulation.roi_start: before anything of the region is counted or priced
     rtRoiSnapshot();   // 1.12.18: the PIM runtime statistics window opens with the traffic counters'
     if (zinfo && zinfo->dramReplay) zinfo->dramReplay->markRoi();   // 1.11.98: the replay's statistics window opens with the traffic counters'
+    relayCreate();   // (1.14.27)
     if (zinfo && zinfo->hostDramReplay) zinfo->hostDramReplay->markRoi();   // 1.12.18: the host memory's replay, same window
     if (!zinfo) return;
     if (zinfo->guestMem.on) PEMemoryInterface::sysPathReset();   // system mode: the [pe] path counts start with the region
@@ -1337,7 +1352,44 @@ static std::atomic<uint64_t> g_repLinePriced{0}, g_repLineHeld{0};   // (1.12.27
  * A run without roi_begin records everything as its region. */
 static uint64_t g_repAtRoi[2][2];   // [0] at the first roi_begin, [1] at the region's close: {priced, held}
 static bool g_repRoiSeen[2] = {false, false};
+/* (1.14.27) instructions that are timed as something else, counted where they run and named at the end of the run: [0] streaming stores,
+ * [1] software prefetches, [2] PREFETCH/PREFETCHW, [3] AArch64 PRFM. The counts at the region's begin and end are kept (repRoiMark). */
+static struct qemu_plugin_scoreboard* g_silentSb = nullptr;
+struct SilentCnt { uint64_t n[4]; };
+static uint64_t g_silentAt[2][4];
+static bool g_silentSeen[2] = {false, false};
+static qemu_plugin_u64 silentCtr(int k) { qemu_plugin_u64 c; c.score = g_silentSb; c.offset = offsetof(SilentCnt, n) + 8 * (size_t)k; return c; }
+static void silentMark(int which) {
+    if (!g_silentSb) return;
+    for (int k = 0; k < 4; k++) g_silentAt[which][k] = qemu_plugin_u64_sum(silentCtr(k));
+    g_silentSeen[which] = true;
+}
+static int silentKindOf(const uint8_t* b, uint32_t len) {   // -1: none
+    if (g_peIsa == peisa::ISA_AARCH64) {
+        if (len != 4) return -1;
+        const uint32_t w = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+        return ((w & 0xFFC00000u) == 0xF9800000u || (w & 0xFF000000u) == 0xD8000000u || (w & 0xFFE00C00u) == 0xF8A00800u || (w & 0xFFE00C00u) == 0xF8800000u) ? 3 : -1;
+    }
+    if (g_peIsa == peisa::ISA_RV64) return -1;
+    const uint8_t k = x86dec::silentKind(b, len);
+    return (k == 1 && g_x86NtStores) || (k == 2 && g_x86SwPrefetch) ? -1 : (int)k - 1;   // a key models it on the host's cores
+}
+static void silentReport() {
+    static std::atomic<bool> done{false};
+    if (!g_silentSb || done.exchange(true)) return;
+    if (!g_silentSeen[1]) silentMark(1);
+    static const char* const what[4] = {
+        "streaming store(s) were timed as ordinary stores (system.hosts[].nt_stores: model times them on an out-of-order host)",
+        "software prefetch(es) had no effect (system.hosts[].sw_prefetch: model gives them one on an out-of-order host)",
+        "PREFETCH/PREFETCHW instruction(s) had no effect (no setting models them)",
+        "PRFM prefetch(es) had no effect (no setting models them)" };
+    for (int k = 0; k < 4; k++) {
+        const uint64_t n = g_silentAt[1][k] - (g_silentSeen[0] ? g_silentAt[0][k] : 0);
+        if (n) info("[isa] WARNING: in the region of interest %lu %s", (unsigned long)n, what[k]);
+    }
+}
 static void repRoiMark(int which) {
+    if (which == 1 || !g_silentSeen[0]) silentMark(which);
     if (which == 0 && g_repRoiSeen[0]) return;
     g_repAtRoi[which][0] = g_repLinePriced.load(); g_repAtRoi[which][1] = g_repLineHeld.load(); g_repRoiSeen[which] = true;
 }
@@ -1392,7 +1444,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
         for (int pass = 0; pass < 2 && n == 0; pass++) {
             for (uint32_t c = 0; c < zinfo->numCores; c++) {
                 Core* co = zinfo->cores[c];
-                const bool devc = co && (co->wakeStampable() || (c < g_cacheDevice.size() && g_cacheDevice[c]));   // (1.12.287): a cache-based device element too
+                const bool devc = co && (co->wakeStampable() || (c < g_cacheDevice.size() && g_cacheDevice[c]) || c == g_spHostLast);   // (1.12.287): a cache-based device element too
                 if (!co || (pass == 0) != devc) continue;
                 /* 1.12.18 (W9): a core that had not run at the ROI baseline
                  * (snapshot 0: OpenMP workers spawned in the ROI) has origin 0
@@ -1404,6 +1456,8 @@ static void roiWallEnd(uint32_t tid, const char* how) {
                 uint64_t v = PEMemoryInterface::cutRoiRel(c, co->pimidRawCycle());   // 1.12.18: the raw clock, as a request carries it (cutRoiRel moves it to the wall-free clock)
                 if (pass == 1 && c < PEMemoryInterface::kSpOrigins)   // 1.12.21: or its latest request, if that lies later
                     v = std::max<uint64_t>(v, PEMemoryInterface::clkLastRec()[c].load(std::memory_order_relaxed));
+                else if (c == g_spHostLast && c < PEMemoryInterface::kSpOrigins)   // (1.14.27): the same, from its own clock to the device's
+                    v = std::max<uint64_t>(v, pimidHostToDev(PEMemoryInterface::clkLastRec()[c].load(std::memory_order_relaxed)));
                 if (v == 0) continue;   // ran nothing in the ROI
                 if (endCore == ~0u || v > mx) { mx = v; endCore = c; }
                 n++;
@@ -1411,7 +1465,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
             }
         }
         uint32_t f = 0;
-        if (endCore != ~0u && !zinfo->cores[endCore]->wakeStampable() && !zinfo->cores[endCore]->pimidCacheDevice)   // (1.12.287): a device element is on the device's clock
+        if (endCore != ~0u && endCore != g_spHostLast && !zinfo->cores[endCore]->wakeStampable() && !zinfo->cores[endCore]->pimidCacheDevice)   // (1.12.287): a device element is on the device's clock
             for (uint32_t nd = 0; nd < zinfo->nodeMap.numNodes && nd < 16; nd++)
                 if (endCore >= zinfo->nodeMap.nodes[nd].coreStart && endCore < zinfo->nodeMap.nodes[nd].coreEnd) f = zinfo->nodeMap.nodes[nd].freqMHz;
         if (g_sysMode) {   /* the run time stays the global clock's (above); the DRAM settles at the cores' ends */
@@ -1426,7 +1480,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
         zinfo->roiWall.source = 3;
         recMarkRunEnd();   // (1.12.189)
         info("[roi] run time: ROI elapsed %lu cycles = the latest %s ROI end on its own clock (%lu core(s), core %d; single-process cut, %s) [1.12.18]",
-             (unsigned long)mx, (f == 0) ? "device PE's" : "host core's", (unsigned long)n, (int)endCore, how);
+             (unsigned long)mx, (f == 0 && endCore != g_spHostLast) ? "device PE's" : "host core's", (unsigned long)n, (int)endCore, how);
     }
 }
 /* The thread that ran the ROI's roi_end (the opener) when it ends a thread-MPI ROI and writes the stats;
@@ -1611,7 +1665,7 @@ static void resolveRcxHandle() {
         for (unsigned int i = 0; i < regs->len; i++) {
             pimid_qemu_plugin_reg_descriptor* d =
                 &PIMID_GARRAY_INDEX(regs, pimid_qemu_plugin_reg_descriptor, i);
-            if (g_sysMode && d->name) sysRegNote(d->name, d->handle);
+            if ((g_sysMode || g_x86SwPrefetch) && d->name) sysRegNote(d->name, d->handle);
             if (d->name && strcmp(d->name, rm.op) == 0) {
                 rcx_handle.store(d->handle, std::memory_order_release);
             }
@@ -1675,17 +1729,19 @@ static void NopBbl(THREADID, ADDRINT, BblInfo*) {}
 static void NopBranch(THREADID, ADDRINT, BOOL, ADDRINT, ADDRINT) {}
 static void NopPredLoad(THREADID, ADDRINT, BOOL) {}
 static void NopPredStore(THREADID, ADDRINT, BOOL) {}
+static void NopFlush(THREADID, ADDRINT, uint8_t) {}
 
 static InstrFuncPtrs nopPtrs = {NopLoad, NopStore, NopBbl, NopBranch,
-                                 NopPredLoad, NopPredStore, FPTR_NOP, {0}};
+                                 NopPredLoad, NopPredStore, FPTR_NOP, NopFlush};
 
 /* Join function pointers -- used when a thread is waiting to be scheduled */
 static void JoinLoad(THREADID tid, ADDRINT addr);
 static void JoinStore(THREADID tid, ADDRINT addr);
+static void JoinFlush(THREADID tid, ADDRINT addr, uint8_t kind);
 static void JoinBbl(THREADID tid, ADDRINT addr, BblInfo* bbl);
 
 static InstrFuncPtrs joinPtrs = {JoinLoad, JoinStore, JoinBbl, NopBranch,
-                                  NopPredLoad, NopPredStore, FPTR_JOIN, {0}};
+                                  NopPredLoad, NopPredStore, FPTR_JOIN, JoinFlush};
 
 /* ---- CID/Core management (mirrors zsim.cpp) ---- */
 
@@ -1743,6 +1799,9 @@ uint32_t getCid(uint32_t tid) {
     return cids[tid];
 }
 
+static std::atomic<bool> g_maxInstrsReached{false};   // (1.14.27): simulation.max_instructions ended the run
+static std::atomic<uint64_t> g_maxInstrsLimit{0};     // and the limit it reached
+
 /* ---- Termination checking (mirrors zsim.cpp) ---- */
 
 static void CheckForTermination() {
@@ -1761,7 +1820,15 @@ static void CheckForTermination() {
         }
         if (totalInstrs >= zinfo->maxTotalInstrs) {
             zinfo->terminationConditionMet = true;
-            info("Max total instructions reached (%ld)", totalInstrs);
+            g_maxInstrsReached.store(true);
+            g_maxInstrsLimit.store(zinfo->maxTotalInstrs);
+            if (getenv("PIMID_ROI_EXPECTED") && !g_roi_begin_seen.load()) {
+                info("Max total instructions reached before the ROI (%llu executed; simulation.max_instructions = %llu); "
+                     "raise simulation.max_instructions so the workload reaches its ROI",
+                     (unsigned long long)totalInstrs, (unsigned long long)zinfo->maxTotalInstrs);
+            } else {
+                info("Max total instructions reached (%ld)", totalInstrs);
+            }
             return;
         }
     }
@@ -2425,7 +2492,10 @@ static void setProcess() {
      * sender's before its send: the arrival carries the sender's balance; the other ranks' at a barrier: the release
      * is the latest settled arrival), which is after the controller's clock; once settled, it bounds the controller
      * at the clock it goes on at. An exited PE, or one that has not run in the ROI, bounds nothing. */
+    const bool follow = r->followsBalance();   // (1.14.27): see DramEpochReplay::setClocks
+    std::vector<std::pair<uint32_t, uint64_t>> dyn;
     auto bounds = [&]() {
+        dyn.clear();
         for (uint32_t c = 0; c < n; c++) {
             lift[c] = 0; ex[c] = 0; wout[c] = ~0ull;
             if (!setPe(c)) continue;
@@ -2441,9 +2511,11 @@ static void setProcess() {
             const uint64_t ck = clockOf(c);
             if (st == 2 || st == 3 || ck == 0 || ex[c]) continue;
             if (st == 4) { bnd[c] = wout[c]; continue; }
+            if (follow && !zinfo->cores[c]->asOOOCore()) { dyn.push_back(std::make_pair(c, ck)); continue; }
             const int64_t v = (int64_t)ck + lift[c];
             bnd[c] = v > 0 ? (uint64_t)v : 0;
         }
+        if (follow) r->setClocks(dyn);
     };
     /* the rendezvous waiting for their settlement: a barrier whose last rank has arrived, then the receives by the
      * latest stamp their two ranks had recorded (then by core) */
@@ -2520,6 +2592,7 @@ static void setProcess() {
             std::vector<std::vector<std::pair<uint32_t, uint64_t>>> sets;
             for (const Item& it : v) sets.push_back(it.set);
             bool rn = false, st = false;
+            if (follow) r->setClocks({});
             const std::vector<size_t> done = r->settleNext(sets, ~0ull, rn, st);
             for (size_t k : done) finish(v[k]);
             g_setForced++;
@@ -2531,6 +2604,7 @@ static void setProcess() {
         uint64_t until = ~0ull;
         for (uint32_t c = 0; c < n; c++) until = std::min(until, bnd[c]);
         r->runTo(until);
+        if (follow) r->setClocks({});
     }
     /* each PE's balance entries before its earliest mark still to be settled are folded */
     std::vector<uint64_t> below(n, ~0ull);
@@ -2539,6 +2613,233 @@ static void setProcess() {
         if (!kv.second.done) for (const SetArr& a : kv.second.a) if (a.m.seq && a.core < n) below[a.core] = std::min(below[a.core], a.m.seq);
     for (const auto& kv : g_setMsgs) if (!kv.second.done && kv.second.core < n) below[kv.second.core] = std::min(below[kv.second.core], kv.second.m.seq);
     for (uint32_t c = 0; c < n; c++) if (setPe(c)) r->settlePrune(c, below[c]);
+}
+
+/* (1.14.27) pim.relay: the message relay of each rank (msg_relay.h), its guest operations (misc/hooks/pimid_msg.h) and its replay */
+#include "msg_relay.h"
+#include <sys/prctl.h>
+#define ZSIM_MAGIC_OP_MSG 2080
+static MsgRelay* g_relay = nullptr;
+static double g_relayPer = 1.0, g_relayPlanned = 0.0, g_relayNs = 1.0;   // memory clocks per element cycle; planned until; ns per memory clock
+static uint32_t g_relayPes = 0;
+static double g_relayGap = 0.0; static uint64_t g_relayGaps = 0, g_relayCalls = 0; static int g_relayDbg = 0;
+static std::vector<uint32_t> g_relayUnit;                    // each element's bank, as a placement unit
+static std::vector<uint64_t> g_relayOut;                     // bytes each element's controller has written to its mailbox
+static uint64_t g_relayOutRow = 0, g_relayRowLines = 1, g_relayRing = 1;
+static std::mutex g_relayMu;
+static void relayCreate() {
+    if (!zinfo || !zinfo->hierarchy.relay.on || !zinfo->dramReplay) return;
+    if (g_relay) panic("pim.relay: the program opens a second region; the relays work in one");
+    if (!zinfo->dramReplay->cutMode() || (zinfo->garnetNetwork && zinfo->garnetNetwork->closedLoop())) panic("pim.relay needs the memory replayed at the phase's end (it does not work with simulation.det_closed_loop, nor with the memory model of separate processes)");
+    if (getenv("PIMID_DEBUG_PTRACE")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);   // a debugger may attach
+    const auto& h = zinfo->hierarchy; const auto& y = h.relay;
+    DramEpochReplay::RelayPart p;
+    if (!zinfo->dramReplay->relayPart(p)) panic("pim.relay: this memory has no controller that carries a relay");
+    if (h.placementLevel != 1 || h.pesPerMC > 1) panic("pim.relay needs one element per bank (pim.placement.level: BANK)");
+    MsgRelay::Cfg c;
+    c.ranksPerChannel = std::max(1u, h.ranksPerChannel); c.ranks = std::max(1u, h.dramChannels) * c.ranksPerChannel;
+    c.chips = std::max(1u, h.chipsPerRank); c.banksPerGroup = std::max(1u, h.banksPerBG); c.banks = c.banksPerGroup * std::max(1u, h.bgPerChip);
+    if (c.banks > 64) panic("pim.relay: at most 64 banks per chip (%u)", c.banks);
+    c.granule = y.granule; c.colBytes = p.colBytes; c.stateBits = y.stateBits; c.stateInterval = y.stateInterval * p.perCycle;
+    c.host = y.host;
+    const double rc = c.host ? 1.0 : 1e3 / y.clockMhz / p.nsPerClock;       // memory clocks per relay clock
+    c.minInterval = y.minIntervalNs / p.nsPerClock; c.routerBytes = y.routerBytes / rc; c.routerDelay = y.routerDelay * rc;
+    c.bankBuffer = y.bankBuffer; c.backup = y.backup; c.rankMailbox = y.rankMailbox; c.peMailbox = y.peMailbox; c.parallel = y.parallel; c.wake = y.wake * p.perCycle;
+    c.rcd = p.rcd; c.cl = p.cl; c.cwl = p.cwl; c.bl = p.bl; c.ccdl = p.ccdl; c.ccds = p.ccds; c.ccdlw = p.ccdlw; c.rows = p.rows; c.rowCols = p.rowCols;
+    if (!c.host && (c.granule > c.bankBuffer || c.granule < MsgRelay::kMax)) panic("pim.relay: the granule (%u B) must hold a message (64 B) and fit a bank's buffer (%u B)", c.granule, c.bankBuffer);
+    const uint64_t ep = (uint64_t)pimidPlDev() * (c.host ? 1 : DramEpochReplay::epochPhases());   // the relays plan from what the memory has done; the end of a round needs the phases only
+    if (ep * 4 > y.stateInterval)
+        panic("pim.relay: the memory is replayed every %lu element cycles, and the relays plan from what it has done: set simulation.dram_epoch_cycles (and the simulated phase, %lu cycles) to at most "
+              "a quarter of pim.relay.state_interval_cycles (%u)", (unsigned long)ep, (unsigned long)pimidPlDev(), y.stateInterval);
+    const uint32_t whole = c.chips * c.granule;              // a transfer brings one granule of every chip, and goes only when it has room
+    if (!c.host && (c.backup < whole || c.rankMailbox < whole))
+        panic("pim.relay.%s is %u B: a transfer brings %u chips x %u B = %u B and could never go; it must be %u or more", c.backup < whole ? "backup_buffer_bytes" : "rank_mailbox_bytes",
+              c.backup < whole ? c.backup : c.rankMailbox, c.chips, c.granule, whole, whole);
+    const uint64_t ring = std::max<uint64_t>(1, c.peMailbox / std::max<uint64_t>(1, c.rowCols * c.colBytes));
+    if (2 * ring >= c.rows) panic("pim.relay: the mailboxes (2 x %u B) do not fit a bank", c.peMailbox);
+    c.outRow = c.rows - 2 * ring; c.inRow = c.rows - ring;   // the last rows of each bank
+    g_relayOutRow = c.outRow; g_relayRing = ring; g_relayRowLines = std::max<uint64_t>(1, (uint64_t)c.rowCols * c.colBytes >> lineBits);
+    g_relayPes = std::min<uint32_t>(zinfo->peMiN, c.ranks * c.chips * c.banks);
+    std::vector<MsgRelay::Loc> loc;
+    for (uint32_t i = 0; i < g_relayPes; i++) {
+        uint32_t u = 0, un = 0;   // the element's own bank
+        if (!((PEMemoryInterface*)zinfo->peMiList[i])->contiguousCoverage(&u, &un)) panic("pim.relay: element %u has no bank of its own (pim.mapping)", i);
+        g_relayUnit.push_back(u);
+        const HierPos q = unitToHierPos(u, h.placementLevel, h.subarraysPerBank, h.banksPerBG, h.bgPerChip, h.chipsPerRank, h.ranksPerChannel);
+        for (uint32_t j = 0; j + 1 < g_relayUnit.size(); j++) if (g_relayUnit[j] == u) panic("pim.relay: elements %u and %u share a bank: one element per bank (pim.mapping)", j, i);
+        loc.push_back(MsgRelay::Loc{(uint32_t)q.channel * c.ranksPerChannel + (uint32_t)q.rank, (uint32_t)q.chip, (uint32_t)q.bank_group * c.banksPerGroup + (uint32_t)q.bank});
+    }
+    g_relayPer = p.perCycle; g_relayNs = p.nsPerClock; g_relayOut.assign(g_relayPes, 0);
+    const uint32_t rpc = c.ranksPerChannel, lanes = std::max(1u, c.parallel);
+    g_relay = new MsgRelay(c, loc, [rpc, lanes](const MsgRelay::Train& t) {
+        DramEpochReplay::RelayTrain r;
+        r.at = (uint64_t)t.at; r.ch = t.rank / rpc; r.rank = t.rank % rpc; r.bank = t.bank; r.row = t.row; r.col = t.col; r.bursts = t.bursts; r.wr = t.wr; r.state = t.state; r.lane = t.rank * lanes + t.wire;
+        auto done = t.done;
+        r.done = [done](uint64_t first, uint64_t end) { done((double)first, (double)end); };
+        zinfo->dramReplay->relayPush(r);
+    });
+    if (c.host) { info("[relay] no relay: host threads carry the messages of %u element(s); mailboxes of %u B, the end of a round is seen every %.0f clocks [(1.14.27)]", g_relayPes, c.peMailbox, c.stateInterval); return; }
+    info("[relay] a message relay in each of %u rank(s): %u chips x %u banks, %u element(s); a transfer moves %u B per chip (%.0f clocks read, %.0f written, planned), state every %.0f clocks "
+         "(%u bursts), part-filled transfers every %.0f clocks at the most, %u transfer(s) at once [(1.14.27)]", c.ranks, c.chips, c.banks, g_relayPes, c.granule, g_relay->base(false),
+         g_relay->base(true), c.stateInterval, g_relay->stateBursts(), g_relay->interval(), c.parallel);
+}
+static double relayClock(uint32_t cid, uint64_t raw) { return (double)PEMemoryInterface::cutRoiRel(cid, raw) * g_relayPer; }
+/* at a phase's end: what the relays do in the next phase */
+static void relayPhase() {
+    if (!g_relay || !zinfo->hierarchy.mpiNocBaselined) return;
+    uint64_t m = 0;
+    for (uint32_t c = 0; c < zinfo->numCores && c < MAX_THREADS; c++) {
+        Core* co = zinfo->cores[c];
+        if (!co || g_coreRoiState[c].load(std::memory_order_acquire) != 0) continue;
+        const uint64_t e = co->pimidPhaseEnd();
+        if (!e || ((co->wakeStampable() || co->pimidCacheDevice) && PEMemoryInterface::cutRoiRelOwn(c, co->pimidRawCycle()) == 0)) continue;
+        m = std::max(m, PEMemoryInterface::cutRoiRel(c, e));
+    }
+    const double t1 = (double)m * g_relayPer;
+    if (t1 <= g_relayPlanned) return;
+    const uint64_t pl = pimidPlDev();
+    const double t0 = std::max(g_relayPlanned, (double)(m > pl ? m - pl : 0) * g_relayPer);
+    g_relayCalls++; if (t0 > g_relayPlanned + 1e-6) { g_relayGap += t0 - g_relayPlanned; g_relayGaps++; }
+    static const char* dbg = getenv("PIMID_RELAY_PHASES");
+    if (dbg && g_relay->opened() && g_relayDbg < atoi(dbg)) {
+        g_relayDbg++; uint64_t lo = ~0ull; for (uint32_t c = 0; c < zinfo->numCores && c < MAX_THREADS; c++) if (zinfo->cores[c] && zinfo->cores[c]->pimidPhaseEnd()) lo = std::min(lo, PEMemoryInterface::cutRoiRel(c, zinfo->cores[c]->pimidPhaseEnd()));
+        info("[relay] phase %lu: planned until %.0f, now %.0f to %.0f clocks; phase ends of the cores %lu to %lu cycles, pl %lu", (unsigned long)zinfo->numPhases, g_relayPlanned, t0, t1, (unsigned long)lo, (unsigned long)m, (unsigned long)pl);
+    }
+    static int shown = 0;
+    if (dbg && g_relay->opened() && shown < atoi(dbg)) {
+        shown++; double re, o, e, mo[2]; size_t n; g_relay->look(0, re, o, e, n, mo);
+        info("[relay] plan %.0f to %.0f, the memory is at %lu: last measured end %.0f (%.0f before), %zu not measured, free %.0f at the earliest, %.0f expected; usual delay %.1f %.1f", t0, t1, (unsigned long)zinfo->dramReplay->relayNow(), re, t0 - re, n, o, e, mo[0], mo[1]);
+    }
+    g_relay->plan(t0, t1);
+    g_relayPlanned = t1;
+}
+static bool relayRead(uint64_t va, void* d, uint32_t n);
+static bool relayWrite(uint64_t va, const void* d, uint32_t n);
+static void relayOp(uint32_t vcpu, uint32_t tid) {
+    uint64_t a = 0, m[8] = {};
+    if (!zinfo || tid >= MAX_THREADS || !readRdx(&a) || !a || !relayRead(a, m, sizeof(m))) return;
+    uint64_t ans[4] = {0, 0, 0, 0};
+    const uint32_t cid = cids[tid];
+    Core* co = cid < zinfo->numCores ? zinfo->cores[cid] : nullptr;
+    if (!g_relay || !co) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) warn("[relay] a message operation %s: it answers 0", zinfo->hierarchy.relay.on ? "before the region" : "without pim.relay");
+        relayWrite(a + 32, ans, sizeof(ans));
+        return;
+    }
+    const uint64_t pend = !g_sysMode ? 0 : co->pimidDeviceGrid() ? pimidHostToDev(g_sysPendCycles[tid]) : g_sysPendCycles[tid];   // pending costs are host cycles
+    double t = relayClock(cid, co->pimidRawCycle() + pend);
+    const double t0 = t;
+    uint32_t first = 0;
+    const bool dev = pimidDeviceNodeCore(cid, &first);
+    const uint32_t pe = dev && cid >= first ? cid - first : !g_cosim_mode && !zinfo->nodeMap.numNodes ? cid : ~0u;   // a device run: every core is an element
+    switch (m[0]) {
+        case 1: g_relay->open((uint32_t)m[1]); ans[0] = 1; break;
+        case 2: {
+            uint8_t b[MsgRelay::kMax];
+            if (pe >= g_relayPes || !m[3] || m[3] > sizeof(b)) panic("[relay] a send of %lu B by core %u: elements send, at most 64 B", (unsigned long)m[3], cid);
+            if (!relayRead(m[2], b, (uint32_t)m[3])) break;
+            ans[0] = g_relay->send(pe, (uint32_t)m[1], b, (uint32_t)m[3], t);
+            if (ans[0]) {   // the controller writes it behind the last one: a line's write when the line is begun; nobody waits for it
+                const uint64_t from = g_relayOut[pe], to = from + m[3];
+                g_relayOut[pe] = to;
+                for (uint64_t l = (from + (1u << lineBits) - 1) >> lineBits; l << lineBits < to; l++) {
+                    const uint64_t stamp = PEMemoryInterface::cutRoiRel(cid, co->pimidRawCycle() + pend);
+                    const uint64_t el = (uint64_t)(pimidEpochPl() > 0 ? pimidEpochPl() : 10000) * DramEpochReplay::epochPhases();
+                    zinfo->dramReplay->record(stamp / el, stamp, g_relayUnit[pe], 0, g_relayOutRow + l / g_relayRowLines % g_relayRing, l, true, pe, 0, false, ~0u, false);
+                }
+            }
+            break;
+        }
+        case 3: case 10: {   // 3: an element waits; 10: it looks
+            if (pe >= g_relayPes) panic("[relay] a take by core %u, which is no element", cid);
+            if (m[2] < MsgRelay::kMax) panic("[relay] a take with room for %lu B: a message may have %u", (unsigned long)m[2], MsgRelay::kMax);
+            static thread_local std::vector<MsgRelay::Msg> got;
+            static thread_local std::vector<uint8_t> buf;
+            const double end = relayClock(cid, co->pimidPhaseEnd());
+            ans[0] = (uint64_t)(m[0] == 10 ? g_relay->look(pe, t, got, (uint32_t)m[2]) : g_relay->take(pe, t, end, got, (uint32_t)m[2]));
+            ans[3] = (uint64_t)t;
+            if (ans[0] == 1) {
+                buf.clear();
+                for (const MsgRelay::Msg& g : got) buf.insert(buf.end(), g.d, g.d + g.bytes);
+                if (!relayWrite(m[1], buf.data(), (uint32_t)buf.size())) panic("[relay] the buffer of element %u at 0x%lx is not in memory: write to it before", pe, (unsigned long)m[1]);
+                ans[1] = buf.size(); ans[2] = got.size();
+            } else if (ans[0] == 2) ans[2] = g_relay->tally();
+            uint64_t cyc = t > t0 ? (uint64_t)std::ceil((t - t0) / g_relayPer - 1e-6) : 0;
+            if (!ans[0] && m[0] == 3) cyc++;   // past the phase's end: the barrier comes next
+            if (cyc) { if (g_sysMode && !co->pimidDeviceGrid()) sysCharge(tid, cyc); else co->addDelay((uint32_t)std::min<uint64_t>(cyc, 1u << 30)); }
+            break;
+        }
+        case 7: if (pe >= g_relayPes) panic("[relay] a note by core %u, which is no element", cid); g_relay->note(pe, m[1]); ans[0] = 1; break;
+        case 8: case 9: {   // pim.relay.carrier: host
+            std::lock_guard<std::mutex> g(g_relayMu);
+            struct Wire { uint32_t bytes, dst, src, pad; };
+            if (!zinfo->hierarchy.relay.host) panic("[relay] a host thread takes from an element's mailbox, or hands to one: pim.relay.carrier is chip");
+            if (m[0] == 8) {
+                if (m[1] >= g_relayPes) break;
+                if (m[3] < MsgRelay::kMax) panic("[relay] a host thread takes with room for %lu B: a message may have %u", (unsigned long)m[3], MsgRelay::kMax);
+                std::vector<MsgRelay::Msg> got; std::vector<uint8_t> b;
+                ans[0] = g_relay->outPull((uint32_t)m[1], (uint32_t)m[3], got, ans[3]);
+                for (const MsgRelay::Msg& x : got) { const Wire w{x.bytes, x.dst, x.src, 0}; b.insert(b.end(), (const uint8_t*)&w, (const uint8_t*)(&w + 1)); b.insert(b.end(), x.d, x.d + x.bytes); }
+                if (!b.empty() && !relayWrite(m[2], b.data(), (uint32_t)b.size())) panic("[relay] the host's buffer at 0x%lx is not in memory", (unsigned long)m[2]);
+                ans[1] = b.size(); ans[2] = got.size();
+            } else {
+                uint64_t at = m[2];
+                for (uint64_t i = 0; i < m[3]; i++) {
+                    Wire w; MsgRelay::Msg x;
+                    if (!relayRead(at, &w, sizeof(w)) || !w.bytes || w.bytes > MsgRelay::kMax || !relayRead(at + sizeof(w), x.d, w.bytes)) break;
+                    x.bytes = w.bytes; x.dst = w.dst; x.src = w.src; x.tw = t;
+                    if (!g_relay->give(x, t)) break;
+                    at += sizeof(w) + w.bytes; ans[0]++;
+                }
+            }
+            break;
+        }
+        case 4: case 5: {
+            std::lock_guard<std::mutex> g(g_relayMu);
+            struct Wire { uint32_t bytes, dst, src, pad; };
+            if (zinfo->hierarchy.relay.host) panic("[relay] a host thread takes from a rank's relay, or hands to one: pim.relay.carrier is host");
+            const uint32_t rank = (uint32_t)m[1];
+            if (rank >= std::max(1u, zinfo->hierarchy.dramChannels) * std::max(1u, zinfo->hierarchy.ranksPerChannel)) break;
+            if (m[0] == 4) {
+                if (m[3] < MsgRelay::kMax) panic("[relay] a host thread takes with room for %lu B: a message may have %u", (unsigned long)m[3], MsgRelay::kMax);
+                std::vector<MsgRelay::Msg> got; std::vector<uint8_t> b;
+                ans[0] = g_relay->pull(rank, t, (uint32_t)m[3], got);
+                for (const MsgRelay::Msg& x : got) { const Wire w{x.bytes, x.dst, x.src, 0}; b.insert(b.end(), (const uint8_t*)&w, (const uint8_t*)(&w + 1)); b.insert(b.end(), x.d, x.d + x.bytes); }
+                if (!b.empty() && !relayWrite(m[2], b.data(), (uint32_t)b.size())) panic("[relay] the host's buffer at 0x%lx is not in memory", (unsigned long)m[2]);
+                ans[1] = b.size(); ans[2] = got.size();
+            } else {
+                uint64_t at = m[2];
+                for (uint64_t i = 0; i < m[3]; i++) {
+                    Wire w; MsgRelay::Msg x;
+                    if (!relayRead(at, &w, sizeof(w)) || !w.bytes || w.bytes > MsgRelay::kMax || !relayRead(at + sizeof(w), x.d, w.bytes)) break;
+                    x.bytes = w.bytes; x.dst = w.dst; x.src = w.src; x.tw = t;
+                    if (!g_relay->push(rank, x, t)) break;
+                    at += sizeof(w) + w.bytes; ans[0]++;
+                }
+            }
+            break;
+        }
+        case 6: ans[0] = (uint64_t)t; ans[2] = pe; if (pe < g_relayPes) ans[1] = (uint64_t)(g_relay->waited(pe) / g_relayPer); break;
+        default: break;
+    }
+    relayWrite(a + 32, ans, sizeof(ans));
+    (void)vcpu;
+}
+static void relayReport() {
+    if (!g_relay) return;
+    const MsgRelay::Stats s = g_relay->stats();
+    static uint64_t said = ~0ull;   // a dump without anything new repeats nothing
+    if (said == s.taken + s.states + s.rounds) return;
+    said = s.taken + s.states + s.rounds;
+    info("[relay] messages sent %lu, taken %lu, held %lu, to other ranks %lu, refused %lu; gathers %lu (%lu B), scatters %lu (%lu B), state gathers %lu, pauses %lu, rounds %lu",
+         (unsigned long)s.sent, (unsigned long)s.taken, (unsigned long)g_relay->held(), (unsigned long)s.toRanks, (unsigned long)s.refused, (unsigned long)s.gathers, (unsigned long)s.gBytes,
+         (unsigned long)s.scatters, (unsigned long)s.sBytes, (unsigned long)s.states, (unsigned long)s.pauses, (unsigned long)s.rounds);
+    info("[relay] planned in %lu phases until clock %.0f; time passed over %.0f clocks in %lu of them", (unsigned long)g_relayCalls, g_relayPlanned, g_relayGap, (unsigned long)g_relayGaps);
+    info("[relay] peaks: element mailbox %lu B, its messages not taken yet %lu B (%lu arrived beyond pe_mailbox_bytes), bank buffer %lu B, backup buffer %lu B, rank mailbox %lu B; latency %.1f ns per message, element wait %.3f us in all; transfers end %.2f clocks after "
+         "their plan (mean of %lu, %.2f %% of a transfer; largest %.0f)", (unsigned long)s.peakPe, (unsigned long)s.peakIn, (unsigned long)s.overIn, (unsigned long)s.peakBank, (unsigned long)s.peakBackup, (unsigned long)s.peakMailbox,
+         s.taken ? s.latency / (double)s.taken * g_relayNs : 0.0, s.wait * g_relayNs / 1e3, s.lateN ? s.late / (double)s.lateN : 0.0, (unsigned long)s.lateN,
+         s.baseSum > 0 ? 100.0 * s.late / s.baseSum : 0.0, s.lateMax);
 }
 
 void EndOfPhaseActions() {
@@ -2572,6 +2873,19 @@ void EndOfPhaseActions() {
      * the same cut (a host sharing the device's instance folds with it). */
     const bool foldHostDram = (g_mpi_thread_mode || g_spCut) && zinfo->hostDramReplay && zinfo->hostDramReplay->cutMode();
     uint64_t spNocCut = 0; bool spNocFolded = false;   // 1.12.18: for the epoch publish below
+    if (g_mpi_thread_mode && foldNoc && foldDram && !zinfo->hierarchy.mpiNocBaselined && zinfo->garnetNetwork->closedLoop() && !zinfo->garnetNetwork->stageMode() &&
+        zinfo->dramReplay->closedLoopOn()) {   // (1.14.27): the network as a stage of the DRAM replay, before the first record of the region
+        zinfo->dramReplay->setNetwork(
+            [](uint64_t id, bool reply, uint32_t s, uint32_t d, bool ctrl, uint32_t tag, double at) { zinfo->garnetNetwork->stageSend(id, reply, s, d, ctrl, tag, at); },
+            [](double until, std::vector<DramEpochReplay::NetEnd>& out) -> double {
+                static std::vector<GarnetNetwork::StageEnd> v; v.clear();   // one caller at a time: the replay's lock is held
+                const double next = zinfo->garnetNetwork->stageRun(until, v);
+                for (const auto& e : v) out.push_back(DramEpochReplay::NetEnd{e.id, e.reply, e.at});
+                return next;
+            });
+        zinfo->garnetNetwork->setStageMode(true);
+        info("[mem] simulation.det_closed_loop: the network runs inside the memory replay's closed loop (MPI ranks as threads) [(1.14.27)]");
+    }
     if ((foldNoc || foldDram || foldHostDram) && zinfo->hierarchy.mpiNocBaselined) {
         // Consistent cut = min per-core roiRel over ACTIVE cores. All cores are
         // synced at this barrier, so their roiRel snapshots are a pure function of
@@ -2659,7 +2973,9 @@ void EndOfPhaseActions() {
         if (foldNoc && g_spCut && !zinfo->garnetNetwork->cutAxis()) {   // 1.12.18
             zinfo->garnetNetwork->enterCutAxis();
         }
-        if (foldNoc) zinfo->garnetNetwork->foldByCut(cut, pimidEpochPl());   // (1.12.283): the device's epoch
+        /* (1.14.27) simulation.det_closed_loop with the DRAM controller in the loop: the controller gets its records first, the loop then moves both clocks */
+        const bool joined = foldNoc && foldDram && g_spCut && !g_mpi_thread_mode && zinfo->garnetNetwork->closedLoop() && zinfo->dramReplay->joinOn();
+        if (foldNoc && !joined) zinfo->garnetNetwork->foldByCut(cut, pimidEpochPl());   // (1.12.283): the device's epoch
         if (foldNoc) { spNocCut = cut; spNocFolded = true; }
         if (g_mpi_thread_mode && !g_cosim_mode && (!g_cutOpenerBegun.load() || !ranksRoiStarted())) cutDram = 0;   // (1.12.199): see g_rankRoiStart
         if (g_mpi_thread_mode && g_cosim_mode && g_cosim_no_offload) {
@@ -2680,6 +2996,7 @@ void EndOfPhaseActions() {
             const uint32_t E = DramEpochReplay::epochPhases();   // (1.12.145)
             const uint32_t pl = pimidEpochPl() > 0 ? pimidEpochPl() : 10000;   // (1.12.283): the device's epoch
             zinfo->dramReplay->foldByCut(cutDram, (uint64_t)pl * E);
+            if (joined) { zinfo->garnetNetwork->foldByCut(cut, pimidEpochPl()); zinfo->dramReplay->joinAdvance(zinfo->garnetNetwork->joinNow()); }
         }
         if (foldHostDram) {   // 1.12.18: as above, the host interfaces' epoch length is the same
             const uint32_t E = DramEpochReplay::epochPhases();   // (1.12.145)
@@ -2705,6 +3022,13 @@ void EndOfPhaseActions() {
             if (foldDram) zinfo->dramReplay->reconcileAtBarrier(canTake);
             if (foldHostDram && (!foldDram || zinfo->hostDramReplay != zinfo->dramReplay)) zinfo->hostDramReplay->reconcileAtBarrier(canTake);
         }
+        if (foldNoc && zinfo->garnetNetwork->closedLoop())   // (1.14.27) simulation.det_closed_loop: what the closed-loop network replay says each PE owes
+            zinfo->garnetNetwork->loopSettle([](uint32_t c, uint32_t d) -> bool {
+                if (c >= MAX_THREADS || c >= zinfo->numCores || !zinfo->cores[c] || g_setFrozen[c].load(std::memory_order_acquire)) return false;
+                const uint32_t st = g_coreRoiState[c].load(std::memory_order_acquire);
+                if (st != 0 && !(st == 1 && g_spCut)) return false;
+                zinfo->cores[c]->addDelay(d); return true;
+            });
     }
 
     /* 1.12.18 (OMP NoC: epoch-frozen): single-process
@@ -2732,6 +3056,7 @@ void EndOfPhaseActions() {
         }
     }
 
+    relayPhase();   // (1.14.27)
     CheckForTermination();
     zinfo->contentionSim->simulatePhase(zinfo->globPhaseCycles + zinfo->phaseLength);
 
@@ -3387,17 +3712,23 @@ static void recExtendRunTime() {
              (unsigned long)g_cutDramHeld, (unsigned long)g_cutDramHeldMax);
     DramEpochReplay* reps[2] = { zinfo->dramReplay, (zinfo->hostDramReplay != zinfo->dramReplay) ? zinfo->hostDramReplay : nullptr };
     bool any = false;
+    if (zinfo->dramReplay && zinfo->dramReplay->joinOn() && zinfo->garnetNetwork && zinfo->garnetNetwork->closedLoop()) {   // (1.14.27): the loop to its end before the controller is drained
+        zinfo->dramReplay->joinFeedAll();
+        zinfo->garnetNetwork->drainPendingRecords(true, pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);
+    }
     for (DramEpochReplay* r : reps) if (r && r->cutMode()) { r->settleFinal(); any = true; }
-    if (!any || !zinfo->roiWall.ended || (zinfo->roiWall.source != 2 && zinfo->roiWall.source != 3)) return;
+    GarnetNetwork* const loop = (zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop()) ? zinfo->garnetNetwork : nullptr;   // (1.14.27)
+    if (loop) loop->drainPendingRecords(g_mpi_thread_mode || loop->cutAxis(), pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);   // to its end: what each PE still owes
+    if ((!any && !loop) || !zinfo->roiWall.ended || (zinfo->roiWall.source != 2 && zinfo->roiWall.source != 3)) return;
     const uint64_t run = zinfo->roiWall.mpiEnd;
-    uint64_t best = 0; int bestCore = -1; double bestOwed = 0.0; uint32_t n = 0;
+    uint64_t best = 0; int bestCore = -1; double bestOwed = 0.0; uint32_t n = 0; bool signedEnd = false;
     /* (1.12.220) single-process co-simulation: the device's axis starts at the doorbell, on the clock of the host core
      * that rang it, after its flush and launch. That core waited for its accesses before ringing; their balance,
      * or a waited access completing past the doorbell, delays the doorbell, and so the start and the end of every
      * device PE by the same amount (the core does no ROI work after it: its thread runs on the device). */
     double devStart = 0.0, hostOwed = 0.0, hostPast = 0.0;
     const uint32_t dc = g_spDoorbellCore;
-    if (g_spCut && !g_mpi_thread_mode && zinfo->roiWall.source == 3 && zinfo->roiWall.mpiEndFreqMHz == 0 && dc < MAX_THREADS && dc < zinfo->numCores) {
+    if (g_spCut && !g_mpi_thread_mode && g_spHostLast == ~0u && zinfo->roiWall.source == 3 && zinfo->roiWall.mpiEndFreqMHz == 0 && dc < MAX_THREADS && dc < zinfo->numCores) {
         uint32_t hMHz = 0, dMHz = zinfo->hierarchy.nocBandwidthFreqMHz;
         for (uint32_t nd = 0; nd < zinfo->nodeMap.numNodes && nd < 16; nd++)
             if (dc >= zinfo->nodeMap.nodes[nd].coreStart && dc < zinfo->nodeMap.nodes[nd].coreEnd) hMHz = zinfo->nodeMap.nodes[nd].freqMHz;
@@ -3405,7 +3736,7 @@ static void recExtendRunTime() {
         double held = 0.0;
         for (DramEpochReplay* r : reps) if (r) { hostOwed += r->owedEnd(dc); double hE = 0.0; if (r->heldEnd(dc, 0, hE) && hE > held) held = hE; }
         const double owedRun = (dMHz && hMHz) ? hostOwed * (double)dMHz / (double)hMHz : hostOwed;   // host cycles -> the run time's clock
-        hostPast = std::max(0.0, held - (double)PEMemoryInterface::spDevShift());
+        hostPast = std::max(0.0, held - (double)g_spDoorbellAt);   // (1.14.27): the latest doorbell
         devStart = std::max(owedRun, hostPast);
         if (devStart < 1.0) devStart = 0.0;
     }
@@ -3414,16 +3745,42 @@ static void recExtendRunTime() {
         double owed = 0.0, held = 0.0;
         for (DramEpochReplay* r : reps) if (r) { owed += r->owedEnd(c); double hE = 0.0; if (r->heldEnd(c, g_rtEnd[c], hE) && hE > held) held = hE; }
         /* (1.12.189) a core also ends no earlier than its last access it waited for completed (heldEnd) */
-        const double add = std::max(0.0, std::max(owed, held - (double)g_rtEnd[c])) + devStart;   // (1.12.220): + the move of the device start
-        if (add < 1.0) continue;
-        n++;
-        const uint64_t e = g_rtEnd[c] + (uint64_t)add;
+        double peOwed = 0.0;
+        if (c == g_spHostLast) {   // (1.14.27) the region ends on the host, after its last offload: in the run time's clock, and what the PE it came back from still owes
+            uint32_t hMHz = 0; const uint32_t dMHz = zinfo->hierarchy.nocBandwidthFreqMHz, pe = g_spPeLeft;
+            for (uint32_t nd = 0; nd < zinfo->nodeMap.numNodes && nd < 16; nd++)
+                if (c >= zinfo->nodeMap.nodes[nd].coreStart && c < zinfo->nodeMap.nodes[nd].coreEnd) hMHz = zinfo->nodeMap.nodes[nd].freqMHz;
+            if (hMHz == 0) hMHz = zinfo->freqMHz;
+            if (dMHz && hMHz) owed = owed * (double)dMHz / (double)hMHz;
+            if (pe < MAX_THREADS && g_rtEndKnown[pe]) {
+                double o = 0.0, h = 0.0, nt = 0.0;
+                for (DramEpochReplay* r : reps) if (r) { o += r->owedEnd(pe); double hE = 0.0; if (r->heldEnd(pe, g_rtEnd[pe], hE) && hE > h) h = hE; }
+                peOwed = (loop && loop->loopOwedEnd(pe, nt)) ? std::max(0.0, o) + std::max(nt, -(double)g_rtEnd[pe]) : std::max(0.0, std::max(o, h - (double)g_rtEnd[pe]));
+            }
+        }
+        double add = std::max(0.0, std::max(owed, held - (double)g_rtEnd[c])) + devStart + peOwed;   // (1.12.220): + the move of the device start
+        /* (1.14.27) the closed-loop network replay holds this PE's accesses: its end moves by what it still owes there, or is owed (the
+         * memory's replay then settles its other accesses only; the times it keeps are not this PE's) */
+        double net = 0.0;
+        if (loop && loop->stageMode()) {   // (1.14.27) the network stage: the replay settles all of the rank's accesses; its end moves by its balance either way, not before its last access ended
+            double bal = 0.0, at = -1.0;
+            for (DramEpochReplay* r : reps) if (r) { bal += r->owedEnd(c, true); double hE = 0.0; if (r->heldEnd(c, g_rtEnd[c], hE)) at = std::max(at, hE); }
+            add = at >= 0.0 ? std::max(bal, at - (double)g_rtEnd[c]) : bal; signedEnd = true;
+            if (pimid::debugChecks()) info("[roi] rank core %u: clock at its end %lu, balance %.0f, last access over at %.0f: settled end %.0f", c, (unsigned long)g_rtEnd[c], bal, at, (double)g_rtEnd[c] + add);
+        } else if (loop && loop->loopOwedEnd(c, net)) { add = std::max(0.0, owed) + devStart + std::max(net, -(double)g_rtEnd[c]); signedEnd = true; }
+        else if (add < 1.0 && !loop) continue;
+        if (add >= 1.0 || add <= -1.0) n++;
+        const uint64_t e = (uint64_t)std::max<int64_t>(0, (int64_t)g_rtEnd[c] + (int64_t)add);
         if (e > best) { best = e; bestCore = (int)c; bestOwed = add; }
     }
     if (devStart > 0.0)
         info("[roi] the DRAM balance of doorbell host core %u moves the device's start by %.0f cycles (its balance %.0f host cycles; its last waited access completes %.0f cycles past the doorbell)",
              dc, devStart, hostOwed, hostPast);
-    if (best > run) {
+    if (signedEnd && best && best < run) {   // (1.14.27)
+        zinfo->roiWall.mpiEnd = best;
+        info("[roi] run time lowered by what the closed-loop replay gives back: %lu -> %lu cycles (core %d: its end %lu %+.0f; %u core(s) with a balance)",
+             (unsigned long)run, (unsigned long)best, bestCore, (unsigned long)g_rtEnd[bestCore], bestOwed, n);
+    } else if (best > run) {
         zinfo->roiWall.mpiEnd = best;
         zinfo->roiWall.balance = best - run;
         info("[roi] run time raised by the DRAM balance no barrier applied: %lu -> %lu cycles (core %d: its end %lu + %.0f; %u core(s) with a balance)",
@@ -3521,6 +3878,18 @@ static inline void rankRoiFallback(uint32_t tid) {
     if (tid < MAX_THREADS && (g_rankRoiStart[tid] == 1 || g_rankRoiStart[tid] == 2)) rankRoiStart(tid);
 }
 
+/* (1.14.27) A region shorter than one phase ends before the cores and the memory replay have met once: waits between cores and
+ * the memory's load are settled at phase ends, so such a run time can be far off. Said, not changed. */
+static void shortRegionNote() {
+    if (!zinfo->roiWall.ended) return;
+    const uint64_t c = zinfo->roiWall.cycles();
+    const uint64_t pl = (zinfo->roiWall.source != 1 && zinfo->roiWall.mpiEndFreqMHz == 0) ? pimidPlDev() : zinfo->phaseLength;   // the run time's own clock
+    if (c > 0 && c < pl)
+        info("[roi] WARNING: the region of interest took %lu cycles, less than one simulation step (%lu cycles, simulation.phase_length). Waits between "
+             "cores and the load of the memory are settled between steps, so this run time can be far off: use a larger input, or compare with a "
+             "shorter simulation.phase_length", (unsigned long)c, (unsigned long)pl);
+}
+
 static void dumpTerminationStats() {
     if (!__sync_bool_compare_and_swap(&g_termStatsDumped, 0, 1)) return;
 
@@ -3531,6 +3900,7 @@ static void dumpTerminationStats() {
     if (g_mpi_thread_mode) roiWallCloseMpi("termination dump");
     else roiWallEnd(MAX_THREADS, "no roi_end before the stats write: closed at the dump's phase");
     recExtendRunTime();   // 1.12.189
+    shortRegionNote();
     info("Dumping termination stats");
     rtPrintStats();   // 1.12.18: PIM runtime primitives, per core
     if (g_repLinePriced.load() + g_repLineHeld.load() > 0) {   // (1.12.279); (1.12.289): split at the region of interest
@@ -3547,6 +3917,7 @@ static void dumpTerminationStats() {
     zinfo->trigger = 20000;
     for (StatsBackend* backend : *(zinfo->statsBackends)) {
         if (zinfo->dramReplay) zinfo->dramReplay->finalize();   // 1.11.98: replay the tail, fold the controller totals
+        relayReport();   // (1.14.27)
         if (zinfo->hostDramReplay) zinfo->hostDramReplay->finalize();   // 1.12.18
         backend->dump(false);
     }
@@ -3597,8 +3968,9 @@ static bool g_guest_exit_seen = false;
  * exit (the termination condition: simulation.max_instructions, the end of a
  * message-passing ROI) did run; only a QEMU that never started the guest did not */
 static std::atomic<bool> g_guest_ran{false};
-static std::atomic<bool> g_roi_begin_seen{false};   // (1.12.115): a ROI_BEGIN marker executed (any mode)
 static const int kExitGuestNotStarted = 125;   // the guest QEMU failed before the workload exited
+static bool g_guest_signalled = false;         // (1.14.27): a signal ended the guest (plugin_exit)
+static const int kExitGuestSignal = 123;       // (1.14.27): the same, as the run's status
 static const int kExitRoiNeverOpened = 124;    // the workload has ROI markers, the ROI never opened
 
 void SimEnd() {
@@ -3644,19 +4016,40 @@ void SimEnd() {
     }
 
     if (zinfo->sched) zinfo->sched->notifyTermination();
+    pimidDumpFlushSummary();
+    pimidDumpNtStoreSummary();   // (1.14.27)
+    pimidDumpStoreSkipSummary();   // (1.14.27)
+    if (g_storeSkip) SimpleMemory::dumpLoad();
+    pimidDumpSwPrefetchSummary();
 
     /* (1.12.115): a run that did not happen is not reported as one */
     if (!g_guest_exit_seen && !g_guest_ran.load()) {   // (1.12.115): and it never ran
         fprintf(stderr, "[guest] FATAL: the guest QEMU exited before the workload ran (a launch error is printed above); "
                         "nothing was simulated (exit %d)\n", kExitGuestNotStarted);
         g_guest_exit_status = kExitGuestNotStarted;
+    } else if (g_guest_signalled) {   // (1.14.27): status 0 and a full set of results before
+        fprintf(stderr, "[guest] FATAL: the workload was ended by a signal (an abort or a memory fault; QEMU names it above), not by its own "
+                        "exit: its counts are those of an unfinished run (exit %d)\n", kExitGuestSignal);
+        g_guest_exit_status = kExitGuestSignal;
     } else if (g_guest_exit_status == 0 && g_ffPreRoi) {   // (1.13.3)
-        fprintf(stderr, "[guest] FATAL: the run ended in the pre-ROI fast phase (simulation.pre_roi: fast): its ROI baseline was never "
-                        "taken, so nothing was measured; run it with simulation.pre_roi: detailed (exit %d)\n", kExitRoiNeverOpened);
+        if (g_maxInstrsReached.load())
+            fprintf(stderr, "[guest] FATAL: the run ended in the pre-ROI fast phase (simulation.pre_roi: fast) before its ROI baseline "
+                            "because simulation.max_instructions (%llu) was reached; nothing was measured; raise "
+                            "simulation.max_instructions (exit %d)\n",
+                    (unsigned long long)g_maxInstrsLimit.load(), kExitRoiNeverOpened);
+        else
+            fprintf(stderr, "[guest] FATAL: the run ended in the pre-ROI fast phase (simulation.pre_roi: fast): its ROI baseline was never "
+                            "taken, so nothing was measured; run it with simulation.pre_roi: detailed (exit %d)\n", kExitRoiNeverOpened);
         g_guest_exit_status = kExitRoiNeverOpened;
     } else if (g_guest_exit_status == 0 && getenv("PIMID_ROI_EXPECTED") && !g_roi_begin_seen.load()) {
-        fprintf(stderr, "[guest] FATAL: the workload carries ROI markers but its ROI never opened; "
-                        "nothing was measured (exit %d)\n", kExitRoiNeverOpened);
+        if (g_maxInstrsReached.load())
+            fprintf(stderr, "[guest] FATAL: the workload carries ROI markers but its ROI never opened: the run ended before the ROI "
+                            "because simulation.max_instructions (%llu) was reached; nothing was measured; raise "
+                            "simulation.max_instructions (exit %d)\n",
+                    (unsigned long long)g_maxInstrsLimit.load(), kExitRoiNeverOpened);
+        else
+            fprintf(stderr, "[guest] FATAL: the workload carries ROI markers but its ROI never opened; "
+                            "nothing was measured (exit %d)\n", kExitRoiNeverOpened);
         g_guest_exit_status = kExitRoiNeverOpened;
     }
     if (pimid::debugChecks() &&
@@ -3665,6 +4058,7 @@ void SimEnd() {
         if (g_guest_exit_status == 0) g_guest_exit_status = 1;
     }
 
+    silentReport();   // (1.14.27)
     if (g_peIsa == peisa::ISA_RV64) riscvdec::report();          // (1.14.14) rv64 coverage and unknowns
     else if (g_peIsa == peisa::ISA_AARCH64) { a64dec::report(); a64dec::diag::report(); }    // (1.14.15) aarch64 coverage and unknowns
 
@@ -3811,6 +4205,36 @@ static void ensureThreadInit(uint32_t tid) {
 static std::atomic<uint32_t> trace_join_count[MAX_THREADS];
 
 static void twSyncApply(uint32_t tid, uint32_t cid);   // (1.12.284): see "a timed wait expires on simulated time"
+static void sysElemAxis(uint32_t cid) {   // (1.14.27): an element's region clock takes its place on the phase clock
+    if (g_sysMode && g_spCut && cid < zinfo->numCores && zinfo->cores[cid] && zinfo->cores[cid]->pimidCacheDevice && zinfo->hierarchy.mpiNocBaselined && g_sysRoiGpc != ~0ull) {
+        const uint64_t raw = zinfo->cores[cid]->pimidRawCycle(), b = pimidHostToDev(g_sysRoiGpc), cur = PEMemoryInterface::cutRoiRel(cid, raw);
+        if (raw > b && raw - b > cur) {
+            PEMemoryInterface::clkAdoptRel(cid, raw - b);
+            g_sysAxisN.fetch_add(1, std::memory_order_relaxed);
+            g_sysAxisCyc.fetch_add(raw - b - cur, std::memory_order_relaxed);
+        }
+    }
+}
+static void spAxisNote(uint32_t tid, uint32_t cid, bool toHost) {   // (1.14.27): after the thread left core cid
+    if (!g_spCut || g_mpi_thread_mode || g_sysMode || tid >= MAX_THREADS || cid >= zinfo->numCores || !zinfo->cores[cid] || !zinfo->hierarchy.mpiNocBaselined) return;
+    Core* const co = zinfo->cores[cid];
+    const bool pe = co->wakeStampable() || co->pimidCacheDevice;
+    g_spAxisAt[tid] = PEMemoryInterface::cutRoiRel(cid, co->pimidRawCycle());
+    if (toHost) { if (pe) g_spPeLeft = cid; }
+    else { g_spHostLast = ~0u; if (!pe) { g_spDoorbellCore = cid; g_spDoorbellAt = g_spAxisAt[tid]; } }
+}
+static void spAxisApply(uint32_t tid, uint32_t cid) {   // (1.14.27): at its join on the next core
+    if (tid >= MAX_THREADS || !g_spAxisAt[tid] || cid >= zinfo->numCores || !zinfo->cores[cid]) return;
+    const uint64_t at = g_spAxisAt[tid];
+    g_spAxisAt[tid] = 0;
+    Core* const co = zinfo->cores[cid];
+    const uint64_t cur = PEMemoryInterface::cutRoiRel(cid, co->pimidRawCycle());
+    if (at > cur) {   // never back
+        if (co->wakeStampable()) co->syncToWaker(co->pimidRawCycle() + (at - cur));
+        else PEMemoryInterface::clkAdoptRel(cid, at);
+    }
+    if (!co->wakeStampable() && !co->pimidCacheDevice) g_spHostLast = cid;
+}
 static void Join(uint32_t tid) {
     if (g_sysMode && pimidPostRoiFree()) sysClockRelease();
     if (pimidPostRoiFree()) { fPtrs[tid] = nopPtrs; return; }   // 1.12.18: after the ROI, run free
@@ -3853,6 +4277,7 @@ static void Join(uint32_t tid) {
     }
     wakeSyncApply(tid, cid);   // 1.12.18 (sync to waker)
     twSyncApply(tid, cid);     // (1.12.284): a timed wait that expired resumes at its deadline
+    spAxisApply(tid, cid);     // (1.14.27): a thread that moved between host and device goes on where it stopped
     detTurnBegin(tid, cid);
     /* system mode: the join that ends a halt during which the CPU left the cut (sysIdle). Its clock did not advance
      * while it was halted, so records stamped on it would fall behind the DRAM cut folded meanwhile and hold the cut
@@ -3867,6 +4292,10 @@ static void Join(uint32_t tid) {
             g_sysRebaseCyc.fetch_add(g_cutDramFolded - cur, std::memory_order_relaxed);
         }
     }
+    /* (1.14.27): an element's region clock leaves out the cycles it was halted (Core::getCycles), and no doorbell shifts it here:
+     * after its launch it ran behind the host's by all the time before it, and its memory records with it. At a join its raw
+     * clock is the phase's (InOrderCore::join), so that is its place. */
+    sysElemAxis(cid);
     if (g_spCut && cid < MAX_THREADS) {   // 1.12.18: awake again -> ACTIVE (after the wake sync)
         uint32_t q = 1;
         g_coreRoiState[cid].compare_exchange_strong(q, 0);
@@ -3901,6 +4330,11 @@ static void JoinStore(THREADID tid, ADDRINT addr) {
 static void JoinBbl(THREADID tid, ADDRINT addr, BblInfo* bbl) {
     Join(tid);
     fPtrs[tid].bblPtr(tid, addr, bbl);
+}
+
+static void JoinFlush(THREADID tid, ADDRINT addr, uint8_t kind) {
+    Join(tid);
+    if (fPtrs[tid].flushPtr) fPtrs[tid].flushPtr(tid, addr, kind);
 }
 
 /* ---- BblInfo cache ---- */
@@ -4007,7 +4441,9 @@ static uint32_t getOrAssignTid(unsigned int vcpu_index) {
      * nextTid++ in the order QEMU ran the plugin's vCPU-init callbacks, which QEMU
      * runs asynchronously on each new thread when it first executes, so the
      * host scheduler numbered the threads. */
-    if (vcpu_index >= MAX_THREADS) return MAX_THREADS;
+    if (vcpu_index >= MAX_THREADS)
+        panic("the program runs more than %d threads at once; the simulator holds %d (elements, host threads and the "
+              "program's helper threads together)", MAX_THREADS, MAX_THREADS);
     uint32_t tid = vcpu_index;
     if (tid >= nextTid) nextTid = tid + 1;
     if (vcpu_index < MAX_VCPUS) {
@@ -4761,6 +5197,21 @@ static void handleRtMagicOp(uint64_t op, uint32_t tid) {
  * every iteration is its own block execution (as in QEMU 9.2): at most two memory accesses (MOVS,
  * CMPS) between block callbacks. More than that means the patch is missing, and the run stops. */
 static int rep_string_tag;
+static int flush_tag_clflush;
+static int flush_tag_clflushopt;
+static int flush_tag_clwb;
+static inline uint8_t flushTagKind(void* userdata) {
+    if (userdata == &flush_tag_clflush) return isaprofile::FK_CLFLUSH;
+    if (userdata == &flush_tag_clflushopt) return isaprofile::FK_CLFLUSHOPT;
+    if (userdata == &flush_tag_clwb) return isaprofile::FK_CLWB;
+    return 0;
+}
+/* (1.14.27) a streaming store (system.hosts[].nt_stores: model), by the bytes the instruction writes: 4, 8, 16, 32 */
+static int nt_store_tag[4];
+static inline uint32_t ntTagLog2(void* userdata) {
+    const uintptr_t u = (uintptr_t)userdata, t = (uintptr_t)&nt_store_tag[0];
+    return (u >= t && u < t + sizeof(nt_store_tag)) ? (uint32_t)((u - t) / sizeof(int)) + 2 : 0;
+}
 static uint32_t rep_mem_since_bbl[MAX_VCPU_SLOTS];
 /* (1.12.279): A REP STRING INSTRUCTION IS PRICED AS A BLOCK COPY, ONE ACCESS PER LINE.
  * Under patch 0001 every iteration is its own block execution, so a REP MOVS/STOS/LODS/SCAS/CMPS reaches the core
@@ -4838,21 +5289,23 @@ static bool sysReadPhys64(uint64_t pa, uint64_t* v) {
     memcpy(v, b->data, 8);
     return true;
 }
-/* the guest-physical address of the leaf page-table entry that maps va on this CPU (0: no CR3 seen yet, not mapped) */
-static uint64_t sysPteAddr(unsigned vcpu, uint64_t va) {
+/* the guest-physical address of the leaf page-table entry that maps va on this CPU (0: no CR3 seen yet, not mapped); *bits: the address
+ * bits of the page it maps (12, 21, 30), asked for by the TLB, which is not counted as a walk that could not be read */
+static uint64_t sysPteAddr(unsigned vcpu, uint64_t va, uint32_t* bits = nullptr) {
     SysCpu& C = g_sysCpu[vcpu];
-    if (!C.cr3 || C.la57 > 1) { C.leafNoRoot++; return 0; }
+    if (!C.cr3 || C.la57 > 1) { if (!bits) C.leafNoRoot++; return 0; }
     uint64_t tbl = C.cr3 & 0x000ffffffffff000ull;
     for (int lvl = C.la57 ? 5 : 4; lvl >= 1; lvl--) {
         const uint64_t ea = tbl + (((va >> (12 + 9 * (lvl - 1))) & 0x1ff) << 3);
         if (lvl == 1) return ea;
         uint64_t e = 0;
-        if (!sysReadPhys64(ea, &e) || !(e & 1)) { C.leafUnmapped++; return 0; }
-        if (lvl <= 3 && (e & 0x80)) return ea;   // a 1 GB or 2 MB page: this entry is the leaf
+        if (!sysReadPhys64(ea, &e) || !(e & 1)) { if (!bits) C.leafUnmapped++; return 0; }
+        if (lvl <= 3 && (e & 0x80)) { if (bits) *bits = 12 + 9 * (lvl - 1); return ea; }   // a 1 GB or 2 MB page: this entry is the leaf
         tbl = e & 0x000ffffffffff000ull;
     }
     return 0;
 }
+static uint32_t sysLeafBits(unsigned vcpu, uint64_t va) { uint32_t b = 12; sysPteAddr(vcpu, va, &b); return b; }   // (1.14.27) tlb.guest_page_size
 /* the measured data statistics read guest lines at the addresses the caches see: guest-physical in system mode */
 static int sysPluginGuestRead(uint64_t addr, uint8_t* dst, uint32_t n) {
     if (!t_pimidVcpu) return -1;
@@ -5131,6 +5584,19 @@ static void sysWarmApply(const SysWarmEv& e) {
             break;
         }
         case 3: c->warmBranch(e.sub, e.a, e.b, e.c); break;   // sub: CtrlFlowKind
+        case 4: {   // host cache flush (sub: FK_CLFLUSH / FK_CLFLUSHOPT / FK_CLWB)
+            if (g_sysTlb) {
+                bool walk = false;
+                g_sysTlb[e.vcpu].access(e.a, false, &walk);
+                if (walk && g_sys.tlbReadLeafEntry) { const uint64_t pte = sysPteAddr(e.vcpu, e.a); if (pte) sysWarmLine(c, false, pte, false); }
+            }
+            if (e.b != ~0ull) {
+                FilterCache* l1 = c->warmL1(false);
+                const Address lineAddr = l1 ? l1->toLineAddr(e.b) : (e.b >> lineBits);
+                pimidWarmFlushLine(lineAddr, e.sub);
+            }
+            break;
+        }
         default: break;
     }
 }
@@ -5145,14 +5611,15 @@ static void sysWarmFeed(const SysWarmEv& e, uint32_t insns) {
         g_sysWarmQ.pop_front();
     }
 }
-static void sysWarmMem(unsigned v, qemu_plugin_meminfo_t info, uint64_t vaddr) {
+static void sysWarmMem(unsigned v, qemu_plugin_meminfo_t info, uint64_t vaddr, uint8_t flushKind) {
     if (v >= MAX_VCPUS || vcpu_is_internal[v] || g_roiStartDone || (g_sysDet && g_sysExclusive())) return;
     if (!sysWarmCore(v)) return;
     struct qemu_plugin_hwaddr* hw = qemu_plugin_get_hwaddr(info, vaddr);
     if (hw && qemu_plugin_hwaddr_is_io(hw)) return;   // a device (MMIO) access: never cached
     const uint64_t pa = hw ? qemu_plugin_hwaddr_phys_addr(hw) : ~0ull;
-    g_sysWarmData.fetch_add(1, std::memory_order_relaxed);
-    sysWarmFeed(SysWarmEv{vaddr, pa, 0, v, (uint8_t)(qemu_plugin_mem_is_store(info) ? 2 : 1), 0}, 0);
+    if (!flushKind) g_sysWarmData.fetch_add(1, std::memory_order_relaxed);
+    const uint8_t ek = flushKind ? (uint8_t)4 : (uint8_t)(qemu_plugin_mem_is_store(info) ? 2 : 1);
+    sysWarmFeed(SysWarmEv{vaddr, pa, 0, v, ek, flushKind}, 0);
 }
 static void sysWarmBlock(unsigned v, const TbUserdata* tud) {
     if (v >= MAX_VCPUS || vcpu_is_internal[v] || g_roiStartDone) return;
@@ -5254,6 +5721,13 @@ static void ffWarmMem(uint32_t tid, uint64_t vaddr, bool store) {
     if (cid < 0) return;
     g_ffData.fetch_add(1, std::memory_order_relaxed);
     SysWarmEv e{vaddr, vaddr, 0, 0, (uint8_t)(store ? 2 : 1), 0};
+    e.cid = cid;
+    sysWarmFeed(e, 0);
+}
+static void ffWarmFlush(uint32_t tid, uint64_t vaddr, uint8_t flushKind) {
+    const int32_t cid = ffWarmCid(tid);
+    if (cid < 0) return;
+    SysWarmEv e{vaddr, vaddr, 0, 0, 4, flushKind};
     e.cid = cid;
     sysWarmFeed(e, 0);
 }
@@ -5600,9 +6074,11 @@ static void sysPeFaultBlock(unsigned int vcpu_index, uint32_t tid) {
         if (!cores[tid]) return;
         const bool dev = cores[tid]->pimidDeviceGrid();
         if (at) {
-            const uint64_t atCore = dev ? pimidHostToDev(at) : at, cyc = cores[tid]->getCycles() + g_sysPendCycles[tid];
+            const uint64_t atCore = dev ? pimidHostToDev(at) : at,   // (1.14.27): an element's raw clock is the phase's; its wall-free clock leaves out the halt before its launch
+                           cyc = dev ? cores[tid]->pimidRawCycle() + pimidHostToDev(g_sysPendCycles[tid]) : cores[tid]->getCycles() + g_sysPendCycles[tid];
             if (atCore > cyc) {
                 const uint64_t sk = cores[tid]->syncToWaker(cores[tid]->pimidRawCycle() + (atCore - cyc));
+                if (dev) sysElemAxis(getCid(tid));
                 g_sysPeReplayWaitCyc.fetch_add(dev ? pimidDevToHost(sk) : sk, std::memory_order_relaxed);
             }
         }
@@ -5644,9 +6120,10 @@ static void sysPeBlock(unsigned int vcpu_index, uint32_t tid) {
             if (!cores[tid] && fPtrs[tid].bblPtr == JoinBbl) Join(tid);
             if (cores[tid]) {
                 const bool dev = cores[tid]->pimidDeviceGrid();
-                const uint64_t atCore = dev ? pimidHostToDev(at) : at, cyc = cores[tid]->getCycles();
+                const uint64_t atCore = dev ? pimidHostToDev(at) : at, cyc = dev ? cores[tid]->pimidRawCycle() : cores[tid]->getCycles();   // (1.14.27): as above
                 if (atCore > cyc) {
                     const uint64_t sk = cores[tid]->syncToWaker(cores[tid]->pimidRawCycle() + (atCore - cyc));
+                    if (dev) sysElemAxis(getCid(tid));
                     g_sysPeStartSyncs.fetch_add(1, std::memory_order_relaxed);
                     g_sysPeStartSyncCyc.fetch_add(dev ? pimidDevToHost(sk) : sk, std::memory_order_relaxed);
                 }
@@ -6025,7 +6502,9 @@ static void mem_cb(unsigned int vcpu_index,
         if (!g_sysMode) pagePlaceClaim(vcpu_index, vaddr);   // (1.12.165)
         else if (!zinfo->guestMem.on && sysPhysOf(info, vaddr, &pa)) pagePlaceClaim(vcpu_index, pa);   // a guest kernel's NUMA layout: it placed the page
     }
-    if (g_sysWarmOn && sysUntimed()) { sysWarmMem(vcpu_index, info, vaddr); return; }   // OS mode, roi_start: warm
+    const uint8_t fk = flushTagKind(userdata);
+    const uint32_t ntk = ntTagLog2(userdata);   // (1.14.27)
+    if (g_sysWarmOn && sysUntimed()) { sysWarmMem(vcpu_index, info, vaddr, ntk ? (uint8_t)isaprofile::FK_CLFLUSHOPT : fk); return; }   // OS mode, roi_start: warm
     if (!in_roi || sysUntimed()) return;
     if (vcpu_index < MAX_VCPUS && vcpu_is_internal[vcpu_index]) return;
     if (g_sysDet && g_sysExclusive()) return;   // system mode: an instruction QEMU runs alone is untimed (see insn_exec_cb)
@@ -6053,10 +6532,16 @@ static void mem_cb(unsigned int vcpu_index,
     /* 1.12.18: runtime code is not executed on the PE (PIM runtime primitives) */
     if (g_rt.enabled && rtDropNow(tid)) { const uint32_t c = cids[tid]; if (c < MAX_THREADS) g_rtDropM[c]++; return; }
     if (unlikely(g_ffPreRoi)) {   // (1.13.3) the pre-ROI fast phase: no access is timed; warm feeds it functionally
-        const bool st = qemu_plugin_mem_is_store(info);
         if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = true;
+        if (unlikely(fk)) {
+            if (!g_roiCold) ffWarmFlush(tid, vaddr, fk);
+            if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = false;
+            return;
+        }
+        const bool st = qemu_plugin_mem_is_store(info);
         ffPlace(tid, vaddr);   // the first-touch claim the access would make in its memory interface
-        if (!g_roiCold) ffWarmMem(tid, vaddr, st);
+        if (!g_roiCold && unlikely(ntk)) ffWarmFlush(tid, vaddr, isaprofile::FK_CLFLUSHOPT);   // (1.14.27): no cache keeps the line
+        else if (!g_roiCold) ffWarmMem(tid, vaddr, st);
         if (g_lockSync) {   // the lock word's hand-off keeps the threads' clocks causal, as in a detailed run
             if (userdata == &lock_rmw_tag) lockRmw(tid, vaddr, info);
             else if (g_lockAny.load(std::memory_order_relaxed) && st) lockStore(tid, vaddr, info);
@@ -6074,6 +6559,15 @@ static void mem_cb(unsigned int vcpu_index,
     }
 
     if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = true;
+    if (unlikely(fk)) {
+        if (g_sysMode && vcpu_index < MAX_VCPUS) {
+            SysCpu& C = g_sysCpu[vcpu_index];
+            if (C.walkLat) { sysCharge(tid, C.walkLat); C.walkLat = 0; C.walkSerial++; }
+        }
+        if (fPtrs[tid].flushPtr) fPtrs[tid].flushPtr(tid, vaddr, fk);
+        if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = false;
+        return;
+    }
     if (g_sysMode && vcpu_index < MAX_VCPUS) sysWalkHandOff(vcpu_index, tid, info);   // the TLB miss of this access
     /* (1.14.15) count this callback for the PIMID_DEBUG_CHECKS aarch64 histogram,
      * at the same point the access reaches the core model. */
@@ -6081,6 +6575,13 @@ static void mem_cb(unsigned int vcpu_index,
         a64dec::diag::mem(static_cast<a64dec::diag::Rec*>(userdata), qemu_plugin_mem_is_store(info));
     if (qemu_plugin_mem_is_store(info)) {
         fPtrs[tid].storePtr(tid, vaddr);
+        if (unlikely(ntk) && fPtrs[tid].flushPtr) {   // (1.14.27): the store just recorded is a streaming store's
+            const uint32_t as = qemu_plugin_mem_size_shift(info);
+            const bool more = as < ntk && ((vaddr + (1ull << as)) & ((1ull << ntk) - 1)) != 0;   // the emulator splits a 32-byte store
+            fPtrs[tid].flushPtr(tid, vaddr, (uint8_t)(0x80 | (more ? 0x10 : 0) | as));
+        } else if (unlikely(g_storeSkip) && userdata != &rep_string_tag && fPtrs[tid].flushPtr) {   // (1.14.27): its size (a string instruction's store stands for its line)
+            fPtrs[tid].flushPtr(tid, vaddr, (uint8_t)(kStoreSizeKind | (qemu_plugin_mem_size_shift(info) & 0xF)));
+        }
     } else {
         fPtrs[tid].loadPtr(tid, vaddr);
     }
@@ -6089,6 +6590,43 @@ static void mem_cb(unsigned int vcpu_index,
         else if (g_lockAny.load(std::memory_order_relaxed) && qemu_plugin_mem_is_store(info)) lockStore(tid, vaddr, info);
     }
     if (vcpu_index < MAX_VCPUS) in_zsim[vcpu_index] = false;
+}
+
+/* (1.14.27) a software prefetch (system.hosts[].sw_prefetch: model): QEMU reports no access for it. Its address is computed from the
+ * registers before the instruction runs and handed to the core; a page that is not mapped, and an operand that is not followed
+ * (a segment base, a 32-bit address), give -1. In OS mode it looks its page up in the TLB, and walks, like a load. */
+struct SwPfOp { x86dec::PfEa ea; uint64_t next; };
+static void swPrefetchCb(unsigned int vcpu_index, void* ud) {
+    if (!in_roi || sysUntimed() || g_sysWarmOn || unlikely(g_ffPreRoi) || vcpu_index >= MAX_VCPUS || vcpu_is_internal[vcpu_index]) return;
+    if (g_sysDet && g_sysExclusive()) return;
+    const uint32_t tid = getOrAssignTid(vcpu_index);
+    if (tid >= MAX_THREADS) return;
+    ensureThreadInit(tid);
+    if ((pimid::pumEngine().emuActive() && zinfo->hierarchy.pumCommand) || mpi_comm_window[tid].load(std::memory_order_acquire) || (g_rt.enabled && rtDropNow(tid))) return;
+    const SwPfOp* op = (const SwPfOp*)ud;
+    uint64_t va = (uint64_t)(int64_t)op->ea.disp, r = 0;
+    bool ok = op->ea.known;
+    resolveRcxHandle();
+    if (op->ea.rip) va += op->next;
+    if (ok && op->ea.base >= 0) { ok = readGuestReg(g_sysGpr[op->ea.base].load(std::memory_order_acquire), &r); va += r; }
+    if (ok && op->ea.index >= 0) { ok = readGuestReg(g_sysGpr[op->ea.index].load(std::memory_order_acquire), &r); va += r << op->ea.scale; }
+    if (ok && g_sysMode) {
+        uint64_t pa = 0;
+        ok = qemu_plugin_translate_vaddr(va, &pa);
+        OOOCore* oc = ok && g_sysTlb && cores[tid] && fPtrs[tid].type == FPTR_ANALYSIS ? cores[tid]->asOOOCore() : nullptr;
+        bool walk = false;
+        const uint32_t c = oc ? g_sysTlb[vcpu_index].access(va, false, &walk) : 0;
+        if (c) oc->tlbMissNote(2, oc->pimidDeviceGrid() ? (uint32_t)pimidHostToDev(c) : c, walk, walk && g_sys.tlbReadLeafEntry ? sysPteAddr(vcpu_index, va) : 0, g_sys.tlbWalkers);
+        va = pa;
+    }
+    else if (ok) {   // user mode: is the page there
+        static thread_local GByteArray* b = nullptr;
+        if (!b) b = g_byte_array_new();
+        ok = qemu_plugin_read_memory_vaddr(va, b, 1);
+    }
+    in_zsim[vcpu_index] = true;
+    if (fPtrs[tid].flushPtr) fPtrs[tid].flushPtr(tid, ok ? va : ~0ull, kSwPrefetchKind);
+    in_zsim[vcpu_index] = false;
 }
 
 /* Move a thread to the given domain by leaving its current core and
@@ -6100,6 +6638,10 @@ static void migrateThreadToDomain(uint32_t tid, int domain) {
     if (thread_initialized[tid]) {
         uint32_t cid = cids[tid];
         if (cid != INVALID_CID && cid != UNINITIALIZED_CID) {
+            /* (1.14.27): the core the thread leaves keeps its clock and no thread runs on it until one binds to it again (setCid): VACATED, as
+             * for the other two moves. Left ACTIVE, the PE of an offload that had ended held the DRAM cut at its last clock while the host ran
+             * on: no epoch folded and no balance was applied until the region's end (user mode). */
+            if ((g_mpi_thread_mode || g_spCut) && cid < MAX_THREADS) g_coreRoiState[cid].store(3, std::memory_order_release);
             if (g_detOrder && detActive() && tid < MAX_THREADS) { if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1); }   // (1.12.123): its re-join is awaited
             zinfo->sched->leave(procIdx, tid, cid);
         }
@@ -8419,6 +8961,7 @@ static void cosimRoiBeginOffload(uint32_t tid) {
         const uint32_t hc = cids[tid];
         PEMemoryInterface::spDevShift() = PEMemoryInterface::cutRoiRel(hc, zinfo->cores[hc]->pimidRawCycle());   // 1.12.18 (W9): the raw clock (cutRoiRel converts)
         g_spDoorbellCore = hc;   // (1.12.220): see recExtendRunTime
+        g_spDoorbellAt = PEMemoryInterface::spDevShift(); g_spHostLast = ~0u; g_spPeLeft = ~0u;   // (1.14.27)
     }
     thread_domain[tid].store(DOMAIN_DEVICE);
     // 1.8.4 ROI window: first opener initializes the population; any later
@@ -8878,6 +9421,8 @@ static bool sysSpmBindPe(unsigned vcpu, uint32_t tid, uint64_t lo, uint64_t byte
     sysSpmApply(vcpu, tid);
     return true;
 }
+static bool relayRead(uint64_t va, void* d, uint32_t n) { if (g_sysMode) return sysGuestRead(va, d, n); memcpy(d, (const void*)va, n); return true; }   // (1.14.27)
+static bool relayWrite(uint64_t va, const void* d, uint32_t n) { if (g_sysMode) return sysGuestWrite(va, d, n); memcpy((void*)va, d, n); return true; }
 static void sysSpmOp(unsigned vcpu, uint32_t tid, uint64_t op, bool onPe) {
     uint64_t addr = 0, m[6];
     if (!zinfo || tid >= MAX_THREADS || !readRdx(&addr) || !addr || !sysGuestRead(addr, m, sizeof(m))) return;
@@ -9003,6 +9548,7 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
         return;
     }
     if (g_sysMode && isRtMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) return;   // not a library rank's
+    if (op == ZSIM_MAGIC_OP_MSG) { ensureThreadInit(tid); relayOp(vcpu_index, tid); return; }   // (1.14.27)
     if (g_sysMode && isSpmMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeN.load() > 0) {   // the PE scratchpad
         ensureThreadInit(tid);
         sysSpmOp(vcpu_index, tid, op, g_sysPeOfVcpu[vcpu_index] != 0);
@@ -9335,7 +9881,9 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
                 uint32_t cid = cids[tid];
                 if (cid != INVALID_CID && cid != UNINITIALIZED_CID) {
                     if (g_detOrder && detActive() && tid < MAX_THREADS) { if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1); }   // (1.12.123): its re-join is awaited
+                    if ((g_mpi_thread_mode || g_spCut) && cid < MAX_THREADS) g_coreRoiState[cid].store(3, std::memory_order_release);   // (1.14.27): VACATED, see migrateThreadToDomain
                     zinfo->sched->leave(procIdx, tid, cid);
+                    spAxisNote(tid, cid, false);   // (1.14.27)
                 }
                 zinfo->sched->finish(procIdx, tid);
                 thread_initialized[tid] = false;
@@ -9365,7 +9913,9 @@ static void magic_insn_exec_cb(unsigned int vcpu_index, void *userdata) {
                 uint32_t cid = cids[tid];
                 if (cid != INVALID_CID && cid != UNINITIALIZED_CID) {
                     if (g_detOrder && detActive() && tid < MAX_THREADS) { if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1); }   // (1.12.123): its re-join is awaited
+                    if ((g_mpi_thread_mode || g_spCut) && cid < MAX_THREADS) g_coreRoiState[cid].store(3, std::memory_order_release);   // (1.14.27): VACATED, see migrateThreadToDomain
                     zinfo->sched->leave(procIdx, tid, cid);
+                    spAxisNote(tid, cid, true);   // (1.14.27)
                 }
                 zinfo->sched->finish(procIdx, tid);
                 thread_initialized[tid] = false;
@@ -9437,6 +9987,7 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
         return;
     }
     if (g_sysMode && isRtMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeOfVcpu[vcpu_index]) return;   // not a library rank's
+    if (op == ZSIM_MAGIC_OP_MSG) { ensureThreadInit(tid); relayOp(vcpu_index, tid); return; }   // (1.14.27)
     if (g_sysMode && isSpmMagicOp(op) && vcpu_index < MAX_VCPUS && g_sysPeN.load() > 0) {   // the PE scratchpad
         ensureThreadInit(tid);
         sysSpmOp(vcpu_index, tid, op, g_sysPeOfVcpu[vcpu_index] != 0);
@@ -9716,7 +10267,9 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
             uint32_t cid = cids[tid];
             if (cid != INVALID_CID && cid != UNINITIALIZED_CID) {
                 if (g_detOrder && detActive() && tid < MAX_THREADS) { if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1); }   // (1.12.123): its re-join is awaited
+                if ((g_mpi_thread_mode || g_spCut) && cid < MAX_THREADS) g_coreRoiState[cid].store(3, std::memory_order_release);   // (1.14.27): VACATED, see migrateThreadToDomain
                 zinfo->sched->leave(procIdx, tid, cid);
+                spAxisNote(tid, cid, false);   // (1.14.27)
             }
             zinfo->sched->finish(procIdx, tid);
             thread_initialized[tid] = false;
@@ -9737,7 +10290,9 @@ static void xchg_pending_exec_cb(unsigned int vcpu_index, void *userdata) {
             uint32_t cid = cids[tid];
             if (cid != INVALID_CID && cid != UNINITIALIZED_CID) {
                 if (g_detOrder && detActive() && tid < MAX_THREADS) { if (!g_detCredit[tid].exchange(1)) g_detPending.fetch_add(1); }   // (1.12.123): its re-join is awaited
+                if ((g_mpi_thread_mode || g_spCut) && cid < MAX_THREADS) g_coreRoiState[cid].store(3, std::memory_order_release);   // (1.14.27): VACATED, see migrateThreadToDomain
                 zinfo->sched->leave(procIdx, tid, cid);
+                spAxisNote(tid, cid, true);   // (1.14.27)
             }
             zinfo->sched->finish(procIdx, tid);
             thread_initialized[tid] = false;
@@ -10068,6 +10623,28 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
          * (1.14.14) the x86 byte patterns are not looked for under another ISA. */
         void* memUd = (peIsX86() && isRepString(bytes, insn_sz)) ? (void *)&rep_string_tag
                     : (peIsX86() && g_lockSync && isAtomicRmw(bytes, insn_sz)) ? (void *)&lock_rmw_tag : NULL;
+        {   // (1.14.27) instructions timed as something else: counted, see silentReport
+            const int sk = silentKindOf(bytes, (uint32_t)insn_sz);
+            if (sk >= 0) {
+                static struct qemu_plugin_scoreboard* const sb = (g_silentSb = qemu_plugin_scoreboard_new(sizeof(SilentCnt)));   // once, also with two CPUs here
+                (void)sb;
+                qemu_plugin_register_vcpu_insn_exec_inline_per_vcpu(insn, QEMU_PLUGIN_INLINE_ADD_U64, silentCtr(sk), 1);
+            }
+        }
+        if (g_x86SwPrefetch && peIsX86()) {   // (1.14.27)
+            const x86dec::PfEa ea = x86dec::swPrefetchEa(bytes, (uint32_t)insn_sz);
+            if (ea.pf) qemu_plugin_register_vcpu_insn_exec_cb(insn, swPrefetchCb, QEMU_PLUGIN_CB_R_REGS, new SwPfOp{ea, qemu_plugin_insn_vaddr(insn) + insn_sz});
+        }
+        if (!memUd && peIsX86()) {
+            const uint8_t fk = x86dec::flushKindOf(bytes, (uint32_t)insn_sz);
+            if (fk == isaprofile::FK_CLFLUSH) memUd = (void *)&flush_tag_clflush;
+            else if (fk == isaprofile::FK_CLFLUSHOPT) memUd = (void *)&flush_tag_clflushopt;
+            else if (fk == isaprofile::FK_CLWB) memUd = (void *)&flush_tag_clwb;
+            if (!memUd && g_x86NtStores) {   // (1.14.27)
+                const uint32_t nb = x86dec::ntStoreBytesOf(bytes, (uint32_t)insn_sz);
+                if (nb) memUd = (void *)&nt_store_tag[nb == 32 ? 3 : nb == 16 ? 2 : nb == 8 ? 1 : 0];
+            }
+        }
         /* (1.14.15) PIMID_DEBUG_CHECKS=1 under aarch64: pair each instruction's decoded load/store
          * micro-ops with the accesses QEMU reports for it, for the memory-access histogram at exit.
          * No callback is added and no record is kept otherwise. */
@@ -11663,6 +12240,10 @@ static void sysReport() {
              (unsigned long)g_sysRebaseN.load(), (unsigned long)g_sysRebaseCyc.load(), (unsigned long)g_sysWakeCatchN.load(),
              (unsigned long)g_sysWakeCatchCyc.load());
     L.push_back(b);
+    if (g_sysAxisN.load()) {   // (1.14.27)
+        snprintf(b, sizeof(b), "[system] elements: %lu joins took their place on the phase clock, %lu cycles behind it in all [(1.14.27)]", (unsigned long)g_sysAxisN.load(), (unsigned long)g_sysAxisCyc.load());
+        L.push_back(b);
+    }
     if (g_sys.wakeOn && g_sys.wakeByHalt) {   // (1.14.0)
         snprintf(b, sizeof(b), "[system] wake-ups by halt length: %lu wakes, %lu cycles of deeper idle states' exit (wake.by_halt)",
                  (unsigned long)g_sysWakeByHaltN.load(), (unsigned long)g_sysWakeByHaltCyc.load());
@@ -11755,6 +12336,9 @@ static void plugin_exit(void *userdata) {
         fflush(stderr);
         _exit(128 + (int)g_sysTermSig);
     }
+    /* (1.14.27) user mode: every exit_group of the guest is noted at its call (syscall_cb). QEMU reaches this hook without one when a signal
+     * the guest does not handle ended it; the status then was the initial 0, and the unfinished run was priced */
+    if (!g_sysMode && !g_guest_exit_seen && g_guest_ran.load()) g_guest_signalled = true;
     if (g_sysMode) sysReport();
     /* Shared detailed-MPI Garnet: mark this rank EXITED first, so peers'
      * merged-replay cuts stop including it immediately (no wait on the dead). */
@@ -11799,6 +12383,7 @@ static void plugin_exit(void *userdata) {
                  (unsigned long)oc);
         qemu_plugin_outs(msg);
     }
+    silentReport();   // (1.14.27)
     if (g_peIsa == peisa::ISA_RV64) riscvdec::report();          // (1.14.14) rv64 coverage and unknowns
     else if (g_peIsa == peisa::ISA_AARCH64) { a64dec::report(); a64dec::diag::report(); }    // (1.14.15) aarch64 coverage and unknowns
 }
@@ -11837,7 +12422,6 @@ int qemu_plugin_install(qemu_plugin_id_t id,
         qemu_plugin_outs("ERROR: a guest kernel under qemu-system runs x86-64 only (the PE ISA key is SE mode only)\n");
         return -1;
     }
-    if (g_sysMode) g_maxVcpus = MAX_VCPU_SLOTS;   // system mode: the guest's CPUs and the PE device's, one slot each
     if (g_sysMode) {
         std::string err;
         if (!sysLoadParams(g_sys, err)) {
@@ -11912,7 +12496,8 @@ int qemu_plugin_install(qemu_plugin_id_t id,
             /* 1 GB (was 256 MB): the timing events of the cores in one phase live in this heap; a host core with a
              * 512-entry window and 16 fill buffers records several times more line requests per phase than the
              * Westmere-class window did, and 16 such cores outgrew 256 MB during the guest start-up */
-            int newShmId = gm_init((size_t)1 << 30);
+            const char* gmMb = getenv("PIMID_GM_MB");   // a split host L3 (l3_cores_per_group) or more than 16 host cores need more: main.cpp sizes it
+            int newShmId = gm_init(gmMb ? (size_t)atol(gmMb) << 20 : (size_t)1 << 30);
             (void)newShmId;
         }
 
@@ -12359,7 +12944,14 @@ int qemu_plugin_install(qemu_plugin_id_t id,
         for (uint32_t v = 0; v < MAX_VCPUS; v++) g_sysCpu[v].la57 = 0xff;
         if (g_sys.tlbOn) {
             g_sysTlb = new SysTlb[MAX_VCPU_SLOTS];
-            for (uint32_t v = 0; v < MAX_VCPUS; v++) g_sysTlb[v].init(g_sys);
+            if (g_sys.tlbGuestPageSize && !g_sys.tlbReadLeafEntry) {
+                warn("tlb.guest_page_size needs tlb.read_leaf_entry, which is off (the page's size is read with its leaf entry): every user page counts as 4 KB");
+                g_sys.tlbGuestPageSize = false;
+            }
+            for (uint32_t v = 0; v < MAX_VCPUS; v++) {
+                g_sysTlb[v].init(g_sys);
+                if (g_sys.tlbGuestPageSize) g_sysTlb[v].setLeafBits(sysLeafBits, v);   // (1.14.27)
+            }
         }
         /* REP strings on the out-of-order cores: their line accesses hold the queues, paced; the DRAM replay's gate
          * holds the core's clock for them */

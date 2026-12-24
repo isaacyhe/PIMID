@@ -96,6 +96,24 @@ class CC : public GlobAlloc {
         virtual void flushLock() = 0;
         virtual void flushUnlock() = 0;
         virtual void takeDirtyLineIds(std::vector<uint32_t>& out) = 0;
+        virtual uint64_t writeAround(const MemReq& up, uint32_t lat) = 0;   // (1.14.27): MemObject::writeAround, to the line's parent
+        /* (1.14.27): per-line host cache flush / clean hooks */
+        virtual void flushLineLock() { flushLock(); }
+        virtual void flushLineUnlock() { flushUnlock(); }
+        virtual bool lineClean(uint32_t lineId, bool* dirty) {
+            (void)lineId;
+            if (dirty) *dirty = false;
+            return false;
+        }
+        virtual void cleanAllChildren(Address lineAddr, bool* dirty) {
+            (void)lineAddr;
+            if (dirty) *dirty = false;
+        }
+        virtual void flushLine(Address lineAddr, uint32_t lineId, bool invalidate, uint64_t cycle, uint32_t srcId,
+                               bool* modified, bool suppressWriteback) {
+            (void)lineAddr; (void)lineId; (void)invalidate; (void)cycle; (void)srcId; (void)suppressWriteback;
+            if (modified) *modified = false;
+        }
         /* the region's cold start (MemObject::coldReset): every line invalid and no sharer, as built; the number of
          * lines that were dirty (M) is returned (they are written back untimed: the memory's contents do not change) */
         virtual uint64_t coldReset() = 0;
@@ -152,6 +170,16 @@ class MESIBottomCC : public GlobAlloc {
             for (uint32_t i = 0; i < numLines; i++)
                 if (array[i] == M) { array[i] = E; out.push_back(i); }
         }
+        bool isDirty(uint32_t lineId) const { return array[lineId] == M; }
+        bool lineClean(uint32_t lineId, bool* dirty) {
+            const bool wasDirty = (array[lineId] == M);
+            if (wasDirty) array[lineId] = E;
+            if (dirty) *dirty = wasDirty;
+            return wasDirty;
+        }
+        void setInvalid(uint32_t lineId) { array[lineId] = I; }
+        uint64_t flushWriteback(Address lineAddr, uint64_t cycle, uint32_t srcId);
+        uint64_t writeAround(const MemReq& up, uint32_t lat);
         uint64_t coldReset() {   // MemObject::coldReset
             uint64_t dirty = 0;
             for (uint32_t i = 0; i < numLines; i++) { if (array[i] == M) dirty++; array[i] = I; }
@@ -299,6 +327,11 @@ class MESITopCC : public GlobAlloc {
         }
 
         void coldReset() { for (uint32_t i = 0; i < numLines; i++) array[i].clear(); }   // MemObject::coldReset
+        void flushSharers(Address lineAddr, uint32_t lineId, bool* reqWriteback, uint64_t cycle, uint32_t srcId) {
+            sendInvalidates(lineAddr, lineId, INV, reqWriteback, cycle, srcId);
+        }
+        void cleanSharers(Address lineAddr, uint32_t lineId, bool* dirty);
+        void cleanAllChildren(Address lineAddr, bool* dirty);
 
         /* Replacement policy query interface */
         inline uint32_t numSharers(uint32_t lineId) {
@@ -475,6 +508,16 @@ class MESICC : public CC {
         void flushLock() {bcc->lock();}
         void flushUnlock() {bcc->unlock();}
         void takeDirtyLineIds(std::vector<uint32_t>& out) {bcc->takeDirtyLineIds(out);}
+        uint64_t writeAround(const MemReq& up, uint32_t lat) {return bcc->writeAround(up, lat);}
+        void flushLineLock() { if (tcc) tcc->lock(); if (bcc) bcc->lock(); }
+        void flushLineUnlock() { if (bcc) bcc->unlock(); if (tcc) tcc->unlock(); }
+        bool lineClean(uint32_t lineId, bool* dirty) { return bcc ? bcc->lineClean(lineId, dirty) : false; }
+        void cleanAllChildren(Address lineAddr, bool* dirty) {
+            if (tcc) tcc->cleanAllChildren(lineAddr, dirty);
+            else if (dirty) *dirty = false;
+        }
+        void flushLine(Address lineAddr, uint32_t lineId, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* modified, bool suppressWriteback);
         uint64_t coldReset() { if (tcc) tcc->coldReset(); return bcc ? bcc->coldReset() : 0; }
 };
 
@@ -568,6 +611,10 @@ class MESITerminalCC : public CC {
         void flushLock() {bcc->lock();}
         void flushUnlock() {bcc->unlock();}
         void takeDirtyLineIds(std::vector<uint32_t>& out) {bcc->takeDirtyLineIds(out);}
+        uint64_t writeAround(const MemReq& up, uint32_t lat) {return bcc->writeAround(up, lat);}
+        bool lineClean(uint32_t lineId, bool* dirty) { return bcc ? bcc->lineClean(lineId, dirty) : false; }
+        void flushLine(Address lineAddr, uint32_t lineId, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* modified, bool suppressWriteback);
         uint64_t coldReset() { return bcc ? bcc->coldReset() : 0; }
 };
 

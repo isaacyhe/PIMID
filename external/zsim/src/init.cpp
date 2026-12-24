@@ -54,6 +54,7 @@ using namespace std;
 #include "locks.h"
 #include "log.h"
 #include "mem_ctrls.h"
+#include "store_skip.h"
 #include "host_fabric.h"   // 1.12.23: host on-chip fabric (ring | crossbar | bus)
 
 /* 1.11.97: routes a request to the requester's home memory
@@ -250,7 +251,12 @@ BaseCache* BuildCacheBank(Config& config, const string& prefix, g_string& name, 
             panic("%s: a NonInclusive cache is a shared cache above other caches, set-associative (array.type SetAssoc, array.hash None) with LRU replacement", name.c_str());
         if (config.get<bool>(prefix + "nonInclusiveHack", false)) panic("%s: type NonInclusive and nonInclusiveHack are exclusive", name.c_str());
         const uint32_t niLat = config.get<uint32_t>(prefix + "latency", 10);
-        Cache* cache = new NonInclusiveCache(numLines, ways, niLat, niLat, name);
+        // split over groups of children (one array of `size` per group): system.hosts[].cache.l3_cores_per_group
+        const uint32_t niGroups = config.get<uint32_t>(prefix + "groups", 1), niPer = config.get<uint32_t>(prefix + "groupChildren", 0);
+        Cache* cache = new NonInclusiveCache(numLines, ways, niLat, niLat, name, niGroups, niPer, niGroups > 1 ? config.get<uint32_t>(prefix + "otherGroupLat") : 0);
+        const string niHash = config.get<const char*>(prefix + "indexHash", "none");   // (1.14.27) system.hosts[].cache.l3_index_hash
+        if (niHash == "h3") static_cast<NonInclusiveCache*>(cache)->setIndexHash();
+        else if (niHash != "none") panic("%s: indexHash is none or h3, not %s", name.c_str(), niHash.c_str());
         RegisterFlushCache(prefix, cache);
         return cache;
     }
@@ -482,6 +488,7 @@ CacheGroup* BuildCacheGroup(Config& config, const string& name, bool isTerminal)
             pp.perLookup = config.get<uint32_t>(prefix + "perLookup");
             pp.queue = config.get<uint32_t>(prefix + "superqueue");
             pp.spatial = config.get<bool>(prefix + "spatial");
+            pp.nextLine = config.get<bool>(prefix + "nextLine", false);   // (1.14.27)
         }
         cg.resize(prefetchers);
         for (vector<BaseCache*>& bg : cg) bg.resize(1);
@@ -521,6 +528,17 @@ CacheGroup* BuildCacheGroup(Config& config, const string& name, bool isTerminal)
     }
 
     return cgp;
+}
+
+/* (1.14.27) system.hosts[].memory.idle_reference: service. The host-path adder is a published idle latency less tRCD + tCAS. That latency holds the
+ * data burst and the mean wait for a refresh too, and so does the measured service latency the adder goes on top of: the adder gives them up. */
+static uint32_t hostPathOverService(Config& config, DramEpochReplay* rep, uint32_t path, uint64_t hz, const char* what) {
+    if (!config.get<uint32_t>("sys.mem.hostIdleService", 0)) return path;
+    double burstNs = 0.0, refreshNs = 0.0;
+    const uint32_t d = rep->idleServiceCycles(hz, &burstNs, &refreshNs), left = path > d ? path - d : 0;
+    info("[ZSim] %s: memory.idle_reference: service: the published idle latency holds the data burst (%.2f ns) and the mean wait for a refresh"
+         " (%.2f ns), as the measured service latency does: host-path adder %u -> %u cycles", what, burstNs, refreshNs, path, left);
+    return left;
 }
 
 static void InitSystem(Config& config) {
@@ -605,6 +623,8 @@ static void InitSystem(Config& config) {
         bool ringUnidirectional = config.get<bool>("sys.network.ringUnidirectional", false);
 
         uint32_t flitSizeBits = config.get<uint32_t>("sys.network.flitSizeBits", 128);   // 1.11.97: noc.flit_size_bits reaches the fork
+        if (config.get<bool>("sys.network.vcQueue", false)) gem5::ruby::garnet::g_vcQueue = true;   // (1.14.27) noc.vc_reuse: queue
+        if (config.get<bool>("sys.network.busLeastRecent", false)) gem5::ruby::garnet::g_busLeastRecent = true;   // (1.14.27) noc.bus_arbitration: least_recent
         GarnetNetwork* garnet = new GarnetNetwork(
             topo, meshRows, meshCols, routerLat, linkLat,
             cycleAccurate, routing, vcsPerVnet, buffersPerVc,
@@ -701,12 +721,23 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.localPathLinkCycles = config.get<uint32_t>("sys.hierarchy.localPathLinkCycles", 1);
         zinfo->hierarchy.localPathShared = config.get<uint32_t>("sys.hierarchy.localPathShared", 0);
         zinfo->hierarchy.busMask = config.get<uint32_t>("sys.hierarchy.busMask", 0);   // (1.14.21): the DRAM's shared buses
+        if (zinfo->garnetNetwork)   // (1.14.27): the closed-loop replay's banks
+            zinfo->garnetNetwork->setServeFn([](uint32_t u, double& s, double& l, double& rfc, double& refi) -> bool { return zinfo->dramReplay && zinfo->dramReplay->serveOf(u, s, l, rfc, refi); },
+                [](uint32_t u, double& w, uint32_t& ch, double& cap, double& hi, double& lo) -> bool { return zinfo->dramReplay && zinfo->dramReplay->serveWr(u, w, ch, cap, hi, lo); });
+        if (zinfo->garnetNetwork)   // (1.14.27): the DRAM controller inside the closed loop (DramEpochReplay::joinArrive)
+            zinfo->garnetNetwork->setJoinFn([](uint32_t c, uint64_t s, double t) -> bool { return zinfo->dramReplay && zinfo->dramReplay->joinArrive(c, s, t); },
+                [](double to, std::vector<GarnetNetwork::JoinEnd>& out) {
+                    static std::vector<DramEpochReplay::JoinDone> v; v.clear();   // one caller at a time: the network's lock is held
+                    if (zinfo->dramReplay) zinfo->dramReplay->joinRun(to, v);
+                    for (const auto& d : v) out.push_back(GarnetNetwork::JoinEnd{d.core, d.seq, d.at});
+                });
         if (zinfo->hierarchy.busMask && zinfo->garnetNetwork) {
             zinfo->garnetNetwork->setBusMask(zinfo->hierarchy.busMask);
             zinfo->garnetNetwork->setBusElapsedFn([]() -> uint64_t { return zinfo->roiWall.cycles(); });   // the run time
             zinfo->garnetNetwork->setBusFlushFn([]() { PEMemoryInterface::busFlush(); });   // the last phase's bus bookings
         }
         if (zinfo->hierarchy.busMask) {
+            zinfo->hierarchy.privPathLine = config.get<uint32_t>("sys.hierarchy.privPathLine", 0);   // (1.14.27)
             zinfo->hierarchy.busFlitBits = config.get<uint32_t>("sys.hierarchy.busFlitBits", 128);
             zinfo->hierarchy.busFine = std::max(1u, config.get<uint32_t>("sys.hierarchy.busFine", 1));
             if (zinfo->garnetNetwork) zinfo->garnetNetwork->setBusFine(zinfo->hierarchy.busFine);
@@ -859,6 +890,26 @@ static void InitSystem(Config& config) {
             h.dramHostDrainReads = config.get<uint32_t>("sys.hierarchy.dramHostDrainReads", 16);
             const char* hbl = config.get<const char*>("sys.hierarchy.dramHostBypassLimit", "4");
             h.dramHostBypassLimit = (std::string(hbl) == "none") ? -1 : atoi(hbl);
+            put(h.dramTimetable, sizeof(h.dramTimetable), config.get<const char*>("sys.hierarchy.dramTimetable", ""), "dramTimetable");   // (1.14.27)
+            h.relay.on = config.get<bool>("sys.hierarchy.relay", false);   // (1.14.27)
+            if (h.relay.on) {
+                h.relay.host = config.get<uint32_t>("sys.hierarchy.relay_carrier_host", 0) != 0;
+                h.relay.clockMhz = atof(config.get<const char*>("sys.hierarchy.relay_clock_mhz", "0"));
+                h.relay.granule = config.get<uint32_t>("sys.hierarchy.relay_granule_bytes", 0);
+                h.relay.stateInterval = config.get<uint32_t>("sys.hierarchy.relay_state_interval_cycles", 0);
+                h.relay.stateBits = config.get<uint32_t>("sys.hierarchy.relay_state_bits", 0);
+                h.relay.routerBytes = atof(config.get<const char*>("sys.hierarchy.relay_router_bytes_per_clock", "0"));
+                h.relay.routerDelay = atof(config.get<const char*>("sys.hierarchy.relay_router_delay_clocks", "0"));
+                h.relay.bankBuffer = config.get<uint32_t>("sys.hierarchy.relay_bank_buffer_bytes", 0);
+                h.relay.backup = config.get<uint32_t>("sys.hierarchy.relay_backup_buffer_bytes", 0);
+                h.relay.rankMailbox = config.get<uint32_t>("sys.hierarchy.relay_rank_mailbox_bytes", 0);
+                h.relay.peMailbox = config.get<uint32_t>("sys.hierarchy.relay_pe_mailbox_bytes", 0);
+                h.relay.parallel = config.get<uint32_t>("sys.hierarchy.relay_parallel_transfers", 0);
+                h.relay.wake = config.get<uint32_t>("sys.hierarchy.relay_wake_cycles", 0);
+                h.relay.minIntervalNs = atof(config.get<const char*>("sys.hierarchy.relay_min_interval_ns", "0"));
+            }
+            h.dramTimetablePolicy = config.get<uint32_t>("sys.hierarchy.dramTimetablePolicy", 0);
+            h.dramTimetableStartUs = atof(config.get<const char*>("sys.hierarchy.dramTimetableStartUs", "0"));
         }
         zinfo->hierarchy.mpiImageDataPerRank = config.get<bool>("sys.hierarchy.mpiImageDataPerRank", false);   // (1.12.281)
         zinfo->hierarchy.dramActivationWindowFromYaml = config.get<bool>("sys.hierarchy.dramActivationWindowFromYaml", false);
@@ -1239,6 +1290,7 @@ static void InitSystem(Config& config) {
              zinfo->coherence.mode == 0 ? "unified" : "separate",
              zinfo->coherence.writebackBytesPerCycle, zinfo->coherence.flushFixedCycles);
     }
+    g_hostCacheFlush = config.get<uint32_t>("sys.hostCacheFlush", 1) ? 1 : 0;
 
     // Kernel LAUNCH cost tree (1.7.3, HANDOFF ISSUE 2). Standalone top-level
     // block, read whether or not a DRAM hierarchy is present. Charged on the host
@@ -1693,7 +1745,7 @@ static void InitSystem(Config& config) {
                 if (hType != "Simple" && hType != "WeaveSimple")
                     panic("sys.mem.hostDramReplay = 1 needs a Simple or WeaveSimple host controller (got %s)", hType.c_str());
                 const bool hShared = config.get<uint32_t>("sys.mem.hostReplayShared", 0) != 0;
-                const uint32_t hPath = config.get<uint32_t>("sys.mem.hostPathCycles", 0);
+                uint32_t hPath = config.get<uint32_t>("sys.mem.hostPathCycles", 0);
                 const uint64_t hHz = 1000000ull * config.get<uint32_t>("sys.mem.hostFreqMHz", zinfo->freqMHz);
                 DramEpochReplay* hRep = nullptr;
                 if (hShared) {
@@ -1711,6 +1763,7 @@ static void InitSystem(Config& config) {
                     hRep = new DramEpochReplay(hCfg, hHz, 0, hBursts, hLineBits, "hostDramReplay", true, hCh);
                     zinfo->hostDramReplay = hRep;
                 }
+                hPath = hostPathOverService(config, hRep, hPath, hHz, "the host memory");   // (1.14.27)
                 for (uint32_t i = 0; i < memControllers; i++) {
                     const uint32_t mi = hRep->addHostInterface(hHz);
                     static_cast<SimpleMemory*>(mems[i])->setHostReplay(hRep, mi, hPath);
@@ -1769,7 +1822,8 @@ static void InitSystem(Config& config) {
                      * host cycles: what a load or store of a node-1 line adds over one of node 0 */
                     const uint64_t link = config.get<uint32_t>("sys.guestMemory.linkLoadStoreCycles");
                     const string linkClass = config.get<const char*>("sys.guestMemory.linkClass");
-                    const uint32_t hPath = config.get<uint32_t>("sys.mem.hostPathCycles", 0);
+                    uint32_t hPath = config.get<uint32_t>("sys.mem.hostPathCycles", 0);
+                    if (zinfo->dramReplay && !rawMIs.empty()) hPath = hostPathOverService(config, zinfo->dramReplay, hPath, 1000000ull * hFreq, "the device's memory (node 1)");   // (1.14.27)
                     g.devicePathCycles = (uint32_t)(hPath + link);
                     const uint32_t dLat = config.get<uint32_t>("sys.guestMemory.deviceLatency");
                     const uint32_t dBw = config.get<uint32_t>("sys.guestMemory.deviceBandwidth");
@@ -1999,6 +2053,9 @@ static void InitSystem(Config& config) {
             uint32_t childId = 0;
             for (BaseCache* llcBank : llcCaches[inst]) {
                 llcBank->setParents(childId++, llcMems, hostLlcGrp ? nullptr : network);
+                if (!(ownNode >= 0 && zinfo->nodeMap.nodes[ownNode].role != 0)) {
+                    pimidRegisterHostLlc(llcBank);
+                }
             }
         }
     }
@@ -2266,6 +2323,19 @@ static void InitSystem(Config& config) {
                         oooSizes.window = config.get<uint32_t>(prefix + "windowEntries", oooSizes.window);
                         oooSizes.fillBuffers = config.get<uint32_t>(prefix + "fillBuffers", oooSizes.fillBuffers);
                         oooSizes.storeBuffer = config.get<bool>(prefix + "storeBuffer", oooSizes.storeBuffer);
+                        oooSizes.ntStores = config.get<bool>(prefix + "ntStores", false);   // (1.14.27)
+                        if (oooSizes.ntStores) g_x86NtStores = 1;
+                        oooSizes.depLoads = config.get<bool>(prefix + "depLoads", false);   // (1.14.27)
+                        {   // (1.14.27)
+                            const string bp = config.get<const char*>(prefix + "branchPredictor", "pag");
+                            if (bp != "pag" && bp != "ltage") panic("%s: branchPredictor '%s' is not pag or ltage", group, bp.c_str());
+                            oooSizes.ltage = (bp == "ltage");
+                        }
+                        oooSizes.swPrefetch = config.get<bool>(prefix + "swPrefetch", false);   // (1.14.27)
+                        if (oooSizes.swPrefetch) g_x86SwPrefetch = 1;
+                        oooSizes.skipFrom = config.get<double>(prefix + "skipFrom", -1.0);   // (1.14.27)
+                        oooSizes.skipShare = config.get<double>(prefix + "skipShare", -1.0);
+                        if (oooSizes.skipShare >= 0.0) g_storeSkip = 1;
                         const char* oooIsaProfile = config.get<const char*>(prefix + "isaProfile", "");
                         OOOCore* ocore = new (&oooCores[j]) OOOCore(ic, dc, name, oooMispredPenalty, oooFetchBytes, oooSizes, oooIsaProfile);
                         ocore->setFpuCapability(grpHasFpu, grpFpEmul);   // 1.11.47 (L203)

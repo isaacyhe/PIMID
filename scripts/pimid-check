@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""pimid-check: rerun and score the frozen validation checks (docs/validation.md).
+
+  pimid-check list
+  pimid-check run   --set quick|full [--tests ID,...] [--jobs N] [--out DIR] [--print-commands]
+  pimid-check score --out DIR [--tests ID,...]
+
+A test is validation/tests/<id>.yaml. It names its frozen file (validation/frozen/<file>, whose SHA-256 must equal both
+validation/frozen/SHA256SUMS and the test's own sha256), its cells (configurations under validation/), and its criteria,
+each scored by a scorer (validation/scorers/<name>.py, a function score(criterion, run_dir, reference)) against its
+reference table (validation/reference/<name>.csv). validation/ledger.csv holds each criterion's recorded result per
+release. score prints one line per criterion and exits 0 when every result equals the ledger's, 1 otherwise."""
+import argparse, concurrent.futures as cf, csv, hashlib, importlib.util, os, subprocess, sys, time
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+V = os.path.join(ROOT, 'validation')
+TEST_FIELDS = {'id', 'title', 'frozen', 'sha256', 'set', 'cells', 'criteria'}
+CELL_FIELDS = {'name', 'config', 'timeout_s', 'method'}
+CRIT_FIELDS = {'name', 'text', 'scorer', 'reference', 'scored'}
+
+
+def die(msg):
+    print('pimid-check: ' + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def sums():
+    p = os.path.join(V, 'frozen', 'SHA256SUMS')
+    out = {}
+    if os.path.exists(p):
+        for line in open(p):
+            parts = line.split()
+            if len(parts) == 2:
+                out[parts[1].lstrip('*')] = parts[0]
+    return out
+
+
+def load_tests(only=None):
+    d = os.path.join(V, 'tests')
+    tests = []
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if not f.endswith('.yaml'):
+            continue
+        t = yaml.safe_load(open(os.path.join(d, f)))
+        where = 'validation/tests/' + f
+        if not isinstance(t, dict):
+            die(where + ': not a map')
+        bad = set(t) - TEST_FIELDS
+        if bad:
+            die(where + ': unknown field(s) ' + ', '.join(sorted(bad)))
+        for k in ('id', 'frozen', 'sha256', 'set', 'cells', 'criteria'):
+            if k not in t:
+                die(where + ': ' + k + ' is missing')
+        if t['id'] + '.yaml' != f:
+            die(where + ': id must be the file name (' + f[:-5] + ')')
+        if t['set'] not in ('quick', 'full'):
+            die(where + ': set is quick or full')
+        for c in t['cells']:
+            if set(c) - CELL_FIELDS or 'name' not in c or 'config' not in c:
+                die(where + ': a cell has name and config (and optionally timeout_s, method): ' + str(c))
+        for c in t['criteria']:
+            if set(c) - CRIT_FIELDS or 'name' not in c or 'scorer' not in c:
+                die(where + ': a criterion has name and scorer (and optionally text, reference, scored): ' + str(c))
+        if only and t['id'] not in only:
+            continue
+        tests.append(t)
+    if only:
+        missing = set(only) - {t['id'] for t in tests}
+        if missing:
+            die('no such test: ' + ', '.join(sorted(missing)))
+    return tests
+
+
+def frozen_state(t, table):
+    """None when the frozen file is the one recorded, else what differs"""
+    p = os.path.join(V, 'frozen', t['frozen'])
+    if not os.path.exists(p):
+        return 'frozen file validation/frozen/%s is missing' % t['frozen']
+    h = sha256(p)
+    if table.get(t['frozen']) != h:
+        return 'SHA256SUMS has %s for %s, the file is %s' % (str(table.get(t['frozen']))[:8], t['frozen'], h[:8])
+    if t['sha256'] != h:
+        return 'the test records %s, the file is %s' % (str(t['sha256'])[:8], h[:8])
+    return None
+
+
+def cmd_list(a):
+    table = sums()
+    for t in load_tests():
+        st = frozen_state(t, table)
+        print('%-12s %-5s %2d cell(s) %2d criteria  %s%s' % (t['id'], t['set'], len(t['cells']), len(t['criteria']), t.get('title', ''),
+                                                             '' if st is None else '  [FROZEN FILE CHANGED: ' + st + ']'))
+
+
+def cell_command(t, c, out):
+    d = os.path.join(out, t['id'], c['name'])
+    cfg_in = os.path.join(V, c['config'])
+    cfg = os.path.join(d, c['name'] + '.yaml')
+    run = [os.path.join(ROOT, 'build', 'pimid'), '--method', c.get('method', 'exec'), '--config', cfg]
+    return d, cfg_in, cfg, run
+
+
+def write_config(cfg_in, cfg, d):
+    text = open(cfg_in).read().replace('{ROOT}', ROOT).replace('{OUT}', d)
+    with open(cfg, 'w') as f:
+        f.write(text)
+
+
+def run_cell(t, c, out):
+    d, cfg_in, cfg, run = cell_command(t, c, out)
+    os.makedirs(d, exist_ok=True)
+    write_config(cfg_in, cfg, d)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('PIMID_', 'ZSIM_')) and k not in ('LD_PRELOAD', 'OMP_NUM_THREADS')}
+    env['PIMID_CACHE_DIR'] = os.path.join(out, 'cache')
+    t0 = time.time()
+    with open(os.path.join(d, 'out.log'), 'w') as log:
+        try:
+            rc = subprocess.run(run, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=c.get('timeout_s', 36000)).returncode
+        except subprocess.TimeoutExpired:
+            rc = 'timeout'
+    with open(os.path.join(d, 'rc'), 'w') as f:
+        f.write('%s %d\n' % (rc, time.time() - t0))
+    return '%s/%s rc=%s wall %d s' % (t['id'], c['name'], rc, time.time() - t0)
+
+
+def cmd_run(a):
+    tests = [t for t in load_tests(a.tests) if a.set == 'full' or t['set'] == 'quick']
+    table = sums()
+    out = os.path.abspath(a.out)
+    jobs = []
+    for t in tests:
+        st = frozen_state(t, table)
+        if st is not None:
+            print('FROZEN FILE CHANGED %s: %s; its cells are not run' % (t['id'], st))
+            continue
+        jobs += [(t, c) for c in t['cells']]
+    if a.print_commands:   # one line per cell, for a cluster job array: it writes the cell's configuration and runs it
+        for t, c in jobs:
+            print('%s run --set full --out %s --tests %s --cell %s' % (os.path.abspath(__file__), out, t['id'], c['name']))
+        return 0
+    if a.cell:
+        jobs = [(t, c) for t, c in jobs if c['name'] == a.cell]
+        if not jobs:
+            die('no cell ' + a.cell)
+    if not os.path.exists(os.path.join(ROOT, 'build', 'pimid')):
+        die('no build/pimid under ' + ROOT)
+    os.makedirs(out, exist_ok=True)
+    with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        for line in ex.map(lambda tc: run_cell(tc[0], tc[1], out), jobs):
+            print(line, flush=True)
+    return 0
+
+
+def load_scorer(name):
+    p = os.path.join(V, 'scorers', name + '.py')
+    if not os.path.exists(p):
+        die('no scorer validation/scorers/%s.py' % name)
+    spec = importlib.util.spec_from_file_location('scorer_' + name, p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def reference(name):
+    if not name:
+        return []
+    p = os.path.join(V, 'reference', name + '.csv')
+    if not os.path.exists(p):
+        die('no reference table validation/reference/%s.csv' % name)
+    rows = list(csv.DictReader(open(p)))
+    for i, r in enumerate(rows):
+        if not (r.get('citation') or '').strip():
+            die('validation/reference/%s.csv row %d has no citation' % (name, i + 2))
+    return rows
+
+
+def ledger():
+    p = os.path.join(V, 'ledger.csv')
+    out = {}
+    if os.path.exists(p):
+        for r in csv.DictReader(open(p)):
+            out[(r['test'], r['criterion'])] = (r['result'].upper(), r['release'])
+    return out
+
+
+def cmd_score(a):
+    table, led = sums(), ledger()
+    out = os.path.abspath(a.out)
+    counts = {'PASS': 0, 'MISS': 0, 'NOT SCORED': 0}
+    differ = []
+    for t in load_tests(a.tests):
+        st = frozen_state(t, table)
+        if st is not None:
+            print('FROZEN FILE CHANGED %s: %s; not scored' % (t['id'], st))
+            differ.append(t['id'])
+            continue
+        run_dir = os.path.join(out, t['id'])
+        for c in t['criteria']:
+            rec = led.get((t['id'], c['name']))
+            tag = '%s/%s %s' % (t['id'], c['name'], c.get('text', ''))
+            if c.get('scored', True) is False:
+                print('REPORTED %s' % tag)
+                continue
+            if not os.path.isdir(run_dir):
+                res, detail = 'NOT SCORED', 'no run under ' + run_dir
+            else:
+                try:
+                    ok, detail = load_scorer(c['scorer']).score(c, run_dir, reference(c.get('reference')))
+                    res = 'PASS' if ok else 'MISS'
+                except Exception as e:   # a scorer that cannot read its cells: not scored, said why
+                    res, detail = 'NOT SCORED', '%s: %s' % (type(e).__name__, e)
+            counts[res] += 1
+            note = ', recorded %s %s' % rec if rec else ', not in the ledger'
+            print('%s %s: %s%s' % (res, tag, detail, note))
+            if rec is None or rec[0] != res:
+                differ.append('%s/%s' % (t['id'], c['name']))
+    print('%d PASS, %d MISS, %d NOT SCORED; %d differ from the ledger%s' % (counts['PASS'], counts['MISS'], counts['NOT SCORED'], len(differ),
+                                                                            (': ' + ', '.join(differ)) if differ else ''))
+    return 0 if not differ else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='pimid-check', description=__doc__.split('\n\n')[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('list', help='the tests, their sets, cells and criteria, and whether each frozen file is the recorded one')
+    r = sub.add_parser('run', help='run the cells of the tests in a set')
+    r.add_argument('--set', choices=['quick', 'full'], required=True)
+    r.add_argument('--tests', type=lambda s: s.split(','))
+    r.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    r.add_argument('--out', default='validation-runs')
+    r.add_argument('--print-commands', action='store_true')
+    r.add_argument('--cell', help=argparse.SUPPRESS)
+    s = sub.add_parser('score', help='score the criteria of the runs in --out')
+    s.add_argument('--out', default='validation-runs')
+    s.add_argument('--tests', type=lambda s: s.split(','))
+    a = ap.parse_args()
+    return {'list': cmd_list, 'run': cmd_run, 'score': cmd_score}[a.cmd](a) or 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

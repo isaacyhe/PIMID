@@ -24,16 +24,38 @@
  */
 
 #include "ooo_core.h"
+#include "fixed_wait.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <queue>
 #include <string>
+#include <vector>
 #include "bithacks.h"
 #include "decoder_simple.h"
 #include "dram_epoch_replay.h"   // system mode: the REP throttle mark (repLineAccess)
 #include "filter_cache.h"
+#include "mem_ctrls.h"
+#include "store_skip.h"
 #include "zsim.h"
+
+uint32_t g_storeSkip = 0;
+static std::vector<StoreSkip*>& skAll() { static std::vector<StoreSkip*>* v = new std::vector<StoreSkip*>(); return *v; }
+
+/* (1.14.27): the core's loads and stores on their way to the L1D; with store_read_skip a store goes through skipStore */
+inline uint64_t OOOCore::storeL1(Address a, uint32_t i, uint64_t cycle) {
+    if (likely(sk == nullptr)) return l1d->store(a, cycle);
+    return skipStore(a, i < 256 ? sk->code[i] : 0, cycle);
+}
+inline uint64_t OOOCore::loadL1(Address a, uint64_t cycle) {
+    const uint64_t r = l1d->load(a, cycle);
+    return likely(sk == nullptr) ? r : skipLoad(a, cycle, r);
+}
+
+/* (1.14.27) the cores that model streaming stores. Never destroyed: the report at the simulator's exit reads it after the
+ * library's static objects are gone. */
+static std::vector<SwPrefetch*>& swPfAll() { static std::vector<SwPrefetch*>* v = new std::vector<SwPrefetch*>(); return *v; }
+static std::vector<NtStores*>& ntAll() { static std::vector<NtStores*>* v = new std::vector<NtStores*>(); return *v; }
 
 bool (*OOOCore::wrongPathXlate)(Address vaddr, Address* paddr) = nullptr;
 
@@ -108,6 +130,19 @@ OOOCore::OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
     rob.setSize(sizes.rob); loadQueue.setSize(sizes.lq); storeQueue.setSize(sizes.sq); insWindow.setSize(sizes.window);
     fillBuffers.setSize(sizes.fillBuffers ? sizes.fillBuffers : 1); fillBufferN = sizes.fillBuffers; storesDrainAfterRetire = sizes.storeBuffer;
     lqEntries_ = sizes.lq; sqEntries_ = sizes.sq;   // (1.12.189)
+    if (sizes.ntStores) {   // (1.14.27)
+        if (zinfo->lineSize > 64) panic("%s: nt_stores: model needs cache lines of at most 64 bytes (%u)", _name.c_str(), zinfo->lineSize);
+        nt = new NtStores();
+        ntAll().push_back(nt);
+    }
+    if (sizes.depLoads) regMiss = new MissRef[MAX_REGISTERS];   // (1.14.27)
+    if (sizes.ltage) ltage = new LTage();   // (1.14.27)
+    if (sizes.swPrefetch) { swpf = new SwPrefetch(); swPfAll().push_back(swpf); }   // (1.14.27)
+    if (sizes.skipShare >= 0.0) {   // (1.14.27)
+        if (zinfo->lineSize > 64) panic("%s: store_read_skip needs cache lines of at most 64 bytes (%u)", _name.c_str(), zinfo->lineSize);
+        sk = new StoreSkip(sizes.skipFrom, sizes.skipShare, zinfo->lineSize);
+        skAll().push_back(sk);
+    }
     /* 1.11.97: the wrong-path depth, derived from the core
      * record (see ooo_core.h). A zero fetch width cannot fetch; refuse. */
     if (_fetchBytesPerCycle == 0) panic("%s: fetchBytesPerCycle must be >= 1 (core record ooo.fetch_width_bytes)", _name.c_str());
@@ -329,7 +364,7 @@ void OOOCore::contextSwitch(int32_t gid) {
 
 const isaprofile::Model& oooCoreProfile() { return isaprofile::oooModel(); }
 
-InstrFuncPtrs OOOCore::GetFuncPtrs() {return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};}
+InstrFuncPtrs OOOCore::GetFuncPtrs() {return {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, FlushFunc};}
 
 /* (1.14.20) The region's cold start (simulation.roi_start: cold) empties the pipeline at the core's current cycle, so the
  * region begins on the same pipeline in both modes: OS mode's cores have not run before the region, and SE mode's, with
@@ -370,7 +405,8 @@ void OOOCore::drainPipeline() {
 
     rob.clear(); loadQueue.clear(); storeQueue.clear(); fillBuffers.clear(); uopQueue.clear(); insWindow.clear();
     repFills.clear(); repCursor = 0;
-    for (uint32_t i = 0; i < MAX_REGISTERS; i++) { regScoreboard[i] = 0; regProducerClass[i] = 0; }
+    if (nt) { nt->openN = 0; nt->lastDone = 0; nt->own.clear(); }
+    for (uint32_t i = 0; i < MAX_REGISTERS; i++) { regScoreboard[i] = 0; regProducerClass[i] = 0; if (regMiss) regMiss[i] = MissRef(); }
     lastStoreCommitCycle = 0;
     lastStoreAddrCommitCycle = 0;
     for (uint32_t i = 0; i < FWD_ENTRIES; i++) fwdArray[i].set((Address)(-1L), 0);
@@ -381,6 +417,7 @@ void OOOCore::drainPipeline() {
     if (decodeCycle > emptyDecode) decodeCycle = emptyDecode;   // the front end empty: the next block's fetch starts now
     prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
     loads = stores = 0;
+    if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
     branchPc = 0;
     indirMispredPending = false;
 }
@@ -392,6 +429,8 @@ inline void OOOCore::load(Address addr) {
 }
 
 void OOOCore::store(Address addr) {
+    if (unlikely(sk != nullptr) && stores < 256) sk->code[stores] = 0;
+    if (unlikely(nt != nullptr) && stores < 256) nt->code[stores] = 0;   // (1.14.27): marked afterwards (FlushFunc)
     if (stores < 256) storeAddrs[stores] = addr;
     else accessOverflow(1, stores);
     stores++;
@@ -406,6 +445,8 @@ void OOOCore::predFalseLoad() {
 }
 
 void OOOCore::predFalseStore() {
+    if (unlikely(sk != nullptr) && stores < 256) sk->code[stores] = 0;
+    if (unlikely(nt != nullptr) && stores < 256) nt->code[stores] = 0;
     if (stores < 256) storeAddrs[stores] = -1L;
     else accessOverflow(1, stores);
     stores++;
@@ -426,6 +467,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         if (n) advance(curCycle + (uint64_t)n * g_ffCpi);   // the window and the decode cursor move with the clock, as addDelay
         prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
         loads = stores = 0;
+        if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
         return;
     }
     if (unlikely(drainPending_.load(std::memory_order_relaxed))) drainPipeline();   // (1.14.20) the region's cold start: the pipeline empty at this cycle
@@ -434,11 +476,17 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         prevBbl = bblInfo;
         // Kill lingering ops from previous BBL
         loads = stores = 0;
+        if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
+        if (swpf) swpf->n = swpf->idx = 0;
         if (unlikely(tlbNotes)) { memset(tlbLat, 0, sizeof(tlbLat)); tlbNotes = 0; }   // system mode
         return;
     }
 
     /* Simulate execution of previous BBL */
+
+    uint32_t flushIdx = 0;
+    const uint32_t flushSid = (l1d && l1d->getSourceId() < MAX_THREADS) ? l1d->getSourceId() : 0;
+    CoreFlushBuf& flushBuf = g_coreFlushBuf[flushSid];
 
     uint32_t bblInstrs = prevBbl->instrs;
     DynBbl* bbl = &(prevBbl->oooBbl[0]);
@@ -541,6 +589,11 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             uint64_t c0 = regScoreboard[uop->rs[0]];
             uint64_t c1 = regScoreboard[uop->rs[1]];
             uint64_t cs2 = regScoreboard[uop->rs[2]];   /* (1.14.14) the third source slot; 0 when unused */
+            MissRef um; uint64_t umFrom = 0; bool umNew = false;   // (1.14.27): the miss behind the source that is ready last
+            if (unlikely(regMiss != nullptr)) {
+                uint64_t last = 0;
+                for (int k = 0; k < 3; k++) if (uop->rs[k] && regScoreboard[uop->rs[k]] >= last) { last = regScoreboard[uop->rs[k]]; um = regMiss[uop->rs[k]]; }
+            }
             /* (1.14.16) An FMA's accumulator (source slot 2) may be forwarded
              * earlier than the full result latency; only that slot's issue
              * dependence is adjusted, not its register-file read. */
@@ -612,6 +665,18 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         }
                         dispatchCycle = MAX(lastStoreAddrCommitCycle+1, dispatchCycle);
 
+                        if (unlikely(uop->fkind)) {   // (1.14.27): a software prefetch; nothing waits for it
+                            if (swpf) {
+                                const Address pa = swpf->idx < swpf->n ? swpf->addr[swpf->idx] : (Address)-1L;
+                                swpf->idx++; swpf->nExec++;
+                                if (pa == (Address)-1L) swpf->nNoAddr++;
+                                else swPrefetch(pa, unlikely(tlbNotes) && tlbLat[2][swpf->idx - 1] ? tlbMissStart(2, swpf->idx - 1, dispatchCycle) : dispatchCycle);   // system mode: its TLB miss
+                            }
+                            commitCycle = dispatchCycle + 1;
+                            loadQueue.markRetire(commitCycle);
+                            break;
+                        }
+
                         // Tolerant consumption: the decoder's static load count
                         // may not exactly match QEMU's dynamic per-access
                         // callbacks (e.g. rep-string ops, or instructions the
@@ -630,15 +695,21 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                             loadIdx++;
                         }
                         else { addr = (Address)-1L; memMismatchLoads++; }
+                        umFrom = dispatchCycle;   // a page walk is work on the address
                         if (unlikely(tlbNotes) && loadIdx && loadIdx <= 256 && tlbLat[0][loadIdx - 1]) dispatchCycle = tlbMissStart(0, loadIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
                         if (addr != ((Address)-1L)) {
+                            if (unlikely(nt != nullptr) && nt->openN) ntTouch(addr, dispatchCycle);   // (1.14.27)
                             const uint64_t rc0 = l1d->replaceCount();
-                            uint64_t resp = l1d->load(addr, dispatchCycle);
+                            FixedWait::cyc = 0;   // (1.14.27)
+                            if (unlikely(regMiss != nullptr)) DramEpochReplay::loadNeeds(um.inst, um.seq, umFrom > um.done + um.work ? umFrom - um.done - um.work : 0);   // (1.14.27)
+                            uint64_t resp = loadL1(addr, dispatchCycle);
+                            if (unlikely(regMiss != nullptr)) umNew = DramEpochReplay::loadMissed(um.inst, um.seq);
+                            if (unlikely(swpf != nullptr) && swpf->flyN) resp = swPfUse(addr, dispatchCycle, resp, l1d->replaceCount() != rc0 && resp > dispatchCycle + l1d->getHitLatency(), true);
                             if (fillBufferN && l1d->replaceCount() != rc0 && resp > dispatchCycle + l1d->getHitLatency()) {
                                 /* a line request to the next level takes one of the L1D fill buffers until the line arrives */
                                 const uint64_t fb = fillBuffers.minAllocCycle();
-                                if (fb > dispatchCycle) resp += fb - dispatchCycle;
+                                if (fb > dispatchCycle) resp = FixedWait::shift(resp, fb - dispatchCycle);   // (1.14.27): a wait that ends at a fixed time does not move
                                 fillBuffers.markLeave(resp);
                             }
                             reqSatisfiedCycle = resp + l1d->getHitLatency();
@@ -667,13 +738,19 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         dispatchCycle = MAX(lastStoreAddrCommitCycle+1, dispatchCycle);
 
                         if (unlikely(uop->fkind)) {
-                            /* (1.14.20) CLFLUSH, CLFLUSHOPT, CLWB: store-like. The flush takes a store-queue entry
-                             * and completes after its own latency and the profile's residual cost; the translator
-                             * reports no memory access for it, so it consumes no delivered address and the cache is
-                             * not accessed. A later fence waits for it through the store queue. */
+                            /* (1.14.27) CLFLUSH, CLFLUSHOPT, CLWB: store-like pipeline timing kept; when an address
+                             * arrived from the emulator, flush/clean the host caches as a flush (not a load/fill). */
                             const uint8_t fk = uop->fkind;
                             isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[fk]);
                             const uint64_t flushDone = dispatchCycle + uopLat + prof.fenceCycles[fk];
+                            if (flushIdx < flushBuf.count) {
+                                const Address fAddr = flushBuf.addrs[flushIdx++];
+                                const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+                                pimidFlushHostLine(lineAddr, fk, dispatchCycle, flushSid);
+                                cRec.record(curCycle, dispatchCycle, flushDone);
+                            } else {
+                                pimidWarnMissingFlushAddrOnce();
+                            }
                             commitCycle = storesDrainAfterRetire ? dispatchCycle + 1 : flushDone;
                             lastStoreCommitCycle = MAX(lastStoreCommitCycle, flushDone);
                             storeQueue.markRetire(flushDone);
@@ -690,12 +767,25 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                         else { addr = (Address)-1L; memMismatchStores++; }
                         if (unlikely(tlbNotes) && storeIdx && storeIdx <= 256 && tlbLat[1][storeIdx - 1]) dispatchCycle = tlbMissStart(1, storeIdx - 1, dispatchCycle);   // system mode: its TLB miss
                         uint64_t reqSatisfiedCycle = dispatchCycle;
-                        if (addr != ((Address)-1L)) {
+                        if (unlikely(nt != nullptr) && addr != ((Address)-1L) && storeIdx <= 256 && nt->code[storeIdx - 1]) {
+                            /* (1.14.27) a streaming store: its bytes are in a write-combining buffer when it leaves the
+                             * store queue; an instruction the emulator splits in two takes both addresses */
+                            uint8_t c = nt->code[storeIdx - 1];
+                            reqSatisfiedCycle = ntStore(addr, c, dispatchCycle);
+                            while ((c & 0x10) && storeIdx < stores && storeIdx < 256 && nt->code[storeIdx]) {
+                                c = nt->code[storeIdx];
+                                reqSatisfiedCycle = MAX(reqSatisfiedCycle, ntStore(storeAddrs[storeIdx], c, dispatchCycle));
+                                storeIdx++;
+                            }
+                        } else if (addr != ((Address)-1L)) {
+                            if (unlikely(nt != nullptr) && nt->openN) ntTouch(addr, dispatchCycle);
                             const uint64_t rc0 = l1d->replaceCount();
-                            uint64_t resp = l1d->store(addr, dispatchCycle);
+                            FixedWait::cyc = 0;   // (1.14.27)
+                            uint64_t resp = storeL1(addr, storeIdx - 1, dispatchCycle);
+                            if (unlikely(swpf != nullptr) && swpf->flyN) resp = swPfUse(addr, dispatchCycle, resp, l1d->replaceCount() != rc0 && resp > dispatchCycle + l1d->getHitLatency(), false);
                             if (fillBufferN && l1d->replaceCount() != rc0 && resp > dispatchCycle + l1d->getHitLatency()) {
                                 const uint64_t fb = fillBuffers.minAllocCycle();
-                                if (fb > dispatchCycle) resp += fb - dispatchCycle;
+                                if (fb > dispatchCycle) resp = FixedWait::shift(resp, fb - dispatchCycle);   // (1.14.27): a wait that ends at a fixed time does not move
                                 fillBuffers.markLeave(resp);
                             }
                             reqSatisfiedCycle = resp + l1d->getHitLatency();
@@ -722,6 +812,10 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                     if (likely(!uop->fkind)) {
                         /* lock-prefixed or atomic fence (unchanged) */
                         commitCycle = dispatchCycle + uopLat;
+                        if (unlikely(nt != nullptr)) {   // (1.14.27): a locked instruction empties the write-combining buffers
+                            ntDrain(dispatchCycle);
+                            if (nt->lastDone > dispatchCycle) commitCycle = MAX(commitCycle, nt->lastDone + uopLat);
+                        }
                         lastStoreAddrCommitCycle = MAX(commitCycle, MAX(lastStoreAddrCommitCycle, lastStoreCommitCycle + uopLat));
                     } else {
                         /* (1.14.20) An explicit x86 fence or a microcoded state instruction. `res` is the profile's
@@ -744,7 +838,8 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                                 /* a full memory fence: it completes once every earlier load has returned and every
                                  * earlier store has been written (the store queue drained); later loads and stores
                                  * dispatch after it, other micro-ops are not held */
-                                const uint64_t mem = MAX(MAX(loadQueue.lastRetireCycle(), storeQueue.lastRetireCycle()), lastStoreCommitCycle);
+                                uint64_t mem = MAX(MAX(loadQueue.lastRetireCycle(), storeQueue.lastRetireCycle()), lastStoreCommitCycle);
+                                if (unlikely(nt != nullptr)) { ntDrain(MAX(dispatchCycle, lastStoreCommitCycle)); mem = MAX(mem, nt->lastDone); }   // (1.14.27)
                                 const uint64_t done = MAX(dispatchCycle + uopLat, mem) + res;
                                 commitCycle = done;
                                 lastStoreAddrCommitCycle = MAX(lastStoreAddrCommitCycle, done);
@@ -753,7 +848,8 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                             case isaprofile::FK_SFENCE: {
                                 /* a store fence: it completes once every earlier store has been written; a later
                                  * store takes a store-queue entry only after it, later loads are not held */
-                                const uint64_t st = MAX(storeQueue.lastRetireCycle(), lastStoreCommitCycle);
+                                uint64_t st = MAX(storeQueue.lastRetireCycle(), lastStoreCommitCycle);
+                                if (unlikely(nt != nullptr)) { ntDrain(MAX(dispatchCycle, lastStoreCommitCycle)); st = MAX(st, nt->lastDone); }   // (1.14.27)
                                 const uint64_t done = MAX(dispatchCycle + uopLat, st) + res;
                                 commitCycle = done;
                                 storeQueue.holdUntil(done);
@@ -773,6 +869,11 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             rob.markRetire(commitCycle);
             regScoreboard[uop->rd[0]] = commitCycle;
             regScoreboard[uop->rd[1]] = commitCycle;
+            if (unlikely(regMiss != nullptr)) {
+                if (umNew) { um.done = commitCycle; um.work = 0; }
+                else if (um.inst) um.work += commitCycle - MIN(commitCycle, umFrom ? umFrom : dispatchCycle);
+                regMiss[uop->rd[0]] = um; regMiss[uop->rd[1]] = um; regMiss[0] = MissRef();
+            }   // (1.14.27)
             if (profUop && uop->rd[0]) regProducerClass[uop->rd[0]] = pc;
             if (profUop && uop->rd[1]) regProducerClass[uop->rd[1]] = pc;
             lastCommitCycle = commitCycle;
@@ -805,7 +906,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                 uint64_t r;
                 if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, false);   // system mode: a REP string's line read
                 else {
-                    r = l1d->load(a, dc) + l1d->getHitLatency();
+                    r = loadL1(a, dc) + l1d->getHitLatency();
                     cRec.record(curCycle, dc, r);
                 }
                 lastCommitCycle = MAX(lastCommitCycle, r);
@@ -818,13 +919,21 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             if (a != (Address)-1L) {
                 const uint64_t dc = (unlikely(tlbNotes) && tlbLat[1][storeIdx - 1]) ? tlbMissStart(1, storeIdx - 1, drainCycle) : drainCycle;   // system mode
                 uint64_t r;
-                if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, true);   // system mode: a REP string's line write
+                if (unlikely(nt != nullptr) && nt->code[storeIdx - 1]) r = ntStore(a, nt->code[storeIdx - 1], dc);   // (1.14.27)
+                else if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, true);   // system mode: a REP string's line write
                 else {
-                    r = l1d->store(a, dc) + l1d->getHitLatency();
+                    r = storeL1(a, storeIdx - 1, dc) + l1d->getHitLatency();
                     cRec.record(curCycle, dc, r);
                 }
                 lastCommitCycle = MAX(lastCommitCycle, r);
             }
+        }
+        while (flushIdx < flushBuf.count) {
+            const Address fAddr = flushBuf.addrs[flushIdx];
+            const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+            pimidFlushHostLine(lineAddr, flushBuf.kinds[flushIdx], drainCycle, flushSid);
+            cRec.record(curCycle, drainCycle, drainCycle + 1);
+            flushIdx++;
         }
         decodedBbls++;
 
@@ -840,7 +949,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
             Address addr = loadAddrs[i];
             if (addr != (Address)-1L) {
                 if (unlikely(tlbNotes) && tlbLat[0][i]) commitCycle = tlbMissStart(0, i, commitCycle);   // system mode
-                uint64_t respCycle = l1d->load(addr, commitCycle) + l1d->getHitLatency();
+                uint64_t respCycle = loadL1(addr, commitCycle) + l1d->getHitLatency();
                 cRec.record(curCycle, commitCycle, respCycle);
                 commitCycle = MAX(commitCycle, respCycle);
             }
@@ -848,9 +957,16 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
         for (uint32_t i = 0; i < cappedStores; i++) {
             Address addr = storeAddrs[i];
             if (unlikely(tlbNotes) && tlbLat[1][i]) commitCycle = tlbMissStart(1, i, commitCycle);   // system mode
-            uint64_t respCycle = l1d->store(addr, commitCycle) + l1d->getHitLatency();
+            if (unlikely(nt != nullptr) && addr != (Address)-1L && nt->code[i]) { commitCycle = MAX(commitCycle, ntStore(addr, nt->code[i], commitCycle)); continue; }   // (1.14.27)
+            uint64_t respCycle = storeL1(addr, i, commitCycle) + l1d->getHitLatency();
             cRec.record(curCycle, commitCycle, respCycle);
             commitCycle = MAX(commitCycle, respCycle);
+        }
+        for (uint32_t i = 0; i < flushBuf.count; i++) {
+            const Address fAddr = flushBuf.addrs[i];
+            const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+            pimidFlushHostLine(lineAddr, flushBuf.kinds[i], commitCycle, flushSid);
+            cRec.record(curCycle, commitCycle, commitCycle + 1);
         }
 
         // Advance by at least 1 cycle per instruction
@@ -910,6 +1026,8 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
 #endif
 
     loads = stores = 0;
+    flushBuf.clear();
+    if (swpf) swpf->n = swpf->idx = 0;
     if (unlikely(tlbNotes)) { memset(tlbLat, 0, sizeof(tlbLat)); tlbNotes = 0; }   // system mode
 
 
@@ -932,7 +1050,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
      * adds a measured total without touching the predictor call or its
      * ordering -- predict() is still invoked identically. */
     if (branchPc) branches++;
-    if (branchPc && !branchPred.predict(branchPc, branchTaken)) {
+    if (branchPc && !predictCond(branchPc, branchTaken)) {
         mispredBranches++;
 
         /* Simulate wrong-path fetches
@@ -1170,6 +1288,192 @@ uint64_t OOOCore::repLineAccess(Address a, uint64_t dc, bool store) {
     return r;
 }
 
+/* (1.14.27) One access of a streaming store, dispatched at dc; returns the cycle its bytes are in a write-combining
+ * buffer (the store queue's entry leaves then). See NtStores. */
+uint64_t OOOCore::ntStore(Address a, uint8_t code, uint64_t dc) {
+    const uint32_t lsz = zinfo->lineSize;
+    const uint32_t off = (uint32_t)(a & (lsz - 1)), n = std::min<uint32_t>(1u << (code & 0xf), lsz - off);
+    const uint64_t whole = lsz >= 64 ? ~0ull : ((1ull << lsz) - 1);
+    const Address line = a & ~(Address)(lsz - 1);
+    CycleQueue<64>& bufs = fillBufferN ? fillBuffers : nt->own;
+    nt->nStores++;
+    uint32_t b = 0;
+    while (b < nt->openN && nt->open[b].line != line) b++;
+    if (b == nt->openN) {
+        if (nt->openN == bufs.size()) ntClose(0, dc, 0);   // every buffer gathers a line: the oldest leaves
+        b = nt->openN;
+        nt->open[b] = NtStores::Buf{line, 0, MAX(dc, bufs.allocCycleAhead(b)), 0};
+        nt->openN++;
+    }
+    NtStores::Buf& B = nt->open[b];
+    const uint64_t done = MAX(dc, B.start) + l1d->getHitLatency();
+    B.mask |= (n >= 64 ? ~0ull : ((1ull << n) - 1)) << off;
+    B.last = MAX(B.last, done);
+    if (B.mask == whole) ntClose(b, done, 0);
+    return done;
+}
+
+/* The write-combining buffer b leaves: the line (or the bytes it holds) goes to memory around the caches. */
+void OOOCore::ntClose(uint32_t b, uint64_t cycle, uint32_t why) {
+    const NtStores::Buf B = nt->open[b];
+    for (uint32_t i = b + 1; i < nt->openN; i++) nt->open[i - 1] = nt->open[i];
+    nt->openN--;
+    const uint32_t lsz = zinfo->lineSize;
+    const bool full = B.mask == (lsz >= 64 ? ~0ull : ((1ull << lsz) - 1));
+    const uint64_t at = MAX(cycle, B.last);
+    const Address line = l1d->toLineAddr(B.line);
+    const uint32_t sid = l1d->getSourceId();
+    if (pimidDropHostLine(line, at, sid, full)) nt->nDropped++;
+    cRec.record(curCycle, at, at + 1);   // a modified copy's writeback
+    MESIState st = M;
+    MemReq req = {line, PUTX, 0, &st, at, nullptr, M, sid, 0 /*no flags*/};
+    DramEpochReplay::setHostStream(true);
+    const uint64_t resp = l1d->writeAround(req);
+    DramEpochReplay::setHostStream(false);
+    cRec.record(curCycle, at, resp);
+    (fillBufferN ? fillBuffers : nt->own).markLeave(resp);
+    nt->lastDone = MAX(nt->lastDone, resp);
+    if (full) nt->nFull++; else { nt->nPartial++; nt->nPartialWhy[why]++; }
+}
+
+/* Another access of the core touches a line that a write-combining buffer holds: the buffer leaves first. */
+inline void OOOCore::ntTouch(Address a, uint64_t cycle) {
+    const Address line = a & ~(Address)(zinfo->lineSize - 1);
+    for (uint32_t b = 0; b < nt->openN; b++)
+        if (nt->open[b].line == line) { ntClose(b, cycle, 2); return; }
+}
+
+void OOOCore::swPrefetch(Address a, uint64_t cycle) {
+    const Address line = a & ~(Address)(zinfo->lineSize - 1);
+    for (uint32_t i = 0; i < swpf->flyN; i++) if (swpf->fly[i].line == line) { swpf->nHere++; return; }
+    if (nt && nt->openN) ntTouch(a, cycle);
+    const uint64_t rc0 = l1d->replaceCount();
+    const uint32_t tag = 0x80000000u | (++swpf->seq & 0x7FFFFFFFu);   // the replay's record of it carries the tag; the L2 prefetcher's start at 1
+    FixedWait::cyc = 0;
+    DramEpochReplay::setPrefetchTag(tag);
+    uint64_t resp = l1d->prefetch(a, cycle);
+    DramEpochReplay::setPrefetchTag(0);
+    if (l1d->replaceCount() == rc0 || resp <= cycle + l1d->getHitLatency()) { swpf->nHere++; cRec.record(curCycle, cycle, cycle + 1); return; }
+    swpf->nMiss++;
+    if (fillBufferN) {
+        const uint64_t fb = fillBuffers.minAllocCycle();
+        if (fb > cycle) resp = FixedWait::shift(resp, fb - cycle);
+        fillBuffers.markLeave(resp);
+    }
+    cRec.record(curCycle, cycle, resp + l1d->getHitLatency());
+    if (swpf->flyN == 64) {   // the oldest one is not followed any more
+        uint32_t o = 0;
+        for (uint32_t i = 1; i < 64; i++) if ((int32_t)(swpf->fly[i].tag << 1) - (int32_t)(swpf->fly[o].tag << 1) < 0) o = i;
+        DramEpochReplay::prefetchDropped(swpf->fly[o].tag, l1d->getSourceId());
+        swpf->fly[o] = swpf->fly[--swpf->flyN];
+    }
+    swpf->fly[swpf->flyN++] = SwPrefetch::Ent{line, resp, cycle, tag};
+}
+
+/* An access of the core to a line it prefetched: the rest of the line's way is waited for. missed: the line has left the L1D again. */
+uint64_t OOOCore::swPfUse(Address a, uint64_t cycle, uint64_t resp, bool missed, bool load) {
+    const Address line = a & ~(Address)(zinfo->lineSize - 1);
+    for (uint32_t i = 0; i < swpf->flyN; i++) {
+        if (swpf->fly[i].line != line) continue;
+        const SwPrefetch::Ent e = swpf->fly[i];
+        swpf->fly[i] = swpf->fly[--swpf->flyN];
+        if (missed) swpf->nEvicted++; else { swpf->nUsed++; if (e.resp > cycle) swpf->nLate++; }
+        if (missed || !load) DramEpochReplay::prefetchDropped(e.tag, l1d->getSourceId());
+        else DramEpochReplay::prefetchConsumed(e.tag, l1d->getSourceId(), cycle, e.resp, e.iss);   // settled against the replayed arrival
+        return missed ? resp : MAX(resp, e.resp);
+    }
+    return resp;
+}
+
+/* (1.14.27) An ordinary store under store_read_skip: it arms the memory's question (StoreSkip::take) when the line below or
+ * above was written in full, and notes the bytes it writes. */
+uint64_t OOOCore::skipStore(Address a, uint8_t code, uint64_t cycle) {
+    const uint32_t lsz = zinfo->lineSize, off = (uint32_t)(a & (lsz - 1));
+    const uint64_t line = l1d->toLineAddr(a);
+    if (code && (sk->full(line - 1) || sk->full(line + 1))) { sk->curLine = line; StoreSkip::cur() = sk; }
+    const uint64_t resp = l1d->store(a, cycle);
+    StoreSkip::cur() = nullptr;
+    while (sk->claimed.size() > StoreSkip::kClaimed && !sk->order.empty()) {   // the oldest claimed line is not followed any more
+        const std::pair<uint64_t, uint64_t> o = sk->order.front(); sk->order.pop_front();
+        auto c = sk->claimed.find(o.first);
+        if (c != sk->claimed.end() && c->second.seq == o.second) skipLate(o.first, cycle, 0);
+    }
+    if (sk->order.size() > 4 * StoreSkip::kClaimed) {   // forget the lines written in full meanwhile
+        std::deque<std::pair<uint64_t, uint64_t>> k;
+        for (const auto& o : sk->order) { auto c = sk->claimed.find(o.first); if (c != sk->claimed.end() && c->second.seq == o.second) k.push_back(o); }
+        sk->order.swap(k);
+    }
+    if (!code) return resp;   // a store of unknown size (a string instruction's) fills no line
+    const uint32_t size = 1u << (code - 1), n0 = std::min<uint32_t>(size, lsz - off);
+    for (uint32_t part = 0; part < 2; part++) {   // a store that crosses a line's end writes bytes of two lines
+        const uint32_t n = part ? std::min<uint32_t>(size - n0, lsz) : n0;
+        if (!n) break;
+        const uint64_t ln = line + part;
+        StoreSkip::Ent* e = sk->find(ln);
+        if (!e) {
+            if (sk->openN < StoreSkip::kOpen) e = &sk->open[sk->openN++];
+            else {
+                e = &sk->open[0];
+                for (uint32_t i = 1; i < sk->openN; i++) if (sk->open[i].ts < e->ts) e = &sk->open[i];
+                if (e->mask != sk->whole && sk->claimed.count(e->line)) skipLate(e->line, cycle, 1);
+            }
+            *e = StoreSkip::Ent{ln, 0, 0};
+        }
+        e->mask |= (n >= 64 ? ~0ull : ((1ull << n) - 1)) << (part ? 0 : off);
+        e->ts = ++sk->clock;
+        if (e->mask == sk->whole && !sk->claimed.empty()) sk->claimed.erase(ln);
+    }
+    return resp;
+}
+
+/* A load of a claimed line: bytes the core has written are there, others come from memory. */
+uint64_t OOOCore::skipLoad(Address a, uint64_t cycle, uint64_t resp) {
+    if (sk->claimed.empty()) return resp;
+    const uint64_t line = l1d->toLineAddr(a);
+    if (!sk->claimed.count(line)) return resp;
+    const StoreSkip::Ent* e = sk->find(line);
+    if (e && ((e->mask >> (a & (zinfo->lineSize - 1))) & 1)) return resp;
+    return MAX(resp, skipLate(line, cycle, 2));
+}
+
+uint64_t OOOCore::skipLate(uint64_t line, uint64_t cycle, uint32_t why) {
+    const StoreSkip::Claim c = sk->claimed[line];
+    sk->claimed.erase(line);
+    sk->nLate[why]++;
+    return c.mem->lateRead(c.local, cycle, l1d->getSourceId());
+}
+
+void pimidDumpStoreSkipSummary() {
+    if (skAll().empty()) return;
+    uint64_t r = 0, b = 0, s = 0, p = 0, x = 0, l[3] = {0, 0, 0}, o = 0;
+    for (const StoreSkip* k : skAll()) { r += k->nRun; b += k->nBusy; s += k->nSkip; p += k->nSkipPf; x += k->nElse; o += k->claimed.size(); for (int i = 0; i < 3; i++) l[i] += k->nLate[i]; }
+    info("Host stores that skip their line's read (store_read_skip: from_load %.3f, share %.3f): %llu memory reads for stores that continued a run of full lines, "
+         "%llu of them with the memory at or above from_load, %llu left out (%llu of them L2 prefetches); late reads %llu (no room to follow the line %llu, given up before it was full %llu, "
+         "read before it was full %llu); %llu claimed lines not full at the end; %llu reads of other lines during such a store",
+         skAll()[0]->from, skAll()[0]->share, (unsigned long long)r, (unsigned long long)b, (unsigned long long)s, (unsigned long long)p,
+         (unsigned long long)(l[0] + l[1] + l[2]), (unsigned long long)l[0], (unsigned long long)l[1], (unsigned long long)l[2], (unsigned long long)o, (unsigned long long)x);
+}
+
+void pimidDumpSwPrefetchSummary() {
+    if (swPfAll().empty()) return;
+    uint64_t x = 0, a = 0, h = 0, m = 0, u = 0, l = 0, e = 0;
+    for (const SwPrefetch* s : swPfAll()) { x += s->nExec; a += s->nNoAddr; h += s->nHere; m += s->nMiss; u += s->nUsed; l += s->nLate; e += s->nEvicted; }
+    info("Host software prefetches: %llu executed, %llu without a mapped address (dropped), %llu found their line in the L1D or on its way, %llu fetched it; "
+         "of the fetched lines %llu were used (%llu before they had arrived), %llu had left the L1D again", (unsigned long long)x, (unsigned long long)a,
+         (unsigned long long)h, (unsigned long long)m, (unsigned long long)u, (unsigned long long)l, (unsigned long long)e);
+}
+
+void pimidDumpNtStoreSummary() {
+    if (ntAll().empty()) return;
+    uint64_t s = 0, f = 0, p = 0, d = 0, o = 0, w[3] = {0, 0, 0};
+    for (const NtStores* n : ntAll()) { s += n->nStores; f += n->nFull; p += n->nPartial; d += n->nDropped; o += n->openN; for (int i = 0; i < 3; i++) w[i] += n->nPartialWhy[i]; }
+    info("Host streaming stores: %llu accesses, %llu whole lines and %llu partial lines written (%llu for want of a buffer, %llu at a fence or a locked instruction, "
+         "%llu at another access to the line), %llu modified cached copies dropped, "
+         "%llu lines still gathering at the end", (unsigned long long)s, (unsigned long long)f, (unsigned long long)p,
+         (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2],
+         (unsigned long long)d, (unsigned long long)o);
+}
+
 void OOOCore::addDelay(uint32_t cycles) {   /* 1.11.97 */
     if (cycles == 0) return;
     advance(curCycle + cycles);
@@ -1204,6 +1508,20 @@ void OOOCore::advance(uint64_t targetCycle) {
 
 void OOOCore::LoadFunc(THREADID tid, ADDRINT addr) {static_cast<OOOCore*>(cores[tid])->load(addr);}
 void OOOCore::StoreFunc(THREADID tid, ADDRINT addr) {static_cast<OOOCore*>(cores[tid])->store(addr);}
+void OOOCore::FlushFunc(THREADID tid, ADDRINT addr, uint8_t kind) {
+    OOOCore* core = static_cast<OOOCore*>(cores[tid]);
+    if (kind == kSwPrefetchKind) { if (core->swpf && core->swpf->n < 256) core->swpf->addr[core->swpf->n++] = addr; return; }   // (1.14.27)
+    if ((kind & 0xF0) == kStoreSizeKind) {   // (1.14.27): the size of the store just recorded
+        if (core->sk && core->stores && core->stores <= 256) core->sk->code[core->stores - 1] = (uint8_t)(1 + (kind & 0xF));
+        return;
+    }
+    if (kind & 0x80) {   // (1.14.27): the store just recorded is a streaming store's
+        if (core->nt && core->stores && core->stores <= 256) core->nt->code[core->stores - 1] = kind;
+        return;
+    }
+    uint32_t sid = core->l1d ? core->l1d->getSourceId() : 0;
+    if (sid < MAX_THREADS) g_coreFlushBuf[sid].push(addr, kind);
+}
 
 void OOOCore::PredLoadFunc(THREADID tid, ADDRINT addr, BOOL pred) {
     OOOCore* core = static_cast<OOOCore*>(cores[tid]);
@@ -1250,6 +1568,7 @@ void OOOCore::BblFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {
  * fall-through address (calls only). A wrong prediction arms the same
  * front-end redirect a conditional mispredict pays, consumed in bbl(). */
 void OOOCore::ctrlFlow(uint32_t kind, Address pc, Address target, Address retAddr) {
+    if (ltage) ltage->other(pc);   // (1.14.27) jumps, calls and returns are in its history too
     switch (kind) {
         case CF_DIR_CALL:
             indirPred.push(retAddr);  /* direct call: target always predicted */

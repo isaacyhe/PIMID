@@ -52,6 +52,10 @@ class Cache;
 g_vector<Cache*>& zsimAllCaches();
 
 class Cache : public BaseCache {
+    public:
+        /* (1.14.27) the line is in the tag array; no side effect */
+        bool holds(Address lineAddr) const { return array->lookup(lineAddr, nullptr, false) != -1; }
+
     protected:
         CC* cc;
         CacheArray* array;
@@ -132,6 +136,10 @@ class Cache : public BaseCache {
             startInvalidate();
             return finishInvalidate(req);
         }
+        void cleanLine(Address lineAddr, bool* dirty) override;
+        uint64_t writeAround(MemReq& req) override;   // (1.14.27)
+        bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* found, bool* modified, bool suppressWriteback = false) override;
 
     protected:
         void initCacheStats(AggregateStat* cacheStat);
@@ -139,5 +147,33 @@ class Cache : public BaseCache {
         void startInvalidate(); // grabs cc's downLock
         uint64_t finishInvalidate(const InvReq& req); // performs inv and releases downLock
 };
+
+/* (1.14.27): Host cache flush registry and runtime controls (kept out of Core/Cache structs to preserve layout). */
+std::vector<BaseCache*>& zsimHostLlcs();
+extern uint32_t g_hostCacheFlush;
+
+struct CoreFlushBuf {
+    static constexpr uint32_t MAX_FLUSHES = 256;
+    uint32_t count;
+    Address addrs[MAX_FLUSHES];
+    uint8_t kinds[MAX_FLUSHES];
+    void clear() { count = 0; }
+    void push(Address addr, uint8_t kind) {
+        if (count < MAX_FLUSHES) {
+            addrs[count] = addr;
+            kinds[count] = kind;
+            count++;
+        }
+    }
+};
+extern CoreFlushBuf g_coreFlushBuf[MAX_THREADS];
+
+void pimidRegisterHostLlc(BaseCache* c);
+void pimidCountFlushOp(uint8_t kind);
+void pimidFlushHostLine(Address lineAddr, uint8_t kind, uint64_t cycle, uint32_t srcId);
+void pimidWarmFlushLine(Address lineAddr, uint8_t kind);
+void pimidWarnMissingFlushAddrOnce();
+void pimidDumpFlushSummary();
+bool pimidDropHostLine(Address lineAddr, uint64_t cycle, uint32_t srcId, bool overwritten);
 
 #endif  // CACHE_H_

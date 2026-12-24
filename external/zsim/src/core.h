@@ -96,7 +96,7 @@ struct InstrFuncPtrs {  // NOLINT(whitespace)
     void (*predLoadPtr)(THREADID, ADDRINT, BOOL);
     void (*predStorePtr)(THREADID, ADDRINT, BOOL);
     uint64_t type;
-    uint64_t pad[1];
+    void (*flushPtr)(THREADID, ADDRINT, uint8_t);
     //NOTE: By having the struct be a power of 2 bytes, indirect calls are simpler (w/ gcc 4.4 -O3, 6->5 instructions, and those instructions are simpler)
 };
 
@@ -415,6 +415,7 @@ class Core : public GlobAlloc {
         /* (1.12.216): the clock is past the phase's end (a delay, a rendezvous moved it): the core takes the phase barriers
          * without running until the phases reach it */
         virtual bool behindPhase() const { return false; }
+        virtual uint64_t pimidPhaseEnd() const { return 0; }   // (1.14.27): the end of its phase on its raw clock; 0: not kept
 
         /* 1.12.18 (model the lock word): a lock
          * handed from one thread to another carries the releaser's clock --

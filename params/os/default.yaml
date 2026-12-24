@@ -60,7 +60,7 @@
 #     one, and neither is a PE's start. The cost is added to the time the CPU resumes at (the time of the interrupt) and
 #     counts as waiting, like the halt itself: the busy-cycle statistic and the power model's activity do not include
 #     it. Counted as wake in the run's event counters. false: not counted, not charged.
-#   cost (PIMID_SYS_WAKE_COST; os_config.wake_cost for one host): cycles. (1.14.2) What event_cycles.wake is.
+#   cost (PIMID_SYS_WAKE_COST; os_config.wake_cost for one host): cycles. (1.14.0) What event_cycles.wake is.
 #     cycles: host-core cycles, the same number at any host clock. time: the cost at the clock the profile was fitted at
 #     (the clock of its host_preset, which the guest runner passes as PIMID_SYS_WAKE_FIT_MHZ), so that a host at another
 #     clock pays the same time: event_cycles.wake x the host's clock / that clock, rounded (an os_config.event_cycles wake
@@ -69,7 +69,7 @@
 #     three give the same cost. Measured on the EPYC 9684X, a wake is almost all clock-scaled kernel work (exit_ns 103):
 #     cycles is the default; time undercharges a slower host. A profile without a host preset needs cycles; split needs
 #     a profile with exit_ns.
-#   by_halt (PIMID_SYS_WAKE_BY_HALT): false. (1.14.2) A wake-up also pays the profile's halt-length table (its
+#   by_halt (PIMID_SYS_WAKE_BY_HALT): false. (1.14.0) A wake-up also pays the profile's halt-length table (its
 #     wake: by_halt_ns, HALT_NS:EXTRA_NS pairs, which the guest runner passes as PIMID_SYS_WAKE_HALT_TABLE): the deeper
 #     idle states a longer halt reaches take longer to leave. The halt is the time from the CPU's halt to its wake; the
 #     extra time is linear between the table's points and the end values outside them, a time at the host's clock,
@@ -78,7 +78,7 @@
 #     needs false.
 #
 # tlb: a TLB per guest CPU, kept by the guest's own CR3 writes (every non-global entry dropped; the model has no PCID)
-#   and INVLPG (one page). A user address is a 4 KB page; a kernel-half address is treated as a 2 MB global page.
+#   and INVLPG (one page). A user address is a 4 KB page (see guest_page_size); a kernel-half address is treated as a 2 MB global page.
 #   enabled (PIMID_SYS_TLB_ENABLED): true.
 #   l1_sets / l1_ways (PIMID_SYS_TLB_L1_SETS / _L1_WAYS): 16 x 4 = 64 entries, one level for data and one for
 #     instructions, the size of a Skylake-class first-level data TLB for 4 KB pages.
@@ -93,6 +93,10 @@
 #     a miss on an in-order core are core idle time.
 #   read_leaf_entry (PIMID_SYS_TLB_READ_LEAF_ENTRY): true. The leaf entry is found by walking the guest's page table
 #     from the CPU's CR3 (4- and 5-level paging; 2 MB and 1 GB leaves).
+#   guest_page_size (PIMID_SYS_TLB_GUEST_PAGE_SIZE): true. true: a user page has the size the guest's page table gives it
+#     (4 KB, 2 MB, 1 GB), read at the walk, and one entry covers it, at both levels. false: every user page is a 4 KB page,
+#     so a program on 2 MB pages walks the table far more often than a processor does. Off without read_leaf_entry. First-level
+#     entries of their own for large pages, which processors have (Golden Cove: 32 for 2 MB), are not modelled.
 #
 # rep_strings: the kernel clears and copies pages with REP STOS / REP MOVS.
 #   per_line (PIMID_SYS_REP_PER_LINE): true. An iteration retires as an instruction only when the previous one touched
@@ -156,6 +160,7 @@ tlb:
   walk_cycles: 30
   walkers: 4
   read_leaf_entry: true
+  guest_page_size: true
 rep_strings:
   per_line: true
   fills_in_flight: 16

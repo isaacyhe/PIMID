@@ -882,6 +882,9 @@ entry that matches no component of the run (another PE class, a level the
 fabric does not have, no bus arbiter without the bus option) is reported by
 a warning at the end of the power analysis and replaces nothing.
 
+(1.14.27) `implementation` ([yaml_reference.md](yaml_reference.md)) takes the same entries from a table that also carries the PE's clock and the links' latencies, and
+chooses per quantity what the run uses of it; not together with `power.component_table`.
+
 ## Measured, and assumed
 
 Measured from the run: element and host activity counts, cache accesses and

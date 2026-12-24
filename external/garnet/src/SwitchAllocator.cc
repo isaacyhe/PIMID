@@ -76,6 +76,20 @@ SwitchAllocator::init()
     for (int i = 0; i < m_num_outports; i++) {
         m_round_robin_inport[i] = 0;
     }
+
+    m_in_cap.assign(m_num_inports, 1);
+    m_out_cap.assign(m_num_outports, 1);
+    m_in_used.assign(m_num_inports, 0);
+    m_out_used.assign(m_num_outports, 0);
+    m_any_wide = false;
+    for (int i = 0; i < m_num_inports; i++) {
+        m_in_cap[i] = m_router->getInputUnit(i)->inLink()->flitsPerCycle();
+        if (m_in_cap[i] > 1) m_any_wide = true;
+    }
+    for (int o = 0; o < m_num_outports; o++) {
+        m_out_cap[o] = m_router->getOutputUnit(o)->outLink()->flitsPerCycle();
+        if (m_out_cap[o] > 1) m_any_wide = true;
+    }
 }
 
 /*
@@ -90,10 +104,26 @@ SwitchAllocator::init()
 void
 SwitchAllocator::wakeup()
 {
-    arbitrate_inports(); // First stage of allocation
-    arbitrate_outports(); // Second stage of allocation
+    if (!m_any_wide) {
+        arbitrate_inports(); // First stage of allocation
+        arbitrate_outports(); // Second stage of allocation
 
-    clear_request_vector();
+        clear_request_vector();
+        check_for_wakeup();
+        return;
+    }
+
+    std::fill(m_in_used.begin(), m_in_used.end(), 0);
+    std::fill(m_out_used.begin(), m_out_used.end(), 0);
+    m_first_round = true;
+    for (;;) {   // the first round is a router's without wide ports; the others add only what a wide port passes beyond it
+        m_round_granted = false;
+        arbitrate_inports();
+        arbitrate_outports();
+        clear_request_vector();
+        m_first_round = false;
+        if (!m_round_granted) break;
+    }
     check_for_wakeup();
 }
 
@@ -113,11 +143,14 @@ SwitchAllocator::arbitrate_inports()
     // Select a VC from each input in a round robin manner
     // Independent arbiter at each input port
     for (int inport = 0; inport < m_num_inports; inport++) {
-        int invc = m_round_robin_invc[inport];
+        if (m_any_wide && m_in_used[inport] >= m_in_cap[inport])
+            continue;
+        auto input_unit = m_router->getInputUnit(inport);
+        if (!input_unit->hasBufferedFlits())
+            continue;
+        int rr_invc = m_round_robin_invc[inport];
 
-        for (int invc_iter = 0; invc_iter < m_num_vcs; invc_iter++) {
-            auto input_unit = m_router->getInputUnit(inport);
-
+        input_unit->forEachNonEmptyVcFrom(rr_invc, [&](int invc) -> bool {
             if (input_unit->need_stage(invc, SA_, curTick())) {
                 // This flit is in SA stage
 
@@ -127,6 +160,8 @@ SwitchAllocator::arbitrate_inports()
                 // check if the flit in this InputVC is allowed to be sent
                 // send_allowed conditions described in that function.
                 bool make_request =
+                    (!m_any_wide || (m_out_used[outport] < m_out_cap[outport] &&
+                                     (m_first_round || m_in_cap[inport] > 1 || m_out_cap[outport] > 1))) &&
                     send_allowed(inport, invc, outport, outvc);
 
                 if (make_request) {
@@ -134,14 +169,11 @@ SwitchAllocator::arbitrate_inports()
                     m_port_requests[inport] = outport;
                     m_vc_winners[inport] = invc;
 
-                    break; // got one vc winner for this port
+                    return true; // got one vc winner for this port
                 }
             }
-
-            invc++;
-            if (invc >= m_num_vcs)
-                invc = 0;
-        }
+            return false;
+        });
     }
 }
 
@@ -166,6 +198,8 @@ SwitchAllocator::arbitrate_outports()
     // Again do round robin arbitration on these requests
     // Independent arbiter at each output port
     for (int outport = 0; outport < m_num_outports; outport++) {
+        if (m_any_wide && m_out_used[outport] >= m_out_cap[outport])
+            continue;
         int inport = m_round_robin_inport[outport];
 
         for (int inport_iter = 0; inport_iter < m_num_inports;
@@ -181,8 +215,19 @@ SwitchAllocator::arbitrate_outports()
 
                 int outvc = input_unit->get_outvc(invc);
                 if (outvc == -1) {
-                    // VC Allocation - select any free VC from outport
-                    outvc = vc_allocate(outport, inport, invc);
+                    if (m_any_wide) {
+                        outvc = output_unit->select_free_vc(get_vnet(invc));
+                        if (outvc == -1) {
+                            inport++;
+                            if (inport >= m_num_inports)
+                                inport = 0;
+                            continue;
+                        }
+                        input_unit->grant_outvc(invc, outvc);
+                    } else {
+                        // VC Allocation - select any free VC from outport
+                        outvc = vc_allocate(outport, inport, invc);
+                    }
                 }
 
                 // remove flit from Input VC
@@ -224,11 +269,9 @@ SwitchAllocator::arbitrate_outports()
                 if ((t_flit->get_type() == TAIL_) ||
                     t_flit->get_type() == HEAD_TAIL_) {
 
-                    // This Input VC should now be empty
-                    assert(!(input_unit->isReady(invc, curTick())));
-
-                    // Free this VC
-                    input_unit->set_vc_idle(invc, curTick());
+                    // Free this VC, or take the next packet in it
+                    input_unit->packetLeft(invc, curTick());
+                    output_unit->tailSent(outvc);
 
                     // Send a credit back
                     // along with the information that this VC is now idle
@@ -255,8 +298,14 @@ SwitchAllocator::arbitrate_outports()
                 if (m_round_robin_invc[inport] >= m_num_vcs)
                     m_round_robin_invc[inport] = 0;
 
+                if (!m_any_wide)
+                    break; // got a input winner for this outport
 
-                break; // got a input winner for this outport
+                m_in_used[inport]++;
+                m_out_used[outport]++;
+                m_round_granted = true;
+                if (m_out_used[outport] >= m_out_cap[outport])
+                    break;
             }
 
             inport++;
@@ -363,11 +412,19 @@ SwitchAllocator::check_for_wakeup()
     }
 
     for (int i = 0; i < m_num_inports; i++) {
-        for (int j = 0; j < m_num_vcs; j++) {
-            if (m_router->getInputUnit(i)->need_stage(j, SA_, nextCycle)) {
-                m_router->schedule_wakeup(Cycles(1));
-                return;
+        auto iu = m_router->getInputUnit(i);
+        if (!iu->hasBufferedFlits()) continue;
+        bool wakeupNeeded = false;
+        iu->forEachNonEmptyVcFrom(0, [&](int j) -> bool {
+            if (iu->need_stage(j, SA_, nextCycle)) {
+                wakeupNeeded = true;
+                return true;
             }
+            return false;
+        });
+        if (wakeupNeeded) {
+            m_router->schedule_wakeup(Cycles(1));
+            return;
         }
     }
 }

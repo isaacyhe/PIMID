@@ -698,7 +698,7 @@ public:
     static inline std::atomic<uint64_t> dbgQAsk_{0}, dbgQGot_{0}, dbgQN_{0};
     static inline std::atomic<uint64_t> dbgDN_{0}, dbgDNet_{0}, dbgDRem_{0}, dbgDTot_{0};   // debug trace: the detailed model's access latency terms (ROI)   // debug trace: the queueing above the price the tables asked and the accesses were charged (ROI)
     static bool l0InRoi() { return zinfo->garnetNetwork && zinfo->garnetNetwork->roiRebased() && !zinfo->terminationConditionMet && !inTail(); }
-    static void busFoldLocked(BusBook& bb) {
+    static void busFoldLocked(BusBook& bb, uint64_t ph) {   // ph: the phase the table is renewed for
         GarnetNetwork* gn = zinfo->garnetNetwork;
         const bool dbg = pimid::debugChecks();
         const uint64_t F = std::max(1u, zinfo->hierarchy.busFine);   // (1.14.21): the calendar's time unit, 1/F device cycle
@@ -769,7 +769,8 @@ public:
             if (loadPricing) {
                 NodeLoad& nl = load[(((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2)) >> 2];   // the table's key without the direction
                 nl.n++; nl.ask += std::max<uint64_t>(slot, r.dur); nl.charged += r.charged; nl.cores.insert(r.core);
-                if (r.arrive * F >= nl.lastArrive) { nl.lastArrive = r.arrive * F; nl.lastOwn = std::max<uint64_t>(slot, r.dur); }   // (1.14.24)
+                const uint64_t seen = busWaitPhases() ? std::min(r.arrive, r.pend) : r.arrive;   // (1.14.27): an arrival past the phase's end measures the backlog at the end
+                if (seen * F >= nl.lastArrive) { nl.lastArrive = seen * F; nl.lastOwn = std::max<uint64_t>(slot, r.dur); }   // (1.14.24)
                 nl.cal = &cals[r.lane < rules.lanes ? r.lane : 0]; nl.rules = rules;
             }
             if (r.roi && gn) gn->noteBusBurst(r.level, r.node, r.dur, slot, tRw, tWr, tRk, wait);
@@ -825,7 +826,6 @@ public:
             const double ts = S / (1.0 - u);
             return ts >= T ? S - (1.0 - u) * T / 2.0 : S * ts / (2.0 * T);
         };
-        const uint64_t ph = zinfo->numPhases;
         auto priceOn = [&](uint64_t nlKey, double S, const std::vector<double>& bases, const std::vector<double>& lns) -> double {
             auto sl = bb.slotOf.find(nlKey);
             if (sl == bb.slotOf.end() || bases.empty()) return 0.0;
@@ -959,12 +959,34 @@ public:
         bb.recs.clear();
     }
 
+    /* (1.14.27) noc.bus_wait_update. traffic (default): the wait table is renewed when an access crosses a bus in a new phase,
+     * once, however many phases had no access. phase: every phase since the last renewal is applied in order. Without it, a
+     * pause in which every element waits leaves the backlog as it was before the pause; the accesses after it pay that
+     * backlog again, and the bus idles. The phases without traffic end early once no backlog and no wait is left: the
+     * table is then empty and stays so.
+     * phase also places a backlog in time: the table holds for the phase it was made for, and an access whose earlier waits
+     * bring it to a bus after that phase's end finds the bus's backlog drained by the time since (busWalk); the backlog a
+     * phase leaves is measured at the phase's end, not at such a late arrival (busFoldLocked). */
+    static bool busWaitPhases() { static const bool on = []{ const char* d = getenv("PIMID_BUS_WAIT_PHASES"); return !(d && atoi(d) == 0); }(); return on; }   // on by default
+    static void busFold(BusBook& bb) {
+        const bool every = busWaitPhases();
+        const uint64_t now = zinfo->numPhases;
+        if (every && bb.phase != ~0ull) {
+            for (uint64_t p = bb.phase + 1; p < now; p++) {
+                busFoldLocked(bb, p);
+                bool live = !bb.lag.empty();
+                for (auto it = bb.wait.begin(); !live && it != bb.wait.end(); ++it) live = it->second != 0;
+                if (!live) break;
+            }
+        }
+        busFoldLocked(bb, now);
+    }
     /* (1.14.21): books what the last phase left, before the report */
     static void busFlush() {
         if (!zinfo->hierarchy.busMask) return;
         BusBook& bb = BusBook::get();
         futex_lock(&bb.lock);
-        busFoldLocked(bb);
+        busFold(bb);
         bb.phase = zinfo->numPhases;
         if (pimid::debugChecks()) {   // debug-only: the calendar's search bound, the latency terms, the elements' first and last arrivals
             fprintf(stderr, "BUSTRACE ana summary exhausted %llu maxIter %llu\n", (unsigned long long)BusCalendar::exhausted.load(), (unsigned long long)BusCalendar::maxIter.load());
@@ -989,6 +1011,7 @@ public:
                 printf("[noc] unloaded network round trip: %.2f ns mean over %llu ROI accesses (%s; the PE's local link both ways %.2f ns of it) [(1.14.24)]\n",
                        (net + loc) * ns, (unsigned long long)n,
                        nD ? "detailed: each of an access's two messages at the lowest latency its path group measured in the run, an idle pair's floor"
+                          : zinfo->hierarchy.privPathLine ? "analytical: noc.private_paths, a line's time on the element's own path"
                           : "analytical: the tier walk's two legs, the unloaded network latency of the pricing", loc * ns);
                 fflush(stdout);
             }
@@ -1001,6 +1024,19 @@ public:
      * phase, and returns the cycles waited in all (added to the access's contention term). A write's data travels with
      * its request (PE to unit), a read's with its reply (unit to PE), starting when the unit's access is done. The arrival
      * at the k-th node is spread along the walk's own cost. A burst occupies a bus for the record's burst time. */
+    /* (1.14.27) noc.private_paths: the element's own path: a line takes its bytes over the path's rate, after the element's earlier
+     * lines; a read's line leaves when the bank has answered. Returns the access's latency, the memory's time included. */
+    static uint32_t privatePath(const MemReq& req, bool isWr, uint32_t remoteLat) {
+        static std::vector<uint64_t> freeAt(1u << 16, 0);   // per element, on its own clock; only its own thread writes it
+        const uint64_t F = std::max(1u, zinfo->hierarchy.busFine), line = zinfo->hierarchy.privPathLine;
+        uint64_t& f = freeAt[req.srcId & 0xffffu];
+        const uint64_t at = (req.cycle + (isWr ? 0 : remoteLat)) * F;
+        if (f > at + 4096 * line) f = 0;   // the element's clock was set back: not a queue
+        const uint64_t done = std::max(at, f) + line;
+        f = done;
+        return (uint32_t)((done + F - 1) / F - req.cycle) + (isWr ? remoteLat : 0);
+    }
+
     uint32_t busWalk(const MemReq& req, uint32_t targetUnit, bool isWr, uint32_t hierLat, uint32_t remoteLat, bool book) {
         GarnetNetwork* gn = zinfo->garnetNetwork;
         if (!zinfo->hierarchy.busMask || !gn) return 0;
@@ -1019,6 +1055,7 @@ public:
         uint64_t delay = 0;
         const size_t n = dpath.size();
         BusBook& bb = BusBook::get();
+        const uint64_t pend = req.cycle + (pimidDevNext(req.cycle) - req.cycle) - pimidDevPhaseCycles(req.cycle);   // (1.14.27): the end of the access's phase
         bool locked = false;
         for (size_t k = 0; k < n; ++k) {
             const int r = dpath[k];
@@ -1030,7 +1067,7 @@ public:
             if (!locked) {
                 futex_lock(&bb.lock);
                 locked = true;
-                if (bb.phase != zinfo->numPhases) { busFoldLocked(bb); bb.phase = zinfo->numPhases; }
+                if (bb.phase != zinfo->numPhases) { busFold(bb); bb.phase = zinfo->numPhases; }
             }
             const uint32_t lane = busLaneOf(targetUnit, lv);
             const uint64_t arrive = t0 + delay + (uint64_t)((double)hierLat * (double)(k + 1) / (double)(n + 1));
@@ -1056,11 +1093,22 @@ public:
                     }
                 }
             }
+            if (busWaitPhases() && arrive > pend && w != bb.wait.end()) {
+                /* (1.14.27): its earlier waits took it past the table's phase. The backlog part of the wait (the price) has
+                 * drained since, at the rate the price itself expects: the phase after the table starts with the backlog S and
+                 * ends with P, so (S - P) / T of the bus's time is free of new load (all of it when every element waits, none on
+                 * a bus its load keeps full). The queueing beyond the price is met anew by every arrival and stays. */
+                const auto lg = bb.lag.find(wkey >> 2);
+                const auto pq = bb.price.find(wkey);
+                const double P0 = pq == bb.price.end() ? 0.0 : std::min<double>(wv, pq->second), S0 = lg == bb.lag.end() ? 0.0 : (double)lg->second;
+                const double rate = std::min(1.0, std::max(0.0, (S0 - P0) / ((double)std::max(1u, pimidPlDev()) * (double)F)));
+                wv -= (uint32_t)std::min(P0, rate * (double)(arrive - pend) * (double)F);
+            }
             const uint32_t nbursts = std::min(255u, std::max(1u, zinfo->hierarchy.busBursts[lv]));   // (1.14.23)
             if (!zinfo->terminationConditionMet)
                 bb.recs.push_back(BusRec{arrive, bb.seq[req.srcId]++, r, (uint32_t)req.srcId, std::max(1u, zinfo->hierarchy.busOcc[lv]),
                                          (uint8_t)lv, ln, dir, (uint8_t)grp, roi && inRoi, wv, (uint8_t)nbursts,
-                                         busReplayOrigin((uint32_t)req.srcId, req.cycle)});
+                                         busReplayOrigin((uint32_t)req.srcId, req.cycle), pend});
             if (pimid::debugChecks()) {
                 auto& fl = bb.firstLast[(uint32_t)req.srcId];
                 if (!fl.first || arrive < fl.first) fl.first = arrive;
@@ -1723,8 +1771,8 @@ public:
             bool byReplay = false;
             /* (1.12.258): memory.local_path garnet on the detailed fabric: the bank starts when the request has
              * arrived, priced below once the request's leg is known */
-            const bool deferBank = zinfo->hierarchy.routeAllAccesses && zinfo->garnetNetwork &&
-                                   zinfo->garnetNetwork->isCycleAccurate();
+            const bool deferBank = zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() &&
+                                   (zinfo->hierarchy.routeAllAccesses || zinfo->garnetNetwork->closedLoop());   // (1.14.27): the closed loop: always
             uint32_t remoteLat = deferBank ? 0 : localAccessLatency(req, &byReplay);
 
             GarnetNetwork* gn = zinfo->garnetNetwork;
@@ -1842,6 +1890,7 @@ public:
                 // paying the last measured latencies but feeds the replay
                 // NOTHING.
                 bool postRoi = zinfo->terminationConditionMet;
+                bool loopRec = false, stage = false; int32_t loopMem = 0;   // (1.14.27): loopMem: the memory time the closed loop measured (0: none yet)
                 if (!postRoi) {
                 if (sn) {
                     // ROI-RELATIVE clock: per-rank absolute cycles carry huge
@@ -1871,7 +1920,7 @@ public:
                     // barrier cut (foldByCut from EndOfPhaseActions).
                     if (zinfo->hierarchy.mpiNocBaselined) {
                         respStamp = perCoreRoiRel(req.srcId, req.cycle);
-                        gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true);
+                        if (gn->stageMode()) stage = srcNode != dstNode; else if (!gn->closedLoop()) gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true); else loopRec = true;   // (1.14.27): as one round trip, below
                         respRec = ctrlMsgs;
                     }
                 } else {
@@ -1885,7 +1934,7 @@ public:
                     // consistent cut (as thread-MPI); before it on the phase grid.
                     respStamp = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined)
                               ? cutRoiRel(req.srcId, req.cycle) : phaseStamp(req.cycle);
-                    gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true);
+                    if (!gn->closedLoop()) gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true); else loopRec = true;   // (1.14.27): as one round trip, below
                     respRec = ctrlMsgs;
                 }
                 if (sn && zinfo->numPhases > batchLastPhase_) {
@@ -1936,7 +1985,7 @@ public:
                                 /* the newest epoch that is wholly folded: a rank far ahead of the
                                  * slowest one reads the latest measurement, never an unfolded epoch */
                                 const uint64_t eR = std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1);
-                                legReq = gn->tmFrozenPairLatency(eR, srcNode, dstNode, reqCtrl);
+                                legReq = gn->tmFrozenPairLatency(eR, srcNode, dstNode, reqCtrl);   // (1.14.27): in the closed loop the pair's smallest latency; the rest in loopMem
                                 legResp = ctrlMsgs ? gn->tmFrozenPairLatency(eR, dstNode, srcNode, ctrlMsgs && isWr) : legReq;
                                 if (!legReq || !legResp) {
                                     uint32_t lad = 0; uint32_t pl[8]; uint64_t wc = 0;
@@ -1954,6 +2003,8 @@ public:
                                     roiInc(profPairSampled_);
                                 }
                             }
+                            if (gn->closedLoop() && !gn->stageMode() && kE >= kNocReadLagEpochs && nF > 0)   // (1.14.27)
+                                loopMem = gn->frozenWait((int64_t)std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1), srcNode);
                             garnetLat = legReq;
                         }
                     } else {
@@ -1983,7 +2034,7 @@ public:
                         auto pairOf = [&](uint32_t s, uint32_t d, bool c) -> uint32_t {
                             return (fe != -2) ? gn->frozenPairLatency(fe, s, d, c) : gn->getPairLatency(s, d, c);
                         };
-                        legReq = pairOf(srcNode, dstNode, reqCtrl);
+                        legReq = pairOf(srcNode, dstNode, reqCtrl);   // (1.14.27): in the closed loop the pair's smallest latency; the rest in loopMem
                         legResp = ctrlMsgs ? pairOf(dstNode, srcNode, ctrlMsgs && isWr) : legReq;
                         garnetLat = (legReq && legResp) ? legReq : 0;
                         if (garnetLat == 0) {
@@ -2006,20 +2057,38 @@ public:
                         } else {
                             roiInc(profPairSampled_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                         }
+                        if (gn->closedLoop()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode) : gn->frozenWait(fe, srcNode);   // (1.14.27)
                     }
                     if (!legReq) legReq = zinfo->hierarchy.nocAvgOneWayLatency;
                     if (!legResp) legResp = zinfo->hierarchy.nocAvgOneWayLatency;
+                    if (loopRec) loopMem = gn->loopCharge(loopMem, targetUnit);   // (1.14.27): half of the wait beyond the memory's own time; the rest is settled at the barrier
+                    if (loopMem > 1) loopMem -= (int32_t)gn->loopTake(req.srcId, (uint32_t)loopMem - 1);   // (1.14.27): what it was charged too much before
+                    if (loopMem < 0) { legResp = (uint32_t)std::max<int64_t>(1, (int64_t)legResp + loopMem - 1); loopMem = 1; }   // (1.14.27): a first price (the tier walk) above what the path takes
                     networkLat = legReq + legResp;   // request leg + response leg (control messages)
                 }
                 if (l0InRoi()) { l0DetN_++; l0Loc_ += 2 * localLinkLat_; gn->countRoiLegs(srcNode, dstNode, reqCtrl, ctrlMsgs && isWr, ctrlMsgs); }   // (1.14.24)
+                uint64_t loopSeq = 0;   // (1.14.27): the access's record in the DRAM controller's replay
                 if (deferBank) {   // (1.12.258): the bank at the request's arrival
+                    DramEpochReplay::setNet(false);
+                    loopMem_() = (loopRec && srcNode != dstNode) ? (loopMem > 0 ? loopMem : -1) : 0;   // (1.14.27): -1: the loop's, not measured yet (the memory replay's price, not its settlement)
+                    DramEpochReplay::NetLeg leg;   // (1.14.27): the network stage
+                    if (stage) { leg.src = srcNode; leg.dst = dstNode; leg.tagReq = tagReq; leg.tagResp = tagResp; leg.lq = legReq; leg.lr = legResp;
+                                 leg.ctrl = reqCtrl ? 1 : 0; leg.rctrl = (ctrlMsgs && isWr) ? 1 : 0; leg.rmsg = respRec ? 1 : 0; DramEpochReplay::setStage(&leg); }
                     remoteLat = localAccessLatency(req, &byReplay, req.cycle + legReq);
+                    if (stage && DramEpochReplay::stageTaken()) { stage = false; respRec = false; }   // the replay sends both legs
+                    DramEpochReplay::setStage(nullptr);
+                    loopMem_() = 0; loopSeq = DramEpochReplay::joinSeq(); DramEpochReplay::setNet(false);
                     countWire();
                 }
                 /* the response message (control messages): from the target back to the
                  * requester, injected when the request has arrived (its leg) and the
                  * target's access is done (remoteLat), on the request's clock axis */
-                if (respRec && !postRoi && srcNode != dstNode)
+                if (stage && !postRoi) gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true);   // (1.14.27): no DRAM record took it: at its time, as its reply below
+                if (loopRec) {   // (1.14.27) simulation.det_closed_loop
+                    const uint32_t own = remoteLat;
+                    if (srcNode != dstNode && !byReplay && loopMem > 0) remoteLat = (uint32_t)loopMem;   // a memory without a DRAM replay: the measured wait holds its time too (less the refund, as booked)
+                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq);
+                } else if (respRec && !postRoi && srcNode != dstNode)
                     gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);
 
                 uint32_t totalLat = networkLat + remoteLat + 2 * localLinkLat_;
@@ -2145,11 +2214,14 @@ public:
              * is left alone. */
             // One-way = hierarchy traversal (serialisation included per tier); RTT = 2x
             uint32_t networkLat = 2 * hierLat;
-            if (zinfo->hierarchy.busMask && l0InRoi()) { l0AnaN_++; l0AnaNet_ += networkLat; l0Loc_ += 2 * localLinkLat_; }   // (1.14.24)
+            if (zinfo->hierarchy.busMask && l0InRoi()) {   // (1.14.24); (1.14.27) with noc.private_paths a line's time on the element's own path
+                const uint64_t F = std::max(1u, zinfo->hierarchy.busFine), pl = zinfo->hierarchy.privPathLine;
+                l0AnaN_++; l0AnaNet_ += pl ? (pl + F - 1) / F : networkLat; l0Loc_ += pl ? 0 : 2 * localLinkLat_;
+            }
             uint32_t nocContentionLat = networkContentionLatency();
             if (zinfo->hierarchy.busMask) {   // (1.14.21): the DRAM's shared buses, one calendar each (their waiting, like the M/D/1 term, is overlapped by the MLP)
                 const uint32_t md1 = nocContentionLat;
-                const uint32_t bw = busWalk(req, targetUnit, (req.type == PUTX) || (req.type == GETX && getxIsStore_), hierLat, remoteLat, true);
+                const uint32_t bw = busWalk(req, targetUnit, (req.type == PUTX) || (req.type == GETX && getxIsStore_), hierLat, remoteLat, !zinfo->hierarchy.privPathLine);
                 nocContentionLat += bw;
                 if (pimid::debugChecks()) { dbgN_++; dbgMd1_ += md1; dbgBus_ += bw; dbgNet_ += networkLat; dbgRem_ += remoteLat; }
             }
@@ -2279,6 +2351,7 @@ public:
             } else {
                 totalLat = networkLat + nocContentionLat + remoteLat + 2 * localLinkLat_;
             }
+            if (zinfo->hierarchy.privPathLine) totalLat = privatePath(req, (req.type == PUTX) || (req.type == GETX && getxIsStore_), remoteLat);   // (1.14.27)
             // Standalone MC: extra core -> MC node hop on top of routing.
             if (zinfo->hierarchy.mcStandalone) {
                 totalLat += mcHopLatency(targetUnit, req.cycle, req.srcId, (req.type == PUTX) || (req.type == GETX && getxIsStore_));
@@ -2709,6 +2782,7 @@ protected:
      * analytical channel wait, which the controller already contains. */
     /* arriveAt (1.12.257): the cycle the request reaches the bank, when a local bus carries it there; the bank waits from
      * then (default: the request's own cycle). */
+    static int32_t& loopMem_() { static thread_local int32_t v = 0; return v; }   // (1.14.27): see access(): the next access's memory time from the closed loop
     uint32_t localAccessLatency(MemReq& req, bool* byReplay = nullptr, uint64_t arriveAt = ~0ull) {
         uint32_t result;
         if (byReplay) *byReplay = false;
@@ -2775,9 +2849,12 @@ protected:
              * of this access looks at) */
             uint32_t v = replayCut ? zinfo->dramReplay->serviceLatencyCut(mcId_, curEpoch, DramEpochReplay::kDramReadLagEpochs, isWrite)
                                    : zinfo->dramReplay->serviceLatency(mcId_, curEpoch, isWrite);   // (1.12.189): a store at the writes' price
+            const bool byLoop = loopMem_() != 0;   // (1.14.27): simulation.det_closed_loop
+            if (byLoop) { if (loopMem_() > 0) v = (uint32_t)loopMem_(); DramEpochReplay::setNet(true, singleProcCut()); }
             /* (1.12.189): the record carries its core and whether the access holds it (a writeback does not); a refund of
              * the core's over-charges lowers the charge */
             zinfo->dramReplay->record(curEpoch, stamp, unit, slot, row, req.lineAddr, isWrite, mcId_, v, inTail(), req.srcId, req.type != PUTX);   // (1.12.181): tail
+            if (byLoop) DramEpochReplay::endNet();   // (1.14.27): the number of the record stays for the caller
             zinfo->dramReplay->notePriced(v > 0);
             if (__builtin_expect((req.flags & MemReq::PAGEWALK) != 0, 0) && xlc_ && !inTail()) xlc_->replayed.atomicInc();   // (1.14.21) a page-walk request the replay took
             if (zinfo->dramReplay->tracing() && zinfo->dramReplay->lastRecorded()) { trCore_ = req.srcId; trSeq_ = zinfo->dramReplay->lastSeq(); trSet_ = true; }   // (1.14.21)
@@ -3315,6 +3392,32 @@ protected:
             unit = (uint32_t)((((chn * nrk + rk) * nchip + chip) * perChip + inChip) % (uint64_t)totalUnits_);
             rowAddr = (c / spread) * g + (byteAddr % g);
             colLine = rowAddr >> 6;
+        } else if (hh.placementLevel <= 2) {
+            /* (1.14.27): page by page (a page on one unit, at its own address there), the channels first: page p goes to
+             * channel-like group p mod G -- the channels, times the chips on a part whose chips are channels (HBM) -- and
+             * within a group to the units in their order (inside a chip, the chips of a lock-step rank, the ranks).
+             * Before, consecutive pages filled channel 0's units before channel 1's (1 MB of a DDR4 host stream on one
+             * channel), so threads that moved together waited on one channel while the other idled. G = 1: as before. */
+            const uint64_t nsa = std::max<uint32_t>(1, hh.subarraysPerBank), nb = std::max<uint32_t>(1, hh.banksPerBG),
+                           nbg = std::max<uint32_t>(1, hh.bgPerChip), nchip = std::max<uint32_t>(1, hh.chipsPerRank),
+                           nrk = std::max<uint32_t>(1, hh.ranksPerChannel);
+            const uint64_t lv = hh.placementLevel;
+            const uint64_t perChip = (lv == 0) ? nsa * nb * nbg : (lv == 1) ? nb * nbg : nbg;
+            const uint64_t perCh = perChip * nchip * nrk;
+            const uint64_t nch = std::max<uint64_t>(1, (uint64_t)totalUnits_ / perCh);
+            const bool folded = hh.channelsFolded;
+            const uint64_t nc = folded ? nchip : 1;
+            const uint64_t G = nch * nc, pg = byteAddr >> 12;
+            if (G <= 1 || nch * perCh != (uint64_t)totalUnits_) {
+                unit = (uint32_t)(pg % totalUnits_);
+            } else {
+                const uint64_t grp = pg % G, chn = grp / nc;
+                uint64_t j = (pg / G) % (perCh / nc);
+                const uint64_t inChip = j % perChip; j /= perChip;
+                uint64_t chip = grp % nc, rk;
+                if (folded) rk = j % nrk; else { chip = j % nchip; j /= nchip; rk = j % nrk; }
+                unit = (uint32_t)((((chn * nrk + rk) * nchip + chip) * perChip + inChip) % (uint64_t)totalUnits_);
+            }
         } else unit = (uint32_t)(byteAddr >> 12) % totalUnits_;
     }
 

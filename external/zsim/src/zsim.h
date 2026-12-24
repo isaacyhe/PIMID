@@ -27,6 +27,7 @@
 #define ZSIM_H_
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/time.h>
 #include "constants.h"
 #include "debug.h"
@@ -230,6 +231,7 @@ struct GlobSimInfo {
          * (0 read, 1 write): the start-to-start spacing of two bursts on the bus, and when they come from different
          * ranks, in device cycles; busLanes: independent copies of the bus (pseudo-channels). 0 = no buses (the default). */
         uint32_t busMask = 0;
+        uint64_t privPathLine = 0;   // (1.14.27) noc.private_paths: a line's time on an element's own path, in 1/busFine device cycles; 0 = the shared network
         uint32_t busFlitBits = 128;
         uint32_t busGap[7][2][2] = {};
         uint32_t busSwGap[7][2][2] = {};
@@ -371,7 +373,15 @@ struct GlobSimInfo {
         bool dramBankColCycleLift = false, dramChipBusFull = false, dramHostBusDdr5Only = false;
         uint32_t dramChipInternalBits = 0;
         uint32_t dramHostWriteQueue = 48, dramHostDrainWrites = 16, dramHostDrainReads = 16;   // (1.14.26): host/PE arbitration
+        char dramTimetable[512] = {};       // (1.14.27): memory.dram.timetable: the file ("" = none), the policy (1 observe, 2 hold, 3 yield) and the start after the region's begin
+        uint32_t dramTimetablePolicy = 0;
+        double dramTimetableStartUs = 0.0;
         int32_t dramHostBypassLimit = -1;
+        struct {
+            bool on = false, host = false;   // host: pim.relay.carrier
+            double clockMhz = 0, routerBytes = 0, routerDelay = 0, minIntervalNs = 0;
+            uint32_t granule = 0, stateInterval = 0, stateBits = 0, bankBuffer = 0, backup = 0, rankMailbox = 0, peMailbox = 0, parallel = 0, wake = 0;
+        } relay;   // (1.14.27): pim.relay
         /* (1.12.281): workload.mpi_image_data per_rank (message-passing runs): a thread-MPI rank's accesses to the program's
          * own data go to its own element's memory (GlobSimInfo::imgLo, PEMemoryInterface::addrToUnit) */
         bool mpiImageDataPerRank = false;
@@ -834,7 +844,7 @@ struct GlobSimInfo {
      * runs on the stack; accesses by other threads never decide the owner.
      * addrToUnit maps the stack's pages into that coverage, so a PE's stack is
      * in its own memory. */
-    static const uint32_t kMaxStackRanges = 1024;
+    static const uint32_t kMaxStackRanges = MAX_THREADS;   // one per simulated thread (1024 through 1.14.26)
     uint64_t stackLo[kMaxStackRanges] = {};
     uint64_t stackHi[kMaxStackRanges] = {};
     uint64_t stackSp[kMaxStackRanges] = {};
@@ -982,11 +992,15 @@ static inline uint64_t pimidDevGlob() { return pimidHostToDev(zinfo->globPhaseCy
 /* (1.12.283): the device's epoch unit (the DRAM replay's and the device network's epochs, and the network's phase-grid
  * stamps): phaseLength device cycles, as in a device run, but never less than the device's phase -- the folds run at
  * the phase barriers, so an epoch shorter than a phase (a faster device's) was folded with the next ones and a read two
- * epochs back found it unfolded */
+ * epochs back found it unfolded.
+ * (1.14.27) simulation.cosim_epoch: phase takes the device's phase itself. On a slow device phaseLength device cycles are many host phases
+ * (350 MHz under a 4 GHz host: 28.6 us, 11 phases): the host's accesses were priced from epochs up to 57 us old and the memory's clock moved once in 11 phases. */
 static inline uint32_t pimidEpochPl() {
+    static const bool byPhase = []() { const char* v = getenv("PIMID_COSIM_EPOCH"); return !(v && v[0] == 'c'); }();   // phase is the default
     /* (1.14.0): a faster device's longest phase, the ratio rounded up (phaseLengthDev may round it down) */
     const uint32_t d = pimidClkScaled()
         ? (uint32_t)(((uint64_t)zinfo->phaseLength * zinfo->clkNum + zinfo->clkDen - 1) / zinfo->clkDen) : pimidPlDev();
+    if (byPhase && d) return d;
     return d > zinfo->phaseLength ? d : zinfo->phaseLength;
 }
 

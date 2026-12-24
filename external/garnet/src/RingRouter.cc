@@ -240,8 +240,8 @@ RingRouter::arbitrate_outports()
 
                 if (t_flit->get_type() == TAIL_ ||
                     t_flit->get_type() == HEAD_TAIL_) {
-                    assert(!(input_unit->isReady(invc, curTick())));
-                    input_unit->set_vc_idle(invc, curTick());
+                    input_unit->packetLeft(invc, curTick());
+                    output_unit->tailSent(outvc);
                     input_unit->increment_credit(invc, true, curTick());
                 } else {
                     input_unit->increment_credit(invc, false, curTick());

@@ -43,6 +43,10 @@ struct TopologyResult {
     /* (1.12.233): with "buffers rtt", the credits per VC of every router input
      * port (in_depth[router][k], the k-th link into it) -- empty otherwise. */
     std::vector<std::vector<uint32_t>> in_depth;
+    /* (1.14.27): path reservation mode metadata (configured VCs/buffers before expansion). */
+    bool bus_path_mode = false;
+    uint32_t cfg_vcs_per_vnet = 0;
+    uint32_t cfg_buffers_per_vc = 0;
 };
 
 class TopologyBuilders {
@@ -61,6 +65,8 @@ public:
         bool fixed = false;
         uint32_t floor = 0;
         uint32_t packet = 1;
+        uint32_t data_bits = 576;   // a data message (linkrate auto: its flits at the flit width the links give)
+        uint32_t cfg_buffers_per_vc = 0;   // (1.14.27): configured buffers per VC (for path store capacity)
         Cycles stages = Cycles(1);   // a built-in topology's routers (every router alike)
         int level_in[7] = {-1, -1, -1, -1, -1, -1, -1};
         int level_out[7] = {-1, -1, -1, -1, -1, -1, -1};
@@ -145,7 +151,12 @@ private:
                                       uint32_t width,
                                       long credit_latency = -1,    // (1.12.233): -1 = the link's latency
                                       uint32_t vc_depth = 0,       // (1.12.233): 0 = the network's (or the round trip)
-                                      bool vc_depth_exact = false);   // (1.12.233): vc_depth is an explicit setting
+                                      bool vc_depth_exact = false,   // (1.12.233): vc_depth is an explicit setting
+                                      uint32_t cfg_vc_depth = 0,     // (1.14.27): configured depth before path expansion
+                                      uint32_t flits_per_cycle = 1,
+                                      uint32_t flit_width = 0,
+                                      uint32_t class_use = 0,
+                                      double rate = 0);              // (1.14.27): bits per cycle, 0 = not rated
 
     // Helper: create an external link (NI <-> Router, bidirectional)
     static GarnetExtLink* makeExtLink(uint32_t id,
@@ -158,7 +169,13 @@ private:
                                       uint32_t depth_in = 0,       // (1.12.233): NI -> router buffer, 0 = the network's
                                       uint32_t depth_out = 0,      // (1.12.233): router -> NI buffer
                                       bool in_exact = false,       // (1.12.233): depth_in / depth_out are explicit
-                                      bool out_exact = false);
+                                      bool out_exact = false,
+                                      uint32_t cfg_depth_in = 0,   // (1.14.27)
+                                      uint32_t cfg_depth_out = 0,
+                                      uint32_t flits_per_cycle = 1,
+                                      uint32_t flit_width = 0,
+                                      uint32_t class_use = 0,
+                                      double rate = 0);              // (1.14.27): both directions
 };
 
 } // namespace garnet

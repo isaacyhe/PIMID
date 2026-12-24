@@ -36,6 +36,28 @@ TreeRouter::init()
     m_round_robin_inport.resize(m_num_outports, 0);
     m_port_requests.resize(m_num_inports, -1);
     m_vc_winners.resize(m_num_inports, -1);
+
+    m_in_cap.assign(m_num_inports, 1);
+    m_out_cap.assign(m_num_outports, 1);
+    m_in_used.assign(m_num_inports, 0);
+    m_out_used.assign(m_num_outports, 0);
+    m_in_failed.assign(m_num_inports, 0);
+    m_outport_is_down.assign(m_num_outports, 0);
+    const size_t nwords = (size_t)((m_num_vcs + 63) / 64);
+    m_wait_free_mask.assign(m_num_inports, 0);
+    m_wait_credit_mask.assign(m_num_inports, 0);
+    m_blk_free_words.assign(m_num_inports, std::vector<uint64_t>(nwords, 0ULL));
+    m_blk_cred_words.assign(m_num_inports, std::vector<uint64_t>(nwords, 0ULL));
+    m_any_wide = false;
+    for (int i = 0; i < m_num_inports; i++) {
+        m_in_cap[i] = getInputUnit(i)->inLink()->flitsPerCycle();
+        if (m_in_cap[i] > 1) m_any_wide = true;
+    }
+    for (int o = 0; o < m_num_outports; o++) {
+        m_out_cap[o] = getOutputUnit(o)->outLink()->flitsPerCycle();
+        m_outport_is_down[o] = (getOutportDirection(o) == "Down") ? 1 : 0;
+        if (m_out_cap[o] > 1) m_any_wide = true;
+    }
 }
 
 void
@@ -78,20 +100,61 @@ TreeRouter::wakeup()
 
     // 1. Process incoming flits at input units
     for (int i = 0; i < m_num_inports; i++) {
-        getInputUnit(i)->wakeup();
+        auto iu = getInputUnit(i);
+        iu->wakeup();
+        if (!iu->hasBufferedFlits() && (m_wait_free_mask[i] || m_wait_credit_mask[i])) {
+            std::fill(m_blk_free_words[i].begin(), m_blk_free_words[i].end(), 0ULL);
+            std::fill(m_blk_cred_words[i].begin(), m_blk_cred_words[i].end(), 0ULL);
+            m_wait_free_mask[i] = 0;
+            m_wait_credit_mask[i] = 0;
+        }
     }
 
     // 2. Process incoming credits at output units
+    uint64_t creditMask = 0;
+    uint64_t freeMask = 0;
     for (int o = 0; o < m_num_outports; o++) {
-        getOutputUnit(o)->wakeup();
+        auto ou = getOutputUnit(o);
+        ou->wakeup();
+        const int bit = std::min(o, 63);
+        if (ou->lastCreditTick() == now) creditMask |= (1ULL << bit);
+        if (ou->takeFreed(now)) freeMask |= (1ULL << bit);
+    }
+    for (int i = 0; i < m_num_inports; i++) {
+        if (freeMask & m_wait_free_mask[i]) {
+            getInputUnit(i)->unblockWords(m_blk_free_words[i]);
+            std::fill(m_blk_free_words[i].begin(), m_blk_free_words[i].end(), 0ULL);
+            m_wait_free_mask[i] = 0;
+        }
+        if (creditMask & m_wait_credit_mask[i]) {
+            getInputUnit(i)->unblockWords(m_blk_cred_words[i]);
+            std::fill(m_blk_cred_words[i].begin(), m_blk_cred_words[i].end(), 0ULL);
+            m_wait_credit_mask[i] = 0;
+        }
     }
 
     // 3. Switch Allocation with up/down-aware VC allocation
-    arbitrate_inports();   // SA-I: per-input VC selection
-    arbitrate_outports();  // SA-II: per-output port arbitration
+    if (!m_any_wide) {
+        m_in_round1 = true;
+        arbitrate_inports();   // SA-I: per-input VC selection
+        arbitrate_outports();  // SA-II: per-output port arbitration
 
-    // Clear request state for next cycle
-    clear_request_vector();
+        // Clear request state for next cycle
+        clear_request_vector();
+    } else {
+        std::fill(m_in_used.begin(), m_in_used.end(), 0);
+        std::fill(m_out_used.begin(), m_out_used.end(), 0);
+        std::fill(m_in_failed.begin(), m_in_failed.end(), 0);
+        m_in_round1 = true;
+        for (;;) {
+            m_round_granted = false;
+            arbitrate_inports();
+            arbitrate_outports();
+            clear_request_vector();
+            m_in_round1 = false;   // the first round is a router's without wide ports; the others add only what a wide port passes beyond it
+            if (!m_round_granted) break;
+        }
+    }
 
     // 4. Switch traversal (standard crossbar -- N flits/cycle)
     crossbarSwitch.wakeup();
@@ -123,11 +186,15 @@ TreeRouter::noteNoChange(double inputArb)
     Tick until = MaxTick;
     for (int i = 0; i < m_num_inports; i++) {
         auto iu = getInputUnit(i);
-        for (int vc = 0; vc < iu->numVcs(); vc++) {
-            flit* f = iu->peekHead(vc);
-            if (!f) continue;
-            const Tick t = std::max(f->get_time(), f->get_stage().second);
-            if (t > now && t < until) until = t;
+        if (iu->hasBufferedFlits()) {
+            iu->forEachNonEmptyVcFrom(0, [&](int vc) -> bool {
+                flit* f = iu->peekHead(vc);
+                if (f) {
+                    const Tick t = std::max(f->get_time(), f->get_stage().second);
+                    if (t > now && t < until) until = t;
+                }
+                return false;
+            });
         }
         const Tick l = iu->inLink()->nextReady();
         if (l > now && l < until) until = l;
@@ -148,6 +215,8 @@ TreeRouter::noteNoChange(double inputArb)
 bool
 TreeRouter::isDownOutport(int outport) const
 {
+    if ((size_t)outport < m_outport_is_down.size())
+        return m_outport_is_down[outport] != 0;
     // const_cast: getOutportDirection is a non-const accessor in the base
     // class but performs no mutation.
     PortDirection d =
@@ -217,25 +286,49 @@ void
 TreeRouter::arbitrate_inports()
 {
     for (int inport = 0; inport < m_num_inports; inport++) {
-        int invc = m_round_robin_invc[inport];
+        if (m_any_wide && (m_in_failed[inport] || m_in_used[inport] >= m_in_cap[inport]))
+            continue;
+        auto input_unit = getInputUnit(inport);
+        if (!input_unit->hasBufferedFlits()) {
+            if (m_any_wide) m_in_failed[inport] = 1;
+            continue;
+        }
+        int rr_invc = m_round_robin_invc[inport];
+        bool won = false;
+        m_cur_wait_free = m_wait_free_mask[inport];
+        m_cur_wait_credit = m_wait_credit_mask[inport];
 
-        for (int iter = 0; iter < m_num_vcs; iter++) {
-            auto input_unit = getInputUnit(inport);
-
+        input_unit->forEachNonEmptyVcFrom(rr_invc, [&](int invc) -> bool {
             if (input_unit->need_stage(invc, SA_, curTick())) {
                 int outport = input_unit->get_outport(invc);
                 int outvc = input_unit->get_outvc(invc);
 
+                if (m_any_wide && (m_out_used[outport] >= m_out_cap[outport] ||
+                                   (!m_in_round1 && m_in_cap[inport] <= 1 && m_out_cap[outport] <= 1)))
+                    return false;
+                m_cur_fail_reason = 0;
                 if (send_allowed(inport, invc, outport, outvc)) {
                     m_input_arbiter_activity++;
                     m_port_requests[inport] = outport;
                     m_vc_winners[inport] = invc;
-                    break;
+                    won = true;
+                    return true;
+                }
+                if (m_in_round1 && m_cur_fail_reason != 0) {
+                    const uint64_t bit = 1ULL << (invc & 63);
+                    const size_t w = (size_t)(invc >> 6);
+                    input_unit->blockVc(invc);
+                    if (m_cur_fail_reason == 1) m_blk_free_words[inport][w] |= bit;
+                    else if (m_cur_fail_reason == 2) m_blk_cred_words[inport][w] |= bit;
                 }
             }
-
-            invc = (invc + 1) % m_num_vcs;
+            return false;
+        }, true);
+        if (m_in_round1) {
+            m_wait_free_mask[inport] = m_cur_wait_free;
+            m_wait_credit_mask[inport] = m_cur_wait_credit;
         }
+        if (!won && m_any_wide) m_in_failed[inport] = 1;
     }
 }
 
@@ -245,6 +338,8 @@ void
 TreeRouter::arbitrate_outports()
 {
     for (int outport = 0; outport < m_num_outports; outport++) {
+        if (m_any_wide && m_out_used[outport] >= m_out_cap[outport])
+            continue;
         int inport = m_round_robin_inport[outport];
 
         for (int iter = 0; iter < m_num_inports; iter++) {
@@ -285,8 +380,8 @@ TreeRouter::arbitrate_outports()
 
                 if (t_flit->get_type() == TAIL_ ||
                     t_flit->get_type() == HEAD_TAIL_) {
-                    assert(!(input_unit->isReady(invc, curTick())));
-                    input_unit->set_vc_idle(invc, curTick());
+                    input_unit->packetLeft(invc, curTick());
+                    output_unit->tailSent(outvc);
                     input_unit->increment_credit(invc, true, curTick());
                 } else {
                     input_unit->increment_credit(invc, false, curTick());
@@ -299,7 +394,14 @@ TreeRouter::arbitrate_outports()
                 m_round_robin_inport[outport] = (inport + 1) % m_num_inports;
                 m_round_robin_invc[inport] = (invc + 1) % m_num_vcs;
 
-                break;  // one winner per output port
+                if (!m_any_wide)
+                    break;  // one winner per output port
+
+                m_in_used[inport]++;
+                m_out_used[outport]++;
+                m_round_granted = true;
+                if (m_out_used[outport] >= m_out_cap[outport])
+                    break;
             }
 
             inport = (inport + 1) % m_num_inports;
@@ -324,6 +426,7 @@ TreeRouter::vc_allocate(int outport, int inport, int invc)
 
     int lo, hi;
     getClassRange(vnet, target, lo, hi);
+    if (const int u = (int)getOutputUnit(outport)->classUse()) hi = std::min(hi, lo + u);   // (1.14.27)
     int outvc = output_unit->select_free_vc_in_range(lo, hi);
     if (outvc != -1) {
         input_unit->grant_outvc(invc, outvc);
@@ -346,6 +449,7 @@ TreeRouter::send_allowed(int inport, int invc, int outport, int outvc)
         int target = targetClass(inport, invc, outport);
         int lo, hi;
         getClassRange(vnet, target, lo, hi);
+    if (const int u = (int)getOutputUnit(outport)->classUse()) hi = std::min(hi, lo + u);   // (1.14.27)
         if (output_unit->has_free_vc_in_range(lo, hi)) {
             has_outvc = true;
             has_credit = true;
@@ -354,8 +458,12 @@ TreeRouter::send_allowed(int inport, int invc, int outport, int outvc)
         has_credit = output_unit->has_credit(outvc);
     }
 
-    if (!has_outvc || !has_credit)
+    if (!has_outvc || !has_credit) {
+        const uint64_t bit = 1ULL << std::min(outport, 63);
+        if (!has_outvc) { m_cur_wait_free |= bit; m_cur_fail_reason = 1; }
+        else { m_cur_wait_credit |= bit; m_cur_fail_reason = 2; }
         return false;
+    }
 
     // Protocol ordering check
     if (get_net_ptr()->isVNetOrdered(vnet)) {
@@ -398,11 +506,19 @@ TreeRouter::check_for_wakeup()
         return;
 
     for (int i = 0; i < m_num_inports; i++) {
-        for (int j = 0; j < m_num_vcs; j++) {
-            if (getInputUnit(i)->need_stage(j, SA_, nextCycle)) {
-                schedule_wakeup(Cycles(1));
-                return;
+        auto iu = getInputUnit(i);
+        if (!iu->hasBufferedFlits()) continue;
+        bool wakeupNeeded = false;
+        iu->forEachNonEmptyVcFrom(0, [&](int j) -> bool {
+            if (iu->need_stage(j, SA_, nextCycle)) {
+                wakeupNeeded = true;
+                return true;
             }
+            return false;
+        });
+        if (wakeupNeeded) {
+            schedule_wakeup(Cycles(1));
+            return;
         }
     }
 }

@@ -1,0 +1,30 @@
+# DDR4, 2 channels, 4 ranks per channel, x8 devices (8 chips/rank),
+# 8 banks per chip (2 bank groups x 4 banks/group) = 512 banks total,
+# with 1 alu_core element per bank.
+workload:
+  binary: benchmarks/pim_kernels/stream_triad/stream_triad
+  args: ["--size", "1024"]
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 512
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: DDR4
+        channels: 2
+        ranks_per_channel: 4
+        dram:
+          device_width: x8
+        organization:
+          bank_groups: 2
+          banks_per_group: 4
+      noc:
+        topology: MESH_2D
+        model: analytical

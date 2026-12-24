@@ -40,6 +40,7 @@ struct Request {
   Clk_t pimid_pra = -1;
   int pimid_pcmd = -1;
   int pimid_pfc = -1;
+  Clk_t pimid_rf_at = -1;   // PIMID (1.14.27): the clock a refresh's precharge first closed the row this request had open (-1: never)
 
   std::function<void(Request&)> callback;
 

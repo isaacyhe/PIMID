@@ -143,6 +143,9 @@ void wPredStore(THREADID tid, ADDRINT addr, BOOL pred) {
     }
     g_inner.predStorePtr(tid, addr, pred);
 }
+void wFlush(THREADID tid, ADDRINT addr, uint8_t kind) {
+    if (g_inner.flushPtr) g_inner.flushPtr(tid, addr, kind);
+}
 void wBbl(THREADID tid, ADDRINT addr, BblInfo* b) {
     PeState* s = peOf(tid);
     if (s && s->roi && !g_ffPreRoi && b && !b->synth && !untimedWindow()) {
@@ -417,6 +420,7 @@ void pumInferWrap(InstrFuncPtrs& f, uint32_t srcId, PEMemoryInterface* mi) {
     f.bblPtr = wBbl;
     f.predLoadPtr = wPredLoad;
     f.predStorePtr = wPredStore;
+    f.flushPtr = wFlush;
 }
 
 void pumInferRoiBegin(uint32_t srcId) {

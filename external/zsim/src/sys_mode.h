@@ -97,6 +97,7 @@ struct SysParams {
     uint32_t tlbWalkCycles = 30;         // a page walk, on top of the second-level lookup, leaf entry in the L1D
     uint32_t tlbWalkers = 4;             // page walks in flight at most (0 = no limit)
     bool tlbReadLeafEntry = true;        // a walk reads the leaf page-table entry's line through the caches
+    bool tlbGuestPageSize = true;        // (1.14.27) a user page has the size its leaf entry gives it (4 KB, 2 MB, 1 GB); false: 4 KB
     /* REP strings */
     bool repPerLine = true;              // one retired instruction per new cache line (fast strings)
     uint32_t repFillsInFlight = 16;      // line fills of REP strings in flight at most (0 = the accesses hold no queue)
@@ -162,6 +163,9 @@ SysInsn sysDecode(const uint8_t* b, size_t n, bool kernelHalf, bool atomicRmw);
 class SysTlb {
   public:
     void init(const SysParams& p);
+    /* (1.14.27) tlb.guest_page_size: the size of the user page that maps va, from the guest's page table, as its address bits (12, 21
+     * or 30; 12 when the table cannot be read). Called on a walk only. */
+    void setLeafBits(uint32_t (*fn)(unsigned vcpu, uint64_t va), unsigned vcpu) { leafBits_ = fn; vcpu_ = vcpu; }
     /* host cycles the translation of va adds (0: a first-level hit); *walk: a page walk was needed */
     uint32_t access(uint64_t va, bool insn, bool* walk);
     void flushNonGlobal();
@@ -173,6 +177,14 @@ class SysTlb {
     struct Way { uint64_t tag = 0; uint64_t stamp = 0; };   // tag = key + 1 (0: empty)
     struct Level { std::vector<Way> w; uint32_t sets = 0, ways = 0; };
     static uint64_t keyOf(uint64_t va) { return ((va >> 47) & 1) ? (((va >> 21) << 1) | 1) : ((va >> 12) << 1); }
+    static bool isUser(uint64_t va) { return !((va >> 47) & 1); }
+    /* a large user page: its own key space (bit 62: 2 MB, bit 61: 1 GB), bit 0 clear as for every non-global entry */
+    static uint64_t largeKey(uint64_t va, uint32_t bits) { return ((va >> bits) << 1) | (1ull << (bits == 21 ? 62 : 61)); }
+    static bool probe(Level& L, uint64_t key, uint64_t now);   // a lookup that fills nothing
+    uint32_t accessSized(uint64_t va, bool insn, bool* walk);
+    uint32_t (*leafBits_)(unsigned vcpu, uint64_t va) = nullptr;
+    unsigned vcpu_ = 0;
+    bool large_[2] = {false, false};   // a 2 MB / 1 GB user entry was ever filled: only then are its keys looked up
     bool find(Level& L, uint64_t key);
     void drop(Level& L, uint64_t key);
     static void dropNonGlobal(Level& L);

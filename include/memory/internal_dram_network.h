@@ -559,6 +559,8 @@ public:
      * @brief Get the simulation model for a specific hierarchy level
      */
     NetworkModelType getLevelModel(int level) const;
+    /* (1.14.27): the clock a level's links run at, as configured so far */
+    double getLevelFrequencyGHz(int level) const { return (level < 0 || level >= NUM_HIERARCHY_LEVELS) ? 0.0 : network_configs_[level].frequency_GHz; }
 
     /**
      * @brief Override link and router parameters for a specific hierarchy level.

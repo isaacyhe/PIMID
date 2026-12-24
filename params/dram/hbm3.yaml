@@ -22,7 +22,7 @@ channel_width_bits: 64   # 1.11.101 (step 2): JESD238B 2.x: sixteen 64-bit chann
 # (pim.mc.bank_parallel.channel_is_device, pim.mc.activation_window).
 bank_parallel:
   channel_is_device: false   # JESD238B: the device timing (tRRD, tFAW, precharge-all, refresh) is held per pseudo-channel; the channel level holds the bus the pseudo-channels share, which the bank-parallel controller (BANK/BANK_GROUP placement) lifts
-  # (1.14.1): the bank-parallel controller's names in the replayed standard (Ramulator2's level and command names)
+  # (1.14.0): the bank-parallel controller's names in the replayed standard (Ramulator2's level and command names)
   bank_level: bank            # the level a BANK placement's element owns
   bank_group_level: bankgroup # the level a BANK_GROUP placement's element owns
   column_commands: [RD, WR, RDA, WRA]  # the column commands whose data-bus, column-to-column and turnaround constraints the bank-parallel controller lifts above the element's tier

@@ -6,6 +6,7 @@
 // former table site. The gate FIRES the registry by editing one value in a
 // copied record (the priced area moves) and by deleting one field (refusal).
 #include "params/part_records.h"
+#include "common/validity.h"   // (1.14.27) the records a run read, for its [validity] lines
 #include "common/debug_checks.h"   // provenance words: PIMID_DEBUG_CHECKS=1 only
 #include "memory/cacti_wrapper.h"
 #include "memory/ramulator_wrapper.h"
@@ -88,6 +89,7 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(path);
     try { n = YAML::LoadFile(path); }
     catch (const std::exception& e) { error = "part record " + path + " does not parse: " + e.what(); return false; }
 
@@ -721,8 +723,8 @@ bool validateDramPartRecord(const DramPartRecord& rec, std::vector<std::string>&
         if (stacked && rec.idd.channels_basis != rec.channels)
             errors.push_back("idd.channels_basis " + std::to_string(rec.idd.channels_basis) + " != channels " + std::to_string(rec.channels) + " (a stacked row aggregates the stack's channels)");
         if (t == "DDR5") {
-            for (int g : {3200, 4800, 5600})
-                if (!rec.idd.by_grade.count(g)) errors.push_back("idd.by_grade lacks the " + std::to_string(g) + " MT/s row (the three DDR5 grades this build transcribes)");
+            for (int g : {3200, 4000, 4800, 5600})
+                if (!rec.idd.by_grade.count(g)) errors.push_back("idd.by_grade lacks the " + std::to_string(g) + " MT/s row (the DDR5 grades this build transcribes)");
         } else if (!rec.idd.by_grade.count(0) || rec.idd.by_grade.size() != 1) {
             errors.push_back("idd must be a single row (no by_grade) for " + t);
         }
@@ -881,6 +883,7 @@ bool loadCacheRecord(CacheRecord& out, std::string& error) {
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "cache record " + out.file + ": " + e.what(); return false; }
     if (!n["record"] || !n["slice_mb"] || !n["levels"]) { error = "cache record " + out.file + " lacks 'record', 'slice_mb' or 'levels'"; return false; }
     out.record = n["record"].as<std::string>("");
@@ -934,6 +937,24 @@ static bool loadHostCacheSection(const YAML::Node& h, const std::string& what, H
         else if (v == "inclusive") host.l3_non_inclusive = false;
         else { error = what + ": host.l3 lacks 'inclusion' (inclusive or non-inclusive)"; return false; }
     }
+    try {   // optional: one L3 per group of cores
+        if (h["l3"]["cores_per_group"]) host.l3_cores_per_group = h["l3"]["cores_per_group"].as<int>();
+        if (h["l3"]["other_group_ns"]) host.l3_other_group_ns = h["l3"]["other_group_ns"].as<double>();
+    } catch (const std::exception&) { error = what + ": host.l3.cores_per_group or other_group_ns is not a number"; return false; }
+    if (h["l3"]["index_hash"]) {   // (1.14.27) optional: how a non-inclusive L3 picks a line's set
+        const std::string v = h["l3"]["index_hash"].as<std::string>();
+        if (v == "none") host.l3_index_hash = 0; else if (v == "h3") host.l3_index_hash = 1;
+        else { error = what + ": host.l3.index_hash is none or h3"; return false; }
+    }
+    if (host.l3_cores_per_group < 0 || host.l3_cores_per_group > 4096 || host.l3_other_group_ns > 10000.0 || (host.l3_cores_per_group > 0 && !(host.l3_other_group_ns > 0.0))) {
+        error = what + ": host.l3.cores_per_group (0..4096) needs a positive other_group_ns"; return false;
+    }
+    if (const YAML::Node pf = h["l2"]["pair_prefetch"]) {
+        if (!pf.IsScalar()) { error = what + ": host.l2.pair_prefetch is not true, false or next"; return false; }
+        if (pf.Scalar() == "next") host.l2_pair_prefetch = 2;
+        else try { host.l2_pair_prefetch = pf.as<bool>() ? 1 : 0; }
+        catch (const std::exception&) { error = what + ": host.l2.pair_prefetch is not true, false or next"; return false; }
+    }
     return true;
 }
 
@@ -963,6 +984,7 @@ bool loadHostPreset(const std::string& name, HostPreset& out, std::string& error
     std::ifstream probe(out.file);
     if (!probe.good()) { error = "no host preset '" + name + "' (" + out.file + "); the presets shipped are: " + shipped(); return false; }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "host preset " + out.file + ": " + e.what(); return false; }
     if (!n["record"] || !n["frequency_mhz"] || !n["host"] || !n["host"].IsMap()) {
         error = "host preset " + out.file + " lacks 'record', 'frequency_mhz' or 'host'";
@@ -1057,6 +1079,7 @@ bool loadCoreRecord(CoreRecord& out, std::string& error) {
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "core record " + out.file + ": " + e.what(); return false; }
     if (!n["record"] || !n["in_order"] || !n["ooo"] || !n["in_order"].IsMap() || !n["ooo"].IsMap()) {
         error = "core record " + out.file + " lacks 'record', 'in_order' or 'ooo'"; return false;
@@ -1365,6 +1388,7 @@ bool loadIsaProfile(const std::string& isa, const std::string& file, IsaProfileR
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
         error = "isa profile " + out.file + ": " + e.what(); return false;
     }
@@ -1405,6 +1429,7 @@ bool loadComputeUnitPreset(const std::string& name, ComputeUnitRecord& out, std:
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
         error = "compute-unit preset " + out.file + ": " + e.what(); return false;
     }
@@ -1457,6 +1482,7 @@ bool loadTranslationPreset(const std::string& name, TranslationRecord& out, std:
         return false;
     }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) {
         error = "translation preset " + out.file + ": " + e.what();
         return false;
@@ -1548,6 +1574,7 @@ bool loadLinkLoadStoreRecord(LinkLoadStoreRecord& out, std::string& error) {
     std::ifstream probe(out.file);
     if (!probe.good()) { error = "no link load/store record " + out.file; return false; }
     YAML::Node n;
+    pimid::validity::noteRecord(out.file);
     try { n = YAML::LoadFile(out.file); } catch (const std::exception& e) { error = "link load/store record " + out.file + ": " + e.what(); return false; }
     if (!n["record"] || !n["classes"] || !n["classes"].IsMap()) {
         error = "link load/store record " + out.file + " lacks 'record' or the 'classes' map";

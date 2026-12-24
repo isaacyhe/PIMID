@@ -126,6 +126,7 @@ struct BusRec {
     uint32_t charged;   // the wait the access was charged for this bus (the table's), for the debug trace
     uint8_t nb = 1;     // (1.14.23): the data bursts the line books on this bus
     int64_t org = 0;    // (1.14.24): the access's cycle less the stamp its DRAM replay record takes (the refresh windows' origin)
+    uint64_t pend;      // (1.14.27): the end of the phase the access was made in, on the same clock as arrive
 };
 
 /* The calendars of every bus node of the run, by tree router id, shared by the elements' interfaces under one lock.

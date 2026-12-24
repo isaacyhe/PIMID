@@ -30,6 +30,7 @@ enum class TraceEventType : uint16_t {
     MEM_READ        = 0x0001,  // Read from memory
     MEM_WRITE       = 0x0002,  // Write to memory
     MEM_ATOMIC      = 0x0003,  // Atomic operation
+    MEM_FLUSH       = 0x0004,  // Cache line flush/clean (aux_data: FK_CLFLUSH/OPT/WB)
 
     // PIM Events (feed to Ramulator with PIM payload)
     PIM_COMPUTE     = 0x0010,  // In-memory computation
@@ -198,6 +199,7 @@ inline const char* eventTypeToString(TraceEventType type) {
         case TraceEventType::MEM_READ:       return "MEM_READ";
         case TraceEventType::MEM_WRITE:      return "MEM_WRITE";
         case TraceEventType::MEM_ATOMIC:     return "MEM_ATOMIC";
+        case TraceEventType::MEM_FLUSH:      return "MEM_FLUSH";
         case TraceEventType::PIM_COMPUTE:    return "PIM_COMPUTE";
         case TraceEventType::PIM_GATHER:     return "PIM_GATHER";
         case TraceEventType::PIM_SCATTER:    return "PIM_SCATTER";

@@ -337,6 +337,7 @@ class InOrderCore : public Core {
         void cutHoldWait(uint64_t t) override { if (t > curCycle) { cRec.pimidAddWait(t - curCycle); curCycle = t; } }   // (1.12.188), see core.h
         void heldPhase() override;   // (1.12.216), in_order_core.cpp
         bool behindPhase() const override { return curCycle > phaseEndCycle; }   // (1.12.216), see core.h
+        uint64_t pimidPhaseEnd() const override { return phaseEndCycle; }
         uint64_t syncToWaker(uint64_t t) override {
             if (t <= curCycle) return 0;
             const uint64_t skip = t - curCycle;
@@ -514,6 +515,7 @@ class InOrderCore : public Core {
 
         static void LoadAndRecordFunc(THREADID tid, ADDRINT addr);
         static void StoreAndRecordFunc(THREADID tid, ADDRINT addr);
+        static void FlushFunc(THREADID tid, ADDRINT addr, uint8_t kind);
         static void BblAndRecordFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo);
         static void PredLoadAndRecordFunc(THREADID tid, ADDRINT addr, BOOL pred);
         static void PredStoreAndRecordFunc(THREADID tid, ADDRINT addr, BOOL pred);

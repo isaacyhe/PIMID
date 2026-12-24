@@ -1,0 +1,2 @@
+# the suite keeps its reference tables and ledger as CSV (the tree ignores *.csv elsewhere)
+!*.csv

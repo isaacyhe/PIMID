@@ -66,6 +66,7 @@ static inline int syscall_shmdt(const void* shmaddr) {
 #include "g_heap/dlmalloc.h.c"
 #include "locks.h"
 #include "pad.h"
+#include <execinfo.h>
 
 /* Base heap address. Has to be available cross-process. With 64-bit virtual
  * addresses, the address space is so sparse that it's quite easy to find
@@ -425,13 +426,39 @@ bool gm_needs_relocation() {
 }
 
 
+/* (1.14.27): PIMID_GM_TRACE=1 prints the heap in use each time it passes another 64 MB, with the request and its callers
+ * (this process's requests only); a request the heap cannot serve names its size and the heap's use */
+static size_t gmTraceUsed = 0, gmTraceNext = 0;
+static int gmTraceOn = -1;
+static void gmTraceAlloc(void* p, size_t asked) {
+    if (gmTraceOn < 0) gmTraceOn = getenv("PIMID_GM_TRACE") ? 1 : 0;
+    if (gmTraceOn <= 0 || !p) return;
+    const size_t u = __atomic_add_fetch(&gmTraceUsed, mspace_usable_size(p), __ATOMIC_RELAXED);
+    size_t nx = __atomic_load_n(&gmTraceNext, __ATOMIC_RELAXED);
+    if (u >= nx && __atomic_compare_exchange_n(&gmTraceNext, &nx, (u / ((size_t)64 << 20) + 1) * ((size_t)64 << 20), false,
+                                               __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        fprintf(stderr, "[gm] %zu MB in use after a request of %zu bytes; callers:\n", u >> 20, asked);
+        void* fr[10]; const int n = backtrace(fr, 10); backtrace_symbols_fd(fr, n, 2);
+    }
+}
+static void gmTraceFree(void* p) {
+    if (gmTraceOn > 0 && p) __atomic_sub_fetch(&gmTraceUsed, mspace_usable_size(p), __ATOMIC_RELAXED);
+}
+static void gmFail(const char* fn, size_t asked) __attribute__((noreturn));
+static void gmFail(const char* fn, size_t asked) {
+    const struct mallinfo mi = mspace_mallinfo(GM->mspace_ptr);
+    panic("%s(): Out of global heap memory (a request of %zu MB; %zu MB in use, %zu MB free in pieces), use a larger GM segment",
+          fn, asked >> 20, (size_t)mi.uordblks >> 20, (size_t)mi.fordblks >> 20);
+}
+
 void* gm_malloc(size_t size) {
     assert(GM);
     assert(GM->mspace_ptr);
     futex_lock(&GM->lock);
     void* ptr = mspace_malloc(GM->mspace_ptr, size);
     futex_unlock(&GM->lock);
-    if (!ptr) panic("gm_malloc(): Out of global heap memory, use a larger GM segment");
+    if (!ptr) gmFail("gm_malloc", size);
+    gmTraceAlloc(ptr, size);
     return ptr;
 }
 
@@ -441,7 +468,8 @@ void* __gm_calloc(size_t num, size_t size) {
     futex_lock(&GM->lock);
     void* ptr = mspace_calloc(GM->mspace_ptr, num, size);
     futex_unlock(&GM->lock);
-    if (!ptr) panic("gm_calloc(): Out of global heap memory, use a larger GM segment");
+    if (!ptr) gmFail("gm_calloc", num * size);
+    gmTraceAlloc(ptr, num * size);
     return ptr;
 }
 
@@ -451,7 +479,8 @@ void* gm_memalign(size_t blocksize, size_t bytes) {
     futex_lock(&GM->lock);
     void* ptr = mspace_memalign(GM->mspace_ptr, blocksize, bytes);
     futex_unlock(&GM->lock);
-    if (!ptr) panic("gm_memalign(): Out of global heap memory, use a larger GM segment");
+    if (!ptr) gmFail("gm_memalign", bytes);
+    gmTraceAlloc(ptr, bytes);
     return ptr;
 }
 
@@ -468,6 +497,7 @@ void gm_free(void* ptr) {
     //We'll want to use some threshold or strategy to return pages to the system on free(), some time in the future
     assert(GM);
     assert(GM->mspace_ptr);
+    gmTraceFree(ptr);
     futex_lock(&GM->lock);
     mspace_free(GM->mspace_ptr, ptr);
     futex_unlock(&GM->lock);

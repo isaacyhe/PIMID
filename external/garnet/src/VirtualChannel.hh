@@ -32,6 +32,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_VIRTUALCHANNEL_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_VIRTUALCHANNEL_HH__
 
+#include <cassert>
 #include <utility>
 
 #include "CommonTypes.hh"
@@ -52,7 +53,15 @@ class VirtualChannel
     VirtualChannel();
     ~VirtualChannel() = default;
 
-    bool need_stage(flit_stage stage, Tick time);
+    inline bool need_stage(flit_stage stage, Tick time)
+    {
+        if (inputBuffer.isReady(time)) {
+            assert(m_vc_state.first == ACTIVE_ && m_vc_state.second <= time);
+            flit *t_flit = inputBuffer.peekTopFlit();
+            return t_flit->is_stage(stage, time);
+        }
+        return false;
+    }
     void set_idle(Tick curTime);
     void set_active(Tick curTime);
     void set_outvc(int outvc)               { m_output_vc = outvc; }

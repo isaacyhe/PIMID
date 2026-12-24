@@ -111,7 +111,16 @@ class StreamPrefetcher : public BaseCache {
         void setChildren(const g_vector<BaseCache*>& children, Network* network);
 
         uint64_t access(MemReq& req);
+        uint64_t writeAround(MemReq& req) override { return parent->writeAround(req); }   // (1.14.27): trains nothing
         uint64_t invalidate(const InvReq& req);
+        void cleanLine(Address lineAddr, bool* dirty) override { if (child) child->cleanLine(lineAddr, dirty); else if (dirty) *dirty = false; }
+        bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* found, bool* modified, bool suppressWriteback = false) override {
+            if (child) return child->flushLine(lineAddr, invalidate, cycle, srcId, found, modified, suppressWriteback);
+            if (found) *found = false;
+            if (modified) *modified = false;
+            return false;
+        }
         uint64_t coldReset() override {   // MemObject::coldReset: the stream table as built
             timestamp = 0;
             for (uint32_t i = 0; i < 16; i++) { tag[i] = 0; array[i] = Entry(); }
@@ -119,6 +128,8 @@ class StreamPrefetcher : public BaseCache {
         }
 };
 
+
+class Cache;
 
 /* The L2 streamer of a host core (Intel 64 and IA-32 Architectures Optimization Reference Manual,
  * 248966-048, "Data Prefetch to the L2 and Last Level Cache", p. 2-17): it watches the L1D's requests
@@ -129,22 +140,26 @@ class StreamPrefetcher : public BaseCache {
  *   - at most `perLookup` prefetch requests (2) per L2 lookup, at most `distance` lines (20) ahead of
  *     the request;
  *   - the spatial prefetcher (`spatial`) completes every line the L2 fetches with its pair line in the
- *     128-byte aligned block.
+ *     128-byte aligned block, or (`nextLine`, 1.14.27) fetches the line after it, in the same 4 KB page.
  * A stream is detected by two requests to one page whose line offsets move in one direction (the
  * fewest that define a direction). An L2 miss (demand or prefetch) holds one of the L2's `queue`
  * superqueue entries until its line arrives (Golden Cove: 48, "only applies to the first miss for a
  * cache line"; fill buffer and superqueue entries can also be occupied by prefetch requests -- Chips and
  * Cheese, "Popping the Hood on Golden Cove"); a prefetch is not issued when none is free (the manual:
  * with many outstanding requests the streamer prefetches less far ahead).
+ * (1.14.27) A request that misses the L2 waits for a free one. Requests reach the L2 out of order in time: a booking
+ * holds its entry over [start, end) and is kept until then, beyond `queue` in the table (OVER) when later requests booked
+ * first. It used to be overwritten by an earlier request, and a miss never waited, so the entries did not bound the lines
+ * in flight.
  * Prefetches are side requests: the line is brought into the L2 (MESI: a PREFETCH GETS touches the
  * bottom controller only), the demand that later finds it waits for its arrival when the prefetch is
  * still in flight, and the prefetch's own timing record runs beside the demand's (writeback-style:
  * started with it, never waited for), so a core never waits for a prefetch it did not consume. */
 class L2StreamPrefetcher : public BaseCache {
     public:
-        struct Params { uint32_t streams = 32, distance = 20, perLookup = 2, queue = 48; bool spatial = true; };
+        struct Params { uint32_t streams = 32, distance = 20, perLookup = 2, queue = 48; bool spatial = true, nextLine = false; };
     private:
-        static const uint32_t MAX_STREAMS = 64, MAX_QUEUE = 128;
+        static const uint32_t MAX_STREAMS = 64, MAX_QUEUE = 128, OVER = 128;   // OVER: bookings kept beyond `queue`
         struct Stream {
             uint64_t page = ~0ull;
             int32_t dir = 0;         // +1 forward, -1 backward, 0 training (one request seen)
@@ -154,26 +169,29 @@ class L2StreamPrefetcher : public BaseCache {
             std::bitset<64> pending; // lines of the page prefetched by this entry and not yet consumed
             uint64_t resp[64];       // their arrival cycles
             uint64_t iss[64];        // their issue cycles
+            uint64_t hold[64] = {};  // (1.14.27): the part of their latency that is the rest of a timetable's hold window (fixed_wait.h)
             uint32_t tag[64];        // their reconciliation tags (the replay settles a request's wait against the arrival it measured)
         };
         struct Slot { uint64_t start = 0, end = 0; };   // an outstanding-request entry of the L2
 
         Params p;
         Stream streamTab[MAX_STREAMS];
-        Slot slots[MAX_QUEUE];
+        Slot slots[MAX_QUEUE + OVER];
         uint64_t timestamp = 0;
         uint32_t core = ~0u;     // the core whose L1D this prefetcher serves (its requests' source)
         uint32_t tagSeq = 0;     // the latest reconciliation tag (per core)
 
         Counter profAccesses, profDemandL2Miss, profIssued, profIssuedFetched, profUseful, profLate, profDroppedQueue,
-                profStreamsDetected, profSpatial;
+                profStreamsDetected, profSpatial, profLost, profWaitQueue, profWaitQueueCycles;
 
         MemObject* parent = nullptr;
+        const Cache* l2 = nullptr;   // the parent, for a look at its tags
         BaseCache* child = nullptr;
         uint32_t childId = 0;
         uint32_t parentHitLat = 0;
         g_string name;
 
+        uint64_t freeFrom(uint64_t t) const;   // the first cycle from t on at which an entry is free
         uint32_t inFlight(uint64_t t) const;
         void takeSlot(uint64_t start, uint64_t end);
         bool isPending(uint64_t page, uint32_t pos) const;
@@ -188,7 +206,16 @@ class L2StreamPrefetcher : public BaseCache {
         void setParents(uint32_t _childId, const g_vector<MemObject*>& parents, Network* network);
         void setChildren(const g_vector<BaseCache*>& children, Network* network);
         uint64_t access(MemReq& req);
+        uint64_t writeAround(MemReq& req) override { return parent->writeAround(req); }   // (1.14.27): trains nothing
         uint64_t invalidate(const InvReq& req) { return child->invalidate(req); }
+        void cleanLine(Address lineAddr, bool* dirty) override { if (child) child->cleanLine(lineAddr, dirty); else if (dirty) *dirty = false; }
+        bool flushLine(Address lineAddr, bool invalidate, uint64_t cycle, uint32_t srcId,
+                       bool* found, bool* modified, bool suppressWriteback = false) override {
+            if (child) return child->flushLine(lineAddr, invalidate, cycle, srcId, found, modified, suppressWriteback);
+            if (found) *found = false;
+            if (modified) *modified = false;
+            return false;
+        }
         /* MemObject::coldReset: the streams and the L2's outstanding-request entries as built; the lines prefetched
          * and not yet consumed are dropped */
         uint64_t coldReset() override;

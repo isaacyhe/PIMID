@@ -865,7 +865,7 @@ bool ALUCore::mpiEngine(uint32_t kind, uint64_t dst, uint64_t src, uint64_t byte
 
 // Return function pointers for Pin instrumentation
 InstrFuncPtrs ALUCore::GetFuncPtrs() {
-    InstrFuncPtrs f = {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, {0}};
+    InstrFuncPtrs f = {LoadFunc, StoreFunc, BblFunc, BranchFunc, PredLoadFunc, PredStoreFunc, FPTR_ANALYSIS, FlushFunc};
     /* (1.14.21) pim.pe.pum.infer: warn puts an observing wrapper in front of the calls; off leaves the table as it was */
     if (unlikely(pimid::pumInferActive())) pimid::pumInferWrap(f, srcId_, mi_);
     return f;

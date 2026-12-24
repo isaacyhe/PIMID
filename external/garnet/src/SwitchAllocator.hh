@@ -90,6 +90,13 @@ class SwitchAllocator : public Consumer
     std::vector<int> m_round_robin_inport;
     std::vector<int> m_port_requests;
     std::vector<int> m_vc_winners;
+    std::vector<uint32_t> m_in_cap;
+    std::vector<uint32_t> m_out_cap;
+    std::vector<uint32_t> m_in_used;
+    std::vector<uint32_t> m_out_used;
+    bool m_any_wide = false;
+    bool m_round_granted = false;
+    bool m_first_round = true;
 };
 
 } // namespace garnet

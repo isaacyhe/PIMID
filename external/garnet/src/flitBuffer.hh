@@ -54,8 +54,11 @@ class flitBuffer
     flitBuffer();
     flitBuffer(int maximum_size);
 
-    bool isReady(Tick curTime);
-    bool isEmpty();
+    inline bool isReady(Tick curTime)
+    {
+        return !m_buffer.empty() && m_buffer.front()->get_time() <= curTime;
+    }
+    inline bool isEmpty() { return m_buffer.empty(); }
     void print(std::ostream& out) const;
     bool isFull();
     void setMaxSize(int maximum);

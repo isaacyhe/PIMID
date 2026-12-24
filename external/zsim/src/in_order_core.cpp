@@ -348,6 +348,8 @@ inline void InOrderCore::ifetch(Address bblAddr, BblInfo* bblInfo) {
 /* ---- Synthetic 1-CPI fallback (no decoded uops for this BBL) ---- */
 
 inline void InOrderCore::simulateSyntheticBbl(BblInfo* bblInfo) {
+    const uint32_t flushSid = (l1d && l1d->getSourceId() < MAX_THREADS) ? l1d->getSourceId() : 0;
+    CoreFlushBuf& flushBuf = g_coreFlushBuf[flushSid];
     uint64_t commitCycle = curCycle + bblInfo->instrs;  // 1-CPI compute
     for (uint32_t i = 0; i < loads && i < 256; i++) {
         Address addr = loadAddrs[i];
@@ -367,6 +369,13 @@ inline void InOrderCore::simulateSyntheticBbl(BblInfo* bblInfo) {
         memRespCycle = resp;
         commitCycle = resp;
     }
+    for (uint32_t i = 0; i < flushBuf.count; i++) {
+        const Address fAddr = flushBuf.addrs[i];
+        const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+        uint64_t startCycle = MAX(commitCycle, memRespCycle);
+        pimidFlushHostLine(lineAddr, flushBuf.kinds[i], startCycle, flushSid);
+        cRec.record(startCycle);
+    }
     if (commitCycle > curCycle) curCycle = commitCycle;
     syntheticBbls++;
 }
@@ -377,7 +386,9 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
     DynBbl* db = &(bblInfo->oooBbl[0]);
     const isaprofile::Model& prof = isaprofile::inOrderModel();
     uint32_t nUops = db->uops;
-    uint32_t loadIdx = 0, storeIdx = 0;
+    uint32_t loadIdx = 0, storeIdx = 0, flushIdx = 0;
+    const uint32_t flushSid = (l1d && l1d->getSourceId() < MAX_THREADS) ? l1d->getSourceId() : 0;
+    CoreFlushBuf& flushBuf = g_coreFlushBuf[flushSid];
     uint64_t lastDone = curCycle;
 
     regScoreboard[0] = 0;  // SB_NONE is always ready
@@ -456,7 +467,9 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
 
         // --- Execute / complete ---
         uint64_t done;
-        if (uop->type == UOP_LOAD) {
+        if (uop->type == UOP_LOAD && unlikely(uop->fkind)) {
+            done = iss;   // (1.14.27): a software prefetch; modelled on an out-of-order host core only
+        } else if (uop->type == UOP_LOAD) {
             Address addr;
             if (loadIdx < loads) {
                 /* (1.14.20) only the first 256 accesses of a block are recorded (loadAndRecord); one past them has no
@@ -480,11 +493,17 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
                 done = iss;   // predicated / mismatched -> 0-cycle
             }
         } else if (uop->type == UOP_STORE && unlikely(uop->fkind)) {
-            /* (1.14.20) CLFLUSH, CLFLUSHOPT, CLWB: a store-like operation of the in-order memory pipeline. The
-             * translator reports no memory access for it, so it consumes no delivered address and the cache is not
-             * accessed; it occupies the pipeline for its latency and the profile's residual cost. */
+            /* (1.14.27) CLFLUSH, CLFLUSHOPT, CLWB: pipeline cost kept; flush/clean host caches when an address arrived. */
             isaprofile::fenceCount(isaprofile::g_fenceCensus.executed[uop->fkind]);
             const uint64_t startCycle = MAX(iss, memRespCycle);
+            if (flushIdx < flushBuf.count) {
+                const Address fAddr = flushBuf.addrs[flushIdx++];
+                const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+                pimidFlushHostLine(lineAddr, uop->fkind, startCycle, flushSid);
+                cRec.record(startCycle);
+            } else {
+                pimidWarnMissingFlushAddrOnce();
+            }
             done = startCycle + lat + prof.fenceCycles[uop->fkind];
             memRespCycle = done;
         } else if (uop->type == UOP_STORE) {
@@ -569,6 +588,14 @@ inline void InOrderCore::simulateDecodedBbl(BblInfo* bblInfo) {
             if (resp > lastDone) lastDone = resp;
         }
     }
+    while (flushIdx < flushBuf.count) {
+        const Address fAddr = flushBuf.addrs[flushIdx];
+        const Address lineAddr = l1d ? l1d->toLineAddr(fAddr) : (fAddr >> lineBits);
+        uint64_t startCycle = MAX(lastDone, memRespCycle);
+        pimidFlushHostLine(lineAddr, flushBuf.kinds[flushIdx], startCycle, flushSid);
+        cRec.record(startCycle);
+        flushIdx++;
+    }
 
     // NO end-of-BBL drain: the scoreboard (register ready cycles, port free
     // cycles, issue slot cursor) carries across BBL boundaries, so a trailing
@@ -589,6 +616,7 @@ void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
         curCycle += (uint64_t)bblInfo->instrs * g_ffCpi;   // the issue cursor, as addDelay
         prevBbl = nullptr;   // the region's first block starts the pipeline, as after a join
         loads = stores = 0;
+        if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
         branchPc = 0;
         indirMispredPend = false;
         return;
@@ -600,6 +628,7 @@ void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
     if (!prevBbl) {
         prevBbl = bblInfo;
         loads = stores = 0;
+        if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
         branchPc = 0;  // any pending branch belongs to a BBL we never simulated
         indirMispredPend = false;
         return;
@@ -705,6 +734,7 @@ void InOrderCore::bblAndRecord(Address bblAddr, BblInfo* bblInfo) {
     }
 
     loads = stores = 0;
+    if (l1d && l1d->getSourceId() < MAX_THREADS) g_coreFlushBuf[l1d->getSourceId()].clear();
 
     // Fetch the current BBL's instructions (models L1I traffic + stalls).
     ifetch(bblAddr, bblInfo);
@@ -717,7 +747,7 @@ void InOrderCore::heldPhase() {   /* (1.12.216), see core.h */
 }
 
 InstrFuncPtrs InOrderCore::GetFuncPtrs() {
-    return {LoadAndRecordFunc, StoreAndRecordFunc, BblAndRecordFunc, BranchFunc, PredLoadAndRecordFunc, PredStoreAndRecordFunc, FPTR_ANALYSIS, {0}};
+    return {LoadAndRecordFunc, StoreAndRecordFunc, BblAndRecordFunc, BranchFunc, PredLoadAndRecordFunc, PredStoreAndRecordFunc, FPTR_ANALYSIS, FlushFunc};
 }
 
 void InOrderCore::LoadAndRecordFunc(THREADID tid, ADDRINT addr) {
@@ -726,6 +756,15 @@ void InOrderCore::LoadAndRecordFunc(THREADID tid, ADDRINT addr) {
 
 void InOrderCore::StoreAndRecordFunc(THREADID tid, ADDRINT addr) {
     static_cast<InOrderCore*>(cores[tid])->storeAndRecord(addr);
+}
+
+void InOrderCore::FlushFunc(THREADID tid, ADDRINT addr, uint8_t kind) {
+    if (kind == kSwPrefetchKind) return;
+    if ((kind & 0xF0) == 0x60) return;   // (1.14.27): a store's size (OOOCore, store_read_skip)
+    if (kind & 0x80) return;   // (1.14.27): a streaming store's mark (OOOCore): priced as an ordinary store here
+    InOrderCore* core = static_cast<InOrderCore*>(cores[tid]);
+    uint32_t sid = core->l1d ? core->l1d->getSourceId() : 0;
+    if (sid < MAX_THREADS) g_coreFlushBuf[sid].push(addr, kind);
 }
 
 void InOrderCore::BblAndRecordFunc(THREADID tid, ADDRINT bblAddr, BblInfo* bblInfo) {

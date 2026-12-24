@@ -32,6 +32,8 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_OUTPUTUNIT_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_OUTPUTUNIT_HH__
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <vector>
 
@@ -86,11 +88,16 @@ class OutputUnit : public Consumer
     {
         return m_out_link->get_id();
     }
+    uint32_t classUse() const { return m_out_link ? m_out_link->classUse() : 0u; }   // (1.14.27)
+
 
     inline void
     set_vc_state(VC_state_type state, int vc, Tick curTime)
     {
       outVcState[vc].setState(state, curTime);
+      const uint64_t bit = 1ULL << (vc & 63);
+      if (state == IDLE_) m_idle_words[vc >> 6] |= bit;
+      else m_idle_words[vc >> 6] &= ~bit;
     }
 
     inline bool
@@ -118,7 +125,29 @@ class OutputUnit : public Consumer
         for (auto& vc : outVcState) {
             vc.resetState();
         }
+        initIdleMask();
         outBuffer.clearAndDelete();
+        m_last_credit_tick = MaxTick;
+        m_last_free_tick = MaxTick;
+        m_freed = false;
+    }
+
+    inline Tick lastCreditTick() const { return m_last_credit_tick; }
+    inline Tick lastFreeTick() const { return m_last_free_tick; }
+    /* (g_vcQueue) the tail of the packet in this output VC has been sent: the VC may take the next packet */
+    inline void tailSent(int vc)
+    {
+        if (!g_vcQueue) return;
+        set_vc_state(IDLE_, vc, curTick());
+        m_tail_at[(size_t)vc] = curTick();
+        m_freed = true;
+    }
+    /* true once after an output VC has become usable: a tail's free signal at this tick or, with g_vcQueue, a sent tail or a credit for an idle VC */
+    inline bool takeFreed(Tick now)
+    {
+        const bool r = m_freed || m_last_free_tick == now;
+        m_freed = false;
+        return r;
     }
 
   private:
@@ -130,12 +159,55 @@ class OutputUnit : public Consumer
     CreditLink *m_credit_link;
   public:
     inline CreditLink* creditLink() { return m_credit_link; }
+    inline NetworkLink* outLink() { return m_out_link; }
   private:
 
     // This is for the network link to consume
     flitBuffer outBuffer;
     // vc state of downstream router
     std::vector<OutVcState> outVcState;
+    std::vector<uint64_t> m_idle_words;
+    std::vector<Tick> m_tail_at;   // (1.14.27, noc.vc_reuse: queue): when the last tail left for the VC
+    Tick m_last_credit_tick = MaxTick;
+    Tick m_last_free_tick = MaxTick;
+    bool m_freed = false;
+    void initIdleMask()
+    {
+        const int nv = (int)outVcState.size();
+        m_tail_at.assign((size_t)nv, MaxTick);
+        m_idle_words.assign((size_t)((nv + 63) / 64), ~0ULL);
+        if (nv > 0 && (nv & 63) != 0) {
+            m_idle_words.back() = (1ULL << (nv & 63)) - 1;
+        }
+    }
+    int findFirstIdleInRange(int vc_lo, int vc_hi)
+    {
+        if (vc_lo >= vc_hi) return -1;
+        const Tick now = curTick();
+        const int w_lo = vc_lo >> 6;
+        const int w_hi = (vc_hi - 1) >> 6;
+        if (g_vcQueue) {   // the idle VC with the most room behind its last packet
+            int best = -1, room = 0;
+            const bool wide = m_out_link && m_out_link->flitsPerCycle() > 1;
+            for (int vc = vc_lo; vc < vc_hi; ++vc)
+                if (is_vc_idle(vc, now) && !(wide && m_tail_at[(size_t)vc] == now) && outVcState[vc].get_credit_count() > room)   // a wide router could else put a head beside the tail that left this cycle, and the crossbar keeps no order between ports
+                    { best = vc; room = outVcState[vc].get_credit_count(); }
+            return best;
+        }
+        for (int w = w_lo; w <= w_hi; ++w) {
+            uint64_t mask = ~0ULL;
+            if (w == w_lo) mask &= (~0ULL) << (vc_lo & 63);
+            if (w == w_hi && (vc_hi & 63) != 0) mask &= (1ULL << (vc_hi & 63)) - 1;
+            uint64_t bits = m_idle_words[(size_t)w] & mask;
+            while (bits) {
+                const int b = __builtin_ctzll(bits);
+                bits &= bits - 1;
+                const int vc = (w << 6) | b;
+                if (is_vc_idle(vc, now)) return vc;
+            }
+        }
+        return -1;
+    }
 };
 
 } // namespace garnet

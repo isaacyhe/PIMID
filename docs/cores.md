@@ -677,13 +677,19 @@ What each core model does with the kinds:
 | XSAVE, FXSAVE, XSAVEOPT, XRSTOR, FXRSTOR | One microcoded micro-op that holds the issue stage for the residual cost. | The same, in order. | One instruction. |
 | LDMXCSR, STMXCSR | One load or store. | One load or store. | One instruction and one access. |
 
-A flush is a store-like micro-op that consumes no delivered address: QEMU translates CLFLUSH, CLFLUSHOPT and CLWB to
-a no-operation with no memory access, so the plugin receives no address for it and the cache model does not see the
-line. The flush occupies a store-queue entry and its residual cost; it does not write, invalidate or write back a
-line. XSAVE, XRSTOR and their FX forms are likewise reported without any access (QEMU's helper writes and reads the
-area), so the area is not charged to the cache model and the instruction has no load or store micro-op; a decoded
-load or store would find no address on every execution. The ALU core reads only a block's instruction count and its
-accesses, so a fence costs the one instruction it is and has no residual cost.
+A flush (`CLFLUSH`, `CLFLUSHOPT`, `CLWB`) is a store-like micro-op that occupies a store-queue entry and its
+residual cost (and waits on later `MFENCE`/`SFENCE` instructions). Since 1.14.27, QEMU checks the 1-byte
+effective address (same fault and permission checks as a load, functionally still a no-op) and delivers the
+addressed line to the core model separately from loads and stores (so it does not increment load counts or fill
+caches). Under `system.hosts[].cache_flush: model` (the default), `CLFLUSH` and `CLFLUSHOPT` invalidate the line
+across every cache level of every core on the host and write back a modified copy to memory once; `CLWB` writes
+back a modified copy once and leaves the line clean in place. Under `cache_flush: ignore` (or when an older
+emulator build delivers no flush address, printed once), host caches are left untouched while keeping the same
+pipeline cost; runs with zero flushes emit no extra output and behave identically to before. XSAVE, XRSTOR and
+their FX forms remain reported without any access (QEMU's helper writes and reads the area), so the area is not
+charged to the cache model and the instruction has no load or store micro-op; a decoded load or store would find
+no address on every execution. The ALU core reads only a block's instruction count and its accesses, so a fence or
+flush costs the one instruction it is and has no residual cost.
 
 `fence_cycles` is the residual cost of each kind beyond what those waits produce, in cycles per instruction, in the
 `in_order` and `ooo` tables of `params/isa/x86_64.yaml` (`lfence`, `mfence`, `sfence`, `clflush`, `clflushopt`, `clwb`,
@@ -1126,7 +1132,9 @@ configuration) and see every L1D request that goes to the L2, loads and stores:
   lines ahead of the request and never past the page.
 - **Superqueue.** A demand L2 miss or a prefetch that fetches its line holds one superqueue entry until the line arrives;
   a prefetch is not issued while all 48 are held (the manual: with many outstanding requests the streamer prefetches less
-  far ahead).
+  far ahead), and a request that misses the L2 waits until one is free. Requests reach the L2 out of order in time, so an
+  entry is held from the cycle of the request that booked it until its line arrives, and a booking is never given up
+  before that. The statistics `waitQ` and `waitQCyc` count the requests that waited and their cycles.
 - **Timing.** A prefetch brings its line into the L2 (and, through the L2's own miss, the LLC). A request that finds the
   line still in flight waits for its estimated arrival; a request that finds it already there pays an L2 hit. The
   prefetch's own memory request is timed and replayed like a demand miss, and its DRAM traffic counts in the memory

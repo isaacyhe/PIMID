@@ -89,6 +89,22 @@ class TreeRouter : public Router {
     std::vector<int> m_vc_winners;
     std::vector<int> m_round_robin_invc;
     std::vector<int> m_round_robin_inport;
+    std::vector<uint32_t> m_in_cap;
+    std::vector<uint32_t> m_out_cap;
+    std::vector<uint32_t> m_in_used;
+    std::vector<uint32_t> m_out_used;
+    std::vector<uint8_t> m_in_failed;
+    std::vector<uint8_t> m_outport_is_down;
+    std::vector<uint64_t> m_wait_free_mask;
+    std::vector<uint64_t> m_wait_credit_mask;
+    std::vector<std::vector<uint64_t>> m_blk_free_words;
+    std::vector<std::vector<uint64_t>> m_blk_cred_words;
+    bool m_in_round1 = true;
+    mutable uint64_t m_cur_wait_free = 0;
+    mutable uint64_t m_cur_wait_credit = 0;
+    mutable int m_cur_fail_reason = 0; // 1=free_vc, 2=credit
+    bool m_any_wide = false;
+    bool m_round_granted = false;
 
     int m_num_inports;
     int m_num_outports;

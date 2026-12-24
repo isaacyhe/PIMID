@@ -322,6 +322,18 @@ def model_cmdline_words(model, path):
     return ""
 
 
+def kernel_nr_cpus(kernel):
+    """(the most CPUs a bzImage runs, where that is written): CONFIG_NR_CPUS of the configuration guest/kernel/build.sh
+    leaves beside it (bzImage[-x] and kernel[-x].config), else 64, the shipped kernels' value."""
+    cf = os.path.join(os.path.dirname(kernel), os.path.basename(kernel).replace("bzImage", "kernel", 1) + ".config")
+    if os.path.isfile(cf) and cf != kernel:
+        with open(cf) as f:
+            for l in f:
+                if l.startswith("CONFIG_NR_CPUS="):
+                    return int(l.split("=", 1)[1]), cf
+    return 64, "no %s names another" % cf
+
+
 class Machine:
     """Everything a snapshot depends on. A snapshot is used only by a run whose Machine has the same key."""
 
@@ -365,8 +377,9 @@ class Machine:
         if "\n" in self.cmdline or len(self.cmdline) > 2000:
             die("the kernel command line must be one line of at most 2000 characters")
         self.cpus = int(a.cpus or DEFAULTS["cpus"])
-        if self.cpus < 1 or self.cpus > 64:
-            die("--cpus %d is outside 1..64 (the kernel's NR_CPUS)" % self.cpus)
+        nr, src = kernel_nr_cpus(self.kernel)
+        if self.cpus < 1 or self.cpus > nr:
+            die("--cpus %d is outside 1..%d (the kernel's NR_CPUS, %s)" % (self.cpus, nr, src))
         self.memory = a.memory or DEFAULTS["memory"]
         # --device-memory: the guest's second memory node, the device's memory, without CPUs (node 0, --memory, has them)
         self.device_memory = None

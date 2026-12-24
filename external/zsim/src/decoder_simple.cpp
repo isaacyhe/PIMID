@@ -25,6 +25,9 @@
  * region reserved at start-up, so allocating in it moves no mapping.
  * (Since (1.12.62) the launch reserves the guest address space (QEMU -B 0 -R), so
  * a host mapping no longer moves a guest mapping either.) */
+uint32_t g_x86NtStores = 0;
+uint32_t g_x86SwPrefetch = 0;
+
 const char* const kFpCensusNames[FP_CENSUS_CATS] = {
     "AddS", "MulS", "AddD", "MulD", "FmaS", "FmaD", "DivS", "DivD", "X87"};
 /* PIMID 1.12.18: integer categories (decoder_simple.h). */
