@@ -47,6 +47,7 @@ struct TopologyResult {
     bool bus_path_mode = false;
     uint32_t cfg_vcs_per_vnet = 0;
     uint32_t cfg_buffers_per_vc = 0;
+    uint32_t flit_bits = 0;   // linkrate auto: the width every message is cut at (the narrowest link); 0 = its source link's own
 };
 
 class TopologyBuilders {

@@ -6,6 +6,19 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.31 -- Network energy on HBM3 with `noc.link_flits_per_cycle: auto`
+
+Default results are unchanged. Only runs that set `noc.link_flits_per_cycle: auto` are affected, and of these only networks
+whose narrowest link is narrower than the link of the message's source (HBM3; not DDR4 or DDR5).
+- Defect (1.14.27 to 1.14.30): with `auto` a message is cut into flits as wide as the network's narrowest link, but the flit
+  counter still used the width of the source's link. On HBM3 it counted 3 flits per packet instead of 5. The power model
+  divides the measured flits by this number, so it charged too many packets.
+- Data impact: run times are unchanged. The dynamic energy of the routers at the bank-group, chip and rank levels was 17 to
+  44 % too high in the three programs tested, and the power of the device's logic by up to about 2 %. It is now within 1 % of
+  the same run without `auto`.
+- Documentation: programs that exchange messages through `pim.relay` can change by tens of percent when a clock changes
+  slightly. [yaml_reference.md](yaml_reference.md) now says why and how to measure them ("Scatter between runs").
+
 ## 1.14.30 -- DDR5 fine granularity refresh as a setting
 
 New setting; default results are unchanged.

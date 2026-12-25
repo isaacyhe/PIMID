@@ -3398,8 +3398,8 @@ public:
                           : " [whole run: no roi_begin was seen]");
         info("  Total packets: %lu (data %lu, control %lu)", stats_.total_packets,
              stats_.data_packets, stats_.control_packets);
-        info("  Total flits: %lu (ceil(message bits / source port width) per packet; "
-             "data %u b, control %u b)", stats_.total_flits,
+        info("  Total flits: %lu (ceil(message bits / %s) per packet; "
+             "data %u b, control %u b)", stats_.total_flits, cutFlitBits_ > 0 ? "narrowest link width" : "source port width",
              stats_.data_msg_bits, stats_.control_msg_bits);
         info("  Total hops: %lu (router-to-router links per packet; the latency input)",
              stats_.total_hops);
@@ -4025,8 +4025,11 @@ private:
      * NetworkInterface cuts a message into ceil(message bits / port width)
      * flits, at the width of the source endpoint's link (NetworkInterface::
      * flitisizeMessage, oPort->bitWidth()); there is no SerDes on these
-     * links, so the count is fixed at injection. */
+     * links, so the count is fixed at injection. With noc.link_flits_per_cycle: auto every message is cut at the
+     * width of the network's narrowest link (cutFlitBits_). */
+    uint32_t cutFlitBits_ = 0;
     uint32_t portWidthOf_(uint32_t ep) const {
+        if (cutFlitBits_ > 0) return cutFlitBits_;
         if (ep < epWidth_.size() && epWidth_[ep] > 0) return epWidth_[ep];
         return flitSizeBits_ > 0 ? flitSizeBits_ : 128;
     }
@@ -4898,6 +4901,7 @@ private:
             gnp.num_cols = 0;
         }
 
+        cutFlitBits_ = result.flit_bits;
         gnp.vcs_per_vnet = vcsPerVnet_;
         // VC buffers must hold at least one full packet
         uint32_t effectiveDataBits = dataMsgBits_ > 0 ? dataMsgBits_ : 576;

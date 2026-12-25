@@ -1127,6 +1127,7 @@ TopologyBuilders::buildFromFile(const std::string& filename,
         : (s_depth.floor > 0 ? s_depth.floor : 2u);
     uint32_t eff_vcs_per_vnet = vcs_per_vnet;
     result.bus_path_mode = is_path;
+    result.flit_bits = flit_w;
     result.cfg_vcs_per_vnet = vcs_per_vnet;
     result.cfg_buffers_per_vc = fallback_cfg_d;
     if (is_path) {
