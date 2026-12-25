@@ -298,6 +298,7 @@ public:
     static int runDdr5GradeMTs();
     /* 1.12.25: the Ramulator timing override lines the part record asks for ("tRFC: <ns>" when the record
      * carries tRFC bases -- DDR3), each wrapped in before/after; "" when it asks for none. */
+    static std::string refreshKindYaml(const std::string& tech, const std::string& before, const std::string& after);   // (1.14.30)
     static std::string recordTimingOverrideYaml(const std::string& tech, const std::string& before, const std::string& after);
     /* (1.12.86): the RefreshManager line that sets the controller's refresh interval at the operating temperature
      * ("trefi_factor: <f>", the part's refresh-ladder factor, pimid_energy.h refreshTempFactor), wrapped in

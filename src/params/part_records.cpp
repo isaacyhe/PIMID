@@ -75,6 +75,10 @@ void setDramRecordSelection(const std::string& tech, const std::string& variant,
 namespace {
 std::map<std::string, int>& gradeSelection() { static std::map<std::string, int> m; return m; }   // (1.12.269): tech -> grade
 }
+namespace {
+std::map<std::string, std::string>& refreshSelection() { static std::map<std::string, std::string> m; return m; }   // (1.14.30)
+}
+void setDramRecordRefreshKind(const std::string& tech, const std::string& kind) { refreshSelection()[tech] = kind; }
 void setDramRecordGrade(const std::string& tech, int grade_mts) { gradeSelection()[tech] = grade_mts; }
 
 bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::string& error) {
@@ -312,6 +316,11 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
                 const YAML::Node c = m["standby_clock"];
                 if (!need(c, "scale", row.standby_clock_scale, err) || !need(c, "source", row.standby_clock_source, err)) { err = "standby_clock: " + err; return false; }
                 if (!(row.standby_clock_scale > 0.0 && row.standby_clock_scale <= 1.0)) { err = "standby_clock: scale must be in (0, 1]"; return false; }
+            }
+            if (m["fine_refresh"]) {   // (1.14.30)
+                const YAML::Node q = m["fine_refresh"]; row.has_fine = true;
+                if (!need(q, "idd5", row.fine_idd5, err) || !need(q, "ipp5b", row.fine_ipp5b, err) || !need(q, "trfc_ns", row.fine_trfc_ns, err) ||
+                    !need(q, "trefi_ns", row.fine_trefi_ns, err) || !need(q, "source", row.fine_source, err)) { err = "fine_refresh: " + err; return false; }
             }
             if (m["iddq"]) {
                 const YAML::Node q = m["iddq"]; row.has_iddq = true;
@@ -623,6 +632,15 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
         }
         /* a basis named for a record without trfc_bases is refused by the caller, which knows every record of the run */
     }
+    {   /* (1.14.30): fine granularity refresh: the rows that have its values take them; the caller refuses a grade without */
+        const auto it = refreshSelection().find(r.technology);
+        if (it != refreshSelection().end() && it->second == "fine") {
+            r.refresh_kind = "fine";
+            auto take = [](IddRow& w) { if (w.has_fine) { w.idd5 = w.fine_idd5; w.ipp5b = w.fine_ipp5b; w.trfc_ns = w.fine_trfc_ns; w.trefi_ns = w.fine_trefi_ns; } };
+            for (auto& kv : r.idd.by_grade) take(kv.second);
+            for (auto& kv : r.idd.by_width) take(kv.second);
+        }
+    }
     {   /* (1.12.269): the run's grade selects the die it runs on */
         const auto git = gradeSelection().find(r.technology);
         const int g = (git != gradeSelection().end()) ? git->second : 0;
@@ -828,6 +846,7 @@ std::string describeDramPartRecord(const DramPartRecord& rec) {
     if (!rec.trfc_basis.empty() && rec.trfc_bases.count(rec.trfc_basis))
         o << "; tRFC " << rec.trfc_bases.at(rec.trfc_basis).trfc_ns << " ns (" << rec.trfc_basis << ")"
           << (rec.trfc_basis == rec.trfc_basis_default ? " (the record's default)" : " (memory.dram.trfc_basis)");
+    if (rec.refresh_kind == "fine") o << "; fine granularity refresh: tRFC2 every tREFI / 2, IDD5F and IPP5F (memory.dram.refresh_kind)";   // (1.14.30)
     return o.str();
 }
 

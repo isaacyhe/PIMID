@@ -6,6 +6,27 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.30 -- DDR5 fine granularity refresh as a setting
+
+New setting; default results are unchanged.
+- `memory.dram.refresh_kind` (device memory) and `system.hosts[].memory.refresh_kind` (host memory): `normal` (default) or
+  `fine`. `normal` is the all-bank refresh of every earlier release: 295 ns every 3.9 us for a 16 Gb die. `fine` is DDR5's
+  fine granularity refresh (JESD79-5): 160 ns every 1.95 us. Its energy uses the data sheet's own currents for this mode
+  (IDD5F 262 mA, IPP5F 26 mA). Refresh power stays within 1 %; the mean wait of a read for a refresh falls from 11.1
+  to 6.6 ns, and the host's idle latency reference follows.
+  Two Intel servers measured for this release (Xeon w9-3575X, Xeon Silver 4410T) refresh every 1.95 us.
+  Refused: another value, a run without DDR5, speed grade 5600 (the part record has no current for it), and different
+  values for two DDR5 memories of one run.
+- What to expect: run times mostly change by about 1 % or less. Two larger changes were seen: matrix-vector on 8 in-order
+  elements with the detailed network runs 5 % shorter, and a bus benchmark on two ranks with the analytical network 3 %
+  longer (0.5 % with the detailed network). The analytical network is less accurate with several ranks per channel.
+- Known: with a short `simulation.dram_epoch_cycles` (1000 to 2000), programs on a 16-core host run up to 30 % too long
+  against the default of 10000. Not fixed yet. `simulation.dram_price_window` set to 80000 divided by
+  `simulation.dram_epoch_cycles` brought the two programs tested within 2 to 7 % of it. Runs at default settings do not use
+  a short epoch.
+- Addition to 1.14.29: the same fix also corrects co-simulation with a phase shorter than the epoch. With a 4-core host and 8
+  out-of-order elements, run times were 4 to 6 % off on average and are now within 1 %.
+
 ## 1.14.29 -- Local accesses reach the memory every phase when an epoch spans several
 
 Fixes that change results, not at default settings.

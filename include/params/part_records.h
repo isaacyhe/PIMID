@@ -34,6 +34,7 @@ struct RefreshRung { double above_c; double factor; };
  * and CROSS-CHECKS every record value against it at registration (a
  * mismatch refuses); step 2 (1.11.105) deletes the table. */
 struct IddRow {
+    bool has_fine = false; double fine_idd5 = 0.0, fine_ipp5b = 0.0, fine_trfc_ns = 0.0, fine_trefi_ns = 0.0; std::string fine_source;   // (1.14.30): fine granularity refresh (optional block fine_refresh)
     double vdd = 0.0;
     double idd0 = 0.0, idd2n = 0.0, idd3n = 0.0, idd4r = 0.0, idd4w = 0.0, idd5 = 0.0, idd2p = 0.0;   // mA, the row's basis
     double trfc_ns = 0.0, trefi_ns = 0.0;
@@ -234,6 +235,7 @@ struct DramPartRecord {
     std::string variant_default, variant;
     std::map<std::string, VariantRec> variants;
     std::string trfc_basis_default, trfc_basis;
+    std::string refresh_kind = "normal";   // (1.14.30): memory.dram.refresh_kind; "fine": the rows carry their fine_refresh values
     std::map<std::string, TrfcBasisRec> trfc_bases;
     /* (1.12.269): optional per-grade dies (DDR5: a grade sold on another die revision). The selected grade's die replaces
      * part, generation, feature_nm, density_mb_per_mm2 and density_source at load, so every reader of the record
@@ -273,6 +275,7 @@ bool hasDramPartRecord(const std::string& tech);
  * whenever the record is loaded from then on (checkDramPartRecords sets it before it loads). A name the record
  * does not carry refuses at load. */
 void setDramRecordSelection(const std::string& tech, const std::string& variant, const std::string& trfc_basis);
+void setDramRecordRefreshKind(const std::string& tech, const std::string& kind);   // (1.14.30): "" or "normal", "fine"
 /* (1.12.269): the run's DDR5 grade (MT/s; 0 = the record's own) for the record's die_by_grade, applied the same way. */
 void setDramRecordGrade(const std::string& tech, int grade_mts);
 /* 1.12.18: the data rate (MT/s) the record's timing preset names ("DDR5_5600B" -> 5600); 0 when the name

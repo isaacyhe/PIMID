@@ -621,6 +621,11 @@ class DDR5 : public IDRAM, public Implementation {
       m_timing_vals("nRFM1")  = m_timing_vals("nRFC1");
       m_timing_vals("nRFM2")  = m_timing_vals("nRFC2");
       m_timing_vals("nRFMsb") = m_timing_vals("nRFCsb") * m_RH_radius;
+      /* PIMID (1.14.30): fine granularity refresh (JESD79-5): every all-bank refresh takes tRFC2 and comes every tREFI / 2 */
+      if (param<bool>("pimid_fine_refresh").desc("PIMID (1.14.30): fine granularity refresh, tRFC2 every tREFI / 2.").default_val(false)) {
+        m_timing_vals("nRFC1") = m_timing_vals("nRFC2");
+        m_timing_vals("nREFI") = (tREFI_BASE * 500LL) / tCK_ps;
+      }
 
       // tRRF table (unit is nanosecond!)
       constexpr int tRRFsb_TABLE[2][3] = {

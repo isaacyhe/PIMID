@@ -60,6 +60,13 @@ int         RamulatorWrapper::s_run_ddr5_grade_mtps_ = 0;   // 1.12.18: 0 = the 
 int         RamulatorWrapper::s_run_temperature_k_ = 358;
 double      RamulatorWrapper::s_run_termination_pj_per_bit_ = -1.0;
 
+std::string RamulatorWrapper::refreshKindYaml(const std::string& tech, const std::string& before, const std::string& after) {   // (1.14.30)
+    std::string t = tech;
+    std::transform(t.begin(), t.end(), t.begin(), ::toupper);
+    if (t != "DDR5" || !pimid::params::hasDramPartRecord(t) || pimid::params::dramPartRecord(t).refresh_kind != "fine") return "";
+    return before + "pimid_fine_refresh: true" + after;
+}
+
 std::string RamulatorWrapper::recordTimingOverrideYaml(const std::string& tech, const std::string& before, const std::string& after) {
     /* 1.12.25: a record that carries tRFC bases (DDR3) times its refresh at the selected one: Ramulator's
      * own tRFC table is JESD79-3E's (4 Gb 300 ns), so the record's value is written as a timing override
@@ -1974,7 +1981,7 @@ void RamulatorWrapper::parseConfiguration() {
                    "\n      channel_width: " + cw +
                    orgOverrideYaml(dram_impl, preset_org_, "\n      ", "") +   // (1.14.26)
                    "\n    timing:\n      preset: " + timing_preset + recordTimingOverrideYaml(dram_impl, "\n      ", "") +
-                   timingClocksYaml(timing_clocks_, "\n      ", "") + rfm +   // 1.12.19
+                   timingClocksYaml(timing_clocks_, "\n      ", "") + refreshKindYaml(dram_impl, "\n    ", "") + rfm +   // 1.12.19
                    "\n  Controller:\n    impl: Generic\n" + writeDrainYaml(wr_high_, wr_low_) +   // 1.12.18 (write drain)
                    "    Scheduler:\n      impl: FRFCFS\n"
                    "    RefreshManager:\n      impl: AllBank\n"

@@ -3814,7 +3814,7 @@ static const char* kSchemaPaths[] = {
     "memory.controller.write_high_watermark", "memory.controller.write_low_watermark",   // 1.12.18 (write drain)
     "memory.controller.host_interleave_bytes",   // (1.12.282)
     "memory.row_policy.host_policy",   // (1.14.26)
-    "memory.dram.ddr5_speed_grade", "memory.dram.device_width", "memory.dram.ddr3_variant", "memory.dram.trfc_basis", "memory.dram.timing_clocks", "memory.dram.timetable.file", "memory.dram.timetable.policy", "memory.dram.timetable.start_us", "memory.row_policy.host_idle_timeout_clocks", "memory.row_policy.host_closed_mode", "memory.energy.read_energy_nj", "memory.energy.write_energy_nj",
+    "memory.dram.ddr5_speed_grade", "memory.dram.device_width", "memory.dram.ddr3_variant", "memory.dram.trfc_basis", "memory.dram.refresh_kind", "memory.dram.timing_clocks", "memory.dram.timetable.file", "memory.dram.timetable.policy", "memory.dram.timetable.start_us", "memory.row_policy.host_idle_timeout_clocks", "memory.row_policy.host_closed_mode", "memory.energy.read_energy_nj", "memory.energy.write_energy_nj",
     "memory.organization.bank_groups", "memory.organization.banks_per_group", "memory.local_path", "memory.write_buffer_entries", "memory.power.static_power_mw",
     "memory.timing.read_latency_ns", "memory.timing.subarray_read_ns", "memory.timing.subarray_write_ns", "memory.timing.write_latency_ns",
     "noc.bridges.<name>.count", "noc.bridges.<name>.fifo_depth", "noc.bridges.<name>.input_buffer_depth", "noc.bridges.<name>.latency_cycles", "noc.bridges.<name>.latency_ns",
@@ -3930,7 +3930,7 @@ static const char* kSchemaPaths[] = {
     "system.hosts[].cache.l3_slice_kb", "system.hosts[].cache.l3_slicing",
     "system.hosts[].cache.l3_ways", "system.hosts[].core_type", "system.hosts[].floating_point", "system.hosts[].fp_emulation_cycles", "system.hosts[].frequency_mhz", "system.hosts[].issue_width",
     "system.hosts[].mem.bandwidth_gbs", "system.hosts[].mem.capacity_gb", "system.hosts[].mem.channels", "system.hosts[].mem.technology", "system.hosts[].memory.bandwidth_mbs",
-    "system.hosts[].memory.load_order", "system.hosts[].memory.channels", "system.hosts[].memory.ddr5_speed_grade", "system.hosts[].memory.ranks_per_channel", "system.hosts[].memory.dram_replay", "system.hosts[].memory.address_map", "system.hosts[].memory.idle_reference", "system.hosts[].memory.row_policy", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
+    "system.hosts[].memory.load_order", "system.hosts[].memory.channels", "system.hosts[].memory.ddr5_speed_grade", "system.hosts[].memory.refresh_kind", "system.hosts[].memory.ranks_per_channel", "system.hosts[].memory.dram_replay", "system.hosts[].memory.address_map", "system.hosts[].memory.idle_reference", "system.hosts[].memory.row_policy", "system.hosts[].memory.host_path.coherence_ns", "system.hosts[].memory.host_path.fabric_ns", "system.hosts[].memory.host_path.mc_pipeline_ns",
     "system.hosts[].memory.host_path.phy_ns", "system.hosts[].memory.latency_adder_ns", "system.hosts[].memory.technology", "system.hosts[].memory.topology", "system.hosts[].name", "system.hosts[].noc.hop_cycles",
     "system.hosts[].noc.model", "system.hosts[].noc.topology", "system.hosts[].num_cores", "system.hosts[].pg", "system.hosts[].preset",
     "system.hosts[].os", "system.hosts[].os_config.cmdline", "system.hosts[].os_config.cpu_model", "system.hosts[].os_config.cpus", "system.hosts[].os_config.event_cycles", "system.hosts[].os_config.wake_cost",
@@ -4177,6 +4177,7 @@ struct UnifiedConfig {
     std::map<std::string, double> relay_keys;
     double dram_timetable_start_us = 0.0;
     std::string dram_timing_clocks;   // (1.14.27): memory.dram.timing_clocks, "nRRDS=7, nFAW=36"; "" = the preset's values
+    std::string dram_refresh_kind;  // (1.14.30): memory.dram.refresh_kind, normal | fine; "" = normal
     std::string dram_trfc_basis;    // 1.12.25: memory.dram.trfc_basis, datasheet | jedec; "" = the record's default
     /* 1.12.18 (row policy): memory.row_policy.host_idle_timeout_clocks (DDR4/DDR3 host
      * adaptive open page; default 128 = AMD BKDG 42301 p.307-308) and memory.row_policy.host_closed_mode
@@ -6087,8 +6088,20 @@ static int checkDramPartRecords(const UnifiedConfig& config) {
                       << " is given, but this run has no DDR3 memory; remove it (1.12.25)." << std::endl;
             return 1;
         }
+        if (!config.dram_refresh_kind.empty()) {   // (1.14.30)
+            if (config.dram_refresh_kind != "normal" && config.dram_refresh_kind != "fine") {
+                std::cerr << "[config] FATAL: memory.dram.refresh_kind = '" << config.dram_refresh_kind << "' is not one of: normal, fine." << std::endl;
+                return 1;
+            }
+            if (std::find(techs.begin(), techs.end(), std::string("DDR5")) == techs.end()) {
+                std::cerr << "[config] FATAL: memory.dram.refresh_kind = " << config.dram_refresh_kind
+                          << " is given, but this run has no DDR5 memory; remove it." << std::endl;
+                return 1;
+            }
+        }
         for (const auto& t : techs) {
             pimid::params::setDramRecordSelection(t, t == "DDR3" ? config.dram_ddr3_variant : std::string(), config.dram_trfc_basis);
+            pimid::params::setDramRecordRefreshKind(t, t == "DDR5" ? config.dram_refresh_kind : std::string());   // (1.14.30)
             pimid::params::setDramRecordGrade(t, t == "DDR5" ? config.ddr5_speed_grade : 0);   // (1.12.269): the die the grade runs on
         }
     }
@@ -6134,6 +6147,19 @@ static int checkDramPartRecords(const UnifiedConfig& config) {
             return 1;
         }
         if (!rec.trfc_bases.empty()) trfc_reached = true;   // 1.12.19
+        if (rec.refresh_kind == "fine") {   // (1.14.30): every DDR5 grade of the run needs its fine-refresh currents
+            std::set<int> grades{config.ddr5_speed_grade};
+            for (const auto& h : config.system_nodes)
+                if (h.role == UnifiedConfig::SystemNode::HOST && h.host_mem_present && canonicalMemTech(h.host_mem_tech) == "DDR5") grades.insert(hostDdr5Grade(h, config));
+            for (int g : grades) {
+                const auto it = rec.idd.by_grade.find(g);
+                if ((g > 0 && (it == rec.idd.by_grade.end() || !it->second.has_fine)) || !rec.idd.by_width.empty()) {
+                    std::cerr << "[config] FATAL: memory.dram.refresh_kind = fine: the DDR5 part record (" << rec.file << ") has no fine-refresh current for "
+                              << (g > 0 ? std::to_string(g) + " MT/s" : std::string("this device width")) << "; use another memory.dram.ddr5_speed_grade or refresh_kind: normal." << std::endl;
+                    return 1;
+                }
+            }
+        }
         std::cout << pimid::params::describeDramPartRecord(rec);
         if (config.ddr5_speed_grade > 0 || !config.dram_device_width.empty())
             std::cout << " [knobs: the run's DDR5 grade / device width select other presets of the same part]";
@@ -12970,7 +12996,8 @@ static void writeRamulatorConfigYaml(std::ostream& ofs, const std::string& tech,
         << (config.ramulator_host_ranks > 1 ? "      rank: " + std::to_string(config.ramulator_host_ranks) + "\n" : std::string())   // (1.14.27)
         << "    timing:\n      preset: " << tim_p << "\n"
         << pimid::RamulatorWrapper::recordTimingOverrideYaml(tech, "      ", "\n")   // 1.12.25: the record's tRFC (DDR3)
-        << pimid::RamulatorWrapper::timingClocksYaml(config.dram_timing_clocks, "      ", "\n");   // (1.14.27)
+        << pimid::RamulatorWrapper::timingClocksYaml(config.dram_timing_clocks, "      ", "\n")   // (1.14.27)
+        << pimid::RamulatorWrapper::refreshKindYaml(tech, "    ", "\n");   // (1.14.30)
     if (tech == "DDR5") ofs << "    RFM:\n      BRC: 2\n";
     ofs << "  Controller:\n    impl: Generic\n"
         << (config.ramulator_host_ranks > 1 ? "    pimid_refresh_holds_rank: true\n" : "")   // (1.14.27)
@@ -27282,6 +27309,8 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
         /* 1.12.25: the DDR3 record's voltage variant and the tRFC basis (run-wide: they select the part record) */
         if (root["memory"]["dram"] && root["memory"]["dram"]["ddr3_variant"])
             config.dram_ddr3_variant = yamlString(root["memory"]["dram"]["ddr3_variant"], config.dram_ddr3_variant, sc.pfx + "memory.dram.ddr3_variant");
+        if (root["memory"]["dram"] && root["memory"]["dram"]["refresh_kind"])   // (1.14.30)
+            config.dram_refresh_kind = yamlString(root["memory"]["dram"]["refresh_kind"], config.dram_refresh_kind, sc.pfx + "memory.dram.refresh_kind");
         if (root["memory"]["dram"] && root["memory"]["dram"]["trfc_basis"])
             config.dram_trfc_basis = yamlString(root["memory"]["dram"]["trfc_basis"], config.dram_trfc_basis, sc.pfx + "memory.dram.trfc_basis");
         if (root["memory"]["dram"] && root["memory"]["dram"]["timetable"]) {   // (1.14.27)
@@ -28116,7 +28145,7 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
     for (const auto& c : paths) {
         const bool grade = (c == "memory.dram.ddr5_speed_grade");
         /* 1.12.25: the record knobs are run-wide like the width (the part record is one per technology) */
-        const bool width = (c == "memory.dram.device_width" || c == "memory.dram.ddr3_variant" || c == "memory.dram.trfc_basis");
+        const bool width = (c == "memory.dram.device_width" || c == "memory.dram.ddr3_variant" || c == "memory.dram.trfc_basis" || c == "memory.dram.refresh_kind");
         const bool core_io = c.compare(0, 14, "core.in_order.") == 0, core_ooo = c.compare(0, 9, "core.ooo.") == 0;
         const bool run_wide = grade || width || core_io || core_ooo;
         if (!run_wide && built < 0) {
@@ -28327,6 +28356,14 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         if (k.count("memory.dram.ddr5_speed_grade")) config.ddr5_speed_grade = n.dev->ddr5_speed_grade;
         if (k.count("memory.dram.device_width")) config.dram_device_width = n.dev->dram_device_width;
         if (k.count("memory.dram.ddr3_variant")) config.dram_ddr3_variant = n.dev->dram_ddr3_variant;   // 1.12.19
+        if (k.count("memory.dram.refresh_kind")) {   // (1.14.30): one value per run
+            if (!config.dram_refresh_kind.empty() && config.dram_refresh_kind != n.dev->dram_refresh_kind) {
+                std::cerr << "[config] FATAL: " << n.cfg_path << ".memory.dram.refresh_kind = " << n.dev->dram_refresh_kind << ", but another DDR5 memory of this run has "
+                          << config.dram_refresh_kind << ": one run models one DDR5 part, give both the same" << std::endl;
+                std::exit(2);
+            }
+            config.dram_refresh_kind = n.dev->dram_refresh_kind;
+        }
         if (k.count("memory.dram.trfc_basis")) config.dram_trfc_basis = n.dev->dram_trfc_basis;         // 1.12.19
         if (k.count("core.in_order.mispredict_penalty_cycles")) config.core_inorder_mispredict_penalty = n.dev->core_inorder_mispredict_penalty;
         if (k.count("core.in_order.resteer_penalty_cycles")) config.core_inorder_resteer_penalty = n.dev->core_inorder_resteer_penalty;
@@ -30377,6 +30414,19 @@ int main(int argc, char** argv) {
                             if (node.mem_ranks != 1 && node.mem_ranks != 2 && node.mem_ranks != 4) {
                                 std::cerr << "[config] FATAL: " << hpath << ".memory.ranks_per_channel must be 1, 2 or 4 (got " << node.mem_ranks << ")" << std::endl;
                                 std::exit(2);
+                            }
+                            if (h["memory"]["refresh_kind"]) {   // (1.14.30): run-wide: the DDR5 part record is one per run
+                                const std::string rk = yamlString(h["memory"]["refresh_kind"], "", hpath + ".memory.refresh_kind");
+                                if (!config.dram_refresh_kind.empty() && config.dram_refresh_kind != rk) {
+                                    std::cerr << "[config] FATAL: " << hpath << ".memory.refresh_kind = " << rk << ", but this run's other DDR5 memory has refresh_kind "
+                                              << config.dram_refresh_kind << ": one run models one DDR5 part, give both the same" << std::endl;
+                                    std::exit(2);
+                                }
+                                if (rk != "normal" && rk != "fine") {
+                                    std::cerr << "[config] FATAL: " << hpath << ".memory.refresh_kind must be normal or fine (got " << rk << ")" << std::endl;
+                                    std::exit(2);
+                                }
+                                config.dram_refresh_kind = rk;
                             }
                             if (h["memory"]["ddr5_speed_grade"]) {   // (1.14.27): the host's own memory's grade
                                 const int g = yamlInt(h["memory"]["ddr5_speed_grade"], 0, hpath + ".memory.ddr5_speed_grade");
