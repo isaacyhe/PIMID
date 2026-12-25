@@ -714,7 +714,7 @@ public:
         /* (bus load pricing, simulation: noc.bus_load_pricing, default on) per bus node and lane: the phase's bursts, the column
          * slots they asked for, the waits they were charged and the PEs that issued them */
         struct NodeLoad { uint64_t n = 0, ask = 0, charged = 0; std::set<uint32_t> cores;
-                          uint64_t lastArrive = 0, lastOwn = 0; BusCalendar* cal = nullptr; BusRulesCk rules; };   // (1.14.24): the last arrival, its own slot, its calendar
+                          uint64_t lastArrive = 0, lastOwn = 0, pend = 0; BusCalendar* cal = nullptr; BusRulesCk rules; };   // (1.14.24): the last arrival, its own slot, its calendar
         std::unordered_map<uint64_t, NodeLoad> load;
         static const bool loadPricing = []{ const char* d = getenv("PIMID_BUS_LOAD_PRICING"); return !(d && atoi(d) == 0); }();
         /* (1.14.24) noc.bus_wait_lagged (default off): the table of 1.14.23 -- the previous phase's measured mean wait (priced
@@ -772,6 +772,12 @@ public:
                 const uint64_t seen = busWaitPhases() ? std::min(r.arrive, r.pend) : r.arrive;   // (1.14.27): an arrival past the phase's end measures the backlog at the end
                 if (seen * F >= nl.lastArrive) { nl.lastArrive = seen * F; nl.lastOwn = std::max<uint64_t>(slot, r.dur); }   // (1.14.24)
                 nl.cal = &cals[r.lane < rules.lanes ? r.lane : 0]; nl.rules = rules;
+                if (busWaitPhases()) {   // (1.14.28): see BusBook::reachedEnd
+                    const uint64_t nlk = (((uint64_t)(uint32_t)r.node << 8) | ((uint64_t)r.lane << 2)) >> 2, e = nl.cal->endOf(rules, start);
+                    nl.pend = std::max(nl.pend, r.pend * F);
+                    if (r.arrive <= r.pend) { uint64_t& m = bb.reachedEnd[nlk]; m = std::max(m, e); }
+                    else bb.onWay[nlk].emplace_back(r.arrive * F, e);
+                }
             }
             if (r.roi && gn) gn->noteBusBurst(r.level, r.node, r.dur, slot, tRw, tWr, tRk, wait);
         }
@@ -875,7 +881,21 @@ public:
             q.have = true;
             auto li = bb.lag.find(kv.first);
             q.sIn = li == bb.lag.end() ? 0.0 : (double)li->second;
-            const uint64_t until = nl.cal ? nl.cal->busyUntil(nl.rules) : 0, end = nl.lastArrive + nl.lastOwn;
+            uint64_t until = nl.cal ? nl.cal->busyUntil(nl.rules) : 0;
+            const uint64_t end = nl.lastArrive + nl.lastOwn;
+            /* (1.14.28): the backlog at the phase's end is the work of the accesses that have reached the bus by then. One on its
+             * way is booked at its later arrival; the empty time before it was counted as backlog, became the next phase's
+             * price, sent the next accesses further out, and the wait grew without bound (to the table's 2^22 cycles). */
+            auto ow = bb.onWay.find(kv.first);
+            if (ow != bb.onWay.end()) {
+                uint64_t& m = bb.reachedEnd[kv.first];
+                auto& v = ow->second;
+                size_t n = 0;
+                for (const auto& p : v) { if (p.first <= nl.pend) m = std::max(m, p.second); else v[n++] = p; }
+                v.resize(n);
+                until = m;
+                if (v.empty()) bb.onWay.erase(ow);
+            }
             q.sOut = until > end ? (double)(until - end) : 0.0;
             q.u = (double)nl.ask / T;
             bb.slotOf[kv.first] = (double)nl.ask / (double)nl.n;
@@ -1591,6 +1611,8 @@ public:
             for (auto& kv : bb.nodes) for (auto& c : kv.second) c.clear();
             for (auto& kv : bb.nodesNoRf) for (auto& c : kv.second) c.clear();
             bb.recs.clear(); bb.wait.clear(); bb.share.clear(); bb.price.clear(); bb.kappa.clear();
+            bb.lag.clear(); bb.queue.clear(); bb.base.clear(); bb.lines.clear(); bb.blk.clear(); bb.slotOf.clear();   // (1.14.28): the backlog and
+            bb.reachedEnd.clear(); bb.onWay.clear();                                                                  // the elements' cycles too
             futex_unlock(&bb.lock);
         }
         wb_.clear(); wbByDone_.clear(); wbLines_.clear(); wbBank_.clear();

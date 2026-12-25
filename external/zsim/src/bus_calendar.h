@@ -112,6 +112,11 @@ class BusCalendar {
         auto l = std::prev(s_.end());
         return l->first + spacing(r, l->second, l->second.dir, l->second.grp, l->second.dur);
     }
+    /* (1.14.28): the same for the burst booked at one start */
+    uint64_t endOf(const BusRulesCk& r, uint64_t start) const {
+        const auto l = s_.find(start);
+        return l == s_.end() ? start : l->first + spacing(r, l->second, l->second.dir, l->second.grp, l->second.dur);
+    }
 };
 
 /* one data burst an element's access put on a bus, recorded when the access is priced and booked at the phase's end */
@@ -149,6 +154,11 @@ class BusBook {
      * from its arrivals, with the phase it was last seen) and its last arrival and charge; the mean slot of a burst. Per
      * table entry the queueing part of the wait (the half-weighted measured wait beyond the backlog). */
     std::unordered_map<uint64_t, uint64_t> lag;
+    /* (1.14.28) noc.bus_wait_update: phase: per bus node and lane, the end of the bookings of all accesses that had reached the
+     * bus by the last folded phase's end, and the (arrival, booked end) of those still on their way (their earlier waits
+     * bring them to the bus in a later phase). */
+    std::unordered_map<uint64_t, uint64_t> reachedEnd;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> onWay;
     std::unordered_map<uint64_t, std::map<uint32_t, std::pair<double, uint64_t>>> base;
     std::unordered_map<uint64_t, double> slotOf;
     /* (1.14.24) per element its current block (accesses each issued before the one ahead of it had waited its charge: in

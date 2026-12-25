@@ -6,6 +6,20 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.28 -- Bus waits of the analytical network no longer grow without bound
+
+Fixes that change results by default.
+- Analytical network with shared buses, `noc.bus_wait_update: phase` (the default of 1.14.27; `traffic` and the detailed
+  network are not concerned): bus waits could grow without bound. The backlog of a bus at a phase's end was taken from its
+  last booking, also when that booking belonged to an access that reaches the bus only later because it waits elsewhere
+  first. The empty time before it counted as backlog and became the wait of the next accesses, which then came later still,
+  up to 2^22 cycles for one access. The backlog now holds only accesses that have reached the bus. Seen in 1.14.27: a DDR4
+  program of 64 elements reading one bank group ran 24 to 36 million cycles instead of 4.1 at `simulation.phase_length` 500,
+  1000 and 1500, but not at 750, 2000, 5000 and 10000 (the default). With the fix it takes 4.05 to 4.07 million at all
+  seven. At default settings 18 of 25 analytical programs move by less than 1 % and the other seven by up to 2.5 %, in
+  both directions; none had run away. In 1.14.27, `noc.bus_wait_update: traffic` avoids the defect.
+  A cold start of the timed region (`simulation.roi_start: cold`) now also clears the buses' backlog and queues.
+
 ## 1.14.27 -- A host core's lines in flight are bounded, and new defaults for networks, hosts and co-simulation
 
 Fixes that change results by default.
