@@ -6,6 +6,20 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.29 -- Local accesses reach the memory every phase when an epoch spans several
+
+Fixes that change results, not at default settings.
+- Detailed network, `simulation.det_closed_loop` on (the default), and a DRAM epoch longer than one phase (for example
+  `simulation.phase_length` below `simulation.dram_epoch_cycles`): the network's replay runs the memory's clock to the end
+  of every phase, but the accesses of a processing element that do not cross the network were handed to the memory only at
+  the end of their epoch. They came up to one epoch behind its clock and were served all at once, so their latency was
+  measured far too long. They are now handed over at every phase.
+  STREAM triad on 8 out-of-order elements (DDR4, bank level): with a 10 000-cycle epoch it took 1.53 and 1.64 million
+  cycles at `phase_length` 2000 and 1000, against 1.10 million at 10000 (the default); now 1.10 million at all three.
+  Matrix-vector and in-order elements move less, by a few percent.
+- Unchanged: every run whose epoch is one phase, which includes all runs at default settings, and runs with the analytical
+  network. In 1.14.27 and 1.14.28, `simulation.dram_epoch_phases: 1` avoids the defect.
+
 ## 1.14.28 -- Bus waits of the analytical network no longer grow without bound
 
 Fixes that change results by default.

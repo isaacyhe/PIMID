@@ -649,7 +649,7 @@ class DramEpochReplay {
         if (key < k.ledCut) k.ledMBase += v; else k.ledM[key] += v;
     }
     void liveDone(uint32_t core, uint64_t seq);   // (1.12.216): an access its core waited for completed
-    void feedAll();                               // (1.12.216): every pending record to its core's queue (setRealTime)
+    void feedAll(uint64_t below = ~0ull);         // (1.12.216): every pending record to its core's queue (setRealTime); (1.14.29): those stamped before `below` only
     std::unique_ptr<uint64_t[]> seqA_, maxS_;     // (1.12.216) per core: its sequence (settleMark), its latest ROI stamp recorded
     bool realTime_ = false;                       // (1.12.216): see setRealTime
     bool ledMOn_ = false;                         // (1.14.0): the measured ledger (setMeasuredLedger), off by default

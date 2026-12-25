@@ -1684,6 +1684,10 @@ void DramEpochReplay::foldByCut(uint64_t cut, uint64_t epochLen) {
         replayEpoch(ep);
         pending_.erase(ep); pendNe_.erase(ep);
     }
+    /* (1.14.29) an epoch of several phases, the memory joined to the closed-loop network: the network's replay runs this
+     * controller's clock to every phase's end, so the accesses that do not cross the network go to it every phase too.
+     * Handed over at their epoch's end they came up to an epoch behind the clock and were served all at once. */
+    if (joinSeen_ && cut != ~0ull && epochPhases() > 1 && clOn() && roiMarked_ && !settled_ && !par()) feedAll(cut);
     if (relayOn_ && roiMarked_ && cut != ~0ull && rlHeld_)   // (1.14.27): the relays' transfers go on without records
         tickTo(roiTick0_ + (uint64_t)((double)(cut / epochLen * epochLen) * ticksPerCycle_));
     futex_unlock(&lock_);
@@ -3595,13 +3599,20 @@ void DramEpochReplay::setRealTime(bool on) {
 
 /* under lock_: every pending record goes to its core's queue (as replayEpoch feeds an epoch; the epoch stays open, and
  * is folded when the cut passes it) */
-void DramEpochReplay::feedAll() {
+void DramEpochReplay::feedAll(uint64_t below) {
     armClose(false);
+    std::vector<uint64_t> left;   // (1.14.29): epochs that keep records
     for (const uint64_t ep : pendNe_) {   // in epoch order, as the map; the epochs without records are skipped there too
         auto pk = pending_.find(ep);
         if (pk == pending_.end()) continue;
         auto& kv = *pk;
-        std::vector<Rec>& now = kv.second;
+        std::vector<Rec> part;
+        if (below != ~0ull) {   // (1.14.29): the rest of the epoch stays pending
+            auto cutAt = std::stable_partition(kv.second.begin(), kv.second.end(), [below](const Rec& r) { return r.stamp >= below; });
+            part.assign(cutAt, kv.second.end()); kv.second.erase(cutAt, kv.second.end());
+            if (!kv.second.empty()) left.push_back(ep);
+        }
+        std::vector<Rec>& now = (below != ~0ull) ? part : kv.second;
         if (now.empty()) continue;
         std::sort(now.begin(), now.end(), [](const Rec& a, const Rec& b) {   // as replayEpoch
             if (a.stamp != b.stamp) return a.stamp < b.stamp;
@@ -3619,6 +3630,7 @@ void DramEpochReplay::feedAll() {
             if (cutMode_) target += roiTick0_;
             const bool out = (closeArmed_ && target > closeTick_) || r.tail;
             if (out) pastEndRecs_++;
+            if (below != ~0ull && target > fedEnd_) fedEnd_ = target;   // (1.14.29): how far joinAdvance may run the clock
             Waiting w{r, epoch, target, out, 0, 0, 0};
             if (g_repThrottle) w.queued = curTick_;   // REP throttle: the tick it reaches its core's queue
             CoreCL* k = clCore(r.core);
@@ -3628,6 +3640,7 @@ void DramEpochReplay::feedAll() {
         now.clear();
     }
     pendNe_.clear();
+    pendNe_.insert(left.begin(), left.end());
     serveRel();
 }
 
