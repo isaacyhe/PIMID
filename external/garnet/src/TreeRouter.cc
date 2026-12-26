@@ -5,8 +5,12 @@
 
 #include "TreeRouter.hh"
 
+#include <algorithm>
+#include <utility>
+
 #include "gem5_compat/debug/RubyNetwork.hh"
 #include "InputUnit.hh"
+#include "gem5_compat/mem/ruby/slicc_interface/Message.hh"
 #include "OutputUnit.hh"
 
 namespace gem5 {
@@ -280,11 +284,26 @@ TreeRouter::targetClass(int inport, int invc, int outport) const
     return vcClassOf(invc);  // stay in current phase (must be 0 for an UP hop)
 }
 
+/* (1.14.34): the latest tick at which the VC's first flit can leave so that its line keeps its slots on the next bus; false for a
+ * flit without booked slots. A router without a bus that served round robin let a line pass one whose slot came earlier, and the
+ * late one then crossed its bus out of plan; a request without a slot that waited for its turn held up the data behind it. */
+bool
+TreeRouter::bookedSlot(int inport, int invc, uint64_t& tick) const
+{
+    flit* f = const_cast<TreeRouter*>(this)->getInputUnit(inport)->peekTopFlit(invc);
+    if (!f) return false;
+    const MsgPtr& mp = f->get_msg_ptr();
+    if (!mp || !mp->hasBusSchedule()) return false;
+    const auto* sm = dynamic_cast<const SimpleMessage*>(mp.get());
+    return sm && sm->getBusSchedule() && sm->getBusSchedule()->nextTick(m_id, f->get_id(), tick);
+}
+
 // --- SA-I: per-input VC selection (standard round-robin) -----
 
 void
 TreeRouter::arbitrate_inports()
 {
+    const bool path = get_net_ptr()->busPathOn();   // (1.14.34)
     for (int inport = 0; inport < m_num_inports; inport++) {
         if (m_any_wide && (m_in_failed[inport] || m_in_used[inport] >= m_in_cap[inport]))
             continue;
@@ -295,6 +314,9 @@ TreeRouter::arbitrate_inports()
         }
         int rr_invc = m_round_robin_invc[inport];
         bool won = false;
+        uint64_t wonSlot = 0;   // (1.14.34)
+        bool wonBooked = false;
+        const uint64_t now = (uint64_t)curTick();
         m_cur_wait_free = m_wait_free_mask[inport];
         m_cur_wait_credit = m_wait_credit_mask[inport];
 
@@ -307,12 +329,16 @@ TreeRouter::arbitrate_inports()
                                    (!m_in_round1 && m_in_cap[inport] <= 1 && m_out_cap[outport] <= 1)))
                     return false;
                 m_cur_fail_reason = 0;
+                uint64_t slot = 0;
+                const bool booked = path && bookedSlot(inport, invc, slot);
+                /* (1.14.34): an earlier slot replaces a winner with a slot; a flit that is due also replaces one without */
+                if (won && !(booked && (wonBooked ? slot < wonSlot : slot <= now))) return false;
                 if (send_allowed(inport, invc, outport, outvc)) {
-                    m_input_arbiter_activity++;
+                    if (!won) m_input_arbiter_activity++;
                     m_port_requests[inport] = outport;
                     m_vc_winners[inport] = invc;
-                    won = true;
-                    return true;
+                    won = true; wonBooked = booked; wonSlot = slot;
+                    return !path;
                 }
                 if (m_in_round1 && m_cur_fail_reason != 0) {
                     const uint64_t bit = 1ULL << (invc & 63);
@@ -337,12 +363,33 @@ TreeRouter::arbitrate_inports()
 void
 TreeRouter::arbitrate_outports()
 {
+    const bool path = get_net_ptr()->busPathOn();   // (1.14.34)
     for (int outport = 0; outport < m_num_outports; outport++) {
         if (m_any_wide && m_out_used[outport] >= m_out_cap[outport])
             continue;
         int inport = m_round_robin_inport[outport];
+        /* (1.14.34): the requests in round-robin order; those with a slot swap places among themselves so that the earliest goes first */
+        m_order.clear();
+        for (int k = 0; k < m_num_inports; k++) m_order.push_back((inport + k) % m_num_inports);
+        if (path) {
+            int nb = 0, nd = 0, at[64]; std::pair<uint64_t, int> by[64];
+            for (int k = 0; k < m_num_inports && nb < 64; k++) {
+                const int ip = m_order[(size_t)k]; uint64_t t = 0;
+                if (m_port_requests[ip] == outport && bookedSlot(ip, m_vc_winners[ip], t)) { at[nb] = k; by[nb++] = {t, ip}; }
+            }
+            if (nb > 1) {
+                std::stable_sort(by, by + nb, [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) { return a.first < b.first; });
+                for (int k = 0; k < nb; k++) m_order[(size_t)at[k]] = by[k].second;
+            }
+            while (nd < nb && by[nd].first <= (uint64_t)curTick()) nd++;
+            for (int k = nd - 1; k >= 0; k--) {   // those that are due go before the requests without a slot
+                m_order.erase(std::find(m_order.begin(), m_order.end(), by[k].second));
+                m_order.insert(m_order.begin(), by[k].second);
+            }
+        }
 
         for (int iter = 0; iter < m_num_inports; iter++) {
+            inport = m_order[(size_t)iter];
             if (m_port_requests[inport] == outport) {
                 auto output_unit = getOutputUnit(outport);
                 auto input_unit = getInputUnit(inport);
@@ -355,7 +402,6 @@ TreeRouter::arbitrate_outports()
                     outvc = vc_allocate(outport, inport, invc);
                     if (outvc == -1) {
                         // No free VC in the required class -- skip this inport
-                        inport = (inport + 1) % m_num_inports;
                         continue;
                     }
                 }
@@ -403,8 +449,6 @@ TreeRouter::arbitrate_outports()
                 if (m_out_used[outport] >= m_out_cap[outport])
                     break;
             }
-
-            inport = (inport + 1) % m_num_inports;
         }
     }
 }

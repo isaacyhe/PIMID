@@ -6,6 +6,26 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.34 -- Booking the whole way over the shared DRAM buses: `path` reworked
+
+Default results are unchanged: `noc.det_bus_lane_state` stays `last_burst`. Results change only for runs that set it to `path`.
+- `path` gives a line its time on every bus of its way in one step. Before, it did so in the order of arrival, turned the bus for
+  almost every line of a mixed program, and ignored `noc.bus_starve_clocks`. Now a line waits at its source until it can start
+  without standing for a bus turn, and lines of one direction go together.
+- Two limits bound the wait, both set by `noc.bus_starve_clocks`, which is 254 with `path` when the key is not given: a direction
+  that has waited that long for its turn goes next, and a line that later lines keep overtaking gets its next possible times.
+- On the way, routers and sources serve the flit first that has to leave first for its line to keep its times.
+- Measured with the bus benchmark on 26 settings of DDR4, DDR5 and HBM3 that were not used while the schedule was written. Run
+  time against the default: -27 to +5.5 %, on average -8 %; over all ranks of a DDR4 channel -14 to -27 %. Against `path` of
+  1.14.33: -47 to +9 %, on average -9 %.
+- Known: `path` is slower than the default for some mixed programs over the bank groups of one DDR5 chip (+4.8 and +5.5 %), and
+  slower than `path` of 1.14.33 in two DDR4 settings (+5.4 and +8.7 %). With 48 elements on two DDR4 ranks the longest wait of
+  a line was 6 % above the limit set before the test. For this reason `path` stays an option.
+- The simulation itself takes longer than with `path` of 1.14.33: 1.04 to 1.2 times with DDR4 and DDR5, 1.3 to 1.7 times with
+  HBM3.
+- Defects of the former `path`, now fixed: a flit that carries several bursts could run into a refresh with all but its first.
+- `tests/buspath/` checks the schedule without the simulator.
+
 ## 1.14.33 -- A network file is used or refused
 
 Default results are unchanged. Affected are only configurations that name `noc.topology_file` or `noc.routing_table_file`, or

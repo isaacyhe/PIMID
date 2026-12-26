@@ -26745,8 +26745,13 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
             }
             if (config.noc_det_bus_lane_state == "calendar")
                 std::cout << "[config] NOTE: noc.det_bus_lane_state = calendar: a detailed bus lane keeps its bursts in a calendar on the simulated axis" << std::endl;
-            else if (config.noc_det_bus_lane_state == "path")
-                std::cout << "[config] NOTE: noc.det_bus_lane_state = path: data lines reserve all buses along their route in one step" << std::endl;
+            else if (config.noc_det_bus_lane_state == "path") {
+                /* (1.14.34): path keeps the lines of one direction together; without a bound the other direction could wait without end */
+                if (!root["noc"]["bus_starve_clocks"]) config.noc_bus_starve_clocks = 254;
+                std::cout << "[config] NOTE: noc.det_bus_lane_state = path: data lines reserve all buses along their route in one step, lines of one direction together; "
+                          << (config.noc_bus_starve_clocks > 0 ? "a direction that has waited " + std::to_string(config.noc_bus_starve_clocks) + " DRAM clocks for the turn goes next (noc.bus_starve_clocks)"
+                                                               : std::string("NO bound on the wait for the turn (noc.bus_starve_clocks: 0)")) << std::endl;
+            }
         }
         if (root["noc"]["link_flits_per_cycle"]) {
             config.noc_link_flits_per_cycle = yamlStringReq(root["noc"]["link_flits_per_cycle"], sc.pfx + "noc.link_flits_per_cycle");

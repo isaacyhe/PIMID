@@ -615,6 +615,35 @@ NetworkInterface::calculateVC(int vnet)
     return -1;
 }
 
+/* (1.14.34): noc.det_bus_lane_state: path: the VC whose first flit must leave now for its line to keep its booked bus slots, the
+ * most urgent one; -1 when none is due. Served in turn, the head flits of many lines went before the data of the first line. */
+int
+NetworkInterface::mostUrgentBooked(OutputPort *oPort)
+{
+    int best = -1;
+    uint64_t bestTick = 0;
+    const int nv = (int)niOutVcs.size();
+    for (size_t w = 0; w < m_ni_nonempty_words.size(); ++w) {
+        uint64_t bits = m_ni_nonempty_words[w] & m_ni_credit_words[w];
+        while (bits) {
+            const int vc = (int)(w << 6) | __builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (vc >= nv || !oPort->isVnetSupported(get_vnet(vc)) || !niOutVcs[vc].isReady(curTick())) continue;
+            flit* f = niOutVcs[vc].peekTopFlit();
+            const MsgPtr& mp = f->get_msg_ptr();
+            if (!mp || !mp->hasBusSchedule()) continue;
+            const auto* sm = dynamic_cast<const SimpleMessage*>(mp.get());
+            if (!sm || !sm->getBusSchedule() || sm->getBusSchedule()->hops.empty()) continue;
+            const auto& bs = *sm->getBusSchedule();
+            if ((size_t)f->get_id() >= bs.hops[0].latest.size()) continue;
+            const uint64_t u = bs.hops[0].latest[(size_t)f->get_id()];
+            if (u > (uint64_t)curTick() + bs.toFirstBus) continue;
+            if (best < 0 || u < bestTick) { best = vc; bestTick = u; }
+        }
+    }
+    return best;
+}
+
 void
 NetworkInterface::scheduleOutputPort(OutputPort *oPort)
 {
@@ -692,7 +721,12 @@ NetworkInterface::scheduleOutputPort(OutputPort *oPort)
 
        const int w0 = start >> 6;
        const int b0 = start & 63;
-       bool done = tryWord(w0, (~0ULL) << b0);
+       bool done = false;
+       if (m_net_ptr->busPathOn()) {
+           const int v = mostUrgentBooked(oPort);   // (1.14.34)
+           if (v >= 0) done = tryWord(v >> 6, 1ULL << (v & 63));
+       }
+       if (!done) done = tryWord(w0, (~0ULL) << b0);
        if (!done) {
            for (int w = w0 + 1; w < nw && !done; ++w) done = tryWord(w, ~0ULL);
            for (int w = 0; w < w0 && !done; ++w) done = tryWord(w, ~0ULL);

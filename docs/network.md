@@ -821,6 +821,20 @@ the capacity of whole-cycle spacings (333, 250); the report prints its totals in
   in AMD UG1087, Zynq UltraScale+): a queue goes critical after 127 clocks of the controller, 254 DRAM clocks where the
   controller runs at half the DRAM clock, and is then served for up to 15 transactions. The controller's preference for reads is
   not modelled. The default `0` sets no bound: a PE's read can then wait until the stores of the other PEs end. The analytical calendar has no such case (a burst takes the next hole).
+- *Planning the whole way (detailed, `noc.det_bus_lane_state: path`):* with the default, `last_burst`, each bus decides at the
+  moment a burst could start, and knows nothing of the buses behind it. A line can then hold its place on one bus and wait for
+  the next, and the time is lost for both; with several ranks on a channel the channel stays below its rate. `path` gives a line
+  its time on every bus of its way in one step, when the line can start, and only if the routers between the buses have room for
+  it. Until then it waits at its source. A line that could start but would only wait for a later bus to turn round lets the lines
+  of the other direction go first, so reads and writes run in groups (since 1.14.34; before, `path` gave out the times in the
+  order of arrival and turned the bus for almost every line of a mixed program). `noc.bus_starve_clocks: N` bounds the wait for
+  a turn here too, and with `path` it is 254 when the key is not given: after N DRAM clocks up to `noc.bus_run_lines` lines of
+  the waiting direction get their times next, the oldest first. A line that has waited for all the work it found in front of it
+  when it arrived, plus one refresh and N clocks, gets its next possible times at once, so that later lines with a shorter way
+  cannot overtake it without end. `0` switches both limits off, and a line can then wait without end. On the way the
+  routers and the source serve the flit first that must leave first for its line to keep its times. Refresh, the spacing between
+  bursts and the turnaround times are the same as with `last_burst`. The run prints how many lines waited, how long, and how many
+  bursts crossed a bus later than planned (`[noc] bus path reservation`).
 - *State across replays (detailed):* the network clock restarts at each replay batch, and the spans of two batches can overlap
   on the simulated axis. The last burst of each bus (its time, kind and rank) is kept on the simulated axis across batches, so
   the next batch finds the bus as busy as it was and no two bursts start closer than their spacing, whichever batch they belong

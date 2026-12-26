@@ -39,6 +39,8 @@ class BusPath {
         LaneCalendar::Rules rules;
         long refi = 0;
         long rfc = 0;
+        long starve = 0;    // (1.14.34): network cycles before turn starvation bound fires (0: off)
+        int runLines = 15;  // (1.14.34): lines booked ahead when bound fires
         std::vector<LaneCalendar> cal;
     };
 
@@ -136,6 +138,13 @@ class BusPath {
         uint64_t portVcWarnings = 0;
     };
 
+    // (1.14.34): read-only trial result for BusPathQueue
+    struct Trial {
+        int64_t enq = 0;
+        int64_t turnWait = 0;
+        int firstTurnHop = -1;      // first hop (k >= 0) waiting for a turn
+    };
+
     static int burstsStarted(int f, int F, int b) {
         if (b <= 1) return (f == 0) ? 1 : 0;
         const long n = (F > 1) ? (long)F : 1L;
@@ -147,6 +156,7 @@ class BusPath {
         BusSpec b = spec;
         if (b.lanes < 1) b.lanes = 1;
         if (b.bursts < 1) b.bursts = 1;
+        if (b.runLines < 1) b.runLines = 1;
         b.cal.assign((size_t)b.lanes, LaneCalendar());
         {
             const bool hasRef = (b.rfc > 0 && b.refi > b.rfc);
@@ -270,12 +280,30 @@ class BusPath {
     const std::vector<BusSpec>& buses() const { return m_buses; }
     const std::vector<Store>& stores() const { return m_stores; }
     const std::vector<Store>& ports() const { return m_ports; }
+    uint64_t base() const { return m_base; }
+    double ratio() const { return m_ratio; }
+    double absOf(int64_t tk) const { return (double)m_base + (double)tk * m_ratio; }
+    int effLane(int busIdx, int hopLane, int laneOverride) const {
+        const auto& b = m_buses[(size_t)busIdx];
+        return clampLane(b, laneOverride >= 0 ? laneOverride : hopLane);
+    }
+    void recordRefused() { m_stats.refused++; }
 
-    double laneWork(int busIdx, int lane, double last) const {
-        if (busIdx < 0 || (size_t)busIdx >= m_buses.size()) return 0.0;
-        const auto& cal = m_buses[(size_t)busIdx].cal;
-        if (lane < 0 || (size_t)lane >= cal.size()) return 0.0;
-        return cal[(size_t)lane].work(last);
+
+    /* (1.14.34): read-only trial returning the plan reserve() would commit without
+     * booking anything or changing any statistic. */
+    bool trial(const Route& route, int64_t dueTick, int F, int dir, int grp,
+               int lane, Trial& out) const {
+        out = Trial{};
+        if (!plan(route, dueTick, F, dir, grp, lane, m_plan)) return false;
+        fillTrial(route, dueTick, F, dir, grp, lane, m_plan, out);
+        return true;
+    }
+
+    /* (1.14.34): commit the plan populated by an immediately preceding successful trial(). */
+    void commitLastPlan(const Route& route, int F, int dir, int grp, int lane,
+                        std::vector<std::vector<uint64_t>>& outTicks) {
+        commit(route, F, dir, grp, lane, m_plan, outTicks);
     }
 
     /* Reserve all buses on `route` for one line of F flits, due at `dueTick`,
@@ -284,31 +312,67 @@ class BusPath {
      * returns false and increments refused counter if impossible. */
     bool reserve(const Route& route, int64_t dueTick, int F, int dir, int grp,
                  std::vector<std::vector<uint64_t>>& outTicks, int laneOverride = -1) {
-        const int K = (int)route.hops.size();
-        if (K <= 0 || F <= 0 || (dir != 1 && dir != 2)) {
+        if (!plan(route, dueTick, F, dir, grp, laneOverride, m_plan)) {
             m_stats.refused++;
             return false;
         }
+        commit(route, F, dir, grp, laneOverride, m_plan, outTicks);
+        return true;
+    }
 
-        // Precompute burstsStarted, firstBurst flit, and previous burst-starting flit per bus hop
-        std::vector<std::vector<int>> nb((size_t)K, std::vector<int>((size_t)F, 0));
-        std::vector<std::vector<int>> prevBurstFlit((size_t)K, std::vector<int>((size_t)F, -1));
-        std::vector<int> firstBurstFlit((size_t)K, -1);
-        std::vector<int64_t> ownTicks((size_t)K, 0);
+  private:
+    struct Overflow {
+        int flitStar = 0;
+        int64_t reqPrevTick = 0;
+    };
+
+    struct Plan {
+        int K = 0;
+        int F = 0;
+        int64_t s0 = 0;
+        std::vector<int> nb;
+        std::vector<int> prevBurstFlit;
+        std::vector<int> firstBurstFlit;
+        std::vector<int64_t> ownTicks;
+        std::vector<int64_t> x;
+        std::vector<int64_t> a;
+        std::vector<Overflow> overflows;
+        std::vector<int64_t> req;
+    };
+
+    static constexpr int64_t INF_TICK = std::numeric_limits<int64_t>::max() / 4;
+
+    bool plan(const Route& route, int64_t dueTick, int F, int dir, int grp,
+              int laneOverride, Plan& p) const {
+        const int K = (int)route.hops.size();
+        if (K <= 0 || F <= 0 || (dir != 1 && dir != 2)) return false;
+
+        const size_t KF = (size_t)K * (size_t)F;
+        p.K = K;
+        p.F = F;
+        p.nb.assign(KF, 0);
+        p.prevBurstFlit.assign(KF, -1);
+        p.firstBurstFlit.assign((size_t)K, -1);
+        p.ownTicks.assign((size_t)K, 0);
+        p.x.assign(KF, 0);
+        p.a.assign(KF, 0);
+
         long maxRefi = 0;
         double maxBookedAbs = (double)m_base + (double)(dueTick + route.injToBus0) * m_ratio;
 
         for (int k = 0; k < K; ++k) {
             const BusSpec& b = m_buses[(size_t)route.hops[(size_t)k].busIdx];
             const int lane = clampLane(b, laneOverride >= 0 ? laneOverride : route.hops[(size_t)k].lane);
-            ownTicks[(size_t)k] = (int64_t)std::max(b.rules.gap[dir - 1][dir - 1], b.rules.occ);
+            p.ownTicks[(size_t)k] = (int64_t)std::max(b.rules.gap[dir - 1][dir - 1], b.rules.occ);
             int lastB = -1;
+            const size_t row = (size_t)k * (size_t)F;
             for (int f = 0; f < F; ++f) {
-                nb[(size_t)k][(size_t)f] = burstsStarted(f, F, b.bursts);
-                if (nb[(size_t)k][(size_t)f] > 0) {
-                    prevBurstFlit[(size_t)k][(size_t)f] = lastB;
+                const int nbf = burstsStarted(f, F, b.bursts);
+                p.nb[row + (size_t)f] = nbf;
+                if (nbf > 0) {
+                    p.prevBurstFlit[row + (size_t)f] = lastB;
                     lastB = f;
-                    if (firstBurstFlit[(size_t)k] < 0) firstBurstFlit[(size_t)k] = f;
+                    if (p.firstBurstFlit[(size_t)k] < 0) p.firstBurstFlit[(size_t)k] = f;
                 }
             }
             if (b.rfc > 0 && b.refi > b.rfc) {
@@ -318,9 +382,7 @@ class BusPath {
                 const double R = (double)b.refi * m_ratio;
                 const double C = (double)b.rfc * m_ratio;
                 if (lineAbs > (R - C) + 1e-6) {
-                    // Can only fit before the very first refresh window [R, R+C)
                     if ((double)m_base + (double)(dueTick + route.injToBus0) * m_ratio + lineAbs > R + 1e-6) {
-                        m_stats.refused++;
                         return false;
                     }
                 }
@@ -344,57 +406,51 @@ class BusPath {
         const int64_t horizonTick = (int64_t)std::ceil((maxBookedAbs - (double)m_base) / m_ratio)
                                     + (int64_t)maxRefi * 2 + 100000;
 
-        std::vector<std::vector<int64_t>> x((size_t)K, std::vector<int64_t>((size_t)F, 0));
-        std::vector<std::vector<int64_t>> a((size_t)K, std::vector<int64_t>((size_t)F, 0));
-        std::vector<Overflow> overflows;
-
         int64_t s = dueTick + route.injToBus0;
+        bool firstIter = true;
         for (;;) {
-            if (s > horizonTick) {
-                m_stats.refused++;
-                return false;
-            }
+            if (s > horizonTick) return false;
             {
                 const BusSpec& b0 = m_buses[(size_t)route.hops[0].busIdx];
                 const int l0 = clampLane(b0, laneOverride >= 0 ? laneOverride : route.hops[0].lane);
-                if (nb[0][0] > 0) {
-                    const int64_t ns = nextFitBus(b0, l0, s, nb[0][0], dir, grp, firstBurstFlit[0] == 0);
-                    if (ns < 0 || ns > horizonTick) {
-                        m_stats.refused++;
-                        return false;
-                    }
+                if (p.nb[0] > 0) {
+                    const int64_t ns = nextFitBus(b0, l0, s, p.nb[0], dir, grp, p.firstBurstFlit[0] == 0);
+                    if (ns < 0 || ns > horizonTick) return false;
                     s = ns;
                 }
             }
+            if (firstIter) {
+                p.s0 = s;
+                firstIter = false;
+            }
 
-            // Greedy forward pass for candidate x[0][0] = s
             bool ok = true;
             int failBus = -1;
-            overflows.clear();
+            p.overflows.clear();
 
-            x[0][0] = s;
-            a[0][0] = s;
+            p.x[0] = s;
+            p.a[0] = s;
             {
                 const BusSpec& b0 = m_buses[(size_t)route.hops[0].busIdx];
                 const int l0 = clampLane(b0, laneOverride >= 0 ? laneOverride : route.hops[0].lane);
                 for (int f = 1; f < F; ++f) {
-                    a[0][(size_t)f] = s + (int64_t)f;
-                    int64_t lb = x[0][(size_t)f - 1] + 1;
-                    if (nb[0][(size_t)f] > 0) {
-                        const int fp = prevBurstFlit[0][(size_t)f];
+                    p.a[(size_t)f] = s + (int64_t)f;
+                    int64_t lb = p.x[(size_t)f - 1] + 1;
+                    if (p.nb[(size_t)f] > 0) {
+                        const int fp = p.prevBurstFlit[(size_t)f];
                         if (fp >= 0) {
-                            lb = std::max(lb, x[0][(size_t)fp] + (int64_t)nb[0][(size_t)fp] * ownTicks[0]);
+                            lb = std::max(lb, p.x[(size_t)fp] + (int64_t)p.nb[(size_t)fp] * p.ownTicks[0]);
                         }
-                        const int64_t xf = nextFitBus(b0, l0, lb, nb[0][(size_t)f], dir, grp,
-                                                      firstBurstFlit[0] == f);
-                        if (xf < 0) { m_stats.refused++; return false; }
-                        x[0][(size_t)f] = xf;
+                        const int64_t xf = nextFitBus(b0, l0, lb, p.nb[(size_t)f], dir, grp,
+                                                      p.firstBurstFlit[0] == f);
+                        if (xf < 0) return false;
+                        p.x[(size_t)f] = xf;
                     } else {
-                        x[0][(size_t)f] = lb;
+                        p.x[(size_t)f] = lb;
                     }
                 }
                 if (!route.hops[0].stores.empty() &&
-                    !checkStores(route.hops[0], F, a[0], x[0], overflows)) {
+                    !checkStores(route.hops[0], F, p.a.data(), p.x.data(), p.overflows)) {
                     ok = false;
                     failBus = 0;
                 }
@@ -404,86 +460,39 @@ class BusPath {
                 const auto& hop = route.hops[(size_t)k];
                 const BusSpec& bk = m_buses[(size_t)hop.busIdx];
                 const int lk = clampLane(bk, laneOverride >= 0 ? laneOverride : hop.lane);
+                const size_t row = (size_t)k * (size_t)F;
+                const size_t prevRow = (size_t)(k - 1) * (size_t)F;
                 for (int f = 0; f < F; ++f) {
-                    const int64_t akf = x[(size_t)k - 1][(size_t)f] + hop.off;
-                    a[(size_t)k][(size_t)f] = akf;
-                    int64_t lb = (f == 0) ? akf : std::max(akf, x[(size_t)k][(size_t)f - 1] + 1);
-                    if (nb[(size_t)k][(size_t)f] > 0) {
-                        const int fp = prevBurstFlit[(size_t)k][(size_t)f];
+                    const int64_t akf = p.x[prevRow + (size_t)f] + hop.off;
+                    p.a[row + (size_t)f] = akf;
+                    int64_t lb = (f == 0) ? akf : std::max(akf, p.x[row + (size_t)f - 1] + 1);
+                    if (p.nb[row + (size_t)f] > 0) {
+                        const int fp = p.prevBurstFlit[row + (size_t)f];
                         if (fp >= 0) {
-                            lb = std::max(lb, x[(size_t)k][(size_t)fp] + (int64_t)nb[(size_t)k][(size_t)fp] * ownTicks[(size_t)k]);
+                            lb = std::max(lb, p.x[row + (size_t)fp] + (int64_t)p.nb[row + (size_t)fp] * p.ownTicks[(size_t)k]);
                         }
-                        const int64_t xkf = nextFitBus(bk, lk, lb, nb[(size_t)k][(size_t)f], dir, grp,
-                                                       firstBurstFlit[(size_t)k] == f);
-                        if (xkf < 0) { m_stats.refused++; return false; }
-                        x[(size_t)k][(size_t)f] = xkf;
+                        const int64_t xkf = nextFitBus(bk, lk, lb, p.nb[row + (size_t)f], dir, grp,
+                                                       p.firstBurstFlit[(size_t)k] == f);
+                        if (xkf < 0) return false;
+                        p.x[row + (size_t)f] = xkf;
                     } else {
-                        x[(size_t)k][(size_t)f] = lb;
+                        p.x[row + (size_t)f] = lb;
                     }
                 }
-                if (!hop.stores.empty() && !checkStores(hop, F, a[(size_t)k], x[(size_t)k], overflows)) {
+                if (!hop.stores.empty() && !checkStores(hop, F, p.a.data() + row, p.x.data() + row, p.overflows)) {
                     ok = false;
                     failBus = k;
                     break;
                 }
             }
 
-            if (ok) {
-                // Commit calendars, stores, and per-port open-line trackers
-                outTicks.resize((size_t)K);
-                uint64_t totalBursts = 0;
-                for (int k = 0; k < K; ++k) {
-                    const auto& hop = route.hops[(size_t)k];
-                    BusSpec& bk = m_buses[(size_t)hop.busIdx];
-                    const int lk = clampLane(bk, laneOverride >= 0 ? laneOverride : hop.lane);
-                    const int d = dir - 1;
-                    const double own = (double)std::max(bk.rules.gap[d][d], bk.rules.occ) * m_ratio;
-                    outTicks[(size_t)k].resize((size_t)F);
-                    for (int f = 0; f < F; ++f) {
-                        outTicks[(size_t)k][(size_t)f] = (uint64_t)x[(size_t)k][(size_t)f];
-                        if (nb[(size_t)k][(size_t)f] > 0) {
-                            const double absT = absOf(x[(size_t)k][(size_t)f]);
-                            bk.cal[(size_t)lk].book(absT, nb[(size_t)k][(size_t)f], own, dir, grp);
-                            totalBursts += (uint64_t)nb[(size_t)k][(size_t)f];
-                        }
-                    }
-                    if (!hop.stores.empty()) {
-                        commitStores(hop, F, a[(size_t)k], x[(size_t)k]);
-                    }
-                }
-                const int64_t enqTick = x[0][0] - route.injToBus0;
-                for (const auto& ps : route.ports) {
-                    if (ps.portIdx < 0 || (size_t)ps.portIdx >= m_ports.size()) continue;
-                    const int64_t tStart = (ps.startBus < 0)
-                        ? (enqTick + ps.startOff)
-                        : (x[(size_t)ps.startBus][0] + ps.startOff);
-                    const int64_t tEnd = (ps.endBus < 0)
-                        ? (enqTick + (int64_t)F + ps.endOff)
-                        : (x[(size_t)ps.endBus][(size_t)F - 1] + ps.endOff);
-                    if (tEnd > tStart) {
-                        Store& pt = m_ports[(size_t)ps.portIdx];
-                        pt.addInterval(absOf(tStart), absOf(tEnd), 1, m_eps);
-                        if (pt.capacity > 0 && pt.peak > pt.capacity) {
-                            m_stats.portVcWarnings++;
-                            if (!m_warnedVc) {
-                                m_warnedVc = true;
-                                std::fprintf(stderr, "[noc] WARNING: bus path reservation: %d lines open at a port with %d virtual channels\n",
-                                             pt.peak, pt.capacity);
-                            }
-                        }
-                    }
-                }
-                m_stats.lines++;
-                m_stats.bursts += totalBursts;
-                return true;
-            }
+            if (ok) return true;
 
-            // Compute proven shift lower bound from overflows on failBus
             int64_t nextS = s + 1;
-            for (const auto& ov : overflows) {
+            for (const auto& ov : p.overflows) {
                 const int64_t lbS = (failBus == 0)
                     ? (ov.reqPrevTick - ov.flitStar)
-                    : computeShiftLB(route, failBus, F, dir, grp, nb, prevBurstFlit, firstBurstFlit, ownTicks, x, ov, laneOverride);
+                    : computeShiftLB(route, failBus, F, dir, grp, p, ov, laneOverride);
                 if (lbS > nextS) nextS = lbS;
             }
             assert(nextS > s);
@@ -491,16 +500,116 @@ class BusPath {
         }
     }
 
-  private:
-    struct Overflow {
-        int flitStar = 0;
-        int64_t reqPrevTick = 0;
-    };
+    void fillTrial(const Route& route, int64_t dueTick, int F, int dir, int grp,
+                   int laneOverride, const Plan& p, Trial& out) const {
+        const int K = p.K;
+        out.enq = p.x[0] - route.injToBus0;
+        out.turnWait = 0;
+        out.firstTurnHop = -1;
 
-    static constexpr int64_t INF_TICK = std::numeric_limits<int64_t>::max() / 4;
+        auto isTurnAt = [&](int k, int64_t arrTick) -> bool {
+            const int f0 = p.firstBurstFlit[(size_t)k];
+            if (f0 < 0) return false;
+            const int64_t tTick = p.x[(size_t)k * (size_t)F + (size_t)f0];
+            if (tTick <= arrTick) return false;
+            const auto& hop = route.hops[(size_t)k];
+            const BusSpec& bk = m_buses[(size_t)hop.busIdx];
+            const int lk = clampLane(bk, laneOverride >= 0 ? laneOverride : hop.lane);
+            const auto* pred = bk.cal[(size_t)lk].predecessor(absOf(tTick));
+            if (!pred || pred->dir == dir) return false;
+            const int need = LaneCalendar::spacing(pred->dir, pred->grp, dir, grp, bk.rules);
+            const double req = pred->last + (double)need * m_ratio;
+            int64_t firstAllow = (int64_t)std::ceil((req - 1e-6 - (double)m_base) / m_ratio);
+            while (!(absOf(firstAllow) + 1e-6 >= req)) firstAllow++;
+            while (absOf(firstAllow - 1) + 1e-6 >= req) firstAllow--;
+            return tTick <= firstAllow + 1;
+        };
 
-    double absOf(int64_t tk) const {
-        return (double)m_base + (double)tk * m_ratio;
+        int64_t bestWait = INF_TICK;
+        for (int k = 0; k < K; ++k) {
+            const int f0 = p.firstBurstFlit[(size_t)k];
+            if (f0 < 0) continue;
+            const size_t idx = (size_t)k * (size_t)F + (size_t)f0;
+            const int64_t tTick = p.x[idx];
+            const int64_t arrEnq = p.a[idx];
+            const int64_t arrDue = (k == 0) ? (dueTick + route.injToBus0 + (int64_t)f0) : arrEnq;
+            if (isTurnAt(k, arrEnq)) {
+                const int64_t w = tTick - arrEnq;
+                if (w < bestWait) {
+                    bestWait = w;
+                    out.turnWait = w;
+                }
+            }
+            if (out.firstTurnHop < 0 && isTurnAt(k, arrDue)) {
+                out.firstTurnHop = k;
+            }
+        }
+        // (1.14.34): if store overflow shifted x[0][0] past s0, detect a later hop's turn wait for the bound
+        if (out.firstTurnHop < 0 && p.x[0] > p.s0) {
+            int64_t offSum = 0;
+            for (int k = 1; k < K; ++k) {
+                offSum += route.hops[(size_t)k].off;
+                const int f0 = p.firstBurstFlit[(size_t)k];
+                if (f0 < 0) continue;
+                const int64_t minArr = dueTick + route.injToBus0 + offSum + (int64_t)f0;
+                if (isTurnAt(k, minArr)) {
+                    out.firstTurnHop = k;
+                    break;
+                }
+            }
+        }
+    }
+
+    void commit(const Route& route, int F, int dir, int grp, int laneOverride,
+                const Plan& p, std::vector<std::vector<uint64_t>>& outTicks) {
+        const int K = p.K;
+        outTicks.resize((size_t)K);
+        uint64_t totalBursts = 0;
+        for (int k = 0; k < K; ++k) {
+            const auto& hop = route.hops[(size_t)k];
+            BusSpec& bk = m_buses[(size_t)hop.busIdx];
+            const int lk = clampLane(bk, laneOverride >= 0 ? laneOverride : hop.lane);
+            const int d = dir - 1;
+            const double own = (double)std::max(bk.rules.gap[d][d], bk.rules.occ) * m_ratio;
+            const size_t row = (size_t)k * (size_t)F;
+            outTicks[(size_t)k].resize((size_t)F);
+            for (int f = 0; f < F; ++f) {
+                outTicks[(size_t)k][(size_t)f] = (uint64_t)p.x[row + (size_t)f];
+                const int nbf = p.nb[row + (size_t)f];
+                if (nbf > 0) {
+                    const double absT = absOf(p.x[row + (size_t)f]);
+                    bk.cal[(size_t)lk].book(absT, nbf, own, dir, grp);
+                    totalBursts += (uint64_t)nbf;
+                }
+            }
+            if (!hop.stores.empty()) {
+                commitStores(hop, F, p.a.data() + row, p.x.data() + row);
+            }
+        }
+        const int64_t enqTick = p.x[0] - route.injToBus0;
+        for (const auto& ps : route.ports) {
+            if (ps.portIdx < 0 || (size_t)ps.portIdx >= m_ports.size()) continue;
+            const int64_t tStart = (ps.startBus < 0)
+                ? (enqTick + ps.startOff)
+                : (p.x[(size_t)ps.startBus * (size_t)F] + ps.startOff);
+            const int64_t tEnd = (ps.endBus < 0)
+                ? (enqTick + (int64_t)F + ps.endOff)
+                : (p.x[(size_t)ps.endBus * (size_t)F + (size_t)F - 1] + ps.endOff);
+            if (tEnd > tStart) {
+                Store& pt = m_ports[(size_t)ps.portIdx];
+                pt.addInterval(absOf(tStart), absOf(tEnd), 1, m_eps);
+                if (pt.capacity > 0 && pt.peak > pt.capacity) {
+                    m_stats.portVcWarnings++;
+                    if (!m_warnedVc) {
+                        m_warnedVc = true;
+                        std::fprintf(stderr, "[noc] WARNING: bus path reservation: %d lines open at a port with %d virtual channels\n",
+                                     pt.peak, pt.capacity);
+                    }
+                }
+            }
+        }
+        m_stats.lines++;
+        m_stats.bursts += totalBursts;
     }
 
     int64_t ceilTickAbs(double targetAbs, int64_t minTk) const {
@@ -527,7 +636,13 @@ class BusPath {
         return lane;
     }
 
-    static bool refreshOk(double nowAbs, double ratio, const BusSpec& b,
+    /* what must end before a refresh: the whole line from its first burst on; for a later flit, all the bursts it starts (own: the
+     * distance between bursts of one line). (1.14.34: before, only the first burst of a later flit) */
+    static double refreshSpan(const BusSpec& b, double ratio, double own, int nb, bool isFirstBurst) {
+        return isFirstBurst ? (double)b.bursts * own : (double)(std::max(nb, 1) - 1) * own + (double)b.rules.occ * ratio;
+    }
+
+    static bool refreshOk(double nowAbs, double ratio, const BusSpec& b, int nb,
                           int dir, bool isFirstBurst) {
         if (b.rfc <= 0 || b.refi <= b.rfc) return true;
         const double R = (double)b.refi * ratio;
@@ -535,10 +650,8 @@ class BusPath {
         const double k = std::floor((nowAbs + 1e-6) / R);
         const double w = k * R;
         if (k >= 1.0 && nowAbs + 1e-6 < w + C) return false;
-        /* a line's first burst: the whole line; (1.14.27) a later one: the burst itself */
         const int d = dir - 1;
-        const double span = isFirstBurst ? (double)b.bursts * (double)std::max(b.rules.gap[d][d], b.rules.occ) * ratio
-                                         : (double)b.rules.occ * ratio;
+        const double span = refreshSpan(b, ratio, (double)std::max(b.rules.gap[d][d], b.rules.occ) * ratio, nb, isFirstBurst);
         return nowAbs + span <= w + R + 1e-6;
     }
 
@@ -550,7 +663,7 @@ class BusPath {
         const double R = (double)b.refi * m_ratio;
         const double C = (double)b.rfc * m_ratio;
         const double line = (double)b.bursts * own;
-        const double span = isFirstBurst ? line : (double)b.rules.occ * m_ratio;   // (1.14.27): what must end before a refresh
+        const double span = refreshSpan(b, m_ratio, own, nb, isFirstBurst);
         const double dBase = (double)m_base;
 
         int64_t tk = startTick;
@@ -594,8 +707,7 @@ class BusPath {
         const bool hasRef = (b.rfc > 0 && b.refi > b.rfc);
         const double R = (double)b.refi * m_ratio;
         const double C = (double)b.rfc * m_ratio;
-        const double line = (double)b.bursts * own;
-        const double span = isFirstBurst ? line : (double)b.rules.occ * m_ratio;   // (1.14.27): what must end before a refresh
+        const double span = refreshSpan(b, m_ratio, own, nb, isFirstBurst);
         const double dBase = (double)m_base;
 
         int64_t tk = hiTick;
@@ -612,7 +724,7 @@ class BusPath {
                 const double target = w - span + 1e-6;
                 int64_t nxt = (int64_t)std::floor((target - dBase) / m_ratio);
                 if (nxt >= cTk) nxt = cTk - 1;
-                while (nxt >= loTick && !refreshOk(absOf(nxt), m_ratio, b, dir, isFirstBurst) &&
+                while (nxt >= loTick && !refreshOk(absOf(nxt), m_ratio, b, nb, dir, isFirstBurst) &&
                        absOf(nxt) + 1e-6 >= w) {
                     nxt--;
                 }
@@ -636,24 +748,27 @@ class BusPath {
     struct WaitSeg {
         int64_t tLo = 0;
         int64_t tHi = 0;
-        std::vector<int> flits; // sorted flit indices waiting on [tLo, tHi)
+        uint32_t flitOff = 0;
+        uint32_t flitCnt = 0;
     };
 
-    static void buildWaitSegments(int F, const std::vector<int64_t>& a, const std::vector<int64_t>& x,
-                                  std::vector<WaitSeg>& segs) {
+    static void buildWaitSegments(int F, const int64_t* a, const int64_t* x,
+                                  std::vector<WaitSeg>& segs, std::vector<int>& flitBuf) {
         segs.clear();
+        flitBuf.clear();
         bool any = false;
         for (int f = 0; f < F; ++f) {
-            if (x[(size_t)f] > a[(size_t)f]) { any = true; break; }
+            if (x[f] > a[f]) { any = true; break; }
         }
         if (!any) return;
 
-        std::vector<int64_t> pts;
+        thread_local std::vector<int64_t> pts;
+        pts.clear();
         pts.reserve((size_t)F * 2);
         for (int f = 0; f < F; ++f) {
-            if (x[(size_t)f] > a[(size_t)f]) {
-                pts.push_back(a[(size_t)f]);
-                pts.push_back(x[(size_t)f]);
+            if (x[f] > a[f]) {
+                pts.push_back(a[f]);
+                pts.push_back(x[f]);
             }
         }
         std::sort(pts.begin(), pts.end());
@@ -661,22 +776,22 @@ class BusPath {
 
         for (size_t i = 0; i + 1 < pts.size(); ++i) {
             const int64_t t0 = pts[i], t1 = pts[i + 1];
-            WaitSeg ws;
-            ws.tLo = t0;
-            ws.tHi = t1;
+            const uint32_t off = (uint32_t)flitBuf.size();
             for (int f = 0; f < F; ++f) {
-                if (a[(size_t)f] <= t0 && t1 <= x[(size_t)f]) {
-                    ws.flits.push_back(f);
+                if (a[f] <= t0 && t1 <= x[f]) {
+                    flitBuf.push_back(f);
                 }
             }
-            if (!ws.flits.empty()) segs.push_back(std::move(ws));
+            const uint32_t cnt = (uint32_t)flitBuf.size() - off;
+            if (cnt > 0) segs.push_back(WaitSeg{t0, t1, off, cnt});
         }
     }
 
-    bool checkStores(const RouteHop& hop, int F, const std::vector<int64_t>& a,
-                     const std::vector<int64_t>& x, std::vector<Overflow>& overflows) const {
+    bool checkStores(const RouteHop& hop, int F, const int64_t* a,
+                     const int64_t* x, std::vector<Overflow>& overflows) const {
         thread_local std::vector<WaitSeg> segs;
-        buildWaitSegments(F, a, x, segs);
+        thread_local std::vector<int> flitBuf;
+        buildWaitSegments(F, a, x, segs, flitBuf);
         if (segs.empty()) return true;
 
         const int C = (int)hop.stores.size();
@@ -698,10 +813,10 @@ class BusPath {
 
         for (int si = (int)segs.size() - 1; si >= 0; --si) {
             const auto& ws = segs[(size_t)si];
-            const int need = (int)ws.flits.size();
+            const int need = (int)ws.flitCnt;
             if (sumCap < need) {
                 ok = false;
-                const int fs = ws.flits[(size_t)sumCap];
+                const int fs = flitBuf[ws.flitOff + (size_t)sumCap];
                 const int64_t rp = (ws.tHi - 1) + 1 - hop.off;
                 if (rp > bestReq[(size_t)fs]) bestReq[(size_t)fs] = rp;
             }
@@ -723,13 +838,13 @@ class BusPath {
         std::sort(segOrder.begin(), segOrder.end(), [&](int aIdx, int bIdx) {
             const auto& sa = segs[(size_t)aIdx];
             const auto& sb = segs[(size_t)bIdx];
-            if (sa.flits.size() != sb.flits.size()) return sa.flits.size() > sb.flits.size();
+            if (sa.flitCnt != sb.flitCnt) return sa.flitCnt > sb.flitCnt;
             return sa.tHi > sb.tHi;
         });
 
         for (int si : segOrder) {
             const auto& ws = segs[(size_t)si];
-            const int need = (int)ws.flits.size();
+            const int need = (int)ws.flitCnt;
             const double startX = absOf(ws.tLo);
             const double endX = absOf(ws.tHi);
             double hiX = endX;
@@ -767,7 +882,7 @@ class BusPath {
                                             ? (ws.tHi - 1)
                                             : floorTickLtAbs(hiX - m_eps, ws.tHi - 1, ws.tLo);
                         if (tLast >= ws.tLo && absOf(tLast) + m_eps >= loX && absOf(tLast) + m_eps < hiX) {
-                            overflows.push_back(Overflow{ws.flits[(size_t)avail], tLast + 1 - hop.off});
+                            overflows.push_back(Overflow{flitBuf[ws.flitOff + (size_t)avail], tLast + 1 - hop.off});
                             return false;
                         }
                     }
@@ -793,21 +908,25 @@ class BusPath {
         return true;
     }
 
-    void commitStores(const RouteHop& hop, int F, const std::vector<int64_t>& a,
-                      const std::vector<int64_t>& x) {
-        std::vector<WaitSeg> segs;
-        buildWaitSegments(F, a, x, segs);
+    void commitStores(const RouteHop& hop, int F, const int64_t* a,
+                      const int64_t* x) {
+        thread_local std::vector<WaitSeg> segs;
+        thread_local std::vector<int> flitBuf;
+        buildWaitSegments(F, a, x, segs, flitBuf);
         if (segs.empty()) return;
 
         const int C = (int)hop.stores.size();
         struct AddOp { int sidx; double a, b; int take; };
-        std::vector<AddOp> ops;
-        std::vector<int> occ((size_t)C, 0);
-        std::vector<double> nxt((size_t)C, 0.0);
-        std::vector<std::map<double, int>::const_iterator> itNext((size_t)C);
+        thread_local std::vector<AddOp> ops;
+        thread_local std::vector<int> occ;
+        thread_local std::vector<double> nxt;
+        thread_local std::vector<std::map<double, int>::const_iterator> itNext;
+        occ.assign((size_t)C, 0);
+        nxt.assign((size_t)C, 0.0);
+        itNext.resize((size_t)C);
 
         for (const auto& ws : segs) {
-            const int need = (int)ws.flits.size();
+            const int need = (int)ws.flitCnt;
             const double startX = absOf(ws.tLo);
             const double endX = absOf(ws.tHi);
             double curX = startX;
@@ -857,51 +976,47 @@ class BusPath {
     }
 
     int64_t computeShiftLB(const Route& route, int failBus, int F, int dir, int grp,
-                           const std::vector<std::vector<int>>& nb,
-                           const std::vector<std::vector<int>>& prevBurstFlit,
-                           const std::vector<int>& firstBurstFlit,
-                           const std::vector<int64_t>& ownTicks,
-                           const std::vector<std::vector<int64_t>>& x,
-                           const Overflow& ov, int laneOverride = -1) const {
-        thread_local std::vector<std::vector<int64_t>> req;
-        req.resize((size_t)failBus);
-        for (int m = 0; m < failBus; ++m) req[(size_t)m].assign((size_t)F, INF_TICK);
-        req[(size_t)failBus - 1][(size_t)ov.flitStar] = ov.reqPrevTick;
+                           Plan& p, const Overflow& ov, int laneOverride = -1) const {
+        p.req.assign((size_t)failBus * (size_t)F, INF_TICK);
+        p.req[(size_t)(failBus - 1) * (size_t)F + (size_t)ov.flitStar] = ov.reqPrevTick;
 
         for (int m = failBus - 1; m >= 0; --m) {
             const auto& hop = route.hops[(size_t)m];
             const BusSpec& bm = m_buses[(size_t)hop.busIdx];
             const int lm = clampLane(bm, laneOverride >= 0 ? laneOverride : hop.lane);
+            const size_t row = (size_t)m * (size_t)F;
+            const size_t prevRow = (m > 0) ? (size_t)(m - 1) * (size_t)F : 0;
             for (int f = F - 1; f >= 0; --f) {
-                const int64_t T = req[(size_t)m][(size_t)f];
+                const int64_t T = p.req[row + (size_t)f];
                 if (T >= INF_TICK) continue;
                 int64_t u = T;
-                if (nb[(size_t)m][(size_t)f] > 0) {
-                    const int64_t v = prevFitBus(bm, lm, T - 1, x[(size_t)m][(size_t)f],
-                                                 nb[(size_t)m][(size_t)f], dir, grp,
-                                                 firstBurstFlit[(size_t)m] == f);
+                const int nbf = p.nb[row + (size_t)f];
+                if (nbf > 0) {
+                    const int64_t v = prevFitBus(bm, lm, T - 1, p.x[row + (size_t)f],
+                                                 nbf, dir, grp,
+                                                 p.firstBurstFlit[(size_t)m] == f);
                     u = v + 1;
                 }
                 if (m == 0 && f == 0) {
-                    req[0][0] = u;
+                    p.req[0] = u;
                     continue;
                 }
                 if (m > 0) {
-                    const int64_t p = u - hop.off;
-                    if (p < req[(size_t)m - 1][(size_t)f]) req[(size_t)m - 1][(size_t)f] = p;
+                    const int64_t pr = u - hop.off;
+                    if (pr < p.req[prevRow + (size_t)f]) p.req[prevRow + (size_t)f] = pr;
                 }
                 if (f > 0) {
-                    const int64_t p = u - 1;
-                    if (p < req[(size_t)m][(size_t)f - 1]) req[(size_t)m][(size_t)f - 1] = p;
+                    const int64_t pr = u - 1;
+                    if (pr < p.req[row + (size_t)f - 1]) p.req[row + (size_t)f - 1] = pr;
                 }
-                const int fp = prevBurstFlit[(size_t)m][(size_t)f];
+                const int fp = p.prevBurstFlit[row + (size_t)f];
                 if (fp >= 0) {
-                    const int64_t p = u - (int64_t)nb[(size_t)m][(size_t)fp] * ownTicks[(size_t)m];
-                    if (p < req[(size_t)m][(size_t)fp]) req[(size_t)m][(size_t)fp] = p;
+                    const int64_t pr = u - (int64_t)p.nb[row + (size_t)fp] * p.ownTicks[(size_t)m];
+                    if (pr < p.req[row + (size_t)fp]) p.req[row + (size_t)fp] = pr;
                 }
             }
         }
-        return req[0][0];
+        return p.req[0];
     }
 
     std::vector<BusSpec> m_buses;
@@ -916,6 +1031,7 @@ class BusPath {
     uint64_t m_baseLines = 0;
     uint64_t m_baseBursts = 0;
     uint64_t m_baseRefused = 0;
+    mutable Plan m_plan;       // (1.14.34)
 };
 
 } // namespace garnet
