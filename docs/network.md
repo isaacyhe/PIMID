@@ -91,7 +91,10 @@ credit-based flow control, deadlock-free routing.
   replaces and no router stages; converters, merges and branch routers keep
   theirs.
 - **Links at full rate (1.12.233).** On the tree the writer emits, every link
-  carries one flit per cycle at its width when nothing contends for it: the
+  carries its width per cycle when nothing contends for it. A flit is as wide
+  as the narrowest link, and a wider link passes several flits per cycle
+  (`noc.link_flits_per_cycle: auto`, the default since 1.14.32; with `1` every
+  link passes one flit per cycle whatever its width). The
   buffer each link feeds holds the link's credit round trip per VC -- link
   latency + the receiving router's pipe stages + the credit latency + 1 (a
   network interface receives in one stage and, as a sender, reads its
@@ -389,11 +392,11 @@ both given with 0 < min < max (`injection_rate_step` defaults to 0.02).
 `power` (bool) turns power analysis on or off for the synthetic run; absent,
 it follows `power.enabled` and the `--power` / `--no-power` flags.
 
-A `CUSTOM` network is built from its `noc.topology_file`, and a DRAM device's
-network is its tier tree, built from the file the run writes for it; a
-`CUSTOM` network without a file is refused. (Before this was fixed, the
-synthetic run passed no file, and Garnet warned and measured a 2-D mesh
-instead.) The NoC power's duty cycle, which gates McPAT's NoC clock network,
+With the detailed model, a DRAM device's network is its generated tier tree.
+(Before this was fixed, these patterns dropped the tree's file, and Garnet
+warned and measured a 2-D mesh instead.) A network file of your own runs with
+`pattern: schedule` only (below). The NoC power prices one router per router
+built, each with the virtual channels of all three virtual networks. Its duty cycle, which gates McPAT's NoC clock network,
 is the router flit traversals of the post-warmup window over that window's
 cycles x routers x min(input, output) ports, as on an exec run's flat level.
 
@@ -574,14 +577,23 @@ A `CUSTOM` topology is read from a text file, one entry per line; `#`
 starts a comment. Ids are 0-based. A DRAM device writes its own file (the
 generated tree above); a hand-written file is used as written.
 
+A file of your own runs on an SRAM, PCM, ReRAM or STT-MRAM device with
+`noc.topology: CUSTOM` and `noc.model: detailed`, and in synthetic mode with a
+schedule. Since 1.14.33 a run that names a file anywhere else stops with a
+message (rc 2): on a DRAM device, whose network is always the generated tree,
+with the analytical model, and with a topology other than `CUSTOM`. So does
+`CUSTOM` without a file on a device that has no generated tree. Earlier
+releases ignored the file in these cases and ran another network.
+
 | Line | Fields | Meaning |
 |------|--------|---------|
 | `routers <N>` | count | The routers, ids `0 .. N-1`. Required. Router 0 is the root when the links form a tree. |
 | `endpoints <M>` | count | The endpoints (network interfaces), ids `0 .. M-1`. Absent: one per router. |
 | `ext <ep> <router> [latency] [width] [span]` | latency cycles (`-1` or absent: `noc.link_latency`), width bits (`0` or absent: `noc.flit_size_bits`), `span` as for `int` | Endpoint `ep`'s link to its router. The endpoint cuts a message into flits of this width. |
-| `int <src> <dst> [weight] [latency] [width] [span]` | weight (default 1, the routing cost), latency, width as for `ext`; `span`: the link stands in for nodes that are not routers (written by the DRAM-tree writer, after the latency and width) | One direction of a router-to-router link; give both directions for a two-way link. The link carries one flit per cycle and returns credits over its own latency; a `span` link returns them in one cycle. |
+| `int <src> <dst> [weight] [latency] [width] [span]` | weight (default 1, the routing cost), latency, width as for `ext`; `span`: the link stands in for nodes that are not routers (written by the DRAM-tree writer, after the latency and width) | One direction of a router-to-router link; give both directions for a two-way link. The link carries one flit per cycle, or `floor(width / flit width)` with `linkrate auto`, and returns credits over its own latency; a `span` link returns them in one cycle. |
 | `... rate <bits>` | bits per network cycle, a decimal number above 0, as the last field of an `ext` line (both directions) or an `int` line | The link moves this many bits per cycle: a flit of F bits holds it for F / rate cycles (the fraction carries over to the next flit) and arrives after that time plus the link's latency. Detailed network only. Refused together with `linkrate auto` or with a bus that books its bursts ahead (`noc.det_bus_lane_state`). A line without it: one flit per cycle. |
-| `buffers rtt` | - | Every link's receiving buffer per virtual channel holds the link's credit round trip (link latency + the receiving router's pipeline stages + credit latency + 1), so an uncontended link carries one flit per cycle. Written by the DRAM-tree writer unless `noc.buffers_per_vc` is given. A file without it follows the network's rule all the same ([Buffer depth](#buffer-depth)). |
+| `linkrate <auto or 1>` | `1` when the line is absent | `auto`: a flit is as wide as the file's narrowest link, and a link passes `floor(width / flit width)` flits per cycle. `1`: every link passes one flit per cycle whatever its width. Written by the DRAM-tree writer from `noc.link_flits_per_cycle` (`auto` by default since 1.14.32); a file of your own keeps `1` unless it has the line. |
+| `buffers rtt` | - | Every link's receiving buffer per virtual channel holds the link's credit round trip (link latency + the receiving router's pipeline stages + credit latency + 1), so an uncontended link carries its full rate. Written by the DRAM-tree writer unless `noc.buffers_per_vc` is given. A file without it follows the network's rule all the same ([Buffer depth](#buffer-depth)). |
 | `rlevel <router> <level> [branch]` | level `0` subarray, `1` bank, `2` bank group, `3` chip, `4` rank, `5` channel, `6` system; branch `1` = two or more router children | The hierarchy level of a router: what `pipe` lines and the per-level traffic counts are keyed by. |
 | `rlinkw <router> <bits>` | width bits | The width of a router's link to its parent, for the link-occupancy floor and the link power. |
 | `rdie <router> <die>` | core die | The stacked die a chip-slot router sits on (HBM), for the die crossings. |
@@ -689,8 +701,9 @@ Every detailed fabric sizes the buffer each link feeds, per virtual channel, at
 the link's credit round trip: link latency + the receiving router's pipeline
 stages + the credit latency + 1. A network interface receives in one stage and,
 as a sender, reads its credits one cycle late. The depth is never below one
-data packet. An uncontended link then carries one flit per cycle, and rate
-limits come only from the flit count at the port width and from contention.
+data packet. Behind a link that passes several flits per cycle the buffer holds
+that many flits for each cycle of the round trip, up to one data packet. An
+uncontended link then carries its full rate, and rate limits come only from the flit count at the port width and from contention.
 This holds on the generated DRAM tree, `MESH_2D`, `TORUS_2D`, `RING`,
 `CROSSBAR`, `FAT_TREE`, `BUS`, `H_TREE`, a hand-written `CUSTOM` file (built
 as written; only its buffers follow the rule), the detailed host network and

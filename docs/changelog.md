@@ -11,22 +11,24 @@ release commit messages.
 The 55 verified critical and high findings of the 1.11.93 repository review were rechecked against 1.14.31: 39 were fixed
 there, 16 were partly fixed. This entry fixes the residuals that do not need a modelling decision; the rest are listed at
 the end, with the reason each one stays. No version number is given here: the release that takes these changes numbers it.
-- **Benchmark configs (all 310 were refused at load).** Every file under `benchmarks/` used the layout retired in 1.12.8
-  (hardware blocks at the left margin, `scope:`), which the loader refuses ("no device: a run needs one system.devices[]
-  entry"); 222 also said `noc.model: simple`, which the loader refuses since 1.11.94; and 214 placed 8 PEs at BANK on an
-  SRAM device of 4 banks (the default `memory.banks`), refused since a bank belongs to at most one PE. All 310 are now in
-  the 1.12.8 shape (`scripts/pimid-migrate-config`; `gen_configs.sh` and `gen_rodinia_classic_configs.sh` write it, and
+- **Benchmark configs (all 310 were refused at load).** 270 of the files under `benchmarks/` (all but Rodinia's 40) used
+  the layout retired in 1.12.8 (hardware blocks at the left margin, `scope:`), which the loader refuses ("no device: a run
+  needs one system.devices[] entry"); 222 of them also said `noc.model: simple`, refused since 1.11.94; and 214, Rodinia's
+  40 among them, placed 8 PEs at BANK on an SRAM device of 4 banks (the default `memory.banks`), refused since a bank
+  belongs to at most one PE. All 310 are now in the 1.12.8 shape (`scripts/pimid-migrate-config`; `gen_configs.sh` and `gen_rodinia_classic_configs.sh` write it, and
   their output equals the migrator's on the old files, byte for byte), say `noc.model: analytical`, and set
   `memory.banks: 8` where 8 PEs sit at BANK on SRAM, so each PE keeps a bank of its own. All 310 load.
 - **`run_npb.sh`** exits nonzero when a run fails, as the other six runners do; it exited 0 after reporting failures.
 - **Torus routing.** `noc.routing` `CUSTOM`, `NCA` and `DIRECT` on `TORUS_2D` are refused at load, as `TABLE` is since
   1.11.94: all four route by the same shortest-path table (`RoutingUnit::outportComputeCustom/NCA/Direct` call
   `lookupRoutingTable`), whose next hops ignore the dateline classes.
-- **Synthetic network.** `--method synthetic` builds a `CUSTOM` network, a DRAM device's tier tree included, from its
-  topology file; the call dropped the file, and Garnet warned and measured a 2-D mesh in its place. A `CUSTOM` network
-  without a file is refused. The NoC power's duty cycle, which gates McPAT's NoC clock network, is now router flit
-  traversals over the same post-warmup window's cycles x routers x min(input, output) ports, as on the exec path's flat
-  level; it was delivered packets over all cycles (warmup included) x nodes.
+- **Synthetic network.** With the detailed model on a DRAM device, the parametric patterns of `--method synthetic` run on
+  the device's generated tier tree; the call dropped the tree's file, and Garnet warned and measured a 2-D mesh in its
+  place (1.14.33 fixed the same for `pattern: schedule`). 1.14.33's refusal of a user's file for these patterns stays.
+  The NoC power prices one router per router built (it factored the endpoint count, which is the router count on a grid
+  only) with the VCs of all three virtual networks, and its duty cycle, which gates McPAT's NoC clock network, is router
+  flit traversals over the same post-warmup window's cycles x routers x min(input, output) ports, as on the exec path's
+  flat level; it was delivered packets over all cycles (warmup included) x nodes.
 - **Router VCs.** Routers are priced with 3 virtual networks x `noc.vcs_per_vnet` VCs per port, the fabric zsim's Garnet
   builds (`vnet_count = 3`: request, response, data); it was 2 since 1.11.97, two thirds of the VCs the routers hold.
 - **McPAT controller rate override.** `power.mcpat_overrides.mc.peak_transfer_rate` is documented in MT/s; McPAT's field
@@ -45,25 +47,26 @@ the end, with the reason each one stays. No version number is given here: the re
   (and only the OpenMP `gemv` and `stream_triad` stop when the device buffer cannot be mapped).
   [yaml_reference.md](yaml_reference.md) and [network.md](network.md) describe the torus refusal, the override's unit and
   the synthetic network.
-- **Data impact.** Measured against 1.14.31 built from the same tree, with the patched QEMU 11.1.2 but without the pinned
-  guest sysroot (the guest ran on the build host's libraries), so the absolute values are this host's; the differences
-  are the fixes'. No run's timing changed.
+- **Data impact.** Measured against 1.14.33, with the patched QEMU 11.1.2 but without the pinned guest sysroot (the guest
+  ran on the build host's libraries), so the absolute values are this host's; the differences are the fixes'. Execution
+  runs keep their run time to the cycle (four configurations compared).
   - Router VCs, every run with a priced network: `examples/tech_DDR4.yaml` NoC 0.786 -> 1.112 mW (+41 %; the clock
-    network's dynamic 0.248 -> 0.502 mW, leakage 0.539 -> 0.610 mW), total power +0.35 %, area +0.016 %;
-    `examples/cosim/host_device_basic.yaml`: device NoC 1.04 -> 1.66 mW, device area 5.34 -> 5.36 mm^2.
+    network's dynamic 0.248 -> 0.502 mW, leakage 0.539 -> 0.610 mW), total power +0.35 %, area +0.016 %.
+    `examples/cosim/host_device_basic.yaml` with an x16 device: device NoC 2.36 -> 3.66 mW, device area 5.41 -> 5.47 mm^2.
   - Synthetic: the README example (`examples/topo_MESH_2D.yaml`) runs the same packets in the same cycles; NoC dynamic
-    0.0461 -> 0.0464 W (the duty). Its DDR4 device with `noc.model: detailed` and no topology line measured a 4-router
-    mesh (27,479 cycles, mean latency 25.4 cycles, 0.044 W); it now measures its 10-router tier tree (13 endpoints),
-    which saturates at the default injection rate of 0.1 (209,662 cycles, mean latency 106,449 cycles, 0.130 W).
+    0.0461 -> 0.0516 W, area 0.170 -> 0.162 mm^2 (3 routers priced, not 4; 3 networks' VCs; the duty). Its DDR4 device with
+    `noc.model: detailed` and no topology line measured a 4-router mesh (27,479 cycles, mean latency 25.4 cycles, 0.044 W);
+    it now measures its 10-router tier tree (13 endpoints), which saturates at the default injection rate of 0.1 (209,662
+    cycles, mean latency 106,449 cycles, 0.144 W).
   - The controller rate override, `mc.peak_transfer_rate: 3200` on DDR4 x64: 3200 -> 25600 MB/s.
   - Decoupled host memory: unchanged unless the device sets `memory.dram.device_width` (or a DDR5 grade other than the
     host's). `examples/cosim/host_memory_device_addressed.yaml` with the device at x16: the host DDR5 was priced as x16
-    (4 chips per rank, 32 banks); it is the default x8 (8 chips, 64 banks): background 272.7 -> 545.5 mW, the host's
-    controller 64.1 -> 102.0 mW.
-  - Benchmark configs: 310 of 310 load (0 before). With the benchmarks built, a serial, OpenMP or MPI config of every
-    suite runs to its ROI end (pim_kernels, rodinia, classic, npb, parsec, splash3, babelstream). Three tiny tiers,
-    `stream_triad_omp_tiny`, `gemv_mpi_tiny` and `hash_map_tiny_lookup`, reach `simulation.max_instructions` (1,000,000)
-    before their ROI and are refused; this was not checked with the pinned sysroot, and the caps are unchanged.
+    (4 chips per rank, 32 banks) although it is simulated as the default x8 (8 chips, 64 banks): background
+    272.7 -> 545.5 mW, the host's controller 64.1 -> 102.0 mW.
+  - Benchmark configs: 310 of 310 load (0 of 310 with 1.14.31). With the benchmarks built, at least one config of every
+    suite runs to its ROI end (serial, OpenMP and MPI among them). Three tiny tiers, `stream_triad_omp_tiny`,
+    `gemv_mpi_tiny` and `hash_map_tiny_lookup`, reach `simulation.max_instructions` (1,000,000) before their ROI and stop;
+    this was not checked with the pinned sysroot, and the caps are unchanged.
 - **Not changed, and why.**
   - The standalone memory controller's hop (`pim.mc.placement: standalone`) is still priced at twice the network-wide
     mean latency for every access, its own unit included. Pricing it per pair means choosing a frozen-table rule for the
@@ -75,6 +78,50 @@ the end, with the reason each one stays. No version number is given here: the re
   - GDDR6 x8 bandwidth still uses the x16 channel width; whether x8 halves it was not settled against JESD250D.
   - The last block a core holds when the region ends is not simulated, in replay and in execution alike, which keeps the
     two equal.
+## 1.14.33 -- A network file is used or refused
+
+Default results are unchanged. Affected are only configurations that name `noc.topology_file` or `noc.routing_table_file`, or
+`noc.topology: CUSTOM` without a file on an SRAM, PCM, ReRAM or STT-MRAM device.
+- Defect (all releases): a network file was ignored without a message on every DRAM device, with `noc.model: analytical`, and
+  with a topology other than `CUSTOM`. On a DRAM device this was so even for a file that does not exist. The run then used the
+  generated tree or the named topology. `CUSTOM` without a file on the other devices ran as `MESH_2D` with a warning, and
+  `noc.routing_table_file` was never read at all.
+- Data impact: results of such runs are results of the generated tree (DRAM) or of the topology that the run's own log names,
+  not of the file. Runs of `CUSTOM` with a file on SRAM, PCM, ReRAM and STT-MRAM devices with the detailed network did use it.
+- The same defect in synthetic mode: scheduled transfers (`synthetic.pattern: schedule`) with a network file and a DRAM
+  technology ran on the generated tree. They now run on the file's network with every memory technology. Affected are only
+  such runs with a DRAM technology; their log names a file under `/tmp` instead of the one given. The other patterns never
+  used a network file and ran on a mesh; with a file they are now refused.
+- Now all other configurations stop with a message that names the key, the reason and what to do (rc 2). The message for a mesh
+  inside a DRAM device no longer advises a network file, which did not work there.
+- Corrections to the entry of 1.14.32: the power of an HBM device falls slightly (it does not rise), and PCM, ReRAM and
+  STT-MRAM devices are also not affected.
+
+## 1.14.32 -- Wide links of the detailed network carry their full width
+
+New default. It changes results of runs with the detailed network (`noc.model: detailed`, the default) on every DRAM device;
+the value in brackets gives the previous behaviour.
+- `noc.link_flits_per_cycle: auto` [`1`]. Before, every link passed one flit per cycle whatever its width: a 512-bit rank link
+  moved no more than a 64-bit chip link, and a link narrower than the source's moved more than its width. Now a flit is as
+  wide as the narrowest link, and a link passes `floor(link width / flit width)` flits per cycle. The setting exists since
+  1.14.27; no new option comes with this release. Set `1` to compare with results of 1.14.31 and earlier.
+- Run times, measured against `1`:
+  - DDR4 with every rank of a channel loaded (bus benchmark): 23 to 29 % shorter (8.0 before, 11.4 GB/s now, of 19.2).
+  - DDR5, the same benchmark: up to 5.5 % longer. Lines now reach the next shared bus out of its schedule more often; known,
+    not fixed yet.
+  - HBM2 and HBM3 programs: 0 to 2.6 % longer (graph search on HBM3 the most). Their rank and channel links are 64 bits wide
+    and passed 128 bits per cycle before.
+  - Programs on DDR3, DDR4, DDR5, GDDR6 and LPDDR5 with one rank in use: unchanged or within 0.2 %. With two ranks or two
+    channels: within 0.7 %.
+  - Co-simulation: almost all runs unchanged, the largest difference 1.8 %. Programs that exchange messages: no change above
+    their own scatter.
+- Power and area: the buffers behind wide links are deeper and are priced as built. The device's power rises by 0 to 1.6 % and
+  the area of its logic by 0 to 1.8 % (DDR5 the most). In the DDR4 benchmark above power rises by 38 % because the same work
+  takes less time; its energy falls by 3 %.
+- Not affected: `noc.model: analytical`, SRAM devices, flat networks (`MESH_2D`, `RING` and the others), and a topology
+  file of your own, which keeps one flit per cycle unless it says `linkrate auto`.
+- With an explicit `noc.buffers_per_vc` the buffers keep the given depth, also behind wide links. On HBM3 with a depth of 4, a
+  vector benchmark ran 3.4 % longer than before.
 
 ## 1.14.31 -- Network energy on HBM3 with `noc.link_flits_per_cycle: auto`
 

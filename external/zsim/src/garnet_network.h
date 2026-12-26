@@ -4003,7 +4003,8 @@ public:
         result.maxLatency = maxLat;
         result.totalCycles = gem5::curTickRef();
         result.numNodes = N;
-        result.numRouters = N;
+        /* (unreleased): the routers Garnet built; it was the endpoint count, which differs on a tree */
+        result.numRouters = (garnetInitialized_ && garnetNet_) ? (uint32_t)garnetNet_->getNumRouters() : N;
         result.numRows = gridRows;
         result.numCols = gridCols;
         result.flitSizeBits = flitSizeBits_;
