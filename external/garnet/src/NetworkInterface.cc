@@ -285,11 +285,16 @@ NetworkInterface::wakeup()
             continue;
         }
 
-        if (b->isReady(curTime)) { // Is there a message waiting
+        /* (1.14.35) noc.det_bus_lane_state: path: every message that is ready enters, not one per cycle. The plan gives a line
+         * its bus times from the tick of its release; taken in one per cycle in the order of release, a line booked just behind
+         * a group of lines (several lines in flight per element) entered after all of them and missed its slots, although its
+         * slots came first. The link still carries its flits per cycle, the most urgent flit first. */
+        const bool all = m_net_ptr->busPathOn();
+        while (b->isReady(curTime)) { // Is there a message waiting
             msg_ptr = b->peekMsgPtr();
-            if (flitisizeMessage(msg_ptr, vnet)) {
-                b->dequeue(curTime);
-            }
+            if (!flitisizeMessage(msg_ptr, vnet)) break;
+            b->dequeue(curTime);
+            if (!all) break;
         }
     }
 

@@ -825,7 +825,8 @@ the capacity of whole-cycle spacings (333, 250); the report prints its totals in
   moment a burst could start, and knows nothing of the buses behind it. A line can then hold its place on one bus and wait for
   the next, and the time is lost for both; with several ranks on a channel the channel stays below its rate. `path` gives a line
   its time on every bus of its way in one step, when the line can start, and only if the routers between the buses have room for
-  it. Until then it waits at its source. A line that could start but would only wait for a later bus to turn round lets the lines
+  it. Until then it waits at its source; once released it enters the network in the same cycle, however many lines of that
+  source are released together (since 1.14.35; before, one line per cycle in the order of release). A line that could start but would only wait for a later bus to turn round lets the lines
   of the other direction go first, so reads and writes run in groups (since 1.14.34; before, `path` gave out the times in the
   order of arrival and turned the bus for almost every line of a mixed program). `noc.bus_starve_clocks: N` bounds the wait for
   a turn here too, and with `path` it is 254 when the key is not given: after N DRAM clocks up to `noc.bus_run_lines` lines of

@@ -6,6 +6,20 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.35 -- `path`: a source takes in every released line in the same cycle
+
+Default results are unchanged. Results change only for runs that set `noc.det_bus_lane_state: path`.
+- Defect of `path` in 1.14.34: a source took its lines into the network one per cycle, in the order of their release. A line that
+  was given its bus times just after a group of lines of the same source entered behind all of them and missed its times,
+  although they came first. It shows when an element has several lines in flight.
+- Data impact: with `path` in 1.14.34, up to 0.22 % of the data bursts crossed a bus more than two network cycles later than
+  planned (HBM3, 8 lines in flight per element, reads and writes mixed; the latest by 23 cycles). The spacing between bursts,
+  refresh and the turnaround times were kept; the planned times were not. DDR4 and DDR5 settings showed at most 0.001 % of such bursts.
+- Now every line that is ready enters in the same cycle. The link carries as many flits per cycle as before, the most urgent first.
+- Measured on the 135 settings of the bus benchmark run so far (DDR4, DDR5, HBM3; 1 to 16 lines in flight per element): no
+  data burst more than two cycles late in any of them, and none more than one cycle late. Run time against `path` of 1.14.34:
+  +0.01 % on average, -0.5 to +1.4 %; 111 of the settings are unchanged to the digit.
+
 ## 1.14.34 -- Booking the whole way over the shared DRAM buses: `path` reworked
 
 Default results are unchanged: `noc.det_bus_lane_state` stays `last_burst`. Results change only for runs that set it to `path`.
