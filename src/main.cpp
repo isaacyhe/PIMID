@@ -4538,7 +4538,11 @@ struct UnifiedConfig {
     bool noc_cycle_accurate;
     std::string noc_routing;              // empty = default for topology
     int noc_vcs_per_vnet;
-    int noc_vnets = 2;          // 1.11.97: virtual networks the fabric builds (Garnet: read + write)
+    /* 1.11.97: virtual networks the fabric builds. (unreleased): 3, as zsim's Garnet builds every fabric
+     * (external/zsim/src/garnet_network.h: vnet_count = 3, request / response / data; a router holds
+     * vnets x VCs per vnet, external/garnet/src/OutputUnit.cc). It was 2, so every router was priced with
+     * two thirds of the VCs it holds. */
+    int noc_vnets = 3;
     int noc_flit_size_bits_cfg = 128;   // 1.11.97 (class A): noc.flit_size_bits, the Garnet flit; ladder rungs run at their true width up to it
     bool noc_flit_size_bits_user_set = false;   // (1.12.261): noc.flit_size_bits given (an SRAM/NVM die otherwise takes the bank access width)
     int noc_buffers_per_vc;
@@ -14976,7 +14980,7 @@ static std::vector<pimid::McPATWrapper::NoCLevelConfig> buildNoCLevelsForMcPAT(
             nc.input_ports = (nc.type == 0) ? nodes : rports;
             nc.output_ports = (nc.type == 0) ? nodes : rports;
             /* 1.11.97: the VCs a port holds are vnets x VCs per vnet
-             * of the fabric the run built (Garnet: 2 vnets, read and write). */
+             * of the fabric the run built (Garnet: 3 vnets, request, response and data). */
             nc.vcs_per_port = std::max(1, config.noc_vnets) * std::max(1, config.noc_vcs_per_vnet);
 
             /* 1.11.92 (F7): the level's own datapath width (levelWidth above). */
@@ -17858,9 +17862,15 @@ static void runPowerAnalysis(const UnifiedConfig& config,
     McPAT::MCTechParams mc_tech = getMCTechParamsForMcPAT(config.memory_tech, mcfg.num_memory_controllers, config,
                                                           deviceBanksPerController(config, mcfg.num_memory_controllers));   // 1.11.96
     auto it_ptr = overrides.find("mc.peak_transfer_rate");
-    if (it_ptr != overrides.end()) mc_tech.peak_transfer_rate = static_cast<int>(it_ptr->second);
     auto it_dbw = overrides.find("mc.databus_width");
     if (it_dbw != overrides.end()) mc_tech.databus_width = static_cast<int>(it_dbw->second);
+    /* (unreleased): power.mcpat_overrides.mc.peak_transfer_rate is documented in MT/s
+     * (docs/yaml_reference.md), but McPAT's peak_transfer_rate is MB/s, the unit the derived
+     * rate is given in since 1.11.96. The override was written raw, so a DDR4-3200 x64 channel
+     * given as 3200 was priced at 3200 MB/s, not 25600. It is now converted over the channel's
+     * data bus width (after mc.databus_width, if that is given too). */
+    if (it_ptr != overrides.end())
+        mc_tech.peak_transfer_rate = static_cast<int>(std::llround(it_ptr->second * std::max(1, mc_tech.databus_width) / 8.0));
     auto it_nr = overrides.find("mc.number_ranks");
     if (it_nr != overrides.end()) mc_tech.number_ranks = static_cast<int>(it_nr->second);
     mcpat.setMCTechParams(mc_tech);
@@ -17917,8 +17927,10 @@ static void runPowerAnalysis(const UnifiedConfig& config,
                          "over the pricing window. Remove the key."
                       << std::endl;
 
-        std::cout << "  mc.peak_transfer_rate       = " << mc_tech.peak_transfer_rate << " MT/s"
-                  << (it_ptr != overrides.end() ? "  [OVERRIDE from YAML]" : ("  [from " + config.memory_tech + " spec]"))
+        std::cout << "  mc.peak_transfer_rate       = " << mc_tech.peak_transfer_rate << " MB/s"
+                  << (it_ptr != overrides.end() ? "  [OVERRIDE from YAML: " + std::to_string(static_cast<long long>(it_ptr->second))
+                                                  + " MT/s x " + std::to_string(mc_tech.databus_width) + " b / 8]"
+                                                : ("  [from " + config.memory_tech + " spec]"))
                   << std::endl;
         std::cout << "  mc.databus_width            = " << mc_tech.databus_width << " bits"
                   << (it_dbw != overrides.end() ? "  [OVERRIDE from YAML]" : ("  [from " + config.memory_tech + " spec]"))
@@ -18210,6 +18222,8 @@ static void runPowerAnalysis(const UnifiedConfig& config,
                 hcfg.bg_per_chip_override = 0;
                 hcfg.dram_timing_clocks.clear();   // (1.14.27)
                 hcfg.banks_per_bg_override = 0;
+                hcfg.dram_device_width.clear();   // (unreleased): the host memory's own part, as in the per-node path
+                if (host_node) hcfg.ddr5_speed_grade = hostDdr5Grade(*host_node, config);
             }
             McPAT::MCTechParams hp = getMCTechParamsForMcPAT(hmt, host_cfg.num_memory_controllers, hcfg);   // 1.11.96
             applyHbmHostPhyEnergy(hp, canonicalMemTech(hmt), "host");   // (1.12.132)
@@ -19791,7 +19805,7 @@ static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
  * System Total used num_banks, so the two lines of one report could
  * disagree. Both now call this. */
 static int effectiveDramBanks(const std::string& memory_tech,
-                              const UnifiedConfig& config, bool device_memory = true) {
+                              const UnifiedConfig& config, bool device_memory = true, int host_ddr5_grade = 0) {
     /* 1.12.11 (G5): a non-DRAM array has no bank organisation to read. The oracle below demands a DRAM part record
      * (1.11.101) and exits the run without one, which killed a coupled system whose one shared memory is SRAM
      * (examples/cosim/multi_device.yaml) before reportSharedMemoryArrayEnergy() could reach its own non-DRAM guard.
@@ -19802,6 +19816,12 @@ static int effectiveDramBanks(const std::string& memory_tech,
         pimid::RamulatorWrapper oracle("", memory_tech);
         applyDramKnobs(oracle, config);   // 1.11.66 (B2): the x16 part has half the bank groups
         if (!device_memory) oracle.setOrganizationOverride(0, 0);   // (1.14.26): the device's override is not the host memory's
+        /* (unreleased): nor the device's width and DDR5 grade: a decoupled host memory takes the default width (as its
+         * area does, 1.11.94) and its own grade (hostDdr5Grade). They selected the device part's bank groups. */
+        if (!device_memory) {
+            oracle.setDeviceWidth("");
+            if (host_ddr5_grade > 0) oracle.setDdr5SpeedGrade(host_ddr5_grade);
+        }
         oracle.initialize();
         int bpb = (device_memory && config.banks_per_bg_override > 0)
                   ? config.banks_per_bg_override : oracle.getBanksPerBankGroup();
@@ -21853,6 +21873,10 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                     ncfg.bg_per_chip_override = 0;
                     ncfg.dram_timing_clocks.clear();   // (1.14.27)
                     ncfg.banks_per_bg_override = 0;
+                    /* (unreleased): the host memory's own part: the default width and its own DDR5 grade, so the
+                     * controller's peak rate is the host's; it was the device's width and grade. */
+                    ncfg.dram_device_width.clear();
+                    ncfg.ddr5_speed_grade = hostDdr5Grade(node, config);
                 }
                 McPAT::MCTechParams np = getMCTechParamsForMcPAT(node.memory_tech, mcfg.num_memory_controllers, ncfg,
                     node.role == UnifiedConfig::SystemNode::DEVICE ? deviceBanksPerController(config, mcfg.num_memory_controllers) : -1);   // 1.11.96
@@ -22563,9 +22587,9 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                 mem_power_total += reportSharedMemoryArrayEnergy(node.memory_tech, cls,
                                               r_host,                             // 1.11.89: host MC's own
                                               config.mem_power_down,  // 1.11.45: split flag (1.11.41)
-                                              config.dram_device_width,
+                                              std::string(),   // (unreleased): the default width, as the area above; was the device's
                                               wall_seconds,
-                                              effectiveDramBanks(node.memory_tech, config, false),
+                                              effectiveDramBanks(node.memory_tech, config, false, hostDdr5Grade(node, config)),
                                               std::max(1, node.mem_ranks),   // 1.11.94: the host memory's own population; (1.14.27)
                                               host_ch,
                                               config.termination_pj_per_bit,   // 1.11.63
@@ -31746,9 +31770,14 @@ int main(int argc, char** argv) {
                          "CUSTOM tier tree, which routes by TABLE. Remove noc.routing." << std::endl;
             return 1;
         }
-        if (config.noc_topology == "TORUS_2D" && rt == "TABLE") {
-            std::cerr << "Error: noc.routing TABLE on TORUS_2D deadlocks (random shortest-hop choice defeats the dateline "
-                         "classes); use DOR, the default." << std::endl;
+        /* (unreleased): CUSTOM, NCA and DIRECT route by the same table lookup as TABLE
+         * (RoutingUnit::outportComputeCustom/NCA/Direct call lookupRoutingTable), so they
+         * deadlock on the torus as TABLE does; only TABLE used to be refused. */
+        const bool table_routed = (rt == "TABLE" || rt == "CUSTOM" || rt == "NCA" || rt == "DIRECT");
+        if (config.noc_topology == "TORUS_2D" && table_routed) {
+            std::cerr << "Error: noc.routing " << rt << " on TORUS_2D deadlocks: it routes by the shortest-path table, "
+                         "whose next hops ignore the dateline classes that keep the wrap rings deadlock-free; "
+                         "use DOR, the default." << std::endl;
             return 1;
         }
     }
@@ -32299,6 +32328,13 @@ int main(int argc, char** argv) {
 
         // (1.12.233): the synthetic network follows the detailed rule: full-rate buffers unless noc.buffers_per_vc is given
         zsim_synthetic_traffic_buffers_rtt(!config.noc_buffers_user_set);
+        /* (unreleased): a CUSTOM network, a DRAM device's tier tree included, is built from its file; the call below used
+         * to drop the file, and Garnet warned and measured a 2-D mesh in its place. */
+        if (topo_str == "CUSTOM" && config.noc_topology_file.empty()) {
+            std::cerr << "[config] FATAL: noc.topology: CUSTOM needs noc.topology_file" << std::endl;
+            return 2;
+        }
+        zsim_synthetic_traffic_topology_file(topo_str == "CUSTOM" ? config.noc_topology_file.c_str() : "");
 
         // Lambda: run one synthetic test and optionally compute NoC power
         auto runOneSynthetic = [&](double rate) -> int {
@@ -32427,11 +32463,18 @@ int main(int argc, char** argv) {
                  * router crossed; the exec path feeds router flit traversals since 1.11.92.
                  * The synthetic probe now feeds the same measured counter, not delivered packets. */
                 nc.total_accesses = result.routerFlitTraversals;
-                // duty_cycle = fraction of peak bandwidth used [0,1]
-                // Peak = N nodes x 1 packet/cycle, so duty = packets / (cycles x N)
-                nc.duty_cycle = (result.totalCycles > 0 && result.numNodes > 0)
-                    ? (double)result.totalPackets / (result.totalCycles * result.numNodes)
-                    : 0.0;
+                /* (unreleased): duty_cycle gates McPAT's NoC clock network and is documented as measured traversals
+                 * over the instance peak. It is now that, as on the exec path's flat level: router flit traversals
+                 * over the cycles of the same post-warmup window x routers x min(input, output) ports (a bus: one
+                 * port). It was delivered packets over cycles x nodes, which leaves out the hops and the flits of
+                 * each packet. */
+                {
+                    const int duty_ports = (nc.type == 0) ? 1 : std::max(1, std::min(nc.input_ports, nc.output_ports));
+                    const uint64_t routers = result.numRouters > 0 ? result.numRouters : result.numNodes;
+                    nc.duty_cycle = (result.windowCycles > 0 && routers > 0)
+                        ? (double)result.routerFlitTraversals / ((double)result.windowCycles * routers * duty_ports)
+                        : 0.0;
+                }
                 /* 1.11.52: the in-memory NoC probe describes the
                  * fabric at the PE's placement, so its die membership is the
                  * family answer applyProcessFamily just computed -- not the

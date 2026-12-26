@@ -3604,6 +3604,9 @@ public:
          * flight at the opening are counted from that point on. 0 when the
          * network was not built. */
         uint64_t routerFlitTraversals = 0;
+        /* (unreleased): the cycles of that window, so a utilisation formed from routerFlitTraversals
+         * divides by the same window (totalCycles includes the warmup). 0 when the window never opened. */
+        uint64_t windowCycles = 0;
     };
 
     /* (1.14.27): synthetic.pattern: schedule. All transfers of a phase start together, cut into data messages; a source with several
@@ -3732,6 +3735,7 @@ public:
         /* 1.11.94: crossbar-traversal baseline for the
          * post-warmup window (see SyntheticResult::routerFlitTraversals). */
         double xbarAtWindowOpen = (warmupPackets <= 0) ? sumRouterXbar_() : -1.0;
+        uint64_t tickAtWindowOpen = 0;   // (unreleased): the window's first cycle
 
         gem5::curTickRef() = 0;
 
@@ -3943,8 +3947,10 @@ public:
 
                         if (warmupDelivered < (uint64_t)warmupPackets) {
                             warmupDelivered++;
-                            if (warmupDelivered == (uint64_t)warmupPackets)
+                            if (warmupDelivered == (uint64_t)warmupPackets) {
                                 xbarAtWindowOpen = sumRouterXbar_();   // 1.11.94
+                                tickAtWindowOpen = gem5::curTickRef();   // (unreleased)
+                            }
                         } else {
                             delivered++;
                             totalLat += lat;
@@ -4006,6 +4012,8 @@ public:
         if (xbarAtWindowOpen >= 0.0) {   // 1.11.94: window opened
             double d = sumRouterXbar_() - xbarAtWindowOpen;
             result.routerFlitTraversals = d > 0.0 ? (uint64_t)(d + 0.5) : 0;
+            const uint64_t now = gem5::curTickRef();
+            result.windowCycles = now > tickAtWindowOpen ? now - tickAtWindowOpen : 0;   // (unreleased)
         }
 
         info("[SyntheticTraffic] Results:");

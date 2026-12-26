@@ -1,20 +1,23 @@
-scope: device
 workload:
   binary: benchmarks/classic/binary_search/binary_search
   args: ["--size", "16777216", "--lookups", "1000000"]
-pim:
-  pe:
-    type: alu_core
-    count: 1
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: simple
 simulation:
   max_instructions: 1000000000
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 1
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+      noc:
+        topology: MESH_2D
+        model: analytical

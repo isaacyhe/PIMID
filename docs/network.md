@@ -389,6 +389,14 @@ both given with 0 < min < max (`injection_rate_step` defaults to 0.02).
 `power` (bool) turns power analysis on or off for the synthetic run; absent,
 it follows `power.enabled` and the `--power` / `--no-power` flags.
 
+A `CUSTOM` network is built from its `noc.topology_file`, and a DRAM device's
+network is its tier tree, built from the file the run writes for it; a
+`CUSTOM` network without a file is refused. (Before this was fixed, the
+synthetic run passed no file, and Garnet warned and measured a 2-D mesh
+instead.) The NoC power's duty cycle, which gates McPAT's NoC clock network,
+is the router flit traversals of the post-warmup window over that window's
+cycles x routers x min(input, output) ports, as on an exec run's flat level.
+
 ### Scheduled transfers
 
 `synthetic.pattern: schedule` sends the transfers of a file (`synthetic.schedule_file`) through the detailed network, phase by phase.

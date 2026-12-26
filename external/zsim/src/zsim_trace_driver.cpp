@@ -734,6 +734,17 @@ static void dispatchEvent(const PimidTraceEvent& event) {
         }
         case EVT_ROI_BEGIN:   // 1.11.100
             g_roiDeviceWindow = !g_cosimNoOffload;   // the offload window opens here (co-sim)
+            /* (unreleased): say so in the run's own output, once: the OPEN item of 1.11.100 (11) was recorded in the
+             * change log only, and a replayed co-simulation printed nothing about it. */
+            if (g_hasDevice && g_hasHost && !g_cosimNoOffload) {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    warn("[trace] co-simulation replay: the offload's coherence flush, kernel launch and boundary transfer "
+                         "charges are not replayed (open since 1.11.100); the replay's time and host-side energy are short of "
+                         "them against --method exec");
+                }
+            }
             traceRoiBegin();
             break;
         case EVT_ROI_END: {   // 1.11.100: the statistics freeze here, as at the execution path's roi_end
@@ -1004,6 +1015,12 @@ int zsim_trace_run(const char* cfgPath, const char* tracePath, const char* outpu
     fprintf(stdout, "  Blocks:           %lu decoded from the trace's instruction bytes, %lu synthetic\n", g_decodedBlocks, g_syntheticBlocks);
     fprintf(stdout, "  ROI markers:      %lu begin, %lu end; domain migrations: %lu\n", g_roiBegins, g_roiEnds, g_migrations);
     fprintf(stdout, "  Skipped events:   %lu\n", g_skippedEvents);
+    /* (unreleased): a decoded core records at most 256 loads and 256 stores per block; the rest are dropped, as in
+     * execution. The execution plugin reports the count under its debug checks; the replay never did. */
+    if (g_accessOverflow[0] || g_accessOverflow[1])
+        fprintf(stdout, "  Access bound:     accesses past the 256 recorded per block, dropped: loads %lu in %lu block executions, stores %lu in %lu\n",
+                (unsigned long)g_accessOverflow[0], (unsigned long)g_accessOverflowBlocks[0],
+                (unsigned long)g_accessOverflow[1], (unsigned long)g_accessOverflowBlocks[1]);
     if (g_hierCycles > 0)
         fprintf(stdout, "  Hierarchy cycles: %lu\n", g_hierCycles);
 

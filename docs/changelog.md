@@ -6,6 +6,57 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## Unreleased -- fixes from the recheck of the 1.11.93 review against 1.14.31
+
+The 55 verified critical and high findings of the 1.11.93 repository review were rechecked against 1.14.31: 39 were fixed
+there, 16 were partly fixed. This entry fixes the residuals that do not need a modelling decision; the rest are listed at
+the end, with the reason each one stays. No version number is given here: the release that takes these changes numbers it.
+- **Benchmark configs (all 310 were refused at load).** Every file under `benchmarks/` used the layout retired in 1.12.8
+  (hardware blocks at the left margin, `scope:`), which the loader refuses ("no device: a run needs one system.devices[]
+  entry"); 222 also said `noc.model: simple`, which the loader refuses since 1.11.94; and 214 placed 8 PEs at BANK on an
+  SRAM device of 4 banks (the default `memory.banks`), refused since a bank belongs to at most one PE. All 310 are now in
+  the 1.12.8 shape (`scripts/pimid-migrate-config`; `gen_configs.sh` and `gen_rodinia_classic_configs.sh` write it, and
+  their output equals the migrator's on the old files, byte for byte), say `noc.model: analytical`, and set
+  `memory.banks: 8` where 8 PEs sit at BANK on SRAM, so each PE keeps a bank of its own. All 310 load.
+- **`run_npb.sh`** exits nonzero when a run fails, as the other six runners do; it exited 0 after reporting failures.
+- **Torus routing.** `noc.routing` `CUSTOM`, `NCA` and `DIRECT` on `TORUS_2D` are refused at load, as `TABLE` is since
+  1.11.94: all four route by the same shortest-path table (`RoutingUnit::outportComputeCustom/NCA/Direct` call
+  `lookupRoutingTable`), whose next hops ignore the dateline classes.
+- **Synthetic network.** `--method synthetic` builds a `CUSTOM` network, a DRAM device's tier tree included, from its
+  topology file; the call dropped the file, and Garnet warned and measured a 2-D mesh in its place. A `CUSTOM` network
+  without a file is refused. The NoC power's duty cycle, which gates McPAT's NoC clock network, is now router flit
+  traversals over the same post-warmup window's cycles x routers x min(input, output) ports, as on the exec path's flat
+  level; it was delivered packets over all cycles (warmup included) x nodes.
+- **Router VCs.** Routers are priced with 3 virtual networks x `noc.vcs_per_vnet` VCs per port, the fabric zsim's Garnet
+  builds (`vnet_count = 3`: request, response, data); it was 2 since 1.11.97, two thirds of the VCs the routers hold.
+- **McPAT controller rate override.** `power.mcpat_overrides.mc.peak_transfer_rate` is documented in MT/s; McPAT's field
+  is MB/s (the derived rate is MB/s since 1.11.96). The override is now multiplied by the channel's data bus width / 8
+  (`mc.databus_width` if given); a DDR4-3200 x64 override of 3200 was priced at 3200 MB/s, now 25600. The verbose power
+  report says MB/s and shows the conversion.
+- **Decoupled host memory.** Its energy uses the default device width, as its area does since 1.11.94, and its bank
+  organisation and McPAT controller rate use its own DDR5 grade (`hostDdr5Grade`); they used the device's
+  `memory.dram.device_width` and grade.
+- **SRAM summary.** The `[SRAMModel] Configuration` block prints the organisation CACTI characterises since 1.11.97 (a RAM,
+  one bank per unit) instead of "8-way, 8 banks".
+- **Trace replay.** The replay's summary reports the accesses past the 256 a decoded core records per block (dropped, as in
+  execution, where only the debug checks print them). A co-simulation replay warns, once, that the offload's flush, launch
+  and boundary transfer charges are not replayed (open since 1.11.100 (11); the run said nothing).
+- **Documentation.** [benchmarks.md](benchmarks.md) said an oversized working set falls back to host layout; it is refused
+  (and only the OpenMP `gemv` and `stream_triad` stop when the device buffer cannot be mapped).
+  [yaml_reference.md](yaml_reference.md) and [network.md](network.md) describe the torus refusal, the override's unit and
+  the synthetic network.
+- **Not changed, and why.**
+  - The standalone memory controller's hop (`pim.mc.placement: standalone`) is still priced at twice the network-wide
+    mean latency for every access, its own unit included. Pricing it per pair means choosing a frozen-table rule for the
+    thread-MPI and single-process cuts as the access path did in 1.11.97 and 1.12.237, and it moves every standalone cell.
+  - A system-scope device node still builds one private L2 per PE (`caches = num_cores`) with no count key, while device
+    scope shares one L2 (`cache.l2.count`, default 1). Matching them is a choice of default that moves every co-simulation.
+  - The guest MPI shim still sizes an MPICH builtin from bits 8-15 of the 32 bits it receives; a pointer handle whose low
+    bits match is not refused. The shim is the prebuilt, checksummed guest library: a change rebuilds it for three ISAs.
+  - GDDR6 x8 bandwidth still uses the x16 channel width; whether x8 halves it was not settled against JESD250D.
+  - The last block a core holds when the region ends is not simulated, in replay and in execution alike, which keeps the
+    two equal.
+
 ## 1.14.31 -- Network energy on HBM3 with `noc.link_flits_per_cycle: auto`
 
 Default results are unchanged. Only runs that set `noc.link_flits_per_cycle: auto` are affected, and of these only networks

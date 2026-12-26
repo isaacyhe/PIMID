@@ -48,29 +48,35 @@ write_rodinia() {
     # 1.11.94: noc.model is analytical. The
     # loader accepts only analytical | detailed and refused 'simple' (rc=1),
     # so none of the 40 Rodinia configs could load.
+    # (unreleased): the 1.12.8 shape (every hardware block under system:, scope: retired in 1.12.9) and
+    # memory.banks: 8, a bank for each of the 8 PEs at BANK (an SRAM device has 4 by default); both refused at load.
     cat > "$file" <<EOF
-scope: device
 workload:
   binary: benchmarks/rodinia/${name}/${name}
   args: [${args_yaml}]
   env:
     OMP_NUM_THREADS: "8"
-pim:
-  pe:
-    type: alu_core
-    count: 8
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: analytical
 simulation:
   max_instructions: ${max_instrs}
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+        banks: 8
+      noc:
+        topology: MESH_2D
+        model: analytical
 EOF
 
     COUNT=$((COUNT + 1))
@@ -104,27 +110,31 @@ write_classic() {
         fi
     done
 
+    # (unreleased): the 1.12.8 shape and noc.model analytical, as the Rodinia files above; both were refused at load.
     cat > "$file" <<EOF
-scope: device
 workload:
   binary: benchmarks/classic/${name}/${name}
   args: [${args_yaml}]
-pim:
-  pe:
-    type: alu_core
-    count: 1
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: simple
 simulation:
   max_instructions: ${max_instrs}
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 1
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+      noc:
+        topology: MESH_2D
+        model: analytical
 EOF
 
     COUNT=$((COUNT + 1))

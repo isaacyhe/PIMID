@@ -1592,7 +1592,7 @@ Cove's 512-entry ROB; `in_order_core` issue width defaults to 2, env-tunable via
 | `number_hardware_threads` | int | Hardware threads per core. |
 | `interconnect_projection_type` | int | NoC projection type. |
 | `core.pipeline_duty_cycle` | double | Pipeline duty cycle (0-1). |
-| `mc.peak_transfer_rate` | int | MC peak transfer rate (MT/s). |
+| `mc.peak_transfer_rate` | int | MC peak transfer rate per channel (MT/s). McPAT takes MB/s, so the value is multiplied by the channel's data bus width (`mc.databus_width` if given) / 8. |
 | `mc.databus_width` | int | MC databus width (bits). |
 | `mc.number_ranks` | int | Number of memory ranks. |
 | `noc.<index>.duty_cycle` | double | NoC level duty cycle (the 0-based level index, as the code looks it up; a level word is refused). |
@@ -2621,6 +2621,10 @@ fabric a DRAM device runs the tree.
 | `NCA` | Nearest Common Ancestor (for tree topologies) |
 | `TABLE` | Table-based routing (from file) |
 | `CUSTOM` | User-defined routing |
+
+`DIRECT`, `NCA`, `TABLE` and `CUSTOM` all route by the shortest-path routing table. On `TORUS_2D` they are refused at
+config load, because the table's next hops ignore the dateline classes that keep the wrap rings deadlock-free; the torus
+routes by `DOR`, its default.
 
 ### Placement Levels
 

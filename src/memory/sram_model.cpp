@@ -147,8 +147,9 @@ void SRAMModel::initialize() {
     std::cout << "[SRAMModel] Configuration:" << std::endl;
     std::cout << "  Capacity: " << (sram_config_.capacity / 1024) << " KB" << std::endl;
     std::cout << "  Line Size: " << sram_config_.line_size << " bytes" << std::endl;
-    std::cout << "  Associativity: " << sram_config_.associativity << "-way" << std::endl;
-    std::cout << "  Banks: " << sram_config_.banks << std::endl;
+    /* (unreleased): print the organisation CACTI characterised (1.11.97: a RAM, one bank per unit), not the
+     * associativity and bank fields of sram_config_, which no longer reach it: the summary said 8-way, 8 banks. */
+    std::cout << "  Organization: RAM (no tag array), 1 bank per unit; the device's bank count scales the unit" << std::endl;
     std::cout << "  Ports (RW): " << sram_config_.read_write_ports << std::endl;
     std::cout << "  Technology: " << sram_config_.tech_node_nm << " nm" << std::endl;
     // 1.11.56: nanoseconds, which is what CACTI reported.
@@ -491,7 +492,8 @@ int SRAMModel::l0UnitsPerBank() const {
     /* PIMID's SRAM "bank" is the whole per-bank array CACTI is run on (its
      * bank tier latency is getAccessTime() of that array). CACTI splits that
      * array into `banks` independent banks (this model's configured split,
-     * 8), each of which delivers the full out_w word from one line of mats
+     * 1 since 1.11.97: the array is a RAM characterised one bank per unit;
+     * it was 8), each of which delivers the full out_w word from one line of mats
      * -- so the subbanks below the PIMID bank are CACTI banks x subbanks per
      * CACTI bank. The split itself is a configured input, not a CACTI
      * result; see the 1.11.73 ledger's open item on the SRAM array mode. */

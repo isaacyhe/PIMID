@@ -219,7 +219,7 @@ public:
      * Auto-derived from memory technology or overridden via YAML.
      */
     struct MCTechParams {
-        int peak_transfer_rate = 3200;  // MT/s
+        int peak_transfer_rate = 3200;  // MB/s, McPAT's unit (the YAML override mc.peak_transfer_rate is MT/s)
         int databus_width = 64;         // bits
         int number_ranks = 2;
         int number_mcs = 1;

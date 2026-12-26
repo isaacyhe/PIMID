@@ -40,6 +40,10 @@ int zsim_synthetic_traffic(const char* cfgPath,
 
 static bool s_synth_buffers_rtt = false;   // (1.12.233)
 void zsim_synthetic_traffic_buffers_rtt(bool on) { s_synth_buffers_rtt = on; }
+/* (unreleased): the CUSTOM topology file of the synthetic network. zsim_synthetic_traffic_ex built every
+ * network without it, so a CUSTOM run (a DRAM device's tier tree included) warned and measured a 2-D mesh. */
+static std::string s_synth_topo_file;
+void zsim_synthetic_traffic_topology_file(const char* path) { s_synth_topo_file = path ? path : ""; }
 void zsim_synthetic_traffic_vc_queue(bool on) {   // (1.14.27): noc.vc_reuse: queue
 #ifdef HAVE_GARNET
     gem5::ruby::garnet::g_vcQueue = on;
@@ -62,7 +66,8 @@ int zsim_synthetic_traffic_ex(const char* topology, const char* routing,
                       routerLat, linkLat,
                       true,  // cycle-accurate
                       rout, vcsPerVnet, buffersPerVc,
-                      clockMhz, flitSizeBits);
+                      clockMhz, flitSizeBits,
+                      topo == NoCTopology::CUSTOM ? s_synth_topo_file : std::string());
     net.setDepthPolicy(s_synth_buffers_rtt, nullptr, nullptr);   // (1.12.233)
 
 #ifdef HAVE_GARNET
@@ -72,6 +77,7 @@ int zsim_synthetic_traffic_ex(const char* topology, const char* routing,
     if (outResult) {
         outResult->totalPackets = result.totalPackets;
         outResult->routerFlitTraversals = result.routerFlitTraversals;   // 1.11.94
+        outResult->windowCycles = result.windowCycles;   // (unreleased)
         outResult->totalLatency = result.totalLatency;
         outResult->avgLatency = result.avgLatency;
         outResult->throughput = result.throughput;

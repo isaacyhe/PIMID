@@ -20,6 +20,7 @@ system:
           type: simple
       memory:
         technology: SRAM
+        banks: 8
       noc:
         topology: MESH_2D
         model: analytical

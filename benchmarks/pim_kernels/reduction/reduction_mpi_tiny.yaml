@@ -1,22 +1,26 @@
-scope: device
 workload:
   binary: benchmarks/pim_kernels/reduction/reduction_mpi
   args: ["--size", "1024"]
   type: mpi
   mpi_ranks: 4
-pim:
-  pe:
-    type: alu_core
-    count: 8
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: simple
 simulation:
   max_instructions: 1000000
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+        banks: 8
+      noc:
+        topology: MESH_2D
+        model: analytical

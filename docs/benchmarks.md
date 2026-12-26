@@ -314,8 +314,11 @@ The five kernels of the co-simulation experiment (`stream_triad`, `gemv`,
 data is replicated, and genuinely cross-PE traffic (stencil halos, bfs edge
 scatter) stays remote -- so it pays real network distance, which is the
 point. Coarse/host-shared placements (`CHANNEL`, `LOGIC_DIE`) need no prep
-and run the original path; a working set too large for a PE slot falls back
-to host layout with a note. MPI variants need no prep for rank
+and run the original path. A working set too large for a PE slot is refused at
+data preparation (exit 1), and the message names the largest size that fits; it
+does not fall back to host layout. If the device buffer itself cannot be
+mapped, the OpenMP `gemv` and `stream_triad` stop (exit 1); every other
+variant falls back to host layout with a note. MPI variants need no prep for rank
 locality: each rank touches its own data first, so its pages live in its own
 PE's memory (first-touch placement, [memory.md](memory.md#pe-placement-levels)).
 

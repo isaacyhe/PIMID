@@ -39,3 +39,7 @@ for yaml in "$SCRIPT_DIR"/configs/*.yaml; do
 done
 
 echo "NPB: $PASS pass, $FAIL fail, $SKIP skip"
+
+# (unreleased): exit with failure if any run failed, as the other suite runners do; the script ended on the echo
+# above, so a FAIL still exited 0.
+[ "$FAIL" -eq 0 ]

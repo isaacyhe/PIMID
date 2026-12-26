@@ -1,20 +1,23 @@
-scope: device
 workload:
   binary: benchmarks/parsec/streamcluster/streamcluster
   args: ["--size", "16384", "--threads", "4"]
-pim:
-  pe:
-    type: alu_core
-    count: 4
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: simple
 simulation:
   max_instructions: 100000000
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 4
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+      noc:
+        topology: MESH_2D
+        model: analytical

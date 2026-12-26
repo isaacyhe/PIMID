@@ -50,8 +50,11 @@ emit_yaml() {
     local outfile="${dir}/${fname}"
 
     {
+        # (unreleased): the 1.12.8 shape (every hardware block under system:, scope: retired in 1.12.9), noc.model
+        # analytical (the loader accepts analytical | detailed only) and memory.banks: 8, a bank for each of the 8 PEs
+        # placed at BANK (an SRAM device has 4 banks by default, and a bank belongs to at most one PE). The files this
+        # wrote before were refused at load.
         cat <<EOF
-scope: device
 workload:
   binary: ${BASE}/${name}/${name}${binary_suffix}
   args: [${args_str}]
@@ -70,22 +73,27 @@ EOF
         fi
 
         cat <<EOF
-pim:
-  pe:
-    type: alu_core
-    count: 8
-    frequency_mhz: 1000
-    placement:
-      level: BANK
-  mc:
-    type: simple
-memory:
-  technology: SRAM
-noc:
-  topology: MESH_2D
-  model: simple
 simulation:
   max_instructions: ${max_instrs}
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+          placement:
+            level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: SRAM
+        banks: 8
+      noc:
+        topology: MESH_2D
+        model: analytical
 EOF
     } > "$outfile"
 
