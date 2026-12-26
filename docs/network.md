@@ -569,6 +569,14 @@ A `CUSTOM` topology is read from a text file, one entry per line; `#`
 starts a comment. Ids are 0-based. A DRAM device writes its own file (the
 generated tree above); a hand-written file is used as written.
 
+A file of your own runs on an SRAM, PCM, ReRAM or STT-MRAM device with
+`noc.topology: CUSTOM` and `noc.model: detailed`, and in synthetic mode with a
+schedule. Since 1.14.33 a run that names a file anywhere else stops with a
+message (rc 2): on a DRAM device, whose network is always the generated tree,
+with the analytical model, and with a topology other than `CUSTOM`. So does
+`CUSTOM` without a file on a device that has no generated tree. Earlier
+releases ignored the file in these cases and ran another network.
+
 | Line | Fields | Meaning |
 |------|--------|---------|
 | `routers <N>` | count | The routers, ids `0 .. N-1`. Required. Router 0 is the root when the links form a tree. |

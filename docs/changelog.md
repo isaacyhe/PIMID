@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.33 -- A network file is used or refused
+
+Default results are unchanged. Affected are only configurations that name `noc.topology_file` or `noc.routing_table_file`, or
+`noc.topology: CUSTOM` without a file on an SRAM, PCM, ReRAM or STT-MRAM device.
+- Defect (all releases): a network file was ignored without a message on every DRAM device, with `noc.model: analytical`, and
+  with a topology other than `CUSTOM`. On a DRAM device this was so even for a file that does not exist. The run then used the
+  generated tree or the named topology. `CUSTOM` without a file on the other devices ran as `MESH_2D` with a warning, and
+  `noc.routing_table_file` was never read at all.
+- Data impact: results of such runs are results of the generated tree (DRAM) or of the topology that the run's own log names,
+  not of the file. Runs of `CUSTOM` with a file on SRAM, PCM, ReRAM and STT-MRAM devices with the detailed network did use it.
+- The same defect in synthetic mode: scheduled transfers (`synthetic.pattern: schedule`) with a network file and a DRAM
+  technology ran on the generated tree. They now run on the file's network with every memory technology. Affected are only
+  such runs with a DRAM technology; their log names a file under `/tmp` instead of the one given. The other patterns never
+  used a network file and ran on a mesh; with a file they are now refused.
+- Now all other configurations stop with a message that names the key, the reason and what to do (rc 2). The message for a mesh
+  inside a DRAM device no longer advises a network file, which did not work there.
+- Corrections to the entry of 1.14.32: the power of an HBM device falls slightly (it does not rise), and PCM, ReRAM and
+  STT-MRAM devices are also not affected.
+
 ## 1.14.32 -- Wide links of the detailed network carry their full width
 
 New default. It changes results of runs with the detailed network (`noc.model: detailed`, the default) on every DRAM device;

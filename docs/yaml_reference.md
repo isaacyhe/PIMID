@@ -971,8 +971,8 @@ noc:
 | `noc.levels.<level>.kind` | string | unset | (1.14.21): `bus` or `router` for this level; overrides the part record. A `bus` alone turns the shared-bus model on for that level (the timing still comes from the record's `network.levels.<level>.ramulator_level`; a level with none is refused). A level at or below the element's tier stays a router (the controller prices it). |
 | `noc.mpi_pair_window_epochs` | int | `8` | (1.12.237): thread-MPI under `detailed`: a remote access's two messages are priced at their own source-destination pair's mean measured latency over this many of the newest wholly folded epochs (`simulation.det_epoch_phases` phases each); a pair with no sample in the window pays the ladder cost of its distance. At least 1. See network.md, "Thread-MPI per-access pricing". |
 | `noc.fabric_clock_mhz` | double | the fastest inner level clock | (1.12.236): the clock the generated DRAM tree's detailed network runs at, its own clock domain. Default: the fastest inner level clock (subarray, bank, bank group) of the memory's hierarchy. Links cost the analytical hierarchy's per-level fixed latency and router stages one cycle of their level's clock, both converted to fabric cycles and rounded up. Must be above 0. Other topologies and the host network run at the device clock. See network.md, "Fabric clock". |
-| `noc.topology_file` | string | `""` | Path to topology file (required for `CUSTOM` topology). |
-| `noc.routing_table_file` | string | `""` | Path to routing table file (for `TABLE` routing). |
+| `noc.topology_file` | string | `""` | The network's file for `noc.topology: CUSTOM` on an SRAM, PCM, ReRAM or STT-MRAM device with the detailed network, and for `--method synthetic` with a schedule. Since 1.14.33 refused (rc 2) everywhere else: on a DRAM device, whose network is the generated tree, with `noc.model: analytical`, and with another topology. Before, the file was ignored there. See [network.md](network.md#topology-file-noctopology_file). |
+| `noc.routing_table_file` | string | `""` | Refused since 1.14.33 (rc 2). No release read the file: PIMID computes the routes from the network's links and their weights. |
 | `noc.ring_direction` | string | `bidirectional` | `RING` direction: `bidirectional` (`bi`) or `unidirectional` (`uni`), any case. Any other word is refused. |
 | `noc.clock_mhz` | int | unset | Sets the whole device clock (`sys.frequency`), not a separate NoC clock domain: the element, its caches and every fabric that runs at the device clock. The generated DRAM tree's network has its own clock (`noc.fabric_clock_mhz`). Overrides `system.frequency_mhz` and `pim.pe.frequency_mhz`; the run prints a NOTE naming the key it overrode. |
 | `simulation.dram_trace_out` | path | (off) | (1.14.21): write a CSV of every DRAM request (`.gz`: compressed) and a `part.json` beside it; see network.md. The runner allows only a folder under its runs directory. |
@@ -2588,7 +2588,7 @@ with `pim.pe.issue_width: 1` and `pim.pe.branch_predictor: none`.
 | `FAT_TREE` | NCA | Fat-tree (hierarchical) |
 | `BUS` | DIRECT | Shared bus |
 | `H_TREE` | NCA | H-tree (DRAM-style hierarchy) |
-| `CUSTOM` | TABLE | User-defined (requires `topology_file`) |
+| `CUSTOM` | TABLE | On a DRAM device the generated tree; on other devices your own network (requires `noc.topology_file` and the detailed network) |
 
 `noc.topology` accepts every value above for every memory family, in any case,
 with `MESH` as an alias of `MESH_2D`; any other word is refused at load
@@ -2619,7 +2619,7 @@ fabric a DRAM device runs the tree.
 | `SHORTEST` | Shortest-path routing |
 | `DIRECT` | Direct routing (1-hop, for crossbar/bus) |
 | `NCA` | Nearest Common Ancestor (for tree topologies) |
-| `TABLE` | Table-based routing (from file) |
+| `TABLE` | Table-based routing (tables computed from the links and their weights) |
 | `CUSTOM` | User-defined routing |
 
 ### Placement Levels

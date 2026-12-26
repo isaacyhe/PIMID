@@ -4624,8 +4624,9 @@ struct UnifiedConfig {
      * source-destination pair's mean measured latency over this many of the newest wholly folded
      * epochs (simulation.det_epoch_phases phases each). Passed to the simulator as PIMID_MPI_PAIR_WINDOW. */
     int noc_mpi_pair_window_epochs = 8;
-    std::string noc_topology_file;        // required for CUSTOM topology
-    std::string noc_routing_table_file;   // optional for TABLE routing
+    std::string noc_topology_file;        // the network of topology CUSTOM on a device without a generated tree
+    bool noc_topology_file_generated = false;   // (1.14.33): the file is the tree PIMID wrote for this run, not a user's
+    std::string noc_routing_table_file;   // (1.14.33): refused, nothing ever read it
     int noc_control_msg_bits;             // 0 = default (64 bits)
     int noc_data_msg_bits;                // 0 = default: cache_line_size x 8 + noc_header_bits (576 for 64 B lines)
     int noc_header_bits = 64;             // 1.11.94: the data-message header, noc.header_bits
@@ -10440,6 +10441,43 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         const bool nvm_tree = !is_dram && config.hierarchy_enabled && config.nvm_die &&
             (tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM") &&
             (!config.noc_topology_user_set || config.noc_topology == "H_TREE");
+        /* (1.14.33): a network file is used or refused. It was replaced by the generated tree (DRAM), or not read at all (the
+         * analytical model, a topology other than CUSTOM), without a message. Synthetic traffic builds its own network. */
+        if (!config.noc_routing_table_file.empty()) {
+            std::cerr << "[config] FATAL: noc.routing_table_file = " << config.noc_routing_table_file << ": PIMID does not read a "
+                         "routing table; it computes the routes from the network's links and their weights. Remove the key; in a "
+                         "noc.topology_file the link weights choose the routes." << std::endl;
+            std::exit(2);
+        }
+        if (config.method == "synthetic" && !config.noc_topology_file.empty() && !config.noc_topology_file_generated &&
+            config.noc_topology != "CUSTOM") {
+            std::cerr << "[config] FATAL: noc.topology_file = " << config.noc_topology_file << ": the file is used with "
+                         "noc.topology: CUSTOM only. Set noc.topology: CUSTOM, or remove the file." << std::endl;
+            std::exit(2);
+        }
+        if (config.method != "synthetic") {
+            const bool user_file = !config.noc_topology_file.empty() && !config.noc_topology_file_generated;
+            const bool custom = config.noc_topology == "CUSTOM";
+            std::string why;
+            if (is_dram || nvm_tree) {
+                if (user_file) why = "the network inside this " + tech + " device is the tree PIMID builds from the memory's "
+                    "organisation, so the file would not be used. " + std::string(is_dram ? "Remove the key; noc.levels.<level> sets the tree's "
+                    "links and routers" : "Set noc.topology: CUSTOM with noc.model: detailed to run the file's network, or remove the key");
+            } else if (!config.noc_cycle_accurate) {
+                if (user_file || custom) why = "only the detailed network (noc.model: detailed) runs a network given as a file. Set it, "
+                    "or remove noc.topology_file and name another noc.topology";
+            } else if (user_file && !custom) {
+                why = "the file is used with noc.topology: CUSTOM only, and this run's topology is " + config.noc_topology +
+                    ". Set noc.topology: CUSTOM, or remove the file";
+            } else if (custom && !user_file) {
+                why = "noc.topology: CUSTOM on a " + tech + " device needs the network's file. Name it, or name another noc.topology";
+            }
+            if (!why.empty()) {
+                std::cerr << "[config] FATAL: noc.topology_file" << (user_file ? " = " + config.noc_topology_file : std::string(" is not set"))
+                          << ": " << why << "." << std::endl;
+                std::exit(2);
+            }
+        }
         if (nvm_tree && !config.route_all_accesses) config.local_bus_cycles = 1;   // an access inside the slot crosses the group's local bus
         else if (!is_dram && !nvm_tree) {
             if (config.write_buffer_user_set && config.nvm_die) {   // (1.12.266)
@@ -10690,7 +10728,10 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                 (tech == "DDR3" || tech == "DDR4" || tech == "DDR5" ||
                  tech == "LPDDR5" || tech == "GDDR6" ||
                  tech == "HBM2" || tech == "HBM3" || nvm_tree);
-            if (detailed_dram) {
+            /* (1.14.33): synthetic traffic runs on the network the user gives; no memory is simulated, so no tree replaces it */
+            const bool synthetic_user_net = config.method == "synthetic" && config.noc_topology == "CUSTOM" &&
+                !config.noc_topology_file.empty() && !config.noc_topology_file_generated;
+            if (detailed_dram && !synthetic_user_net) {
                 // Filename carries the tech, PE count (topology widths depend on
                 // it via min(pes,N) concurrency) and PID, so concurrent runs and
                 // different-PE sweeps never clobber each other's topology file.
@@ -10740,7 +10781,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                 }
                 if (dramHTreeBuilder(tech, topo_path, config)) {
                     config.noc_topology = "CUSTOM";
-                    config.noc_topology_file = topo_path;
+                    config.noc_topology_file = topo_path; config.noc_topology_file_generated = true;
                     // The CUSTOM DRAM tree is routed by TreeRouter (up*/down*
                     // VC-class separation, external/garnet/src/TreeRouter.{hh,cc}),
                     // provably deadlock-free with as few as 2 VCs/vnet (1 UP +
@@ -10952,8 +10993,9 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                              "energy via McPAT as for the tree); until then the "
                              "request is refused, not replaced. Remove noc.topology "
                              "to take the tree; to model a logic-die mesh, place "
-                             "the elements at LOGIC_DIE; to supply your own fabric, "
-                             "set noc.topology to CUSTOM with a topology file.\n";
+                             "the elements at LOGIC_DIE. A network of your own "
+                             "(noc.topology: CUSTOM with noc.topology_file) runs on "
+                             "SRAM, PCM, ReRAM and STT-MRAM devices.\n";
                 std::exit(2);
             }
         }
@@ -32249,6 +32291,11 @@ int main(int argc, char** argv) {
         if ((pattern == 9) != !scheduleFile.empty()) {
             std::cerr << "[config] FATAL: synthetic.pattern: schedule and synthetic.schedule_file go together; only "
                       << (pattern == 9 ? "the pattern" : "the file") << " is given" << std::endl;
+            return 2;
+        }
+        if (pattern != 9 && !config.noc_topology_file.empty() && !config.noc_topology_file_generated) {   // (1.14.33)
+            std::cerr << "[config] FATAL: noc.topology_file = " << config.noc_topology_file << ": in synthetic mode only "
+                         "synthetic.pattern: schedule runs a network given as a file. Set that pattern, or remove the file." << std::endl;
             return 2;
         }
         zsim_synthetic_traffic_vc_queue(config.noc_vc_queue);   // (1.14.27): this mode used to drop noc.vc_reuse without a word
