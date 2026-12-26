@@ -4594,7 +4594,7 @@ struct UnifiedConfig {
     int noc_bus_run_lines = 15;      // (1.14.27): the lines a critical direction may start before the other may again
     bool noc_det_bus_data_first = true;   // (1.14.25): a detailed bus grants data bursts first; a flit that starts none does not take its cycle (false: as 1.14.24)
     std::string noc_det_bus_lane_state = "last_burst";   // (1.14.27): a detailed bus lane's state: last_burst (default, only the last burst, as 1.14.26), calendar (bursts on the simulated axis, fills earlier holes), or path (end-to-end bus path reservation)
-    std::string noc_link_flits_per_cycle = "1";          // 1 (default, one flit per cycle per link) or auto (floor(link width / flit width) flits per cycle on wide links)
+    std::string noc_link_flits_per_cycle = "auto";       // auto (default since 1.14.32: floor(link width / flit width) flits per cycle on wide links) or 1 (one flit per cycle per link)
     bool noc_det_old[3] = {false, false, false};   // (1.14.24): the detailed model's load pricing as 1.14.23: integrated backlog, late load in the next epoch, unpriced start
     /* (1.14.23): the chips a line spreads over in lock step on a level inside the chip: at a placement above the chip on a
      * standard with ranks of several chips (DDR3, DDR4, DDR5, LPDDR5), a PE's line moves rank-wide, each chip its share;
@@ -26710,11 +26710,11 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
             config.noc_link_flits_per_cycle = yamlStringReq(root["noc"]["link_flits_per_cycle"], sc.pfx + "noc.link_flits_per_cycle");
             if (config.noc_link_flits_per_cycle != "auto" && config.noc_link_flits_per_cycle != "1") {
                 std::cerr << "Error: " << sc.pfx << "noc.link_flits_per_cycle = '" << config.noc_link_flits_per_cycle
-                          << "'; 1 (default) or auto." << std::endl;
+                          << "'; auto (default) or 1." << std::endl;
                 return 1;
             }
-            if (config.noc_link_flits_per_cycle == "auto")
-                std::cout << "[config] NOTE: noc.link_flits_per_cycle = auto: links wider than a flit pass floor(link width / flit width) flits per tick" << std::endl;
+            if (config.noc_link_flits_per_cycle == "1")
+                std::cout << "[config] NOTE: noc.link_flits_per_cycle = 1: every link passes one flit per tick whatever its width (the default before 1.14.32)" << std::endl;
         }
         if (root["noc"]["bus_wait_update"]) {   // (1.14.27): phase (default) | traffic
             const std::string wu = yamlString(root["noc"]["bus_wait_update"], "phase", sc.pfx + "noc.bus_wait_update");

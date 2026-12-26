@@ -6,6 +6,32 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.32 -- Wide links of the detailed network carry their full width
+
+New default. It changes results of runs with the detailed network (`noc.model: detailed`, the default) on every DRAM device;
+the value in brackets gives the previous behaviour.
+- `noc.link_flits_per_cycle: auto` [`1`]. Before, every link passed one flit per cycle whatever its width: a 512-bit rank link
+  moved no more than a 64-bit chip link, and a link narrower than the source's moved more than its width. Now a flit is as
+  wide as the narrowest link, and a link passes `floor(link width / flit width)` flits per cycle. The setting exists since
+  1.14.27; no new option comes with this release. Set `1` to compare with results of 1.14.31 and earlier.
+- Run times, measured against `1`:
+  - DDR4 with every rank of a channel loaded (bus benchmark): 23 to 29 % shorter (8.0 before, 11.4 GB/s now, of 19.2).
+  - DDR5, the same benchmark: up to 5.5 % longer. Lines now reach the next shared bus out of its schedule more often; known,
+    not fixed yet.
+  - HBM2 and HBM3 programs: 0 to 2.6 % longer (graph search on HBM3 the most). Their rank and channel links are 64 bits wide
+    and passed 128 bits per cycle before.
+  - Programs on DDR3, DDR4, DDR5, GDDR6 and LPDDR5 with one rank in use: unchanged or within 0.2 %. With two ranks or two
+    channels: within 0.7 %.
+  - Co-simulation: almost all runs unchanged, the largest difference 1.8 %. Programs that exchange messages: no change above
+    their own scatter.
+- Power and area: the buffers behind wide links are deeper and are priced as built. The device's power rises by 0 to 1.6 % and
+  the area of its logic by 0 to 1.8 % (DDR5 the most). In the DDR4 benchmark above power rises by 38 % because the same work
+  takes less time; its energy falls by 3 %.
+- Not affected: `noc.model: analytical`, SRAM devices, flat networks (`MESH_2D`, `RING` and the others), and a topology
+  file of your own, which keeps one flit per cycle unless it says `linkrate auto`.
+- With an explicit `noc.buffers_per_vc` the buffers keep the given depth, also behind wide links. On HBM3 with a depth of 4, a
+  vector benchmark ran 3.4 % longer than before.
+
 ## 1.14.31 -- Network energy on HBM3 with `noc.link_flits_per_cycle: auto`
 
 Default results are unchanged. Only runs that set `noc.link_flits_per_cycle: auto` are affected, and of these only networks
