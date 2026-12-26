@@ -45,6 +45,25 @@ the end, with the reason each one stays. No version number is given here: the re
   (and only the OpenMP `gemv` and `stream_triad` stop when the device buffer cannot be mapped).
   [yaml_reference.md](yaml_reference.md) and [network.md](network.md) describe the torus refusal, the override's unit and
   the synthetic network.
+- **Data impact.** Measured against 1.14.31 built from the same tree, with the patched QEMU 11.1.2 but without the pinned
+  guest sysroot (the guest ran on the build host's libraries), so the absolute values are this host's; the differences
+  are the fixes'. No run's timing changed.
+  - Router VCs, every run with a priced network: `examples/tech_DDR4.yaml` NoC 0.786 -> 1.112 mW (+41 %; the clock
+    network's dynamic 0.248 -> 0.502 mW, leakage 0.539 -> 0.610 mW), total power +0.35 %, area +0.016 %;
+    `examples/cosim/host_device_basic.yaml`: device NoC 1.04 -> 1.66 mW, device area 5.34 -> 5.36 mm^2.
+  - Synthetic: the README example (`examples/topo_MESH_2D.yaml`) runs the same packets in the same cycles; NoC dynamic
+    0.0461 -> 0.0464 W (the duty). Its DDR4 device with `noc.model: detailed` and no topology line measured a 4-router
+    mesh (27,479 cycles, mean latency 25.4 cycles, 0.044 W); it now measures its 10-router tier tree (13 endpoints),
+    which saturates at the default injection rate of 0.1 (209,662 cycles, mean latency 106,449 cycles, 0.130 W).
+  - The controller rate override, `mc.peak_transfer_rate: 3200` on DDR4 x64: 3200 -> 25600 MB/s.
+  - Decoupled host memory: unchanged unless the device sets `memory.dram.device_width` (or a DDR5 grade other than the
+    host's). `examples/cosim/host_memory_device_addressed.yaml` with the device at x16: the host DDR5 was priced as x16
+    (4 chips per rank, 32 banks); it is the default x8 (8 chips, 64 banks): background 272.7 -> 545.5 mW, the host's
+    controller 64.1 -> 102.0 mW.
+  - Benchmark configs: 310 of 310 load (0 before). With the benchmarks built, a serial, OpenMP or MPI config of every
+    suite runs to its ROI end (pim_kernels, rodinia, classic, npb, parsec, splash3, babelstream). Three tiny tiers,
+    `stream_triad_omp_tiny`, `gemv_mpi_tiny` and `hash_map_tiny_lookup`, reach `simulation.max_instructions` (1,000,000)
+    before their ROI and are refused; this was not checked with the pinned sysroot, and the caps are unchanged.
 - **Not changed, and why.**
   - The standalone memory controller's hop (`pim.mc.placement: standalone`) is still priced at twice the network-wide
     mean latency for every access, its own unit included. Pricing it per pair means choosing a frozen-table rule for the
