@@ -1115,6 +1115,13 @@ static void wakeSyncOnFutexReturn(uint32_t tid, int64_t ret) {
     if (wakeStampGet(w, c, &org, &rc, &rg)) { if (c > g_wakeSyncTo[tid]) { g_wakeSyncTo[tid] = c; g_wakeSyncOrg[tid] = org; g_wakeSyncCid[tid] = rc; g_wakeSyncGen[tid] = rg; } }
     else g_wakeMissN.fetch_add(1, std::memory_order_relaxed);
 }
+/* (1.14.37) a core moved forward to another's release: the replays note the wait (DramEpochReplay::heldEnd) */
+static void noteCoreWait(uint32_t cid, uint64_t sk) {
+    if (!sk) return;
+    if (zinfo->dramReplay) zinfo->dramReplay->noteWait(cid, sk);
+    if (zinfo->hostDramReplay && zinfo->hostDramReplay != zinfo->dramReplay) zinfo->hostDramReplay->noteWait(cid, sk);
+}
+
 static void wakeSyncApply(uint32_t tid, uint32_t cid) {
     if (tid < MAX_THREADS && g_clkSyncTo[tid]) {   // 1.12.21: an in-order / OOO waiter takes its waker's clock and origin
         const uint64_t t = g_clkSyncTo[tid];
@@ -1124,6 +1131,7 @@ static void wakeSyncApply(uint32_t tid, uint32_t cid) {
         g_clkSyncTo[tid] = 0;
         if (cid < zinfo->numCores && zinfo->cores[cid] && !zinfo->cores[cid]->wakeStampable() && zinfo->cores[cid]->lockClockDomain() == 1) {
             const uint64_t sk = zinfo->cores[cid]->syncToWaker(zinfo->cores[cid]->pimidClkIn(t));   // (1.12.288): a global-axis release (core.h)
+            noteCoreWait(cid, sk);
             if (sk) { g_wakeSyncN.fetch_add(1, std::memory_order_relaxed); g_wakeSyncSkip.fetch_add(sk, std::memory_order_relaxed); }
             if (sk && g_spCut && zinfo->hierarchy.mpiNocBaselined) PEMemoryInterface::clkAdoptRel(cid, rel);
         }
@@ -1133,6 +1141,7 @@ static void wakeSyncApply(uint32_t tid, uint32_t cid) {
     g_wakeSyncTo[tid] = 0;
     if (cid >= zinfo->numCores || !zinfo->cores[cid] || !zinfo->cores[cid]->wakeStampable()) return;
     const uint64_t sk = zinfo->cores[cid]->syncToWaker(t);
+    noteCoreWait(cid, sk);
     if (sk) { g_wakeSyncN.fetch_add(1, std::memory_order_relaxed); g_wakeSyncSkip.fetch_add(sk, std::memory_order_relaxed); }
     uint64_t org = g_wakeSyncOrg[tid];
     if (g_wakeSyncGen[tid] != g_spOrgGen.load(std::memory_order_relaxed) && g_wakeSyncCid[tid] < zinfo->numCores)
@@ -1218,7 +1227,7 @@ static inline Core* lockCoreOf(uint32_t tid) {
     return zinfo->cores[cid];
 }
 static void lockSyncApply(Core* c, uint64_t t, uint32_t cid = ~0u, uint64_t org = 0, uint64_t rel = 0) {
-    const uint64_t sk = c->syncToLock(c->pimidClkIn(t));   // (1.12.288): a global-axis release (core.h)
+    const uint64_t sk = c->syncToLock(c->pimidClkIn(t)); noteCoreWait(cid, sk);   // (1.12.288): a global-axis release (core.h)
     if (sk) { g_lockSyncN.fetch_add(1, std::memory_order_relaxed); g_lockSyncSkip.fetch_add(sk, std::memory_order_relaxed); }
     if (sk && g_spCut && cid != ~0u && zinfo->hierarchy.mpiNocBaselined) {
         if (c->lockClockDomain() == 1) PEMemoryInterface::clkAdoptRel(cid, rel);   // 1.12.21: an in-order / OOO acquirer

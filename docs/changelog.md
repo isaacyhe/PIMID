@@ -6,6 +6,19 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.37 -- Time spent waiting for others is not a core's own time
+
+Default results change: some runs get shorter, none gets longer.
+- Defect (all releases with the closed-loop memory replay): at the end of the timed region a core ends no earlier than its last
+  memory access, plus the core's own time after it. The time it had waited for others at a barrier or a lock was counted as its
+  own. If that access was late, its whole lateness was added after the wait, although the wait had long taken it up.
+- It shows when one element finishes early, its last accesses were served late, and it then waits long for the others: for
+  example many elements that all use data in one element's bank.
+- Data impact, against 1.14.36 at default settings, 753 test runs: 114 change, none gets longer.
+  - 512 elements that share the data in one bank of a two-channel DDR4 device: triad 19 to 31 % shorter, GEMV 3 to 19 %;
+  - every other run at most 0.33 % shorter.
+- Now the lateness is first taken up by the time the core waited after that access.
+
 ## 1.14.36 -- DDR5: a channel is 32 bits wide everywhere
 
 Default results change for DDR5 memories. No other memory technology is affected.

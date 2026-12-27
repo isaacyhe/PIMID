@@ -175,6 +175,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
     futex_init(&lock_);
     pool_.reset(new std::atomic<int64_t>[kRecCores]()); used_.reset(new std::atomic<int64_t>[kRecCores]());   // (1.12.189)
     ovA_.reset(new std::atomic<double>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) ovA_[k].store(1.0);
+    waitTot_.reset(new std::atomic<uint64_t>[kRecCores]); waitAtRec_.reset(new std::atomic<uint64_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) { waitTot_[k].store(0); waitAtRec_[k].store(0); }
     syncP_.reset(new std::atomic<uint8_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) syncP_[k].store(0);   // (1.12.189)
     seqA_.reset(new uint64_t[kRecCores]()); maxS_.reset(new uint64_t[kRecCores]());   // (1.12.216): see settleMark
     hostOnly_ = hostOnly;   // 1.12.18
@@ -1311,6 +1312,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
             k.inst = this; k.ent[t_pfTag] = PfEnt();
         }
     }
+    if (rc.hold && rc.core < kRecCores && waitTot_ && roiMarked_ && !runEndMarked_) waitAtRec_[rc.core].store(waitTot_[rc.core].load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (rc.core < kRecCores && syncP_ && syncP_[rc.core].exchange(0, std::memory_order_relaxed)) rc.sync = 1;   // (1.12.189)
     if (rc.core < kRecCores && seqA_) {   // (1.12.216): see settleMark
         rc.seq = ++seqA_[rc.core]; t_lastSeqV = rc.seq;
@@ -3891,6 +3893,12 @@ bool DramEpochReplay::heldEnd(uint32_t core, uint64_t end, double& out) {
         const bool waited = core < kRecCores && syncP_ && syncP_[core].load(std::memory_order_relaxed);
         const double pend = runEndMarked_ ? (double)k.pendAtEnd : (double)k.pendDly;
         out = ((double)k.roiDoneT - t0) / tpr + ((waited || k.ooo) ? 0.0 : std::max(0.0, (double)end - k.roiChgEndS - pend));
+        /* (1.14.37): the time since that access is the core's own only where it did not wait for others: a barrier or a lock reached too early
+         * by the access's lateness was only waited at for less long */
+        if (out > (double)end && core < kRecCores && waitTot_) {
+            const uint64_t w0 = waitAtRec_[core].load(std::memory_order_relaxed), w1 = waitTot_[core].load(std::memory_order_relaxed);
+            if (w1 > w0) out = (double)end + std::max(0.0, out - (double)end - (double)(w1 - w0));
+        }
         ok = true;
     }
     futex_unlock(&lock_);

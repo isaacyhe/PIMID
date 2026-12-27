@@ -373,6 +373,7 @@ class DramEpochReplay {
     void markRunEnd();
     void settleFinal();
     double owedEnd(uint32_t core, bool both = false);
+    void noteWait(uint32_t core, uint64_t cycles) { if (waitTot_ && core < kRecCores) waitTot_[core].fetch_add(cycles, std::memory_order_relaxed); }   // the core waited that long for another
     bool heldEnd(uint32_t core, uint64_t end, double& out);   // (1.12.189): a core's end by its last ROI access it waited for
     /* (1.12.189) the charge of the access this thread recorded last: `lat` (the replay's price, or with boot the
      * analytical service's, which the record then carries), less the refund the core has available; unchanged when
@@ -634,6 +635,9 @@ class DramEpochReplay {
     static constexpr uint32_t kRecCores = 4096;
     std::unique_ptr<std::atomic<int64_t>[]> pool_, used_;   // per core: refund available (charge cycles); refunds taken (its time, 1/1024 cycles)
     std::unique_ptr<std::atomic<double>[]> ovA_;              // per core: ovC, for the refund at the access
+    /* (1.14.37) per core: the cycles it waited for others so far (moved forward to a waker's or a lock's release), and that count at its last access of
+     * the region it waited for: a wait after the access takes up its lateness (heldEnd) */
+    std::unique_ptr<std::atomic<uint64_t>[]> waitTot_, waitAtRec_;
     std::unique_ptr<std::atomic<uint8_t>[]> syncP_;           // (1.12.189) per core: synchronized since its last record
     bool clOn() const;
     CoreCL* clCore(uint32_t core);
