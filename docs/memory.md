@@ -296,6 +296,9 @@ that mostly reads runs slower there than on STT_MRAM; in the default 64 KB banks
 **Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET and SOT_MRAM, NVSim tries every way to divide a bank into subarrays, and the one with the least
 read energy is taken, whatever its speed. Faster layouts exist at nearly the same energy; most of them leak several times more. In banks well above the default
 64 KB the read time therefore depends strongly on this rule (RERAM: 5.1 ns at 64 KB, 27 ns at 1 MB). Compare memories at the same bank size.
+**Known limit: column-select lines.** Where a layout has column switches, their select lines are loaded too lightly, so some reads are priced too short. With the load of the switches as the
+model builds them, a 64-byte read takes: PCM, 64 KB bank (the default) 67 ns, not 53; SOT_MRAM, 1 MB bank 15 ns, not 7.3. An 8-byte read of a 64 KB bank takes 3.0 ns, not 2.2 (STT_MRAM) or
+2.0 (SOT_MRAM). The 64-byte reads of 64 KB STT_MRAM and SOT_MRAM banks have no switches and are right; RERAM and FEFET reads did not change in the banks tested (64 KB and 1 MB).
 
 **Where an element's data lives on SRAM/NVM.** A page belongs to the element that touches it first
 (first-touch placement), and on SRAM and NVM an element owns several banks (fig2: 256 banks of 64 KB, 16

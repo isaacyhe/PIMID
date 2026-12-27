@@ -3787,6 +3787,7 @@ static void recExtendRunTime() {
              dc, devStart, hostOwed, hostPast);
     if (signedEnd && best && best < run) {   // (1.14.27)
         zinfo->roiWall.mpiEnd = best;
+        zinfo->roiWall.given = run - best;   // (1.14.42)
         info("[roi] run time lowered by what the closed-loop replay gives back: %lu -> %lu cycles (core %d: its end %lu %+.0f; %u core(s) with a balance)",
              (unsigned long)run, (unsigned long)best, bestCore, (unsigned long)g_rtEnd[bestCore], bestOwed, n);
     } else if (best > run) {

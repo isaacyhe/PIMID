@@ -2312,6 +2312,7 @@ struct ZSimParsedOutput {
     uint64_t roi_wall_cycles = 0;
     uint64_t roi_wall_source = 0;
     uint64_t roi_wall_balance = 0;   // (1.12.189): the cycles of roi_wall_cycles that are the DRAM balance no barrier applied
+    uint64_t roi_wall_given = 0;     // (1.14.42): the cycles the closed-loop replay gave back: roi_wall_cycles is without them, the cores' busy cycles are not
     bool roi_wall_present = false;
     /* 1.11.51 (E17): the devMC inter-access gap histogram, read back from
      * the stats stream (log2-cycle buckets, counts + cycles, ROI span).
@@ -3130,6 +3131,7 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
                 else if (key == "roiWallCycles") { out.roi_wall_cycles = val; out.roi_wall_present = true; }   // 1.12.18
                 else if (key == "roiWallSource") { out.roi_wall_source = val; }
                 else if (key == "roiWallBalanceCycles") { out.roi_wall_balance = val; }   // (1.12.189)
+                else if (key == "roiWallGivenCycles") { out.roi_wall_given = val; }   // (1.14.42)
                 else if (key == "pgDevMCGapSpan") { out.devmc_gap_span = val; }
                 else if (key.rfind("pgDevMCGapCnt_", 0) == 0) {
                     int b = std::atoi(key.c_str() + 14);
@@ -3469,7 +3471,8 @@ static ZSimParsedOutput parseZSimOutputFile(const std::string& path) {
  * the run time itself (roiWallCycles), which the busiest tree link's service time (1.12.171) and a PE's waits can
  * put above the busy max. Without a closed stamp: the busy max, said so. `src` names which. */
 static uint64_t runWindowCycles(const ZSimParsedOutput& z, std::string* src) {
-    const uint64_t busy = z.max_core_cycles;
+    /* (1.14.42): a core's busy cycles end where it recorded its end; what the closed-loop replay gave back since is not run time */
+    const uint64_t busy = z.max_core_cycles > z.roi_wall_given ? z.max_core_cycles - z.roi_wall_given : 0;
     uint64_t w = busy;
     std::ostringstream o;
     if (z.roi_wall_source == 1 && z.roi_wall_cycles > 0) {
@@ -20473,6 +20476,8 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
             (node.role == UnifiedConfig::SystemNode::HOST)
                 ? zsim_stats.host_wall_cycles : zsim_stats.dev_wall_cycles;
         if (node_wall == 0) continue;
+        if (zsim_stats.roi_wall_given && (node.role != UnifiedConfig::SystemNode::HOST || zsim_stats.dev_wall_cycles == 0))   // (1.14.42): see runWindowCycles; the run time's clock is the device's, the host's without one
+            node_wall = node_wall > zsim_stats.roi_wall_given ? node_wall - zsim_stats.roi_wall_given : 1;
         if (roi_wall_stamped && !(os_mode && global_mhz > 0)) node_wall = std::max(node_wall, zsim_stats.roi_wall_cycles);
         /* 1.12.189: device ranks keep their per-PE window, raised by the DRAM balance no
          * barrier applied (roiWallCycles carries it on the other sources) */

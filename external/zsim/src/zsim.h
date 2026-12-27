@@ -745,6 +745,7 @@ struct GlobSimInfo {
         uint64_t mpiEnd = 0;                     // source 2 and 3, ROI-relative cycles
         uint32_t mpiEndFreqMHz = 0;              // 1.12.18: the clock mpiEnd is counted in (the rank cores'); 0 = the device's
         uint64_t balance = 0;                    // (1.12.189): cycles the DRAM balance no barrier applied added to mpiEnd
+        uint64_t given = 0;                      // (1.14.42): cycles the closed-loop replay gave back: mpiEnd lies this far before the cores' recorded end
         uint64_t cycles() const {
             if (!ended) return 0;
             if (source == 2 || source == 3) return mpiEnd;   // 1.12.18: 3 = single-process cut

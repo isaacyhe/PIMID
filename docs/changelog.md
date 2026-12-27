@@ -6,6 +6,19 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.42 -- The summary's run time leaves out the cycles the closed loop gives back
+
+The `Run time:` line and the power numbers change slightly in some runs with the detailed network. The simulated run itself (`roiWallCycles`, the `[roi] run time` lines) does not change.
+- At the end of a run the closed-loop replay can find that the memory answered earlier than assumed, and lowers the run time (`[roi] run time lowered by ...`). The `Run time:` line of the summary
+  and the time over which power is averaged still held the cycles given back. Now they do not.
+- 20 of 541 program runs change: the `Run time:` line by -0.94 to 0.00 %, the energy by -0.15 to 0.00 %, and the average power, taken over a shorter time, by 0.00 to +0.27 %. Runs without
+  the message "run time lowered by" do not change.
+- New counter in the statistics: `roiWallGivenCycles`, the cycles given back.
+- Affected releases: 1.14.27 to 1.14.41.
+- Known limit, not changed here: the column-select lines of the non-volatile arrays are loaded too lightly, which makes some PCM, SOT_MRAM and STT_MRAM reads too short (docs/memory.md). The
+  7.3 ns read of a 1 MB SOT_MRAM bank and the `nvm_lookup` result given under 1.14.41 are affected. Reads and writes of SOT_MRAM share one set of column switches; 1.14.41 gave them separate
+  select lines.
+
 ## 1.14.41 -- SOT-MRAM, a fifth non-volatile memory
 
 New: `memory.technology: SOT_MRAM` (aliases `SOT-MRAM`, `SOTMRAM`). Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).

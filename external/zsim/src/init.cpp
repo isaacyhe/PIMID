@@ -2750,6 +2750,10 @@ static void InitGlobalStats() {
         auto* sb = new LambdaStat<decltype(fb)>(fb);
         sb->init("roiWallBalanceCycles", "Cycles of roiWallCycles that are the DRAM balance no barrier applied: the latest core end + its balance past the cores' ends (closed-loop DRAM replay; 0 = none)");
         zinfo->rootStat->append(sb);
+        auto fg = []() -> uint64_t { return zinfo->roiWall.ended ? zinfo->roiWall.given : 0; };   // (1.14.42)
+        auto* sg = new LambdaStat<decltype(fg)>(fg);
+        sg->init("roiWallGivenCycles", "Cycles the closed-loop replay gave back at the end of the run: roiWallCycles lies this far before the cores' recorded end (0 = none)");
+        zinfo->rootStat->append(sg);
     }
     /* 1.11.51 (E17, closing the measure-first rule): the devMC gap
      * histogram leaves the log and enters the stats stream, so the power
