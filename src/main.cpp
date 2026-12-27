@@ -6789,7 +6789,7 @@ static void getMemControllerConfig(UnifiedConfig& config) {
                 pimid::RamulatorWrapper bw_query("", tech);
                 applyDramKnobs(bw_query, config);   // 1.11.66
                 bw_query.initialize();
-                double rank_bw_gbs = bw_query.getRankBandwidth();
+                double rank_bw_gbs = bw_query.getRankServiceBandwidth();   // (1.14.36): the rank's rate over all channels it spans
                 int tech_bw = static_cast<int>(rank_bw_gbs * 1000.0);
                 if (config.md1_bandwidth_user_set) {
                     if (config.md1_bandwidth_mbs > tech_bw) {
@@ -8587,7 +8587,7 @@ static bool reportBandwidthScopes(const std::string& tech, int ranks_per_channel
         int rpc = ranks_per_channel > 0 ? ranks_per_channel : 1;
 
         std::cout << "  [bw] " << tech << " bandwidth by scope: rank bus "
-                  << rank_gbs << " GB/s (device M/D/1 service rate), databus "
+                  << rank_gbs << (q.getRankServiceBandwidth() > rank_gbs * 1.001 ? " GB/s on one channel, " + [&] { std::ostringstream o; o << q.getRankServiceBandwidth(); return o.str(); }() + " GB/s over the channels a rank spans" : std::string(" GB/s")) << " (device M/D/1 service rate), databus "
                   << chan_gbs << " GB/s (one channel, every family since "
                      "1.11.57 C007), aggregate " << (agg_mbs / 1000.0)
                   << " GB/s over " << nch << " channel(s) (NoC cap; host MC sees "
@@ -18841,7 +18841,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
             std::cout << "  Background:      " << bg_power_mw
                       << " mW (standby+refresh over " << bg_units << " "
                       << (config.memory_tech.substr(0, 3) == "HBM"
-                              ? "channels/stack" : "chips/rank")
+                              ? "channels/stack" : "chips")
                       << ")";
             if (ipp_mw >= 0.0) std::cout << " +ipp=" << ipp_mw << " mW";   // 1.11.91
             else               std::cout << " +ipp=n/a";
@@ -19029,7 +19029,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
                     if (io_area > 0.0) {
                         pimid::fmt_scoped(std::cout) << "    CACTI-IO channel IO area: " << std::fixed
                                   << std::setprecision(3) << io_area
-                                  << " mm^2/CHANNEL [INFORMATIONAL, NOT in any"
+                                  << (pimid::params::dramPartRecord(canonicalMemTech(config.memory_tech)).channels_per_rank > 1 ? " mm^2/module channel" : " mm^2/CHANNEL") << " [INFORMATIONAL, NOT in any"
                                      " total -- 1.11.60: the full-die JEDEC"
                                      " calibration above already contains the"
                                      " DRAM's IO ring, and McPAT prices the"
@@ -24640,7 +24640,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 try {
                     pimid::RamulatorWrapper bw_query("", tech_upper);
                     bw_query.initialize();
-                    double rank_bw_gbs = bw_query.getRankBandwidth();
+                    double rank_bw_gbs = bw_query.getRankServiceBandwidth();   // (1.14.36): the rank's rate over all channels it spans
                     md1_bw = static_cast<int>(rank_bw_gbs * 1000.0);
                 }
                 /* 1.11.57 (latent B023): the "12.8 GB/s fallback" is a
@@ -32090,7 +32090,7 @@ int main(int argc, char** argv) {
                 pimid::RamulatorWrapper bw_query("", mtech_up);
                 applyDramKnobs(bw_query, config);
                 bw_query.initialize();
-                bw_gbs = bw_query.getRankBandwidth();
+                bw_gbs = bw_query.getRankServiceBandwidth();   // (1.14.36)
                 bw_sourced = true;
                 /* 1.11.66 (C4 + gate observability): print the ns
                  * timings, clock, burst and refresh factor the energy and

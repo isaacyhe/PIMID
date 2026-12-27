@@ -475,8 +475,8 @@ int CactiIOWrapper::dramChannelWidthBits(const std::string& t) {
      *     and then discard the result unless io.exact_map, and HBM maps to
      *     WideIO with exact_map = false (dramIOMapFor above). The width reaches
      *     no reported number through them; it was and stays LATENT there.
-     *   ramulator_wrapper.cpp derivePresetCapacityAndBandwidth -- LIVE, and
-     *     newly so this release (extended the derivation to HBM). The
+     *   ramulator_wrapper.cpp derivePresetCapacityAndBandwidth -- until 1.14.35 (since 1.14.36 it takes the part
+     *     record's channel_width_bits; DDR5's 64 here is the module channel's pins, for the energy per bit). The
      *     correction is what makes that extension right: at 128 the derivation
      *     would give 6400 x 16 B x 16 ch = 1,638,400 MB/s for HBM3, 2x the
      *     819,200 the part actually has, and the speed-bin reconciliation

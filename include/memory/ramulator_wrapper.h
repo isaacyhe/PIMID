@@ -658,6 +658,9 @@ public:
     double getBankGroupBandwidth() const;
     double getChipIOBandwidth() const;
     double getRankBandwidth() const;
+    /* (1.14.36): the rate at which one queue serves a whole rank: the rank bus of one channel x the channels the rank spans
+     * (part record, channels_per_rank; DDR5: 2) */
+    double getRankServiceBandwidth() const;
     double getChannelBandwidth() const;
 
     // Hierarchical energy (pJ per byte)

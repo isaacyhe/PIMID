@@ -1334,7 +1334,7 @@ inline std::unique_ptr<DRAMArchitectureV2> createDDR5_4800_Verified() {
 
     // Rank databus - DDR5 has two independent 32-bit subchannels!
     arch->datapath.rank_databus_bits = {
-        64,  // 8 chips x 8 bits (or 2 subchannels x 32 bits)
+        32,  // one sub-channel: 4 chips x 8 bits (a module's rank spans two)
         VerificationStatus::VERIFIED,
         "JEDEC JESD79-5: DDR5 introduces dual 32-bit subchannels",
         "TWO independent 32-bit channels per DIMM (key DDR5 feature!)"
@@ -1342,10 +1342,10 @@ inline std::unique_ptr<DRAMArchitectureV2> createDDR5_4800_Verified() {
 
     // Channel
     arch->datapath.channel_databus_bits = {
-        64,  // Single channel
+        32,  // one sub-channel; the part record's `channels` counts both
         VerificationStatus::VERIFIED,
-        "Standard DDR5 memory controller interface",
-        "Per-DIMM interface width"
+        "JEDEC JESD79-5: DDR5 introduces dual 32-bit subchannels",
+        "One 32-bit sub-channel"
     };
 
     // ===== BANDWIDTH LIMITS (INFERRED) =====
@@ -1403,12 +1403,12 @@ inline std::unique_ptr<DRAMArchitectureV2> createDDR5_4800_Verified() {
      * was in 1.12.18 only) (JESD79-5D Table 4), 2 for
      * the 8 Gb part at grade 3200 -- so every consumer of getBanksPerBankGroup()
      * sees the part the cycles are counted for. */
-    arch->organization.chips_per_rank = 8;  // x8 organization
+    arch->organization.chips_per_rank = 4;  // x8 organization: 32 / 8 per sub-channel
     arch->organization.ranks_per_channel = 2;  // Typical DIMM
     arch->organization.subarray_size_kb = 512;  // Typical
     arch->organization.bank_size_mb = 64;   // preset DDR5_8Gb_x8: 8 Gb / 16 banks
     arch->organization.chip_size_mb = 1024; // preset DDR5_8Gb_x8: 8 Gb device
-    arch->organization.rank_size_gb = 8;    // derived: 8 x 1024 MB
+    arch->organization.rank_size_gb = 4;    // derived: 4 x 1024 MB
 
     // ===== TIMING (JEDEC DDR5; rate = the simulated DDR5_3200AN bin) =====
 

@@ -167,6 +167,9 @@ struct DramPartRecord {
      * 1 (default) for the DDR family and LPDDR5 (one x16 channel per die); GDDR6 2 (JESD250D 4.1, required in its
      * record). The die population, the per-die clock trunk and the placement capacity divide by it. */
     int channels_per_die = 1;
+    /* (1.14.36): channels ONE rank spans (DDR5: a module's rank lies on both 32-bit sub-channels, 2). Required where a part that is not
+     * stacked has more than one channel. The one queue of the simple controllers serves the whole rank: rank bus x this. */
+    int channels_per_rank = 1;
     /* (1.12.276): the timing rules the DRAM replay applies to this part (required; the run's YAML overrides each, pim.mc.*).
      * bank_parallel.channel_is_device: the channel level is the device (GDDR6: no rank level), so at BANK and
      * BANK_GROUP placement the bank-parallel controller keeps its ACT-to-ACT, precharge-all and refresh timing there and

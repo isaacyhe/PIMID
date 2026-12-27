@@ -139,6 +139,12 @@ bool loadDramPartRecord(const std::string& tech, DramPartRecord& out, std::strin
     } else if (r.technology == "GDDR6") {
         error = "part record " + path + ": required field 'channels_per_die' is missing (a GDDR6 device carries two channels, JESD250D 4.1)"; return false;
     }
+    /* (1.14.36): the channels one rank spans */
+    if (n["channels_per_rank"]) {
+        if (!need(n, "channels_per_rank", r.channels_per_rank, error)) { error = "part record " + path + ": " + error; return false; }
+    } else if (r.channels > 1 && r.stack_dies == 0) {
+        error = "part record " + path + ": required field 'channels_per_rank' is missing (how many of the part's " + std::to_string(r.channels) + " channels one rank spans; DDR5: 2, a module's rank lies on both sub-channels)"; return false;
+    }
     /* (1.12.276): the timing rules the DRAM replay applies (required; the run's YAML overrides each, pim.mc.*) */
     if (!n["bank_parallel"] || !n["bank_parallel"].IsMap() ||
         !need(n["bank_parallel"], "channel_is_device", r.bank_parallel_channel_is_device, error)) {
@@ -725,6 +731,8 @@ bool validateDramPartRecord(const DramPartRecord& rec, std::vector<std::string>&
     if (stacked && rec.stack_dies < 1) errors.push_back("stack_dies must be at least 1 for a stacked part");
     if (rec.channels_per_die < 1 || (!stacked && rec.channels > 0 && rec.channels % rec.channels_per_die != 0))
         errors.push_back("channels_per_die must be at least 1 and divide channels");   // (1.12.52) GDDR6 die count
+    if (rec.channels_per_rank < 1 || (rec.channels > 0 && rec.channels % rec.channels_per_rank != 0))
+        errors.push_back("channels_per_rank must be at least 1 and divide channels");   // (1.14.36)
     /* 1.11.104 (IDD-RECORDS step 1): the measured data's own consistency.
      * No ordering rule between IDD3N and IDD2N: the measured HBM2 means have
      * IDD3N below IDD2N (the row's stated ill-conditioning), so that is data,

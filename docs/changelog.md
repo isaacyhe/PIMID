@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.36 -- DDR5: a channel is 32 bits wide everywhere
+
+Default results change for DDR5 memories. No other memory technology is affected.
+- Defect (1.11.97 to 1.14.35): the DDR5 part record counts two channels of 32 bits, the two sub-channels of a module. The timing
+  used them so, but the bandwidth figure multiplied the two channels by the module's 64 bits, and the links of the in-memory
+  network and the device's memory controllers were 64 bits wide per channel. DDR5-4800 was given 76.8 instead of 38.4 GB/s there.
+- Data impact, DDR5 only, against 1.14.35 (753 test runs, of which the 138 with a DDR5 memory change):
+  - run time: GEMV and triad on a DDR5 device -0.4 to +0.9 %, co-simulation -2.3 to +1.7 %, two ranks +1.8 %, hosts alone -0.2 to
+    +0.5 %; very short programs (5,000 to 30,000 cycles) -2.8 to +9.0 %;
+  - total power: 2 to 5 % lower; in the very short programs, where the memory controllers are a large part of the power, 16 to 26 % lower.
+- Not affected: the energy per transferred bit, and the timing of a host's own replayed DDR5 memory. `memory.controller.type:
+  simple` and `weavesimple` keep their bandwidth.
+- Part records have a new field, `channels_per_rank`: how many of the part's channels one rank spans (DDR5: 2). A record of your
+  own for a part with several channels that is not stacked must state it; without it the run stops with a message.
+- `memory.channels` and `system.hosts[].memory.channels` count DDR5's 32-bit sub-channels, as before: eight module channels are
+  `16`. The documentation now says so.
+
 ## 1.14.35 -- `path`: a source takes in every released line in the same cycle
 
 Default results are unchanged. Results change only for runs that set `noc.det_bus_lane_state: path`.

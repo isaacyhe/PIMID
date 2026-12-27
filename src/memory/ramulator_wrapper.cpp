@@ -984,7 +984,8 @@ void RamulatorWrapper::applyPresetTimingsToArchitecture() {
  *               product spans BOTH channels, so dividing by it keeps the channel
  *               dimension from being booked twice -- the same trap
  *               closed on the bandwidth side.
- *   bandwidth_ = dramRateMTs x dramChannelWidthBits x channels, for ALL seven,
+ *   bandwidth_ = dramRateMTs x the record's channel_width_bits x channels, for ALL seven (since 1.14.36; before, dramChannelWidthBits,
+ *               which is DDR5's 64-bit module channel while `channels` counts its two 32-bit halves: twice the real figure),
  *               which is what derivedBwMBs() already did for four of them.
  *               DDR4's literal is reproduced EXACTLY (2400 x 64/8 = 19200),
  *               which is the check on extending it; HBM2 and HBM3 move by
@@ -1006,7 +1007,8 @@ void RamulatorWrapper::derivePresetCapacityAndBandwidth() {
 
     // ---- bandwidth_ -------------------------------------------------------
     const double rate_mts = modelledRateMTs();
-    const int    ch_bits  = PIMID::CactiIOWrapper::dramChannelWidthBits(dram_type_);
+    const int    ch_bits  = pimid::params::hasDramPartRecord(dram_type_) ? pimid::params::dramPartRecord(dram_type_).channel_width_bits   // one of the record's `channels`: DDR5's are 32 bits wide
+                                                                          : PIMID::CactiIOWrapper::dramChannelWidthBits(dram_type_);
     if (rate_mts > 0.0 && ch_bits > 0) {
         bandwidth_ = static_cast<uint64_t>(rate_mts * (ch_bits / 8.0) * nch);
     } else if (!anchor_quiet_) {
@@ -1351,7 +1353,7 @@ void RamulatorWrapper::initialize() {
                       << " speed-bin mismatch. This run's configured aggregate "
                          "bandwidth is " << bandwidth_
                       << " MB/s (from PIMID's rate table via "
-                         "CactiIOWrapper::dramRateMTs x channel width x "
+                         "CactiIOWrapper::dramRateMTs x the part record's channel width x "
                          "channels, or a literal where that table has no row "
                          "-- NOT from the Ramulator timing preset), but the "
                          "architecture object's channel databus x data rate x "
@@ -1491,8 +1493,8 @@ void RamulatorWrapper::initialize() {
  * rather than a new constant:
  *
  *   chip_io_bits          = the configured width. That IS the x4/x8/x16 datum.
- *   chips_per_rank        = rank_databus_bits / width. A DDR-class rank
- *                           presents 64 data bits, so it takes 64/width devices
+ *   chips_per_rank        = rank_databus_bits / width. A DDR3 or DDR4 rank
+ *                           presents 64 data bits, a DDR5 sub-channel's 32, so it takes 64/width or 32/width devices
  *                           to build one -- the same arithmetic, from the same
  *                           reasoning, as chipsPerRankForDeviceWidth() in
  *                           main.cpp (1.11.57, latent A013) and the die-count
@@ -1513,7 +1515,7 @@ void RamulatorWrapper::initialize() {
  *                           parts of the same run.
  *
  * WHAT DOES NOT MOVE: rank_databus_bits and channel_databus_bits. A rank is 64
- * bits wide whatever devices build it, which is the whole point of the width
+ * bits wide (32 on a DDR5 sub-channel) whatever devices build it, which is the whole point of the width
  * knob, so the rank rung of the ladder and the speed-bin reconciliation check
  * are untouched. And at x8 -- the default, and what every corpus cell ran --
  * all four assignments above reproduce the factory values exactly, so no
@@ -1921,8 +1923,8 @@ void RamulatorWrapper::applyDeviceWidthToArchitecture() {
                       << device_width_ << ": chip DQ " << w_bits << " bits, "
                       << dram_arch_->organization.chips_per_rank
                       << " devices per " << rank_bits << "-bit rank. The rank "
-                         "and channel buses are unchanged -- a rank is 64 bits "
-                         "wide whatever devices build it." << std::endl;
+                         "and channel buses are unchanged -- they keep their "
+                         "width whatever devices build them." << std::endl;
         }
     }
 }
@@ -4256,6 +4258,12 @@ double RamulatorWrapper::getChipIOBandwidth() const {
         return (io_bits / 8.0) * (data_rate / 1000.0);  // GB/s
     }
     return (8.0 / 8.0) * 2.4;  // 2.4 GB/s @ 2400 MT/s
+}
+
+double RamulatorWrapper::getRankServiceBandwidth() const {
+    std::string dt = dram_type_; std::transform(dt.begin(), dt.end(), dt.begin(), ::toupper);
+    const int n = pimid::params::hasDramPartRecord(dt) ? std::max(1, pimid::params::dramPartRecord(dt).channels_per_rank) : 1;
+    return getRankBandwidth() * n;
 }
 
 double RamulatorWrapper::getRankBandwidth() const {

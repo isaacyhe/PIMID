@@ -18,6 +18,7 @@ organization_preset: "LPDDR5_16Gb_x16"   # Ramulator org preset the run instanti
 timing_preset: "LPDDR5_6400"         # Ramulator timing preset (default knobs)
 channels: 4                   # 1.12.4: the deployed package, four independent x16 channels, one die each (JESD209-5B multi-channel package; the IDD row's own sheet lists the x64 four-channel packages). 1 was the bare die: 1 GB, 12.8 GB/s, 16 banks, one bank per PE in a 16-PE BANK cell
 channel_width_bits: 16   # 1.11.101 (step 2): JESD209-5B 2.x: a 16-bit channel served by one x16 die
+channels_per_rank: 1   # (1.14.36): JESD209-5B: a rank is the x16 die of one channel
 # (1.12.276): the timing rules the DRAM replay applies to this part; the run's YAML overrides each
 # (pim.mc.bank_parallel.channel_is_device, pim.mc.activation_window).
 bank_parallel:
