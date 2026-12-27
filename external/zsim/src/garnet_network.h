@@ -1922,7 +1922,7 @@ public:
             double sl = P.slip, rf = P.iref; bool any = P.issued;
             if (!P.known && !P.out) {
                 double mc = -1.0, md = -1.0; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                if (md >= 0.0) { sl = md - mc + P.shift; rf = (double)P.last->a.ref + (double)P.last->a.take; }
+                if (md >= 0.0) { sl = md - mc; rf = (double)P.last->a.ref + (double)P.last->a.take; }
             }
             if (!P.wait.empty()) {   // its oldest access not issued yet cannot be issued before now: at least that much behind, also when none was issued since the last barrier
                 const LoopAcc& f = *P.wait.front(); const double least = loopDev_(garnetTick_) - f.s;
@@ -2003,7 +2003,7 @@ private:
     struct LoopPe {
         std::vector<LoopRef> grp;                        // accesses since the PE last had none outstanding (the recording), not yet passed over
         LoopRef last; uint32_t known = 0, out = 0;       // last recorded access; recorded but not issued; issued but not completed
-        bool overlaps = false; double slip = 0.0, shift = 0.0;
+        bool overlaps = false; double slip = 0.0;
         bool bank = false;                               // it has accesses to the banks of its own SRAM/NVM slot (loopBound_)
         uint32_t pe = 0; double iref = 0.0; bool issued = false; uint64_t nAcc = 0, nGrp = 0;   // see loopSettle
         std::deque<LoopRef> wait;                        // recorded, not issued yet, oldest first
@@ -2151,7 +2151,7 @@ private:
              * less than its own time ended, in the recording, just before the next one, which then waited for its real end */
             const bool line = a.bk.dma == 2;
             if (maxC <= k->s && !line) {
-                for (const auto& j : P.grp) waitDone(j, k->s - maxC + P.shift);
+                for (const auto& j : P.grp) waitDone(j, k->s - maxC);
                 bool own = false; for (const auto& j : P.grp) own = own || j->a.local;
                 if (own) P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [](const LoopRef& j) { return j->a.local != 0; }), P.grp.end());   // the price is the remote accesses'
                 if (!P.grp.empty()) loopRounds_.push_back(LoopRound{std::move(P.grp), a.src});
@@ -2160,14 +2160,13 @@ private:
             } else {
                 P.overlaps = true;
                 LoopRef j; if (!line) for (const auto& g : P.grp) if (g->c <= k->s && g->c >= P.last->s && (!j || g->c > j->c)) j = g;
-                if (j) waitDone(j, k->s - j->c + P.shift);
-                else if (P.last->ia >= 0.0) t = std::max(t, P.last->ia + (k->s - P.last->s) + P.shift);
-                else { P.last->onIssue.emplace_back(k, k->s - P.last->s + P.shift); k->need++; }
+                if (j) waitDone(j, k->s - j->c);
+                else if (P.last->ia >= 0.0) t = std::max(t, P.last->ia + (k->s - P.last->s));
+                else { P.last->onIssue.emplace_back(k, k->s - P.last->s); k->need++; }
                 const double ls = P.last->s;
                 if (!line) P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [ls](const LoopRef& g) { return g->c < ls; }), P.grp.end());
             }
             if (P.last->ia >= 0.0) t = std::max(t, P.last->ia); else { P.last->onIssue.emplace_back(k, 0.0); k->need++; }
-            P.shift = 0.0;
         }
         k->prevC = k->s; if (P.last && P.last->c <= k->s) k->prevC = P.last->c;
         P.grp.push_back(k); P.last = k; P.wait.push_back(k);
@@ -2389,15 +2388,15 @@ private:
             double mc = -1.0, md = -1.0; bool open = false; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); open = open || j->da < 0.0; }
             const double follow = P.last->ia + std::max(0.0, E - P.last->s);   // it follows the last one
             if (P.last->a.bk.dma)   // another line of the block, or it waits for the whole block, which can be over before the time it was charged
-                return open ? follow : std::max(P.last->ia, std::min(follow, md + std::max(0.0, E - mc) + P.shift));
-            if (!open && mc <= E) return md + (E - mc) + P.shift;
+                return open ? follow : std::max(P.last->ia, std::min(follow, md + std::max(0.0, E - mc)));
+            if (!open && mc <= E) return md + (E - mc);
             double b = follow;
             for (const auto& j : P.grp) if (j->da >= 0.0 && j->c >= P.last->s) b = std::min(b, j->da + std::max(0.0, E - j->c));
             return std::max(b, P.last->ia);
         }
         if (P.out) return P.overlaps ? P.last->ia + std::max(0.0, E - P.last->s) : -1.0;
         double mc = -1.0, md = -1.0; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-        return md + std::max(0.0, E - mc) + P.shift;
+        return md + std::max(0.0, E - mc);
     }
     /* the closed-loop replay of one phase's records; flush: run until nothing is left (the end of the records on this clock) */
     void runLoop_(std::vector<BatchAccess>& batch, uint64_t phaseNum, bool flush) {   // garnetLock_ held
@@ -2415,22 +2414,16 @@ private:
         }
         if (garnetNet_->hasBusPath()) garnetNet_->pruneBusPath((uint64_t)(loopBase_ + loopDev_(gem5::curTickRef())));
         const double pl = (double)(epochDevCycles_ > 0 ? epochDevCycles_ / (detEpochPhases_ > 0 ? detEpochPhases_ : 1) : 10000);
-        {   // the PEs' slips: their median is the replay's; a PE more than half a phase ahead of it waits (a barrier would have held it)
+        {   // the PEs' slips: their median is the replay's. (1.14.40): a PE far ahead of it is not held back: with slow writes PEs are thousands of cycles apart for good reasons
             std::vector<double> v;
             for (auto& kv : loopPe_) {
                 LoopPe& P = kv.second;
                 const double paid = loopPaidOf_(P);
                 if (P.known || P.out || !P.last) { if (P.last) v.push_back(loopBehind_(P) - paid); continue; }
                 double mc = -1.0, md = -1.0; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                P.slip = md - mc + P.shift; v.push_back(P.slip - paid);
+                P.slip = md - mc; v.push_back(P.slip - paid);
             }
             if (!v.empty()) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); loopSlip_ = v[v.size() / 2]; }
-            for (auto& kv : loopPe_) {
-                LoopPe& P = kv.second;
-                const double least = loopSlip_ - 0.5 * pl + loopPaidOf_(P);
-                if (P.known || P.out || !P.last || P.slip >= least) continue;
-                P.shift += least - P.slip; P.slip = least;
-            }
         }
         loopSum_ = LoopSum(); loopServe_.clear();
         uint32_t valid = 0;
@@ -2599,7 +2592,7 @@ private:
             for (const auto& kv : loopPe_) {
                 const LoopPe& P = kv.second; double mc = -1.0, md = -1.0;
                 for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                if (md >= 0.0) loopOwed_[kv.first] = md - mc + P.shift - loopPaidOf_(P);
+                if (md >= 0.0) loopOwed_[kv.first] = md - mc - loopPaidOf_(P);
             }
             loopClear_();
         }

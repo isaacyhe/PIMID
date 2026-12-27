@@ -6,6 +6,21 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.40 -- The network replay no longer holds back an element that is ahead of the others
+
+Default results change with the detailed network.
+- Defect (1.14.27 to 1.14.39): the closed-loop replay made an element wait when it was more than half a phase length ahead of the median element. With slow writes elements
+  are thousands of cycles apart for good reasons, so the rule added waits that no part of the device causes, and more of them the shorter `simulation.phase_length` was.
+- The rule is removed. This lifts the limit stated in 1.14.38 and 1.14.39 for RERAM and FEFET devices with several banks per element on MESH_2D and CROSSBAR (triad program):
+  the run time at a phase length of 500 is within 0.1 % (RERAM, mean over 16 element clocks) of the one at 10,000 cycles; it was 10 to 11 % longer. The scatter
+  over small changes of the element clock falls from about 20 % to 5 %.
+- Checked against a separate driver that moves every element by what its accesses really took (56 runs of programs with barriers and uneven work, at each of two phase
+  lengths): the mean error of the run time falls from 4.2 to 4.0 %; the worst case is 12.3 % (12.0 before).
+- Data impact, against 1.14.39 at default settings, 541 program runs: 44 change, by -2.6 to +3.0 % (triad on RERAM and with elements at chip or rank level; all others within
+  0.3 %). RERAM and FEFET devices with several banks per element on MESH_2D or CROSSBAR: up to 11 % shorter.
+  Co-simulation (82 runs): none changes at the default phase length; at 500 to 2,000 cycles 39 runs change by -1.1 to +1.4 %, on average by less than 0.1 %.
+- Not changed: the triad program with elements at chip level still moves by about 8 % between phase lengths of 1,000 and 10,000 cycles; that has another cause.
+
 ## 1.14.39 -- FeFET, a fourth non-volatile memory
 
 New: `memory.technology: FeFET`. Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).
