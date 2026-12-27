@@ -6,6 +6,24 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.39 -- FeFET, a fourth non-volatile memory
+
+New: `memory.technology: FeFET`. Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).
+- A FeFET cell is one transistor whose gate holds the value. The array model (NVSim) gets a cell file, `external/nvsim/FeFET_1T.cell`, and four optional
+  cell fields: the gate's capacitance, the gate voltages of the program and of the erase step, and the share of them that cells not written see (V/3 scheme). Other cells do not use them.
+- 64 KB bank at 22 nm, 64-byte line: read 4.6 ns and 0.078 nJ, write 1.0 us and 2.7 nJ, area 0.027 mm^2. STT_MRAM in the same model: 3.5 ns and 0.12 nJ, 38 ns and 1.4 nJ,
+  0.066 mm^2. RERAM: 5.1 ns and 0.51 nJ, 3.8 us and 207 nJ, 0.028 mm^2.
+- `memory.nvm_write_pulse.fefet_ns` (default 500) sets the length of the erase and of the program pulse. The default is measured at 28 nm; published values run from
+  about 10 ns to 1 us, and the choice decides programs that write much: the triad program with 8 banks takes 173,826 cycles at 500 ns and 53,165 at 10 ns.
+- Not covered: wear (a cell survives about 1e5 writes; PIMID does not count them) and a default for `memory.nvm_write_budget` (none is published; give `mw`).
+- Read energy, read time and the inhibit scheme's use in the erase step are the model's, not measurements of a FeFET chip: none is published. Sources: docs/sources.md.
+- Known limit, as RERAM in 1.14.38: with several banks per element on a named network (MESH_2D, CROSSBAR) and 500 ns pulses, the replay sometimes holds an element back
+  only because it is ahead of the others. This makes run times too long at every phase length: by about 2 % on average and up to 12 % in single runs of the triad program at the
+  default 10,000 cycles, and by another 8 to 13 % at 500 or 1,000. Keep the default phase length there and compare medians over several element clocks, not single runs. The tree
+  network (at most 0.6 % between phase lengths) and 10 ns pulses (0.5 %) are not affected.
+- A memory type that a model does not know now stops the run. Before, two places in the program treated any unknown non-volatile type as RERAM.
+- Example: `examples/tech_FeFET.yaml`.
+
 ## 1.14.38 -- SRAM and NVM devices: elements that share a bank wait for each other's real accesses
 
 Default results change for SRAM, STT_MRAM, PCM and RERAM devices with the detailed network. DRAM devices are not affected.

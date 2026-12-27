@@ -61,6 +61,9 @@ MemCell::MemCell() {
 	writePulsesPerBit   = 1;
 	writeSupplyVoltage  = 0;
 	writePumpEfficiency = 0;
+	gateCapFactor       = 0;
+	programGateVoltage  = eraseGateVoltage = 0;
+	inhibitFraction     = 0;
 	macroReadEnergy     = 0;
 	wvWordBits          = 0;
 	wvFitTime0 = wvFitTime1 = 0;
@@ -291,6 +294,22 @@ void MemCell::ReadCellFromFile(const string & inputFile)
 		}
 		if (!strncmp("-WriteSupplyVoltage", line, strlen("-WriteSupplyVoltage"))) {
 			sscanf(line, "-WriteSupplyVoltage (V): %lf", &writeSupplyVoltage);
+			continue;
+		}
+		if (!strncmp("-GateCapacitanceFactor", line, strlen("-GateCapacitanceFactor"))) {
+			sscanf(line, "-GateCapacitanceFactor (ratio): %lf", &gateCapFactor);
+			continue;
+		}
+		if (!strncmp("-ProgramGateVoltage", line, strlen("-ProgramGateVoltage"))) {
+			sscanf(line, "-ProgramGateVoltage (V): %lf", &programGateVoltage);
+			continue;
+		}
+		if (!strncmp("-EraseGateVoltage", line, strlen("-EraseGateVoltage"))) {
+			sscanf(line, "-EraseGateVoltage (V): %lf", &eraseGateVoltage);
+			continue;
+		}
+		if (!strncmp("-InhibitFraction", line, strlen("-InhibitFraction"))) {
+			sscanf(line, "-InhibitFraction (ratio): %lf", &inhibitFraction);
 			continue;
 		}
 		if (!strncmp("-WritePumpEfficiency", line, strlen("-WritePumpEfficiency"))) {

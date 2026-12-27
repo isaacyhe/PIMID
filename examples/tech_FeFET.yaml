@@ -1,0 +1,22 @@
+workload:
+  binary: benchmarks/pim_kernels/stream_triad/stream_triad
+  args: ["--size", "1024"]
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 4
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: FeFET
+        # nvm_write_pulse:
+        #   fefet_ns: 500     # each of the erase and the program pulse; published values: about 10 ns to 1 us
+      noc:
+        topology: MESH_2D
+        model: analytical

@@ -53,7 +53,7 @@ MemoryTechnologyType getMemoryTechnologyType(const std::string& tech_name) {
     if (tech_name == "PCM" || tech_name == "PRAM") {
         return MemoryTechnologyType::PCM;
     }
-    if (tech_name == "ReRAM" || tech_name == "RERAM") {
+    if (tech_name == "ReRAM" || tech_name == "RERAM" || tech_name == "FEFET") {
         return MemoryTechnologyType::RERAM;
     }
 

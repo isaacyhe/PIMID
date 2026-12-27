@@ -31,7 +31,8 @@ public:
         RERAM,         // Resistive RAM
         FBDRAM,        // Fine-grained DRAM
         SLCNAND,       // Single-Level Cell NAND Flash
-        MLCNAND        // Multi-Level Cell NAND Flash
+        MLCNAND,       // Multi-Level Cell NAND Flash
+        FEFET          // (1.14.39): one-transistor ferroelectric FET; last, so that the array cache keys of the others stay
     };
 
     struct NVMConfig {
@@ -106,6 +107,7 @@ public:
         double reram_rounds = 13.0;       // memory.nvm_write_verify.reram_rounds
         bool   stt_cumulative = false;    // memory.nvm_write_verify.stt_retries: cumulative
         double pump_eff = 0.0;            // memory.nvm_write_pump.efficiency: 0 = the cell file's (0.5), >0 = the number
+        double fefet_pulse_ns = 0.0;      // (1.14.39): memory.nvm_write_pulse.fefet_ns: 0 = the cell file's
         bool   pump_ideal = false;        // memory.nvm_write_pump.efficiency: ideal (the Dickson bound)
     };
     static WriteOptions& writeOptions() { static WriteOptions o; return o; }

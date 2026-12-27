@@ -158,6 +158,12 @@ comments and in the changelog.
 | RERAM write-verify rounds (default of `memory.nvm_write_verify.reram_rounds`) | 13 rounds and 3.2 pulses per bit | EMBER, TSMC 40 nm SLC write-verify RRAM macro, Levy et al., JSSC 2024 (energy and bandwidth against pulse count: 12.9 and 13.2 rounds per word) | `external/nvsim/RRAM_1T1R.cell` |
 | STT_MRAM write-verify rounds (`memory.nvm_write_verify.stt_retries`) | 2.69 rounds, 1.047 pulses per bit (independent); 2.046, 1.045 (cumulative) | Dong et al., ISSCC 2018, Fig. 30.2.5a (write error probability 0.045 at 10 ns); write-verify-write in Wei et al., ISSCC 2019 and Chih et al., ISSCC 2020 | `external/nvsim/sample_STTRAM.cell` |
 | RERAM and STT_MRAM write-supply pump efficiency (default of `memory.nvm_write_pump.efficiency`) | 0.5 (2.0 V and 1.3 V supplies) | Huang, Zhang, Yoshihara, IEICE Trans. Fundamentals E95-A, 2012 (52.3 % and 63.7 %); Jiang et al., ISCA 2014 (21.6 %); supplies: Jain et al., ISSCC 2019 and US9875783B2 | `external/nvsim/RRAM_1T1R.cell`, `external/nvsim/sample_STTRAM.cell` |
+| FEFET cell area (1.14.39) | 0.025 um^2 at 22 nm (51.65 F^2) | Duenkel et al., IEDM 2017 (22 nm FDSOI, 32 Mbit arrays; from the abstract) | `external/nvsim/FeFET_1T.cell` |
+| FEFET resistances and read voltage (1.14.39) | on 50 kOhm, off 20 GOhm; 0.1 V | on: about 2 uA at about 0.1 V, 28 nm crossbar, Nature Communications 14, 2023 (s41467-023-42110-y); off: NVMExplorer's FeFET cell (HPCA 2022); read voltage: arXiv 2512.03461, 2304.03124 | `external/nvsim/FeFET_1T.cell` |
+| FEFET write pulses (default of `memory.nvm_write_pulse.fefet_ns`) | 500 ns erase at -5 V, 500 ns program at +4.5 V | arXiv 2512.03461 (28 nm, measured). Others: 1 us (arXiv 2304.03124; Nature Communications 2023), the 10 ns range at 4.2 V (IEDM 2017) | `external/nvsim/FeFET_1T.cell` |
+| FEFET write inhibit (1.14.39) | V/3 on the other word lines, 2V/3 on the bit and source lines of cells that keep their state | arXiv 2512.03461, Fig. S3 | `external/nvsim/SubArray.cpp` |
+| FEFET gate capacitance (1.14.39) | 1.73 x a logic transistor's | Sharifi et al., arXiv 2106.11757, Sec. III-B | `external/nvsim/FeFET_1T.cell` |
+| FEFET transistor width (1.14.39) | 3.6 F, half of the cell's side | an assumption: not stated in the sources read | `external/nvsim/FeFET_1T.cell` |
 
 ## PE core instruction timings per ISA (1.14.16)
 

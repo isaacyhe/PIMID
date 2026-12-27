@@ -40,7 +40,7 @@ into PIMID.
 ### 5. NVSim (Non-Volatile Memory Simulator)
 - **Repository**: https://github.com/SEAL-UCSB/NVSim
 - **Purpose**: Performance, energy, and area estimation for NVM
-- **Technologies**: STT-MRAM, PCM, ReRAM
+- **Technologies**: STT-MRAM, PCM, ReRAM, FeFET
 - **Location**: `nvsim/`
 - **Note**: **Namespaced** (`nvsim::`) to avoid symbol collision with CACTI
 - **Build**: Integrated via CMake (auto-built with PIMID)

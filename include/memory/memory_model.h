@@ -211,6 +211,7 @@ public:
             case MemoryTechnology::SRAM:     return "subbank";
             case MemoryTechnology::STT_MRAM:
             case MemoryTechnology::PCM:
+            case MemoryTechnology::FeFET:
             case MemoryTechnology::ReRAM:    return "mat";
             default:                         return "subarray";
         }

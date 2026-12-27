@@ -357,12 +357,13 @@ Per-tech defaults (BW reuses the simulator's channel rates):
 | HBM3 | native | interposer | 51.2 GB/s | 30 ns | 16 | 335 ns |
 | SRAM | loadstore | on_die | 128 GB/s | 2 ns | 1 | 30 ns |
 | STT_MRAM | loadstore | on_die | 128 GB/s | 2 ns | 1 | 30 ns |
+| FeFET | loadstore | on_die | 128 GB/s | 2 ns | 1 | 30 ns |
 | ReRAM | ddr_t | pcb | 25.6 GB/s | 18 ns | 1 | 250 ns |
 | PCM | cxl_mem | serdes | 64 GB/s | 200 ns | 1 | 300 ns |
 
 The interposer latency is **wire + command-interface/MC pipeline** (~5-6 ns
 wire + ~24-25 ns pipeline), not a SerDes tail -- HBM has no SerDes. The NVM
-trio (SRAM/STT on_die, ReRAM pcb, PCM serdes) deliberately spans the attach
+attachments (SRAM, STT_MRAM and FeFET on_die, ReRAM pcb, PCM serdes) deliberately span the attach
 ladder; overriding to a common attach isolates the media alone.
 
 ### 5. Memory topology -- the device as main memory, or a separate host memory

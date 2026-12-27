@@ -20,7 +20,8 @@ namespace pimid {
  */
 class ReRAMModel : public MemoryModel {
 public:
-    explicit ReRAMModel(const std::string& config_path);
+    /* (1.14.39): tech = FeFET runs the same model on the FeFET array: no analog compute, 1e5 write cycles (IEDM 2017) */
+    explicit ReRAMModel(const std::string& config_path, MemoryTechnology tech = MemoryTechnology::ReRAM);
     ~ReRAMModel() override = default;
 
     // MemoryModel interface implementation
@@ -103,6 +104,8 @@ private:
 
     // ReRAM architecture specifications (NEW!)
     std::unique_ptr<memory::ReRAMArchitecture> reram_arch_;
+    bool fefet_ = false;                    // (1.14.39)
+    std::string tag_ = "[ReRAMModel]";
 
     // Request queue
     std::queue<MemoryRequest> pending_requests_;

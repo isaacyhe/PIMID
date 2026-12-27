@@ -86,6 +86,23 @@
 #include <cstdio>  // 1.12.16: alu_factor_text (snprintf)
 /* 1.12.16: an ALU factor as the ZSim configuration text. Two decimals when they hold the value exactly (the text every emission so far
  * used, "1.00"), otherwise the exact value: through 1.12.15 a configured 0.125 was written as 0.12 (the tie rounds to even). */
+/* The memory technologies, in one place. NVM: a nonvolatile array priced by NVSim; array: those and SRAM (banks behind this
+ * simulator's own bank table, no DRAM part record). Names are the canonical ones (canonicalMemTech). */
+static inline bool isNvmTech(const std::string& t) { return t == "STT_MRAM" || t == "PCM" || t == "RERAM" || t == "FEFET"; }
+static inline bool isArrayTech(const std::string& t) { return t == "SRAM" || isNvmTech(t); }
+/* (1.14.39): NVSim's array kind of an NVM technology; a name without one stops the run (it used to become RERAM). */
+static pimid::NVSimWrapper::NVMType nvmTypeOf(const std::string& t) {
+    if (t == "STT_MRAM") return pimid::NVSimWrapper::NVMType::STTRAM;
+    if (t == "PCM")      return pimid::NVSimWrapper::NVMType::PCRAM;
+    if (t == "RERAM")    return pimid::NVSimWrapper::NVMType::RERAM;
+    if (t == "FEFET")    return pimid::NVSimWrapper::NVMType::FEFET;
+    std::cerr << "[config] FATAL: no NVSim array kind for memory technology '" << t << "'" << std::endl;
+    std::exit(2);
+}
+static const std::set<std::string>& memTechNames() {
+    static const std::set<std::string> k = {"DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3", "SRAM", "STT_MRAM", "PCM", "RERAM", "FEFET"};
+    return k;
+}
 static std::string alu_factor_text(double v) {
     char b[64];
     std::snprintf(b, sizeof(b), "%.2f", v);
@@ -424,9 +441,9 @@ static int getMemoryLatencyCycles(const std::string& memory_tech, double frequen
             wrapper.initialize();
             latency_ns = wrapper.getReadLatency() * 1e9;
         }
-        else if (tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR") {
+        else if (tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET") {
             pimid::NVSimWrapper::NVMConfig cfg;
-            cfg.nvm_type = pimid::NVSimWrapper::NVMType::RERAM;
+            cfg.nvm_type = (tech == "FEFET") ? pimid::NVSimWrapper::NVMType::FEFET : pimid::NVSimWrapper::NVMType::RERAM;
             cfg.capacity_bytes = nvm_cap;
             cfg.process_node_nm = validateTechNodeNm(array_tech_node_nm, "NVM latency query");
             cfg.temperature_k = array_temperature_k;   // 1.11.52 (D055)
@@ -3808,7 +3825,7 @@ static const char* kSchemaPaths[] = {
     "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles",
     "description", "method", "name", "scope",
     "host.branch_predictor", "host.cache.l1d_kb", "host.cache.l1i_kb", "host.cache.l2_kb", "host.cache.l3_kb", "host.core_type", "host.frequency_mhz", "host.issue_width", "host.memory.technology", "host.num_cores", "host.tech_node_nm",
-    "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
+    "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.nvm_write_pulse.fefet_ns", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
     "memory.power_down_threshold_ns", "memory.channels", "memory.channels_per_die", "memory.ranks_per_channel", "memory.subarray_height", "memory.subarrays_per_bank", "memory.subbanks_per_bank", "memory.technology", "memory.topology",
     "memory.controller.bandwidth", "memory.controller.bound_latency", "memory.controller.ramulator_config", "memory.controller.type",
     "memory.controller.write_high_watermark", "memory.controller.write_low_watermark",   // 1.12.18 (write drain)
@@ -5109,6 +5126,7 @@ struct UnifiedConfig {
     bool nvm_wv_stt_cumulative = false;  // (1.12.162): memory.nvm_write_verify.stt_retries: cumulative
     double nvm_pump_eff = 0.0;           // (1.12.163): memory.nvm_write_pump.efficiency (0 = the default 0.5)
     bool nvm_pump_ideal = false;         // (1.12.163): memory.nvm_write_pump.efficiency: ideal
+    double nvm_fefet_pulse_ns = 0.0;     // (1.14.39): memory.nvm_write_pulse.fefet_ns (0 = the cell file's)
     std::string pcie_model = "simple";    // "simple" or "md1" for PCIe timing model
     // Host<->device link technology. Selects preset latency/BW/overhead unless
     // the user overrides them. "interposer" = 2.5D silicon interposer (UCIe-class
@@ -5965,16 +5983,11 @@ static std::string canonicalMemTech(std::string t) {
                   << std::endl;
         t = "DDR4";
     }
-    static const std::set<std::string> kSupported = {
-        // DRAM, priced by Ramulator2
-        "DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3",
-        // non-DRAM, priced by NVSim/CACTI
-        "SRAM", "STT_MRAM", "PCM", "RERAM"
-    };
+    const std::set<std::string>& kSupported = memTechNames();
     if (!kSupported.count(t)) {
         std::cerr << "[config] FATAL: unsupported memory technology '" << t
                   << "'. Supported: DDR3 DDR4 DDR5 LPDDR5 GDDR6 HBM2 HBM3 "
-                     "SRAM STT_MRAM PCM RERAM (aliases: DRAM -> DDR4, "
+                     "SRAM STT_MRAM PCM RERAM FEFET (aliases: DRAM -> DDR4, "
                      "MRAM/STTMRAM -> STT_MRAM, "
                      "PCRAM -> PCM, MEMRISTOR/RESISTIVE -> RERAM). "
                      "An unknown value would otherwise be classified as DRAM by "
@@ -6852,7 +6865,7 @@ static void getMemControllerConfig(UnifiedConfig& config) {
     // User-set bandwidth is clamped to this limit.
     else if (tech == "STT_MRAM" || tech == "STTMRAM" || tech == "STT-MRAM" || tech == "MRAM" ||
              tech == "PCM" || tech == "PCRAM" ||
-             tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" ||
+             tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET" ||
              tech == "SRAM") {
         /* 1.11.56: ASK THE TOOL.
          *
@@ -7608,7 +7621,7 @@ static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
         L[0]={256,1.2}; L[1]={192,1.2}; L[2]={160,1.2}; L[3]={128,1.2}; N=8;
     } else if (tech == "HBM3") {
         L[0]={512,1.8}; L[1]={384,1.8}; L[2]={256,1.8}; L[3]={128,1.8}; N=16;
-    } else if ((tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM") && config.nvm_die) {
+    } else if ((isArrayTech(tech)) && config.nvm_die) {
         const double w = std::max(1, config.cache_line_size) * 8.0;
         const double f = deviceCycleClockMHz(config) / 1000.0;
         L[0]={w,f}; L[1]={w,f}; L[2]={w,f}; L[3]={w,f}; N=1;
@@ -8625,7 +8638,7 @@ static bool reportBandwidthScopes(const std::string& tech, int ranks_per_channel
 static int analyticalMlpWindow(const UnifiedConfig& config) {
     if (config.noc_mlp_degree > 0) return config.noc_mlp_degree;
     const std::string& t = config.memory_tech;
-    if (!(t == "SRAM" || t == "STT_MRAM" || t == "PCM" || t == "RERAM")) return 10;
+    if (!(isArrayTech(t))) return 10;
     if (config.pe_type == "ooo_core") return std::max(1, (int)g_core_rec.ooo.l1d_fill_buffers);
     return 1;
 }
@@ -9012,11 +9025,11 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         std::string t = config.memory_tech;
         std::transform(t.begin(), t.end(), t.begin(), ::toupper);
         const bool is_sram = (t == "SRAM");
-        const bool is_nvm  = (t == "STT_MRAM" || t == "PCM" || t == "RERAM");
+        const bool is_nvm  = (isNvmTech(t));
         const std::string& pl = config.placement_level;
         if (pl == "SUBBANK" && !is_sram) {
             std::cerr << "FATAL: pim.placement.level SUBBANK is an SRAM tier; " << t
-                      << " has no subbank. Use MAT for STT_MRAM/PCM/RERAM or "
+                      << " has no subbank. Use MAT for STT_MRAM/PCM/RERAM/FEFET or "
                          "SUBARRAY for DRAM." << std::endl;
             std::exit(2);
         }
@@ -9041,7 +9054,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
             const bool k_sa  = !k_sub && !k_mat;
             if ((k_sub && !is_sram) || (k_mat && !is_nvm)) {
                 std::cerr << "FATAL: " << where << "." << key << " names a tier " << t
-                          << " does not have (SRAM: subbank; STT_MRAM/PCM/RERAM: mat; DRAM: subarray)."
+                          << " does not have (SRAM: subbank; STT_MRAM/PCM/RERAM/FEFET: mat; DRAM: subarray)."
                           << std::endl;
                 std::exit(2);
             }
@@ -9189,7 +9202,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                   << std::endl;
         std::exit(2);
     }
-    else if (tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM") {
+    else if (isArrayTech(tech)) {
         banks_per_bg = config.num_banks; bg_per_chip = 1; chips_per_rank = 1;
         /* (1.12.247): at the BANK placement an SRAM or NVM device is one die on which each processing element's
          * interface and the banks of its slot form one local group on a local bus; the groups hang on the die. The
@@ -9279,7 +9292,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
     // banks/bank-group are real params): memory.organization.{bank_groups,
     // banks_per_group}. 0 = keep the JEDEC default set above.
     if ((config.bg_per_chip_override > 0 || config.banks_per_bg_override > 0) &&
-        (tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM")) {
+        (isArrayTech(tech))) {
         std::cerr << "[config] FATAL: memory.organization.{bank_groups, banks_per_group} name DRAM tiers; the " << tech
                   << " device has no bank groups: each element's interface and the banks of its slot form one local "
                      "group. Remove the key." << std::endl;   // (1.12.247)
@@ -9305,7 +9318,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         }
     }
     if (!config.dram_timing_clocks.empty()) {   // (1.14.27): every name must be one the standard's table has, and reach the controller
-        if (tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM") {
+        if (isArrayTech(tech)) {
             std::cerr << "[config] FATAL: memory.dram.timing_clocks names a DRAM standard's timings; the device memory is " << tech
                       << ". Remove the key." << std::endl;
             std::exit(2);
@@ -9365,8 +9378,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * without the replay: there the run is optimistic by however much the
      * standard would have serialised, and the power model has no term for the
      * extra charge either. Silence here would read as endorsement. */
-    const bool faw_tech = !(tech == "SRAM" || tech == "STT_MRAM" ||
-                            tech == "PCM"  || tech == "RERAM");
+    const bool faw_tech = !(isArrayTech(tech));
     if (faw_tech && config.pe_hierarchy_level >= 0 &&
         config.pe_hierarchy_level <= 3 && config.num_pes > 0) {
         const int kActivateWindow = 4;   // JEDEC nFAW: four activates per tFAW
@@ -9456,8 +9468,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * The user may still override the height (memory.subarray_height) or the
      * count (memory.subarrays_per_bank) directly in YAML. */
     {
-        bool is_dram = !(tech == "SRAM" || tech == "STT_MRAM" ||
-                         tech == "PCM"  || tech == "RERAM");
+        bool is_dram = !(isArrayTech(tech));
         if (is_dram) {
             int subarray_height = config.subarray_height;  // 0 = per-tech default
             // Measured die geometry, not preset organisation -- see above.
@@ -9526,8 +9537,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * pages_per_unit, so a 16-PE LOGIC_DIE HBM3 cell was described as sharing
      * ONE memory organisation, every PE mapped to org 0, and the whole device
      * became a single contiguous address block. */
-    const bool ladder_is_dram = !(tech == "SRAM" || tech == "STT_MRAM" ||
-                                  tech == "PCM"  || tech == "RERAM");
+    const bool ladder_is_dram = !(isArrayTech(tech));
     int ranks_pc = std::max(1, config.hierarchy_ranks_per_channel);
     /* The DRAM CHANNEL count, not the multi-device count, and resolved HERE
      * because the slot computation runs several hundred lines before the
@@ -10186,7 +10196,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
     //
     // SRAM/NVM technologies are on-chip scratchpad where the designer has full
     // control over the organization. total_mem_orgs = user's num_banks.
-    bool is_dram_tech = !(tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM");
+    bool is_dram_tech = !(isArrayTech(tech));
 
     if (config.total_mem_orgs < 0) {
         if (is_dram_tech) {
@@ -10439,7 +10449,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         /* (1.12.247): an SRAM or NVM device at the BANK placement takes the same tree builder (detailed and analytical)
          * unless a flat fabric is named: BUS, MESH_2D, RING, TORUS_2D, FAT_TREE or CROSSBAR stay what they are. */
         const bool nvm_tree = !is_dram && config.hierarchy_enabled && config.nvm_die &&
-            (tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM") &&
+            (isArrayTech(tech)) &&
             (!config.noc_topology_user_set || config.noc_topology == "H_TREE");
         /* (1.14.33): a network file is used or refused. It was replaced by the generated tree (DRAM), or not read at all (the
          * analytical model, a topology other than CUSTOM), without a message. Synthetic traffic builds its own network. */
@@ -11987,7 +11997,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 if (tech == "SRAM")             local_latency = 3;
                 else if (tech == "STT_MRAM")    local_latency = 20;
                 else if (tech == "PCM")         local_latency = 50;
-                else if (tech == "RERAM")       local_latency = 30;
+                else if (tech == "RERAM" || tech == "FEFET") local_latency = 30;
                 else if (tech == "HBM2" || tech == "HBM3") local_latency = 8;
                 else                            local_latency = 10;  // DDR default
                 std::cerr << "  [pe-mi] WARNING: no array-model latency for "
@@ -12012,8 +12022,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 std::cout << "  [pe-mi] bandwidth " << bw_mbs
                           << " MB/s, from the memory model's own aggregate"
                           << std::endl;
-            } else if (config.memory_tech == "SRAM" || config.memory_tech == "STT_MRAM" ||
-                       config.memory_tech == "PCM"  || config.memory_tech == "RERAM") {
+            } else if (isArrayTech(config.memory_tech)) {
                 /* (1.12.111): an SRAM/NVM interface's bandwidth is its own array's: the banks
                  * it covers, each delivering one line per array access time (the same
                  * banks x line / access time the device's M/D/1 cap uses, over this
@@ -12066,17 +12075,22 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
          * SRAM, so its writes keep it (0 extra). */
         if (config.nvm_wb_enabled) {   // (1.12.114): memory.nvm_write_budget applies to NVM arrays only
             const std::string& t = config.memory_tech;
-            if (!(t == "STT_MRAM" || t == "PCM" || t == "RERAM")) {
+            if (!(isNvmTech(t))) {
                 std::cerr << "[config] FATAL: memory.nvm_write_budget.enabled is set on a " << t << " memory; the "
-                             "write-power budget applies to the NVM arrays PCM, STT_MRAM and RERAM (each has a default; "
-                             "memory.nvm_write_budget.mw overrides it)." << std::endl;
+                             "write-power budget applies to the NVM arrays PCM, STT_MRAM, RERAM (each has a default; "
+                             "memory.nvm_write_budget.mw overrides it) and FEFET (no default)." << std::endl;
+                std::exit(2);
+            }
+            if (t == "FEFET" && !(config.nvm_wb_mw > 0.0)) {   // (1.14.39)
+                std::cerr << "[config] FATAL: memory.nvm_write_budget.enabled on a FEFET memory needs memory.nvm_write_budget.mw: "
+                             "no write-power budget is published for FeFET chips, so there is no default." << std::endl;
                 std::exit(2);
             }
         }
         int local_write_extra = 0;
         {
             const std::string& t = config.memory_tech;
-            const bool nvm = (t == "STT_MRAM" || t == "PCM" || t == "RERAM");
+            const bool nvm = (isNvmTech(t));
             const double pe_clk_mhz = (device_bw_freq_mhz > 0.0) ? device_bw_freq_mhz : config.frequency_mhz;
             double rd_ns = -1.0, wr_ns = -1.0;
             std::string src;
@@ -12088,9 +12102,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             } else if (nvm && config.pe_mc_local_latency < 0) {
                 try {
                     pimid::NVSimWrapper::NVMConfig c;
-                    c.nvm_type = (t == "STT_MRAM") ? pimid::NVSimWrapper::NVMType::STTRAM
-                               : (t == "PCM")      ? pimid::NVSimWrapper::NVMType::PCRAM
-                                                   : pimid::NVSimWrapper::NVMType::RERAM;
+                    c.nvm_type = nvmTypeOf(t);
                     c.capacity_bytes = g_bank_unit_bytes;
                     c.word_width_bits = static_cast<uint32_t>(config.cache_line_size) * 8u;
                     c.process_node_nm = validateTechNodeNm(config.tech_node_nm, "NVM write latency query");
@@ -12127,7 +12139,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
          * bank unit (NVSim / CACTI), or the YAML read latency when the memory is given in full. */
         {
             const std::string& t = config.memory_tech;
-            if (t == "SRAM" || t == "STT_MRAM" || t == "PCM" || t == "RERAM") {
+            if (isArrayTech(t)) {
                 const double pe_clk_mhz = (device_bw_freq_mhz > 0.0) ? device_bw_freq_mhz : config.frequency_mhz;
                 double acc_ns = -1.0;
                 if (config.use_yaml_memory_params && config.memory_params.read_latency_ns > 0.0) {
@@ -12160,11 +12172,9 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                         const double b_mw = nvmWriteBudgetMw(t, config.nvm_wb_mw, &src,
                                                              validateTechNodeNm(config.tech_node_nm, "NVM write budget query"));   // (1.12.296): the array's node
                         double e_nj = -1.0;
-                        if (t == "STT_MRAM" || t == "PCM" || t == "RERAM") {
+                        if (isNvmTech(t)) {
                             pimid::NVSimWrapper::NVMConfig c;
-                            c.nvm_type = (t == "STT_MRAM") ? pimid::NVSimWrapper::NVMType::STTRAM
-                                       : (t == "PCM")      ? pimid::NVSimWrapper::NVMType::PCRAM
-                                                           : pimid::NVSimWrapper::NVMType::RERAM;
+                            c.nvm_type = nvmTypeOf(t);
                             c.capacity_bytes = g_bank_unit_bytes;
                             c.word_width_bits = static_cast<uint32_t>(config.cache_line_size) * 8u;
                             c.process_node_nm = validateTechNodeNm(config.tech_node_nm, "NVM write budget query");
@@ -12679,10 +12689,7 @@ static int resolveMemoryTopology(UnifiedConfig& config) {
 
     // Canonical whitelist -- the 11 role-independent techs (UNIVERSALITY
     // ADDENDUM: any may be host mem OR PIM device). Same set device scope uses.
-    static const std::set<std::string> kValidTechs = {
-        "DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3",
-        "SRAM", "STT_MRAM", "PCM", "RERAM"
-    };
+    const std::set<std::string>& kValidTechs = memTechNames();
 
     bool is_default = dev ? dev->is_default_mem : true;
 
@@ -13713,11 +13720,11 @@ static DRAMGenClass getDRAMGenClass(const std::string& tech) {
  * memory fab, not on a logic wafer), so the logic on a PCM die -- PEs, their
  * caches, the element controllers and the on-die fabric -- takes the same
  * memory-periphery family, factors and generation pin as a DRAM die.
- * STT_MRAM, RERAM and SRAM are embedded on a logic process and stay LOGIC.
+ * STT_MRAM, RERAM, FEFET and SRAM are embedded on a logic process and stay LOGIC.
  * DRAM-only facts (the part record, the generation label, the calibrated die,
  * the subarray pitch band) keep their own DRAM test. */
 static inline bool memoryProcessTech(const std::string& t) {
-    return !(t == "SRAM" || t == "STT_MRAM" || t == "RERAM");
+    return !(t == "SRAM" || t == "STT_MRAM" || t == "RERAM" || t == "FEFET");
 }
 static inline bool isPcmTech(const std::string& t) { return t == "PCM"; }
 
@@ -15675,7 +15682,7 @@ static bool hostMcPhyStaticCharged(const std::string& tech_in, const UnifiedConf
                                    const UnifiedConfig& config) {
     if (!config.pm_host_mc_phy_static) return false;
     const std::string t = canonicalMemTech(tech_in);
-    if (t.empty() || t == "SRAM" || t == "STT_MRAM" || t == "PCM" || t == "RERAM") return false;
+    if (t.empty() || isArrayTech(t)) return false;
     if (!pimid::isDRAM(pimid::parseMemoryTechnology(t))) return false;
     if (!crossesOffPackageDQ(-1, t)) return false;
     try {
@@ -17052,12 +17059,7 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
     nvm_cfg.word_width_bits = config.cache_line_size * 8;  // one full line per access (64 B = 512 b), matching the CACTI/SRAM path
     nvm_cfg.process_node_nm = validateTechNodeNm(node_nm, "NVM array");
     nvm_cfg.temperature_k = config.temperature_k;   // 1.11.52 (D055)
-    if (tech == "STT_MRAM")
-        nvm_cfg.nvm_type = pimid::NVSimWrapper::NVMType::STTRAM;
-    else if (tech == "PCM")
-        nvm_cfg.nvm_type = pimid::NVSimWrapper::NVMType::PCRAM;
-    else if (tech == "RERAM")
-        nvm_cfg.nvm_type = pimid::NVSimWrapper::NVMType::RERAM;
+    nvm_cfg.nvm_type = nvmTypeOf(tech);
 
     pimid::NVSimWrapper nvsim(nvm_cfg);
     nvsim.initialize();
@@ -17081,14 +17083,19 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
         } else if (tech == "PCM") {
             cell_os << "sample_PCRAM.cell (NVSim's sample cell, from Lee et al., ISCA 2009: read, SET and RESET "
                        "energies from its Table 1; its 90 nm currents and resistances as given)";
+        } else if (tech == "FEFET") {   // (1.14.39)
+            cell_os << "FeFET_1T.cell (one transistor, 0.025 um^2 at 22 nm from Duenkel et al., IEDM 2017; a write erases, then programs the word through its gate, "
+                    << (wopt.fefet_pulse_ns > 0 ? wopt.fefet_pulse_ns : 500.0) << " ns each ("
+                    << (wopt.fefet_pulse_ns > 0 ? "memory.nvm_write_pulse.fefet_ns" : "measured on 28 nm FeFETs, arXiv 2512.03461; published pulses range from about 10 ns to 1 us: memory.nvm_write_pulse.fefet_ns")
+                    << "); read time and energy are the array model's, no measured macro is published)";
         } else {
             cell_os << "RRAM_1T1R.cell (1T1R, NVMExplorer HPCA 2022 / TSMC N40-derived 53 F^2; resistances and SET/RESET from NVSim's sample; the file "
                        "names its sources; write-verify " << wopt.reram_rounds << " rounds"
                     << (wopt.reram_rounds == 13.0 ? " (EMBER, Levy et al., JSSC 2024)" : " (memory.nvm_write_verify.reram_rounds; 13 in EMBER, Levy et al., JSSC 2024)")
                     << ")";
         }
-        if (tech == "STT_MRAM" || tech == "RERAM") {   // (1.12.163): the write supply's charge pump
-            cell_os << "; " << (tech == "RERAM" ? "2.0" : "1.3") << " V write supply from a charge pump at "
+        if (tech == "STT_MRAM" || tech == "RERAM" || tech == "FEFET") {   // (1.12.163): the write supply's charge pump
+            cell_os << "; " << (tech == "RERAM" ? "2.0" : tech == "FEFET" ? "4.5 and 5.0" : "1.3") << " V write supply from a charge pump at "
                     << (wopt.pump_ideal ? std::string("its ideal Dickson efficiency (memory.nvm_write_pump.efficiency: ideal)")
                         : wopt.pump_eff > 0 ? [&]{ std::ostringstream t; t << wopt.pump_eff << " efficiency (memory.nvm_write_pump.efficiency)"; return t.str(); }()
                                             : std::string("0.5 efficiency, just under the 0.52 and 0.64 measured on published on-chip pumps (Huang et al., IEICE 2012)"));
@@ -17100,7 +17107,7 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
             << nvm_cfg.process_node_nm << " nm, " << nvm_cfg.temperature_k << " K: read "
             << rd_energy * 1e3 << " pJ/access (" << rd_energy * 1e3 / bits << " pJ/bit), write "
             << wr_energy * 1e3 << " pJ/access (" << wr_energy * 1e3 / bits << " pJ/bit, every bit of the access "
-            << "programmed, " << (tech == "PCM" ? "the mean of SET and RESET" : "the longer of SET and RESET") << "), leakage " << nvsim.getLeakagePower()
+            << "programmed, " << (tech == "PCM" ? "the mean of SET and RESET" : tech == "FEFET" ? "erase and program together" : "the longer of SET and RESET") << "), leakage " << nvsim.getLeakagePower()
             << " mW per bank (CMOS periphery), read " << nvsim.getReadLatency() * 1e9 << " ns, write "
             << nvsim.getWriteLatency() * 1e9 << " ns" << std::endl;
     }
@@ -17338,8 +17345,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
      * HOST_MC PEs sit in the host controller: LOGIC by definition. */
     {
         bool dram_family_tech =
-            !(config.memory_tech == "SRAM" || config.memory_tech == "STT_MRAM" ||
-              config.memory_tech == "PCM"  || config.memory_tech == "RERAM");
+            !(isArrayTech(config.memory_tech));
         /* 1.11.17: CHANNEL placement follows the LOCKED
          * per-tech ladder. DDR-class is rank-centric -- its channel tier is
          * a DIMM/buffer die, LOGIC. LPDDR/GDDR/HBM are channel-centric: the
@@ -18338,8 +18344,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
     }
 
     // -- Memory Array Power/Area (standard/verbose) --
-    bool is_dram_tech = !(config.memory_tech == "SRAM" || config.memory_tech == "STT_MRAM" ||
-                          config.memory_tech == "PCM" || config.memory_tech == "RERAM");
+    bool is_dram_tech = !(isArrayTech(config.memory_tech));
 
     /* 1.12.18: the memory
      * array's energy joins the device total. Until now this block priced the
@@ -19491,8 +19496,7 @@ static void runPowerAnalysis(const UnifiedConfig& config,
             }
             if (devmem.have) {
                 add("memory.array.dynamic", mem_dyn_w, devmem.note.substr(0, devmem.note.find(':')));
-                const bool nondram_led = (config.memory_tech == "SRAM" || config.memory_tech == "STT_MRAM" ||
-                                          config.memory_tech == "PCM"  || config.memory_tech == "RERAM");
+                const bool nondram_led = (isArrayTech(config.memory_tech));
                 add("memory.array.static", mem_static_w,
                     nondram_led ? (config.memory_tech == "SRAM" ? "array leakage (CACTI 7), x banks"
                                                                 : "array leakage (NVSim CMOS periphery), x banks")
@@ -19619,7 +19623,7 @@ static double computeNonDramMemAreaMM2(const std::string& tech, int banks,
                      "here rather than reported as zero silicon." << std::endl;
         return 0.0;
     };
-    if (!(tech == "SRAM" || tech == "STT_MRAM" || tech == "PCM" || tech == "RERAM"))
+    if (!(isArrayTech(tech)))
         return omitted("technology has no non-DRAM area model in this build");
     try {
         const NonDramArrayPrice p = priceNonDramArray(tech, banks, config, NonDramGateInput(),
@@ -19688,8 +19692,7 @@ static double computeDramDieAreaMM2(const std::string& memory_tech, bool print,
      * and generation tables went with it. The scope gate lives in the tool,
      * where it also protects the thousands of cache/RF/TLB queries McPAT
      * makes through the SAME library. */
-    const bool is_dram = !(memory_tech == "SRAM" || memory_tech == "STT_MRAM" ||
-                           memory_tech == "PCM"  || memory_tech == "RERAM");
+    const bool is_dram = !(isArrayTech(memory_tech));
     if (memory_tech.empty() || !is_dram) return 0.0;
     try {
         pimid::RamulatorWrapper ram_oracle("", memory_tech);
@@ -19849,8 +19852,7 @@ static int effectiveDramBanks(const std::string& memory_tech,
      * (1.11.101) and exits the run without one, which killed a coupled system whose one shared memory is SRAM
      * (examples/cosim/multi_device.yaml) before reportSharedMemoryArrayEnergy() could reach its own non-DRAM guard.
      * 0 is the documented "preset organisation" answer downstream; the same predicate as that guard. */
-    if (memory_tech == "SRAM" || memory_tech == "STT_MRAM" ||
-        memory_tech == "PCM"  || memory_tech == "RERAM") return 0;
+    if (isArrayTech(memory_tech)) return 0;
     try {
         pimid::RamulatorWrapper oracle("", memory_tech);
         applyDramKnobs(oracle, config);   // 1.11.66 (B2): the x16 part has half the bank groups
@@ -19951,8 +19953,7 @@ static double reportSharedMemoryArrayEnergy(const std::string& memory_tech,
      * percent. Zero-access memories now report their background honestly;
      * only the dynamic terms are zero. */
     if ((mem_rd + mem_wr) == 0) {
-        const bool is_dram_zero = !(memory_tech == "SRAM" || memory_tech == "STT_MRAM" ||
-                                    memory_tech == "PCM"  || memory_tech == "RERAM");
+        const bool is_dram_zero = !(isArrayTech(memory_tech));
         /* 1.12.18: a non-DRAM array LEAKS whether or not it was
          * touched (CACTI/NVSim leakage is a rate, as DRAM standby is), so it
          * no longer returns 0 here; the priced branch below reports it. */
@@ -19969,8 +19970,7 @@ static double reportSharedMemoryArrayEnergy(const std::string& memory_tech,
         }
     }
 
-    const bool is_dram = !(memory_tech == "SRAM" || memory_tech == "STT_MRAM" ||
-                           memory_tech == "PCM"  || memory_tech == "RERAM");
+    const bool is_dram = !(isArrayTech(memory_tech));
     if (!is_dram) {
         /* 1.12.18 (make the power model complete): priced
          * here with the SAME function device scope uses (priceNonDramArray:
@@ -20580,8 +20580,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
          * technology is the node's own. Host nodes are logic by definition. */
         if (node.role == UnifiedConfig::SystemNode::DEVICE) {
             bool dram_family_tech =
-                !(node.memory_tech == "SRAM" || node.memory_tech == "STT_MRAM" ||
-                  node.memory_tech == "PCM"  || node.memory_tech == "RERAM");
+                !(isArrayTech(node.memory_tech));
             /* 1.11.17: channel-centric ladder parity with the device-scope
              * site (LPDDR/GDDR/HBM channel tier lives on the DRAM die). */
             bool channel_centric =
@@ -22266,8 +22265,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
                                       const std::string& array_tech) -> double {
             /* Non-DRAM arrays have no standby/power-down model on this path
              * (the reporter says so); nothing to derive, nothing to print. */
-            if (array_tech == "SRAM" || array_tech == "STT_MRAM" ||
-                array_tech == "PCM"  || array_tech == "RERAM" || array_tech.empty())
+            if (isArrayTech(array_tech) || array_tech.empty())
                 return -1.0;
             double r = 0.0;
             const uint64_t W = zsim_stats.pg_window();
@@ -22685,7 +22683,7 @@ static void runPerNodePowerAnalysis(const UnifiedConfig& config,
             for (const auto& node : config.system_nodes) {
                 if (node.role != UnifiedConfig::SystemNode::HOST) continue;
                 const std::string t = coupled ? (d_tech.empty() ? h_tech : d_tech) : node.memory_tech;
-                if (t.empty() || t == "SRAM" || t == "STT_MRAM" || t == "PCM" || t == "RERAM") continue;
+                if (t.empty() || isArrayTech(t)) continue;
                 if (!crossesOffPackageDQ(-1, t)) continue;
                 double mw = 0.0;
                 std::string phy_src;
@@ -23502,7 +23500,8 @@ static HostPathSplit getHostPathSplit(const std::string& tech_in) {
     else if (tech == "HBM3")                   { s = {90, 60, 45, 8}; }  // LOCKED  sum 203
     else if (tech == "SRAM")                   { s = {0, 0, 0, 0}; }     // on-die, below any fabric
     else if (tech == "STT_MRAM" || tech == "STTMRAM" ||
-             tech == "STT-MRAM" || tech == "MRAM") { s = {0, 0, 0, 0}; } // on-die, same as SRAM
+             tech == "STT-MRAM" || tech == "MRAM" ||
+             tech == "FEFET")                  { s = {0, 0, 0, 0}; } // on-die, same as SRAM (FEFET: embedded on a logic process, 1.14.39)
     else if (tech == "RERAM" || tech == "RESISTIVE" ||
              tech == "MEMRISTOR")              { s = {45, 15, 13, 4}; }  // DDR5-class fabric, sum 77
     else if (tech == "PCM" || tech == "PCRAM") { s = {45, 15, 13, 4}; }  // DDR5-class fabric, sum 77
@@ -23850,7 +23849,7 @@ static BridgeDefaults bridgeDefaultsForTech(const std::string& tech_in) {
     if (t == "HBM3")     return {"native",    "interposer", 51.2, 30.0, 16,  0.0, 335.0};
     // On-die load/store port at core clock (~1-2ns). STT locked == SRAM.
     if (t == "SRAM")     return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};
-    if (t == "STT_MRAM") return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};
+    if (t == "STT_MRAM" || t == "FEFET") return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};   // FEFET (1.14.39): embedded on a logic process, attached like STT_MRAM
     // ReRAM = middle rung: DDR-transactional attach over a pcb + a ~30ns
     // media/handshake overhead on top of the ~18ns pcb pipeline.
     if (t == "RERAM")    return {"ddr_t",     "pcb",        25.6, 18.0,  1, 30.0, 250.0};
@@ -27196,6 +27195,17 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
                 }
             }
         }
+        if (root["memory"] && root["memory"]["nvm_write_pulse"]) {   // (1.14.39): the length of each of a FeFET write's two pulses
+            const YAML::Node wq = root["memory"]["nvm_write_pulse"];
+            if (wq["fefet_ns"]) {
+                config.nvm_fefet_pulse_ns = yamlDouble(wq["fefet_ns"], 500.0, sc.pfx + "memory.nvm_write_pulse.fefet_ns");
+                if (!(config.nvm_fefet_pulse_ns > 0.0 && config.nvm_fefet_pulse_ns <= 1e6)) {
+                    std::cerr << "ERROR: " << sc.pfx << "memory.nvm_write_pulse.fefet_ns must be above 0 and at most 1e6 (ns, each of the erase and the program pulse)" << std::endl;
+                    return 1;
+                }
+            }
+        }
+        pimid::NVSimWrapper::writeOptions().fefet_pulse_ns = config.nvm_fefet_pulse_ns;
         pimid::NVSimWrapper::writeOptions().reram_rounds = config.nvm_wv_reram_rounds;
         pimid::NVSimWrapper::writeOptions().stt_cumulative = config.nvm_wv_stt_cumulative;
         pimid::NVSimWrapper::writeOptions().pump_eff = config.nvm_pump_eff;
@@ -27227,10 +27237,7 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
         // use HBM2/HBM3. The whitelist is canonical-only: input is
         // normalized by canonicalMemTech() before this check.
         {
-            static const std::set<std::string> kValidTechs = {
-                "DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3",
-                "SRAM", "STT_MRAM", "PCM", "RERAM"
-            };
+            const std::set<std::string>& kValidTechs = memTechNames();
             if (kValidTechs.find(config.memory_tech) == kValidTechs.end()) {
                 std::cerr << "ERROR: unknown memory technology '"
                           << config.memory_tech << "'.\n"
@@ -28371,6 +28378,8 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         config.nvm_wv_stt_cumulative = d.nvm_wv_stt_cumulative;
         config.nvm_pump_eff = d.nvm_pump_eff;
         config.nvm_pump_ideal = d.nvm_pump_ideal;
+        config.nvm_fefet_pulse_ns = d.nvm_fefet_pulse_ns;   // (1.14.39)
+        pimid::NVSimWrapper::writeOptions().fefet_pulse_ns = config.nvm_fefet_pulse_ns;
         pimid::NVSimWrapper::writeOptions().pump_eff = config.nvm_pump_eff;
         pimid::NVSimWrapper::writeOptions().pump_ideal = config.nvm_pump_ideal;
         pimid::NVSimWrapper::writeOptions().reram_rounds = config.nvm_wv_reram_rounds;

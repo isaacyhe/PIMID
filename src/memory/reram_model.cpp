@@ -22,8 +22,8 @@ namespace pimid {
 // ReRAMModel Implementation
 //=============================================================================
 
-ReRAMModel::ReRAMModel(const std::string& config_path)
-    : MemoryModel(MemoryTechnology::ReRAM, config_path)
+ReRAMModel::ReRAMModel(const std::string& config_path, MemoryTechnology tech)
+    : MemoryModel(tech, config_path)
     , nvsim_wrapper_(nullptr)
     , reram_arch_(nullptr)
     , total_reads_(0)
@@ -54,10 +54,15 @@ ReRAMModel::ReRAMModel(const std::string& config_path)
     reram_config_.endurance = 1e11;      // 10^11 writes (good)
     reram_config_.analog_capable = true;
     reram_config_.is_pim_enabled = true;
+    if (tech == MemoryTechnology::FeFET) {   // (1.14.39)
+        fefet_ = true; tag_ = "[FeFETModel]";
+        reram_config_.endurance = 1e5;
+        reram_config_.analog_capable = false;
+    }
 }
 
 void ReRAMModel::initialize() {
-    std::cout << "[ReRAMModel] Initializing ReRAM model..." << std::endl;
+    std::cout << tag_ << " Initializing ReRAM model..." << std::endl;
     loadConfig(config_path_);
 
     // Calculate derived parameters
@@ -67,7 +72,7 @@ void ReRAMModel::initialize() {
      * unsourced ratio, answering the same contract method DRAMModel answers
      * from Ramulator. Absent is 0, and getBandwidth() announces it. */
     bandwidth_ = 0;
-    endurance_ = reram_config_.endurance;
+    endurance_ = fefet_ ? UINT64_MAX : reram_config_.endurance;   // (1.14.39): FeFET: printed, not a stop (the test compares all writes together with one cell's limit)
 
     // Initialize NVSim FIRST (before architecture creation)
     initializeNVSim();
@@ -81,7 +86,7 @@ void ReRAMModel::initialize() {
             "ReRAM-NVSim-Extracted", 1.0, reram_config_.analog_capable);
 
         if (reram_arch_) {
-            std::cout << "[ReRAMModel] Architecture EXTRACTED from NVSim" << std::endl;
+            std::cout << tag_ << " Architecture EXTRACTED from NVSim" << std::endl;
             /* 1.11.23: surface the tier ladder with its provenance. Nothing in
              * the log used to say where a latency came from, so a ladder built
              * from invented multipliers was indistinguishable from a tool-read
@@ -97,10 +102,10 @@ void ReRAMModel::initialize() {
                           << std::endl;
             }
             if (reram_config_.analog_capable) {
-                std::cout << "[ReRAMModel] ANALOG COMPUTE ENABLED!" << std::endl;
+                std::cout << tag_ << " ANALOG COMPUTE ENABLED!" << std::endl;
             }
         } else {
-            std::cerr << "[ReRAMModel] NVSim extraction failed, using factory defaults" << std::endl;
+            std::cerr << tag_ << " NVSim extraction failed, using factory defaults" << std::endl;
         }
     }
 #endif
@@ -124,15 +129,15 @@ void ReRAMModel::initialize() {
             "invented numbers.");
     }
 
-    std::cout << "[ReRAMModel] Inner-bank read latency: "
+    std::cout << tag_ << " Inner-bank read latency: "
               << reram_arch_->timing.inner_bank.getTotalReadLatency() << " ns" << std::endl;
-    std::cout << "[ReRAMModel] Inner-bank write latency: "
+    std::cout << tag_ << " Inner-bank write latency: "
               << reram_arch_->timing.inner_bank.getTotalWriteLatency() << " ns" << std::endl;
-    std::cout << "[ReRAMModel] Architecture source: "
+    std::cout << tag_ << " Architecture source: "
               << reram_arch_->timing.inner_bank.source << std::endl;
 
     if (reram_arch_->hasAnalogCompute()) {
-        std::cout << "[ReRAMModel] Analog compute latency: "
+        std::cout << tag_ << " Analog compute latency: "
                   << reram_arch_->timing.inner_bank.getAnalogComputeLatency() << " ns" << std::endl;
     }
 
@@ -155,7 +160,7 @@ void ReRAMModel::initialize() {
     analog_compute_energy_ = reram_arch_->energy.analog_compute_energy_pJ;
     leakage_power_ = reram_arch_->energy.chip_leakage_mw / 1000.0;
 
-    std::cout << "[ReRAMModel] Configuration:" << std::endl;
+    std::cout << tag_ << " Configuration:" << std::endl;
     std::cout << "  Capacity: " << (reram_config_.capacity / (1024.0 * 1024)) << " MB" << std::endl;
     std::cout << "  Banks: " << reram_config_.banks << std::endl;
     std::cout << "  Technology: " << reram_config_.tech_node_nm << " nm" << std::endl;
@@ -180,7 +185,7 @@ void ReRAMModel::initialize() {
     std::cout << "  Write Energy: " << write_energy_ << " nJ/access" << std::endl;
     std::cout << "  Analog Compute Energy: " << analog_compute_energy_ << " pJ" << std::endl;
     std::cout << "  Leakage Power: " << leakage_power_ << " W" << std::endl;
-    std::cout << "[ReRAMModel] Initialization complete" << std::endl;
+    std::cout << tag_ << " Initialization complete" << std::endl;
 }
 
 void ReRAMModel::loadConfig(const std::string& config_path) {
@@ -188,12 +193,12 @@ void ReRAMModel::loadConfig(const std::string& config_path) {
      * with an empty path and sets the array itself (capacity, access width, process node, temperature) before
      * initialize(). Through 1.12.13 the empty path was tried as a file and reported a fallback that does not happen. */
     if (config_path.empty()) {
-        std::cout << "[ReRAMModel] No configuration file: the caller sets the array (capacity, access width, process node,"
+        std::cout << tag_ << " No configuration file: the caller sets the array (capacity, access width, process node,"
                      " temperature) and NVSim characterises it (1.12.14)." << std::endl;
         return;
     }
-    std::cout << "[ReRAMModel] Loading configuration from: " << config_path << std::endl;
-    std::cout << "[ReRAMModel] Using default 256MB ReRAM configuration" << std::endl;
+    std::cout << tag_ << " Loading configuration from: " << config_path << std::endl;
+    std::cout << tag_ << " Using default 256MB ReRAM configuration" << std::endl;
 }
 
 /* 1.11.56: THE ONE PLACE TIME BECOMES CYCLES IN THIS MODEL.
@@ -269,7 +274,7 @@ Cycle ReRAMModel::access(const MemoryRequest& req) {
             write_cycles_++;
             updateEndurance(req.addr);
             if (write_cycles_ > endurance_) {
-                std::cerr << "[ReRAMModel] WARNING: Endurance limit exceeded!" << std::endl;
+                std::cerr << tag_ << " WARNING: Endurance limit exceeded!" << std::endl;
             }
             break;
         case MemoryRequestType::ATOMIC: {
@@ -470,7 +475,7 @@ void ReRAMModel::updateEndurance(Address addr) {
         // ReRAM endurance is ~10^11, so threshold scales accordingly
         uint64_t hot_threshold = endurance_ / 100;  // Scaled by sampling factor
         if (page_write_counts_[page] > hot_threshold) {
-            std::cerr << "[ReRAMModel] WARNING: Hot page at " << page
+            std::cerr << tag_ << " WARNING: Hot page at " << page
                       << " with " << page_write_counts_[page]
                       << " writes (sampling 1:100). Consider wear-leveling." << std::endl;
         }
@@ -482,7 +487,7 @@ void ReRAMModel::updateEndurance(Address addr) {
 
         // Warn about potential hot cells
         if (cell_write_counts_[cell] > endurance_ / 10000) {
-            std::cerr << "[ReRAMModel] WARNING: Hot cell at address 0x"
+            std::cerr << tag_ << " WARNING: Hot cell at address 0x"
                       << std::hex << addr << std::dec
                       << " with " << cell_write_counts_[cell] << " writes."
                       << " (sampling 1:1000)" << std::endl;
@@ -515,7 +520,7 @@ void ReRAMModel::reportWearImbalance() const {
     }
 
     if (min_bank_writes > 0 && max_bank_writes / min_bank_writes > 2) {
-        std::cerr << "[ReRAMModel] WARNING: Bank wear imbalance detected!" << std::endl;
+        std::cerr << tag_ << " WARNING: Bank wear imbalance detected!" << std::endl;
         std::cerr << "  Max writes: bank " << max_bank_id << " (" << max_bank_writes << " writes)" << std::endl;
         std::cerr << "  Min writes: bank " << min_bank_id << " (" << min_bank_writes << " writes)" << std::endl;
         std::cerr << "  Imbalance ratio: " << (max_bank_writes / min_bank_writes) << "x" << std::endl;
@@ -600,7 +605,7 @@ void ReRAMModel::initializeNVSim() {
          * cache entry and characterizes a different access. */
 
         nvsim_config.word_width_bits = (access_width_bits_ > 0) ? access_width_bits_ : 64;
-        nvsim_config.nvm_type = NVSimWrapper::NVMType::RERAM;  // ReRAM type
+        nvsim_config.nvm_type = fefet_ ? NVSimWrapper::NVMType::FEFET : NVSimWrapper::NVMType::RERAM;  // ReRAM type
         nvsim_config.process_node_nm = reram_config_.tech_node_nm;
         nvsim_config.device_corner = device_corner_;   // (1.12.112): power.device_corner
         nvsim_config.temperature_k = temperature_k_;   // 1.11.52 (D055)  // ~77 degC typical operating temp
@@ -637,20 +642,20 @@ void ReRAMModel::initializeNVSim() {
             leakage_power_ = nvsim_wrapper_->getLeakagePower() / 1000.0;  // mW to W
             area_mm2_ = nvsim_wrapper_->getArea();
 
-            std::cout << "[ReRAMModel] Using NVSim-generated parameters" << std::endl;
-            std::cout << "[ReRAMModel] NVSim Read Latency: " << read_ns << " ns" << std::endl;
-            std::cout << "[ReRAMModel] NVSim Write Latency: " << write_ns << " ns" << std::endl;
+            std::cout << tag_ << " Using NVSim-generated parameters" << std::endl;
+            std::cout << tag_ << " NVSim Read Latency: " << read_ns << " ns" << std::endl;
+            std::cout << tag_ << " NVSim Write Latency: " << write_ns << " ns" << std::endl;
         } else {
-            std::cerr << "[ReRAMModel] NVSim failed: "
+            std::cerr << tag_ << " NVSim failed: "
                       << nvsim_wrapper_->getErrorMessage() << std::endl;
-            std::cerr << "[ReRAMModel] Using architecture-based defaults" << std::endl;
+            std::cerr << tag_ << " Using architecture-based defaults" << std::endl;
         }
     } catch (const std::exception& e) {
-        std::cerr << "[ReRAMModel] NVSim exception: " << e.what() << std::endl;
-        std::cerr << "[ReRAMModel] Using architecture-based defaults" << std::endl;
+        std::cerr << tag_ << " NVSim exception: " << e.what() << std::endl;
+        std::cerr << tag_ << " Using architecture-based defaults" << std::endl;
     }
 #else
-    std::cout << "[ReRAMModel] NVSim not available, using architecture-based values" << std::endl;
+    std::cout << tag_ << " NVSim not available, using architecture-based values" << std::endl;
 #endif
 }
 
@@ -755,7 +760,7 @@ uint64_t ReRAMModel::getBandwidth() const {
     static bool announced = false;
     if (!announced) {
         announced = true;
-        std::cerr << "[ReRAMModel] getBandwidth() returns 0 (no sourced value). This model "
+        std::cerr << tag_ << " getBandwidth() returns 0 (no sourced value). This model "
                      "characterizes latency, energy and area through its tool; "
                      "it has no sustained-bandwidth model, and the literal that "
                      "used to stand here (capacity_ / 50) was fabricated. Compose a "

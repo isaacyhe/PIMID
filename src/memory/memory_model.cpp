@@ -57,6 +57,10 @@ std::shared_ptr<MemoryModel> MemoryModelFactory::createMemoryModel(
                 std::cout << "  Creating ReRAM model (NVSim) with analog compute support" << std::endl;
                 return std::make_shared<ReRAMModel>(config_path);
 
+            case MemoryTechnology::FeFET:   // (1.14.39): the same model class on the FeFET array
+                std::cout << "  Creating FeFET model (NVSim)" << std::endl;
+                return std::make_shared<ReRAMModel>(config_path, MemoryTechnology::FeFET);
+
             default:
                 throw std::runtime_error("Unknown memory technology: " +
                                        std::to_string(static_cast<int>(tech)));

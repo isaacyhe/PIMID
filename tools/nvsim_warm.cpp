@@ -42,7 +42,7 @@
 int main(int argc, char** argv) {
     if (argc < 5 || argc > 7) {
         std::fprintf(stderr,
-            "usage: %s <type 0|1|2> <capacity_bytes> <node_nm> <width_bits> "
+            "usage: %s <type 0|1|2|3> <capacity_bytes> <node_nm> <width_bits> "
             "[corner 0|1|2] [temp_k 300..400]\n", argv[0]);
         return 2;
     }
@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     pimid::NVSimWrapper::NVMConfig cfg;
     cfg.nvm_type = (type == 1) ? pimid::NVSimWrapper::NVMType::PCRAM
                  : (type == 2) ? pimid::NVSimWrapper::NVMType::RERAM
+                 : (type == 3) ? pimid::NVSimWrapper::NVMType::FEFET
                                : pimid::NVSimWrapper::NVMType::STTRAM;
     cfg.capacity_bytes   = std::strtoull(argv[2], nullptr, 10);
     cfg.process_node_nm  = std::atoi(argv[3]);

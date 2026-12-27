@@ -302,6 +302,9 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 			capCellAccess = CalculateDrainCap(cell->widthAccessCMOS * tech->featureSize, NMOS, cell->widthInFeatureSize * tech->featureSize, *tech);
 			capWordline += CalculateGateCap(cell->widthAccessCMOS * tech->featureSize, *tech) * numColumn;
 			capBitline  += capCellAccess * numRow / 2;	/* Due to shared contact */
+			/* PIMID (1.14.39): the thicker gate stack of a gate-written cell */
+			if (cell->gateCapFactor > 0)
+				capWordline += (cell->gateCapFactor - 1) * CalculateGateCap(cell->widthAccessCMOS * tech->featureSize, *tech) * numColumn;
 		} else if (cell->accessType == BJT_access) {
 			// TO-DO
 	/*	} else if (cell->accessType == diode_access){
@@ -630,7 +633,11 @@ void SubArray::CalculateLatency(double _rampInput) {
 					writeLatency = MAX(rowDecoder.writeLatency, columnDecoderLatency + chargeLatency);
 					resetLatency = writeLatency + cell->resetPulse;
 					setLatency = writeLatency + cell->setPulse;
-					writeLatency += MAX(cell->resetPulse, cell->setPulse);
+					/* PIMID (1.14.39): a gate-written cell is erased, then programmed: two pulses of opposite polarity */
+					if (cell->programGateVoltage > 0)
+						writeLatency += cell->resetPulse + cell->setPulse;
+					else
+						writeLatency += MAX(cell->resetPulse, cell->setPulse);
 					/* PIMID (1.12.162): write-verify. A round is a pulse and a verify read; the first pulse
 					 * is above, so R rounds add (R - 1) pulses and R reads (cell file; 0 = no verify). */
 					if (cell->writeVerifyRounds > 0) {
@@ -812,6 +819,26 @@ void SubArray::CalculatePower() {
 					cellResetEnergy /= eta;
 					cellSetEnergy /= eta;
 					writeDynamicEnergy /= eta;
+				}
+				/* PIMID (1.14.39): a gate-written cell (FeFET). No current flows through the cell; the energy is the lines' charge.
+				 * Each step drives the addressed word line at V, holds the other word lines at f V, and holds the bit and source
+				 * lines of the cells that keep their state at (1 - f) V: in the erase step the cells outside the accessed word, in the
+				 * program step those and, on average, half of the word's bits. C V^2 is drawn from the write supply per line and step
+				 * (charge and discharge). Both steps make a write, so the energies add. It replaces the terms above, which charge
+				 * the selected bit lines and leave the word line at the logic supply. */
+				if (cell->programGateVoltage > 0) {
+					const double bits = (double)numColumn / muxSenseAmp / muxOutputLev1 / muxOutputLev2;
+					const double f = cell->inhibitFraction, g = 1 - f;
+					const double capLines = 2 * (capCellAccess + capBitline);	/* bit line and source line */
+					double eta = 1;
+					if (tech->vdd > 0 && cell->programGateVoltage > tech->vdd)
+						eta = (cell->writePumpEfficiency > 0) ? cell->writePumpEfficiency
+								: cell->programGateVoltage / (ceil(cell->programGateVoltage / tech->vdd) * tech->vdd);
+					const double wordlines = capWordline * (1 + (numRow - 1) * f * f);
+					const double ve2 = cell->eraseGateVoltage * cell->eraseGateVoltage, vp2 = cell->programGateVoltage * cell->programGateVoltage;
+					cellResetEnergy = (cell->resetEnergy * bits + ve2 * (wordlines + capLines * g * g * (numColumn - bits))) / eta;
+					cellSetEnergy = (cell->setEnergy * bits / 2 + vp2 * (wordlines + capLines * g * g * (numColumn - bits / 2))) / eta;
+					writeDynamicEnergy = cellResetEnergy + cellSetEnergy;
 				}
 			}
 			leakage = 0;                       //TO-DO: cell leaks during read/write operation

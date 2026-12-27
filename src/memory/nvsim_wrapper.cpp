@@ -334,6 +334,8 @@ std::string NVSimWrapper::getCellFileName() const {
             return "sample_PCRAM.cell";
         case NVMType::RERAM:
             return "RRAM_1T1R.cell";   // (1.12.109): 1T1R (NVMExplorer), was the selector-less sample_RRAM.cell
+        case NVMType::FEFET:
+            return "FeFET_1T.cell";   // (1.14.39)
         case NVMType::SLCNAND:
             return "sample_SLCNAND.cell";
         default:
@@ -350,10 +352,13 @@ std::string NVSimWrapper::writeOptionsKey() const {
         os << "wv" << o.reram_rounds << "_emb";   /* (1.12.244): the 1T1R cell calibrated to EMBER */
     } else if (config_.nvm_type == NVMType::STTRAM) {
         os << (o.stt_cumulative ? "wvcum" : "wvind");
+    } else if (config_.nvm_type == NVMType::FEFET) {
+        os << "gw";   /* (1.14.39): gate-written cell */
+        if (o.fefet_pulse_ns > 0) os << o.fefet_pulse_ns << "ns";
     }
     /* (1.12.243): the PCM cell's published read time bounds the sense path; entries made before it are not reused. */
     if (config_.nvm_type == NVMType::PCRAM) os << "crl";
-    if (config_.nvm_type == NVMType::RERAM || config_.nvm_type == NVMType::STTRAM) {
+    if (config_.nvm_type == NVMType::RERAM || config_.nvm_type == NVMType::STTRAM || config_.nvm_type == NVMType::FEFET) {
         if (o.pump_ideal) os << "_peideal";
         else if (o.pump_eff > 0) os << "_pe" << o.pump_eff;
         else os << "_pecell";   // the cell file's published-design efficiency
@@ -449,6 +454,7 @@ void NVSimWrapper::loadCellParameters() {
         // Fall back to manual type assignment if file not found
         std::cerr << "[NVSimWrapper] Cell file not found: " << cell_path
                   << ", using manual type assignment" << std::endl;
+        if (config_.nvm_type == NVMType::FEFET) throw std::runtime_error("the FeFET cell file " + cell_path + " was not found; there is no built-in FeFET cell");   // (1.14.39)
         switch (config_.nvm_type) {
             case NVMType::STTRAM:  nvsim_cell_->memCellType = MRAM;      break;
             case NVMType::PCRAM:   nvsim_cell_->memCellType = PCRAM;     break;
@@ -481,6 +487,8 @@ void NVSimWrapper::loadCellParameters() {
      * value; `ideal` clears it (the Dickson bound), a number replaces it. */
     {
         const WriteOptions& o = writeOptions();
+        if (config_.nvm_type == NVMType::FEFET && o.fefet_pulse_ns > 0)   /* (1.14.39) */
+            nvsim_cell_->resetPulse = nvsim_cell_->setPulse = o.fefet_pulse_ns * 1e-9;
         if (o.pump_ideal) nvsim_cell_->writePumpEfficiency = 0;
         else if (o.pump_eff > 0) nvsim_cell_->writePumpEfficiency = o.pump_eff;
     }
@@ -491,7 +499,11 @@ void NVSimWrapper::loadCellParameters() {
     if (config_.process_node_nm > 0 && config_.process_node_nm != 22 &&
         (nvsim_cell_->memCellType == MRAM || nvsim_cell_->memCellType == memristor)) {
         static std::set<std::pair<int, int>> said;
-        if (said.insert({static_cast<int>(nvsim_cell_->memCellType), config_.process_node_nm}).second) {
+        if (said.insert({static_cast<int>(config_.nvm_type), config_.process_node_nm}).second) {
+            if (config_.nvm_type == NVMType::FEFET)   /* (1.14.39) */
+                std::cout << "[nvm] FEFET cell at " << config_.process_node_nm << " nm: the cell file's voltages, pulses, resistances"
+                             " and " << nvsim_cell_->area << " F^2, as at 22 nm; no rule for scaling them is published (held)" << std::endl;
+            else
             if (nvsim_cell_->memCellType == MRAM)
                 std::cout << "[nvm] STT_MRAM cell energies at " << config_.process_node_nm << " nm: the cell's values,"
                              " as at 22 nm; NVSim's MRAM cell-scaling rule (resistance ~ 1/F^2, current ~ F) keeps a write"
@@ -513,7 +525,7 @@ void NVSimWrapper::loadCellParameters() {
         (nvsim_cell_->memCellType == MRAM || nvsim_cell_->memCellType == memristor)) {
         const int n = config_.process_node_nm;
         static std::set<std::pair<int, int>> told;
-        const bool first = told.insert({static_cast<int>(nvsim_cell_->memCellType), n}).second;
+        const bool first = told.insert({static_cast<int>(config_.nvm_type), n}).second && config_.nvm_type != NVMType::FEFET;
         if (nvsim_cell_->memCellType == MRAM) {
             const double f2_file = nvsim_cell_->area;
             const double n_lo = (n >= 14) ? 14.0 : 8.0, n_hi = (n >= 14) ? 22.0 : 14.0;

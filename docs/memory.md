@@ -8,7 +8,7 @@ PIMID models 11 memory technologies through three production backends:
 | LPDDR5, GDDR6 | Ramulator2 | |
 | HBM2, HBM3 | Ramulator2 | HBM3 = 16 channels, HBM2 = 8 |
 | SRAM | CACTI 7.0 | arrays + cache timing/area |
-| STT-MRAM, PCM, ReRAM | NVSim | first run characterizes (~5-7 min), then cached |
+| STT-MRAM, PCM, ReRAM, FeFET | NVSim | first run characterizes (~5-7 min), then cached |
 
 **SRAM and NVM timing (no replayed controller).** A PE's memory interface times an SRAM or NVM access with the
 array model of one bank unit (`memory.bank_kb`, default 64 KB): a read takes the array's access time, and a write
@@ -270,14 +270,24 @@ in-package logic die.
 | LPDDR5, GDDR6 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL` |
 | HBM2, HBM3 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL -> LOGIC_DIE` |
 | SRAM | `SUBBANK -> BANK` (one die: at BANK each element and the banks of its slot are one local group under the die (1.12.259); there is no bank-group, chip, rank or channel tier to place at; `memory.local_path` chooses the group's path, its local bus, its router or its shared bus on the network) |
-| STT_MRAM, PCM, RERAM | `MAT -> BANK` (as SRAM) |
+| STT_MRAM, PCM, RERAM, FEFET | `MAT -> BANK` (as SRAM) |
+
+**FeFET (1.14.39).** A one-transistor cell whose gate stack is ferroelectric: the stored value is its threshold voltage. A
+read senses the channel current and is fast: 4.6 ns for a 64 KB bank at 22 nm (STT_MRAM 3.5 ns, RERAM 5.1 ns). A write drives the gate, the word line, at 4.5 to
+5 V: the word is erased, then programmed, two pulses of 500 ns each by default. **That pulse length decides how fast FeFET
+writes are, and published values spread from about 10 ns to 1 us**; set `memory.nvm_write_pulse.fefet_ns` to study another
+one. During a write every other word line of the subarray is held at a third of the write voltage and the bit and source
+lines of the cells that keep their state at two thirds (the V/3 scheme), so nearly all of the write energy is line charge and
+grows with the subarray: 2.7 nJ for a 64-byte line in a 64 KB bank (RERAM 207 nJ, STT_MRAM 1.4 nJ), 10.7 nJ in a 1 MB bank. No published FeFET memory macro states its read energy or access time: both are the array
+model's, not measured ones. A cell survives about 1e5 writes (IEDM 2017); PIMID does not limit writes. The device is an
+embedded memory on a logic process, attached to a host like STT_MRAM.
 
 **Where an element's data lives on SRAM/NVM.** A page belongs to the element that touches it first
 (first-touch placement), and on SRAM and NVM an element owns several banks (fig2: 256 banks of 64 KB, 16
 elements, 16 banks each). The element's pages, in the order it touches them, form one address space over its
 own banks, cut into rows of one mat row of the bank: consecutive rows go to consecutive banks (column low, bank
 next, row high, the JEDEC order). The mat row is the array model's: NVSim's subarrays across the mat times the
-subarray's columns (PCM 256 B, ReRAM 128 B and STT-MRAM 128 B at the default 64 KB bank), CACTI's subarrays per
+subarray's columns (PCM 256 B, ReRAM, FeFET and STT-MRAM 128 B at the default 64 KB bank), CACTI's subarrays per
 mat row times the subarray's columns for SRAM (64 B). The run prints it as `[placement] <tech> mat row`. Thread stacks
 follow the same rule inside their owner's banks. A row the array model cannot source keeps whole-unit blocks
 (pages_per_unit contiguous pages per bank), as DRAM does.

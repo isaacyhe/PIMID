@@ -83,6 +83,13 @@ public:
 	double writeVerifyRounds;    /* PIMID (1.12.162): average program-verify rounds per write access (0 = no verify) */
 	double writeSupplyVoltage;   /* PIMID (1.12.163): voltage of the cell's write supply (V); 0 = the logic supply */
 	double writePumpEfficiency;  /* PIMID (1.12.163): efficiency of the charge pump that makes that supply; 0 = the ideal Dickson bound */
+	/* PIMID (1.14.39): a cell written through its gate (FeFET). gateCapFactor: gate capacitance over a logic transistor's of the same
+	 * width (0 = not given). programGateVoltage, eraseGateVoltage: magnitudes of the word-line voltages of the two steps of a write
+	 * (V; 0 = not a gate-written cell). inhibitFraction f: unselected word lines are held at f V, the bit and source lines of cells
+	 * that must keep their state at (1 - f) V (1/3 = the V/3 scheme). */
+	double gateCapFactor;
+	double programGateVoltage, eraseGateVoltage;
+	double inhibitFraction;
 	double writePulsesPerBit;    /* PIMID (1.12.162): average write pulses per programmed bit (>= 1; 1 = one pulse) */
 	double writeVerifyRoundsAlt; /* PIMID (1.12.162): rounds under the cell's alternative retry model (0 = none given) */
 	/* PIMID (1.12.244): a cell calibrated to a measured macro. macroReadEnergy: the macro's read energy per bit sensed

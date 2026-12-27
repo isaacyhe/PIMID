@@ -1,0 +1,59 @@
+# PIMID (1.14.39): a one-transistor FeFET cell. The stored value is the threshold voltage of a transistor with a ferroelectric
+# gate stack: read by its channel current, written by the voltage of its gate (the word line), no current through the cell.
+# NVSim has no such cell; the memristor path with a CMOS access transistor is used, that transistor being the FeFET itself, with
+# the gate-written-cell fields below. Published chips do not state a whole memory macro's read energy or access time: both come
+# from the array model, not from a measured macro (unlike RRAM_1T1R.cell).
+-MemCellType: memristor
+
+# 0.025 um^2 at 22 nm: Duenkel et al., IEDM 2017 (22 nm FDSOI, 32 Mbit arrays; from the paper's abstract).
+-CellArea (F^2): 51.65
+-CellAspectRatio: 1
+
+# Low threshold (on): about 2 uA at about 0.1 V on the drain, 50 kOhm, measured on a 28 nm FeFET crossbar (Nature Communications 14,
+# 2023, s41467-023-42110-y; 450 x 450 nm devices); NVMExplorer's simulated FeFET cell has 70 kOhm. High threshold (off): 20 GOhm,
+# NVMExplorer (HPCA 2022, cell_cfgs.py, FeFETCellConfig).
+-ResistanceOnAtSetVoltage (ohm): 50000
+-ResistanceOffAtSetVoltage (ohm): 20000000000
+-ResistanceOnAtResetVoltage (ohm): 50000
+-ResistanceOffAtResetVoltage (ohm): 20000000000
+-ResistanceOnAtReadVoltage (ohm): 50000
+-ResistanceOffAtReadVoltage (ohm): 20000000000
+-ResistanceOnAtHalfResetVoltage (ohm): 50000
+
+-CapacitanceOn (F): 1e-16
+-CapacitanceOff (F): 1e-16
+
+# Read at 0.1 V on the drain (28 nm chips, arXiv 2512.03461 and 2304.03124); read power V^2 / R = 0.2 uW.
+-ReadMode: current
+-ReadVoltage (V): 0.1
+-ReadPower (uW): 0.2
+
+# Write pulses: 500 ns at +4.5 V (program) and 500 ns at -5 V (erase), measured on 28 nm FeFETs (arXiv 2512.03461). Published pulses
+# spread widely: 1 us at +-4.5 V (arXiv 2304.03124, 28 nm), the 10 ns range at 4.2 V (IEDM 2017 abstract, 22 nm).
+# memory.nvm_write_pulse.fefet_ns sets another length. Switching energy of the cell: below 1 fJ (Nature Communications 2023), 1 fJ taken.
+-ResetMode: voltage
+-ResetVoltage (V): 5.0
+-ResetPulse (ns): 500
+-ResetEnergy (pJ): 0.001
+
+-SetMode: voltage
+-SetVoltage (V): 4.5
+-SetPulse (ns): 500
+-SetEnergy (pJ): 0.001
+
+# The FeFET's own width: not stated in the sources read; half the cell's side is taken (3.6 F, 79 nm at 22 nm). An assumption.
+-AccessType: CMOS
+-AccessCMOSWidth (F): 3.6
+
+-ReadFloating: false
+
+# The gate stack is thicker than a logic transistor's: 1.73 x its gate capacitance (Sharifi et al., arXiv 2106.11757, Sec. III-B).
+-GateCapacitanceFactor (ratio): 1.73
+# A write erases the word, then programs it, under the V/3 scheme (arXiv 2512.03461, Fig. S3): the other word lines at V/3, the bit
+# and source lines of cells that keep their state at 2V/3.
+-ProgramGateVoltage (V): 4.5
+-EraseGateVoltage (V): 5.0
+-InhibitFraction (ratio): 0.33333333
+# The supplies come from on-chip charge pumps, efficiency 0.5 as for RRAM_1T1R.cell (0.52 and 0.64 measured, Huang et al., IEICE 2012).
+-WriteSupplyVoltage (V): 5.0
+-WritePumpEfficiency (ratio): 0.5

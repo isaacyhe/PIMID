@@ -50,7 +50,7 @@ factors -- area x2.44 (22nm class; x2.46 at the 32nm DDR3 class), dynamic
 x0.82/x0.66 and the comm-dram leakage rebase -- computed from CACTI's own
 hp vs comm-dram device columns at 350K. Rank/channel placements on DDR-class
 parts and the HBM base die keep the logic family (their logic sits on a
-buffer or base die), as do STT_MRAM, RERAM and SRAM (embedded over logic
+buffer or base die), as do STT_MRAM, RERAM, FEFET and SRAM (embedded over logic
 CMOS). PCM is a standalone memory process: at subarray..chip placements its
 on-die logic (PEs, their caches, the element controllers and the on-die
 fabric) takes the same DRAM-periphery family, factors and node pin.
@@ -168,7 +168,7 @@ measurement's authors' released HBM3E device configuration (github.com/CMU-SAFAR
 54.2 C. The configuration the authors compared against measured H200 power carries twice that standby
 (docs/derivations/hbm_gddr6_idd.md sec. 1.14).
 
-Non-DRAM technologies (SRAM, STT_MRAM, PCM, RERAM) are charged in a
+Non-DRAM technologies (SRAM, STT_MRAM, PCM, RERAM, FEFET) are charged in a
 co-simulation by the same function a device run uses (1.12.18): CACTI 7 for SRAM, NVSim for
 the NVMs, per-access energy on the measured accesses of every class plus the
 array leakage (x banks, after any measured array gating), in watts on the run's
@@ -186,6 +186,12 @@ a charge pump: the cell write energy is divided by
 bound). PCM writes can be held to a device write-power budget
 (`memory.nvm_write_budget`, off by default; 162 mW per device from Jiang et al.,
 ISCA 2014). Keys and sources: the YAML reference.
+
+**FEFET writes (1.14.39).** No current flows through a FeFET when it is written; the energy charges lines. With W the
+word line's and L one bit or source line's capacitance, R rows, C columns and b bits written, each step at a gate voltage
+V takes [W (1 + (R - 1) / 9) + 2 L (4/9) (C - k)] V^2 from the write supply: k = b in the erase step (-5 V) and b / 2 in
+the program step (4.5 V, half of the bits stay erased on average). Both steps and 1 fJ per switched cell are added and
+divided by the pump efficiency.
 
 The replayed window's time-based counters (DRAM cycles, idle cycles, refresh commands, bank-open and power-down
 time) are read at the ROI end's own DRAM tick. Where the end becomes known after the replayed clock has passed it
