@@ -15,7 +15,12 @@ array model of one bank unit (`memory.bank_kb`, default 64 KB): a read takes the
 takes the array's write time (NVSim's write latency; 1.12.90). Each bank serves one access at a time: it is busy
 for the access time (a write: the write time), and a request to a busy bank waits until it is free (the bank model,
 1.12.111). The interface's own rate is its banks' aggregate (banks it covers x line / access time), so many
-requests spread over its banks overlap while requests to one bank serialise. A request also waits for the other
+requests spread over its banks overlap while requests to one bank serialise.
+
+With the detailed network (since 1.14.38) the accesses of all elements to a bank are served one after another in the order in which
+they arrive, by the network's closed-loop replay; what an element was charged too little in a phase is settled at the phase barrier. The analytical
+network, MPI programs, `memory.nvm_write_budget` and `simulation.det_closed_loop: false` estimate it instead, and such a run prints a
+warning: where elements write to the same bank and writes are slow it can be far off. There a request waits for the other
 elements' use of its bank, from the latest final epoch: the M/D/1 wait of that use, bounded by the bank's closed
 population (at most the other elements that used the bank in that epoch, each with the PE's in-flight window,
 can be ahead of it), so the wait is never more than (those elements) x (window) x (their mean service time).

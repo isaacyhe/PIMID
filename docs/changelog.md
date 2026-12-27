@@ -6,6 +6,28 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.38 -- SRAM and NVM devices: elements that share a bank wait for each other's real accesses
+
+Default results change for SRAM, STT_MRAM, PCM and RERAM devices with the detailed network. DRAM devices are not affected.
+- Defect (1.12.242 to 1.14.37): how long an element waits for other elements' accesses to a bank was estimated from how busy the
+  bank was in an earlier phase, and the estimate was booked as if it had happened. With slow writes a few accesses decided it: the
+  run time of RERAM devices moved by up to 154 % and that of PCM devices by up to 29 % with `simulation.phase_length`, which must not matter.
+  On the default tree network it now moves by at most about 5 % (RERAM) and 2 % (PCM) between lengths of 500 and 10,000 cycles.
+- A block moved by an element's DMA engine is replayed as one: its lines follow each other at the engine's rate, and the element then waits for the whole block (SRAM and NVM devices). The replay used to infer both from the recorded times.
+- Now the closed-loop replay of the detailed network serves each bank itself, one access after another in the order of arrival over
+  all elements, with the write buffer's rules. What an element was charged too little is settled at the phase barrier.
+- The interface's own queue estimate (M/D/1 at the banks' summed rate) is no longer used for these devices: the bank model holds an
+  element's own requests exactly, and the larger of the two was charged.
+- Data impact, against 1.14.37 at default settings, 541 program runs over every memory type and network (80 more combinations, a named network inside a DRAM device, are refused as before): 160 change, all of SRAM, STT_MRAM, PCM or RERAM devices; DRAM devices are unchanged to the digit. Run time: RERAM matrix-vector 26 to 62 % longer,
+  RERAM triad from 40 % shorter to 2 % longer; PCM up to 5 % shorter; STT_MRAM from 0.3 % shorter to 1.2 % longer; SRAM up to 2.2 % shorter.
+- Known limit: RERAM devices with several banks per element on a named network (`noc.topology` MESH_2D, CROSSBAR), where a write holds the element. Their run time is about 45 % shorter than in 1.14.37 for the triad program, but it still
+  scatters by about 20 % under tiny changes of the element clock, and is about 10 % longer with a phase length of 500 than with 10,000 cycles. Compare medians over several clocks there, not single runs. The default tree network is not affected (about 1 %).
+- Not covered: the analytical network, MPI programs, `memory.nvm_write_budget` and `simulation.det_closed_loop: false` keep the
+  estimate. Such a run with several elements prints a warning. A RERAM matrix-vector product came out 28 to 38 % too short there.
+- The end of the timed region (1.14.37) now also counts an in-memory compute command as a core's last access. No program we ran changes.
+- New examples for memories with slow writes: `examples/nvm_lookup.yaml`, `nvm_sparse.yaml`, `nvm_inference.yaml`, `nvm_scan.yaml` and
+  `nvm_filter.yaml` (see docs/examples.md).
+
 ## 1.14.37 -- Time spent waiting for others is not a core's own time
 
 Default results change: some runs get shorter, none gets longer.

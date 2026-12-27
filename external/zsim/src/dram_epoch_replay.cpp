@@ -2311,6 +2311,7 @@ void DramEpochReplay::recordPum(uint64_t epoch, uint64_t stamp, uint32_t unit, u
     Rec rc{};
     rc.stamp = stamp; rc.addr = addr; rc.mi = mi; rc.wr = 0; rc.ch = ch;
     rc.chg = chg; rc.core = core; rc.hold = 1; rc.pum = (uint32_t)j.id;
+    if (core < kRecCores && waitTot_ && roiMarked_ && !runEndMarked_) waitAtRec_[core].store(waitTot_[core].load(std::memory_order_relaxed), std::memory_order_relaxed);   // (1.14.38): as an ordinary held record (heldEnd)
     if (core < kRecCores && syncP_ && syncP_[core].exchange(0, std::memory_order_relaxed)) rc.sync = 1;
     if (core < kRecCores && seqA_) {
         rc.seq = ++seqA_[core];

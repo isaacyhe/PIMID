@@ -1,0 +1,31 @@
+# ReRAM example: Scanning a table or a log: every element sums its share, few results are written.
+#
+#   make -C benchmarks/pim_kernels
+#   ./build/pimid --method exec --config examples/nvm_scan.yaml --power
+#
+# Reads are fast, writes slow (3.8 us per 64-byte line at 13 checks), so ReRAM suits data that is read far more than written.
+# To compare, set memory.technology to STT_MRAM or PCM, or to DDR4 (and remove banks, bank_kb).
+# noc.model: detailed serves the accesses of several elements to one bank in their order.
+workload:
+  binary: benchmarks/pim_kernels/reduction/reduction_omp
+  args: ["--size", "1048576"]
+  type: openmp
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 8
+          frequency_mhz: 1000
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: ReRAM
+        banks: 8
+        bank_kb: 1024
+      noc:
+        model: detailed

@@ -1779,8 +1779,10 @@ public:
             /* (1.12.266): memory.write_buffer_entries -- a write the element's controller posts is acknowledged when the
              * controller has taken it; the blocking latency above is when it completes (pushed back by reads served
          * ahead of it, as postWrite records) */
+            const uint32_t blocking = lat;
             if (isWrite && zinfo->hierarchy.writeBufferEntries)
                 lat = postWrite(req, req.cycle, req.cycle + lat) + localLinkLat_ + mcHop;
+            recordOwnBank_(req, blocking, lat, mcHop);
             roiInc(profLocalAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profLocalLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
@@ -2109,7 +2111,8 @@ public:
                 if (loopRec) {   // (1.14.27) simulation.det_closed_loop
                     const uint32_t own = remoteLat;
                     if (srcNode != dstNode && !byReplay && loopMem > 0) remoteLat = (uint32_t)loopMem;   // a memory without a DRAM replay: the measured wait holds its time too (less the refund, as booked)
-                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq);
+                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq, bankOther_(targetUnit));
+                    if (bankSvcCycles_ > 0.0 && srcNode != dstNode) bankNote().on = false;
                 } else if (respRec && !postRoi && srcNode != dstNode)
                     gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);
 
@@ -2133,8 +2136,10 @@ public:
                 /* (1.12.266): memory.write_buffer_entries -- a write inside the element's group (memory.local_path garnet /
                  * garnet_bus) is posted at the element's controller, as on the analytical path; its request and its
                  * ack still travel the network and the bank is booked at the request's arrival */
+                const uint32_t blocking = totalLat;
                 if (deferBank && isWrite && zinfo->hierarchy.writeBufferEntries && isLocal(targetUnit))
                     totalLat = postWrite(req, req.cycle, req.cycle + totalLat) + localLinkLat_ + mcHopR;
+                recordOwnBank_(req, blocking, totalLat, mcHopR);   // its own bank on a named fabric
                 noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                 roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
@@ -2601,6 +2606,33 @@ protected:
      * (first come, first served); with posted writes (memory.write_buffer_entries) 0 for a read, 1 for a write: the
      * bank serves reads first, so the wait is the non-preemptive two-class priority queue's, a read's
      * R / (1 - rho_r) and a write's R / ((1 - rho_r)(1 - rho)), R = sum over the classes of rho_i S_i / 2. */
+    /* (1.14.38): the closed-loop network replay serves the banks of this SRAM/NVM device itself, in the order of arrival over all elements: an access is charged
+     * by this interface's own table, and what the others' use of the bank adds is settled at the phase barrier. Not with the write-power budget,
+     * whose slots only this table knows. */
+    bool bankInLoop() const {
+        return bankSvcCycles_ > 0.0 && writeSlotCycles_ <= 0.0 && singleProcCut() && zinfo->hierarchy.mpiNocBaselined && !zinfo->terminationConditionMet &&
+               zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop() && !zinfo->garnetNetwork->stageMode();
+    }
+    const GarnetNetwork::BankUse* bankOther_(uint32_t unit) const {   // a bank of another element's slot: its controller's table
+        if (bankSvcCycles_ <= 0.0 || !bankNote().on) return nullptr;
+        bankNote().use.ctl = (uint32_t)unitToEndpoint(unit); return &bankNote().use;   // posted only inside the element's own slot
+    }
+    /* the element's own access to a bank of its slot, on whatever path: no message of its own, `blocking` cycles to a blocking end, charged `lat` */
+    void recordOwnBank_(const MemReq& req, uint32_t blocking, uint32_t lat, uint32_t mcHop) {
+        if (bankSvcCycles_ <= 0.0 || !bankNote().on) return;
+        BankNote& n = bankNote(); n.on = false;
+        if (inTail() || n.at < (double)req.cycle) return;
+        GarnetNetwork* gn = zinfo->garnetNetwork;
+        n.use.ctl = mcId_; n.use.toBank = (uint32_t)(n.at - (double)req.cycle); n.use.ack = 1 + localLinkLat_ + mcHop;
+        n.use.after = blocking > n.use.toBank + n.mem ? blocking - n.use.toBank - n.mem : 0;
+        const uint32_t node = ((gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0) ? representativeUnit() : (uint32_t)mcId_) % gn->getNumNodes();
+        gn->recordBankLocal(req.srcId, node, cutRoiRel(req.srcId, req.cycle), lat, n.use);
+    }
+public:
+    static uint8_t& dmaLine() { static thread_local uint8_t d = 0; return d; }   // (1.14.38): the access this thread makes is of a scratchpad DMA block: 1 its first line, 2 a later one
+protected:
+    struct BankNote { bool on = false; double at = 0.0; uint32_t mem = 0; GarnetNetwork::BankUse use; };   // the bank access this thread priced last
+    static BankNote& bankNote() { static thread_local BankNote n; return n; }
     double sharedBankWait(uint32_t u, double occ, const MemReq& req, int cls = -1) {
         if (!cutPricing() || !zinfo->hierarchy.mpiNocBaselined) return 0.0;
         const uint32_t E = zinfo->garnetNetwork
@@ -2919,6 +2951,9 @@ protected:
             uint32_t wait = devCutAxis()   // (1.12.188): the cut axis (see cutFrozenScalar)
                 ? cutFrozenScalar(md1CutEpoch_, cutRoiRel(req.srcId, req.cycle) / epochLen, epochLen, md1)
                 : epochFrozenScalar(md1Epoch_, curEpoch, md1);
+            /* (1.14.38): an SRAM or NVM bank's own requests wait in the bank table below, exactly; the estimate from an earlier step's load stood for the
+             * same waits and, in a step that a burst just fills, for up to 9.5 service times */
+            if (bankSvcCycles_ > 0.0) wait = 0;
             result = localLatency_ + wait;
         } else {
             // OMP / non-MPI (or no BW model): original rolling-EWMA path, kept
@@ -2951,6 +2986,7 @@ protected:
                     double waitTime = (load > 0.01)
                         ? (load * svcTime) / (2.0 * (1.0 - load))
                         : 0.0;
+                    if (bankSvcCycles_ > 0.0) waitTime = 0.0;   // as above
                     curLatency_ = localLatency_ + (uint32_t)(waitTime + 0.5);
                     lastPhase_ = zinfo->numPhases;
                 }
@@ -2967,6 +3003,8 @@ protected:
          * wait replaces the queue wait when it is the larger. Exact for one requester per
          * interface (its own back-to-back requests and DMA bursts to one bank); the other
          * elements' use of the same bank adds sharedBankWait() (1.12.242). */
+        if (bankSvcCycles_ > 0.0) bankNote().on = false;
+        const bool inLoop = bankInLoop();
         if (bankSvcCycles_ > 0.0) {
             const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
             const double occ = bankSvcCycles_ + (wr ? (double)localWriteExtra_ : 0.0);
@@ -2984,7 +3022,12 @@ protected:
             wbPostThis_ = false;
             const double from = (wbOn && !post) ? wbb->fixedEnd : fr;
             double start = (from > arrive) ? from : arrive;
-            start += sharedBankWait(u, occ, req, wbOn ? (wr ? 1 : 0) : -1);   // (1.12.242): the other elements' use of the bank
+            if (!inLoop) start += sharedBankWait(u, occ, req, wbOn ? (wr ? 1 : 0) : -1);   // (1.12.242): the other elements' use of the bank
+            else {
+                BankNote& n = bankNote(); n.on = true; n.at = arrive; n.use = GarnetNetwork::BankUse();
+                n.use.occ = occ; n.use.unit = u; n.use.entries = zinfo->hierarchy.writeBufferEntries; n.use.post = post; n.use.dma = dmaLine();
+                n.use.lat = localLatency_ + (wr ? localWriteExtra_ : 0); n.use.least = result + (wr ? localWriteExtra_ : 0);
+            }
             if (wr && writeSlotCycles_ > 0.0) {   // (1.12.114): the write-power budget's slot
                 const double held = (writeSlotFree_ > start) ? writeSlotFree_ - start : 0.0;
                 if (held > 0.0) { start += held; roiInc(profBudgetWaits_); roiInc(profBudgetWaitCycles_, (uint64_t)(held + 0.5)); }
@@ -3027,6 +3070,7 @@ protected:
          * read time (PCM: the SET pulse). A replay-priced access returned above. */
         if (localWriteExtra_ && ((req.type == PUTX) || (req.type == GETX && getxIsStore_)))
             result += localWriteExtra_;
+        if (inLoop) bankNote().mem = result;
 
         if (bootRec) result = zinfo->dramReplay->chargeLast(result, true);   // (1.12.189): the bootstrap charge, reconciled
         return result;

@@ -638,9 +638,11 @@ bool ALUCore::spmDma(uint64_t dst, uint64_t src, uint64_t bytes, bool toDram) {
         MESIState state = I;
         uint64_t issue = start + (uint64_t)std::floor((double)i * gap);
         MemReq req = {l, toDram ? GETX : GETS, 0, &state, issue, nullptr, state, srcId_, 0};
+        PEMemoryInterface::dmaLine() = i ? 2 : 1;   // (1.14.38): the block's first line, a later one
         uint64_t t = mi_->access(req);
         if (t > done) done = t;
     }
+    PEMemoryInterface::dmaLine() = 0;
     DramEpochReplay::dmaBurst(false);
     const uint64_t words = (bytes + 7) / 8;   // the RAM side: one access per 8-byte word
     if (toDram) spmReads_ += words; else spmWrites_ += words;

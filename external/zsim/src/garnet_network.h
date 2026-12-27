@@ -31,6 +31,7 @@
 #include <vector>
 #include <functional>
 #include <limits>
+#include "bank_table.h"
 #include "locks.h"
 #include "log.h"
 #include "network.h"
@@ -975,11 +976,15 @@ public:
      * (src -> dst) + a data response (dst -> src); a write: a data request +
      * a control ack -- each flitised and counted at its own size. The MPI
      * message packets stay data. */
+    /* (1.14.38) an access to a bank of an SRAM/NVM device: how long it keeps the bank busy, the memory's time without a wait for the bank (lat; least: with the
+     * interface's own queue estimate), the bank and its controller; an element's own access: cycles from its issue to the bank and from the bank
+     * back, and for a posted write the acknowledgement's */
+    struct BankUse { double occ = 0.0; uint32_t lat = 0, least = 0, unit = 0, ctl = 0, entries = 0, toBank = 0, after = 0, ack = 0; bool post = false; uint8_t dma = 0; };
     struct BatchAccess { uint32_t src, dst; uint64_t cycle; uint8_t ctrl = 0; uint32_t busTag = 0; uint8_t req = 0;
         /* (1.14.27) the closed-loop replay: rt 1 = a whole access (request src -> dst, reply back), 2 = one whose reply is not a message of its own;
          * the reply's class and bus tag, the issuing PE, the legs it was charged and the memory's time between them */
         uint8_t rt = 0, rctrl = 0; uint32_t rtag = 0, pe = 0, lq = 0, lr = 0, rem = 0, own = 0, unit = ~0u;   // rem: charged for the memory, its queues included; own: the memory's time alone
-        uint64_t dly = 0, ref = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; };   // (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
+        uint64_t dly = 0, ref = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
    // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
@@ -1951,10 +1956,20 @@ public:
         c.pool.store(p - t, std::memory_order_relaxed); c.ref.store(c.ref.load(std::memory_order_relaxed) + t, std::memory_order_relaxed); c.take = t;
         return t;
     }
+    /* (1.14.38) a PE's own access to a bank of its SRAM/NVM slot: no message, but the bank serves it in the order of arrival with the other PEs' */
+    void recordBankLocal(uint32_t pe, uint32_t node, uint64_t cycle, uint32_t charged, const BankUse& bk) {
+        BatchAccess a{node, node, cycle, 0, 0, 1};
+        a.rt = 2; a.local = 1; a.pe = pe; a.rem = charged; a.own = charged; a.bk = bk;
+        if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.ref = c.ref.load(std::memory_order_relaxed); }
+        futex_lock(&batchLock_);
+        phaseBatch_.push_back(a);
+        futex_unlock(&batchLock_);
+    }
     /* (1.14.27) one access of a PE, for the closed-loop replay: recorded once, when its charges are known */
     void recordRoundTrip(uint32_t pe, uint32_t src, uint32_t dst, uint64_t cycle, bool ctrl, uint32_t busTag,
-                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq) {
+                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr) {
         BatchAccess a{src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, 1};
+        if (bk) a.bk = *bk;
         a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq;
         if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
         futex_lock(&batchLock_);
@@ -1989,6 +2004,7 @@ private:
         std::vector<LoopRef> grp;                        // accesses since the PE last had none outstanding (the recording), not yet passed over
         LoopRef last; uint32_t known = 0, out = 0;       // last recorded access; recorded but not issued; issued but not completed
         bool overlaps = false; double slip = 0.0, shift = 0.0;
+        bool bank = false;                               // it has accesses to the banks of its own SRAM/NVM slot (loopBound_)
         uint32_t pe = 0; double iref = 0.0; bool issued = false; uint64_t nAcc = 0, nGrp = 0;   // see loopSettle
         std::deque<LoopRef> wait;                        // recorded, not issued yet, oldest first
     };
@@ -2036,7 +2052,23 @@ private:
     struct LoopRound { std::vector<LoopRef> m; uint32_t node; };
     std::vector<LoopRound> loopRounds_;
     std::map<uint32_t, std::map<uint64_t, std::pair<double, uint64_t>>> loopWait_;   // node, epoch (under epochLock_)
+    std::map<uint32_t, BankTable> loopTables_;   // (1.14.38): per controller of an SRAM/NVM device
+    BankTable& loopTable_(const BatchAccess& a) { auto it = loopTables_.find(a.bk.ctl); if (it == loopTables_.end()) it = loopTables_.emplace(a.bk.ctl, BankTable(a.bk.entries)).first; return it->second; }
+    double loopBankTime_(const BatchAccess& a, double arr) {   // the memory's time of an access that reaches its bank at arr, the wait for the bank included
+        const double st = loopTable_(a).book(a.bk.unit, arr, a.bk.occ, a.bk.post);
+        return std::max((double)a.bk.least, (double)a.bk.lat + std::floor(st - arr + 0.5));
+    }
+    double loopOwnEnd_(const LoopRef& k) {   // a PE's own access, issued at k->ia: when it is over
+        const BatchAccess& a = k->a; const double at = k->ia + (double)a.bk.toBank; k->mem = loopBankTime_(a, at);
+        const double end = at + k->mem + (double)a.bk.after;
+        return a.bk.post ? k->ia + std::floor(loopTable_(a).take(k->ia, end) - k->ia + 1e-6) + (double)a.bk.ack : end;
+    }
     double loopMemTime_(const BatchAccess& a, double arr) {   // the reply leaves the memory
+        if (a.bk.occ > 0.0) {
+            const double t = arr + loopBankTime_(a, arr);
+            if (a.bk.post) loopTable_(a).take(arr, t);   // a posted write to another bank of the element's slot, over the network: its place in the buffer
+            return t;
+        }
         if (a.unit == ~0u || !serveFn_) return arr + (double)a.own;
         const LoopServe v = loopServeOf_(a.unit);
         if (v.l < 0.0) return arr + (double)a.own;
@@ -2085,7 +2117,7 @@ private:
     void loopClear_() {   // garnetLock_ held
         loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
-        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false;
+        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear();
         for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); }
     }
     void loopWake_(const LoopRef& w, double t) {
@@ -2105,6 +2137,7 @@ private:
         LoopPe& P = ins.first->second;
         if (ins.second) { P.pe = a.pe; P.slip = loopSlip_ + (double)a.dly; }
         P.known++; P.nAcc++;
+        if (a.local) P.bank = true;
         k->need = 1;   // held until every dependence is in place
         double t = k->s + P.slip;
         auto waitDone = [&](const LoopRef& j, double gap) {
@@ -2113,18 +2146,25 @@ private:
         if (P.last) {
             t = 0.0;
             double maxC = -1.0; for (const auto& j : P.grp) maxC = std::max(maxC, j->c);
-            if (maxC <= k->s) {
+            /* (1.14.38): a later line of a scratchpad DMA block follows the line before it at the engine's rate, whatever the lines before
+             * it still do, and the PE's next access waits for the whole block. The times alone do not show that: a line charged a mean
+             * less than its own time ended, in the recording, just before the next one, which then waited for its real end */
+            const bool line = a.bk.dma == 2;
+            if (maxC <= k->s && !line) {
                 for (const auto& j : P.grp) waitDone(j, k->s - maxC + P.shift);
-                loopRounds_.push_back(LoopRound{std::move(P.grp), a.src}); P.nGrp++;
+                bool own = false; for (const auto& j : P.grp) own = own || j->a.local;
+                if (own) P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [](const LoopRef& j) { return j->a.local != 0; }), P.grp.end());   // the price is the remote accesses'
+                if (!P.grp.empty()) loopRounds_.push_back(LoopRound{std::move(P.grp), a.src});
+                P.nGrp++;
                 P.grp.clear();
             } else {
                 P.overlaps = true;
-                LoopRef j; for (const auto& g : P.grp) if (g->c <= k->s && g->c >= P.last->s && (!j || g->c > j->c)) j = g;
+                LoopRef j; if (!line) for (const auto& g : P.grp) if (g->c <= k->s && g->c >= P.last->s && (!j || g->c > j->c)) j = g;
                 if (j) waitDone(j, k->s - j->c + P.shift);
                 else if (P.last->ia >= 0.0) t = std::max(t, P.last->ia + (k->s - P.last->s) + P.shift);
                 else { P.last->onIssue.emplace_back(k, k->s - P.last->s + P.shift); k->need++; }
                 const double ls = P.last->s;
-                P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [ls](const LoopRef& g) { return g->c < ls; }), P.grp.end());
+                if (!line) P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [ls](const LoopRef& g) { return g->c < ls; }), P.grp.end());
             }
             if (P.last->ia >= 0.0) t = std::max(t, P.last->ia); else { P.last->onIssue.emplace_back(k, 0.0); k->need++; }
             P.shift = 0.0;
@@ -2345,6 +2385,16 @@ private:
     double loopPaidOf_(const LoopPe& P) const { return P.pe < kLoopPes ? (double)loopClk_[P.pe].dly.load(std::memory_order_relaxed) : 0.0; }
     double loopBound_(const LoopPe& P, double E) const {
         if (P.known || !P.last) return -1.0;
+        if (P.bank) {   // its next access waits for all of them, or for the one that ended last before it, or follows the last issue: the earliest of these
+            double mc = -1.0, md = -1.0; bool open = false; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); open = open || j->da < 0.0; }
+            const double follow = P.last->ia + std::max(0.0, E - P.last->s);   // it follows the last one
+            if (P.last->a.bk.dma)   // another line of the block, or it waits for the whole block, which can be over before the time it was charged
+                return open ? follow : std::max(P.last->ia, std::min(follow, md + std::max(0.0, E - mc) + P.shift));
+            if (!open && mc <= E) return md + (E - mc) + P.shift;
+            double b = follow;
+            for (const auto& j : P.grp) if (j->da >= 0.0 && j->c >= P.last->s) b = std::min(b, j->da + std::max(0.0, E - j->c));
+            return std::max(b, P.last->ia);
+        }
         if (P.out) return P.overlaps ? P.last->ia + std::max(0.0, E - P.last->s) : -1.0;
         double mc = -1.0, md = -1.0; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
         return md + std::max(0.0, E - mc) + P.shift;
@@ -2384,7 +2434,7 @@ private:
         }
         loopSum_ = LoopSum(); loopServe_.clear();
         uint32_t valid = 0;
-        for (const auto& a : batch) if (a.src != a.dst && a.src < numNodes_ && a.dst < numNodes_) { loopAdd_(a); valid += a.rt == 1 ? 2 : 1; }
+        for (const auto& a : batch) if ((a.src != a.dst || a.local) && a.src < numNodes_ && a.dst < numNodes_) { loopAdd_(a); valid += a.rt == 1 ? 2 : 1; }
         const double E = loopEnd_ ? (double)loopEnd_ - loopBase_ : (batch.empty() ? 0.0 : (double)batch.back().cycle + 1.0 - loopBase_);
         double horizon = std::numeric_limits<double>::infinity();
         auto bound = [&](const LoopPe& P) { if (flush) return; const double b = loopBound_(P, E - loopPaidOf_(P)); if (b >= 0.0) horizon = std::min(horizon, b); };
@@ -2408,21 +2458,29 @@ private:
                 loopStaged_.erase(loopStaged_.begin());
             }
             while (!loopReady_.empty() && loopReady_.begin()->first.first <= now) {
-                const bool reply = loopReady_.begin()->first.second.second != 0;
+                const bool reply = loopReady_.begin()->first.second.second == 1, atBank = loopReady_.begin()->first.second.second == 2;
                 if (loopReady_.begin()->first.first < now) loopLate_++;
                 LoopRef k = loopReady_.begin()->second; loopReady_.erase(loopReady_.begin());
                 const BatchAccess& a = k->a;
                 if (reply) { loopEnqueue_(a.dst, a.src, a.rctrl != 0, a.rtag, k, 1, maxTick); continue; }
-                loopEnqueue_(a.src, a.dst, a.ctrl != 0, a.busTag, k, 0, maxTick);
+                if (atBank) {   // a PE's own access has reached its bank
+                    loopDone_(k, loopOwnEnd_(k));
+                    LoopPe& P = loopPe_[a.pe]; P.out--;
+                    if (!P.known) bound(P);
+                    continue;
+                }
+                if (!a.local) loopEnqueue_(a.src, a.dst, a.ctrl != 0, a.busTag, k, 0, maxTick);
                 loopIssued_++;
                 if (!a.rt) continue;
-                k->ia = loopDev_(now);
+                k->ia = a.local ? k->t0 : loopDev_(now);
+                if (a.local && !a.bk.post) loopReady_.emplace(LoopKey(loopTick_(k->ia + (double)a.bk.toBank), std::make_pair(k->id, (uint8_t)2)), k);
                 LoopPe& P = loopPe_[a.pe];
                 { auto w = std::find(P.wait.begin(), P.wait.end(), k); if (w != P.wait.end()) P.wait.erase(w); }   // the first one: a PE's accesses are issued in order
                 P.known--; P.out++; P.slip = k->ia - k->s; P.iref = (double)a.ref; P.issued = true;
                 for (auto& w : k->onIssue) loopWake_(w.first, k->ia + w.second);
                 k->onIssue.clear();
-                if (!P.known) bound(P);
+                if (a.local && a.bk.post) { loopDone_(k, loopOwnEnd_(k)); P.out--; if (!P.known) bound(P); }   // acknowledged before it reaches its bank: booked and answered at its issue
+                else if (!P.known) bound(P);
             }
             if (garnetNet_->hasBusPath()) {   // (1.14.34)
                 loopDispatch_(now, maxTick);
@@ -2460,7 +2518,7 @@ private:
                             loopDone_(p.acc, rel + (double)a.lr);
                         } else loopDone_(p.acc, arr);
                         LoopPe& P = loopPe_[a.pe]; P.out--;
-                        if (!P.known && !P.out) bound(P);
+                        if (!P.known && (!P.out || P.bank)) bound(P);
                     }
                     if (buf->readyTime() < minReady) minReady = buf->readyTime();
                 }

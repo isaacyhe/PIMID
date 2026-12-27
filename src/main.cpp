@@ -12144,6 +12144,17 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                     const double svc = acc_ns * pe_clk_mhz / 1000.0;
                     std::ostringstream sv; sv << std::setprecision(9) << svc;
                     out << "        bankServiceCycles = " << sv.str() << ";\n";
+                    /* (1.14.38): the closed-loop replay of the detailed network serves a bank that several elements use, in the order of arrival; elsewhere the wait for the others is an estimate */
+                    const char* loopOn = getenv("PIMID_DET_CLOSED_LOOP");
+                    const bool replay = config.noc_cycle_accurate && loopOn && atoi(loopOn) != 0 && config.workload_type != "mpi" && !config.nvm_wb_enabled;
+                    static bool said = false;
+                    if (!said && config.num_pes > 1 && !replay) {
+                        said = true;
+                        std::cout << "[config] WARNING: " << t << " banks used by several elements: this run estimates how long an element waits for another's access to the same bank ("
+                                  << (!config.noc_cycle_accurate ? "noc.model: analytical" : config.workload_type == "mpi" ? "an MPI program" : config.nvm_wb_enabled ? "memory.nvm_write_budget on" : "simulation.det_closed_loop off")
+                                  << "). Where elements write to the same bank and writes are slow, the run time can be far off (ReRAM, matrix-vector product: 28 to 38 % too short). "
+                                     "noc.model: detailed serves the accesses in their order." << std::endl;
+                    }
                     if (config.nvm_wb_enabled) {   // (1.12.114): the device write-power budget, on
                         std::string src;
                         const double b_mw = nvmWriteBudgetMw(t, config.nvm_wb_mw, &src,
