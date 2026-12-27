@@ -21,8 +21,8 @@ namespace pimid {
 // STTMRAMModel Implementation
 //=============================================================================
 
-STTMRAMModel::STTMRAMModel(const std::string& config_path)
-    : MemoryModel(MemoryTechnology::STT_MRAM, config_path)
+STTMRAMModel::STTMRAMModel(const std::string& config_path, MemoryTechnology tech)
+    : MemoryModel(tech, config_path)
     , nvsim_wrapper_(nullptr)
     , mram_arch_(nullptr)
     , total_reads_(0)
@@ -49,10 +49,14 @@ STTMRAMModel::STTMRAMModel(const std::string& config_path)
     mram_config_.write_latency_ns = 20.0;  // ns (slow MTJ switching)
     mram_config_.endurance = 1e15;    // 10^15 writes (very high)
     mram_config_.is_pim_enabled = true;
+    if (tech == MemoryTechnology::SOT_MRAM) {   // (1.14.41)
+        sot_ = true; tag_ = "[SOTMRAMModel]";
+        mram_config_.endurance = 5e10;
+    }
 }
 
 void STTMRAMModel::initialize() {
-    std::cout << "[STTMRAMModel] Initializing STT-MRAM model..." << std::endl;
+    std::cout << tag_ << " Initializing " << (sot_ ? "SOT" : "STT") << "-MRAM model..." << std::endl;
     loadConfig(config_path_);
 
     // Calculate derived parameters
@@ -62,7 +66,7 @@ void STTMRAMModel::initialize() {
      * unsourced ratio, answering the same contract method DRAMModel answers
      * from Ramulator. Absent is 0, and getBandwidth() announces it. */
     bandwidth_ = 0;
-    endurance_ = mram_config_.endurance;
+    endurance_ = sot_ ? UINT64_MAX : mram_config_.endurance;   // (1.14.41): SOT-MRAM: printed, not a stop (the test compares all writes together with one cell's limit)
 
     // Initialize NVSim FIRST (before architecture creation)
     // This allows us to extract architecture from NVSim results
@@ -77,7 +81,7 @@ void STTMRAMModel::initialize() {
             "STTMRAM-NVSim-Extracted", 2.0);
 
         if (mram_arch_) {
-            std::cout << "[STTMRAMModel] Architecture EXTRACTED from NVSim" << std::endl;
+            std::cout << tag_ << " Architecture EXTRACTED from NVSim" << std::endl;
             /* 1.11.23: surface the tier ladder with its provenance. Nothing in
              * the log used to say where a latency came from, so a ladder built
              * from invented multipliers was indistinguishable from a tool-read
@@ -93,7 +97,7 @@ void STTMRAMModel::initialize() {
                           << std::endl;
             }
         } else {
-            std::cerr << "[STTMRAMModel] NVSim extraction failed, using factory defaults" << std::endl;
+            std::cerr << tag_ << " NVSim extraction failed, using factory defaults" << std::endl;
         }
     }
 #endif
@@ -117,11 +121,11 @@ void STTMRAMModel::initialize() {
             "invented numbers.");
     }
 
-    std::cout << "[STTMRAMModel] Inner-bank read latency: "
+    std::cout << tag_ << " Inner-bank read latency: "
               << mram_arch_->timing.inner_bank.getTotalReadLatency() << " ns" << std::endl;
-    std::cout << "[STTMRAMModel] Inner-bank write latency: "
+    std::cout << tag_ << " Inner-bank write latency: "
               << mram_arch_->timing.inner_bank.getTotalWriteLatency() << " ns" << std::endl;
-    std::cout << "[STTMRAMModel] Architecture source: "
+    std::cout << tag_ << " Architecture source: "
               << mram_arch_->timing.inner_bank.source << std::endl;
 
     // Use architecture energy values as defaults (may have been extracted from NVSim)
@@ -142,7 +146,7 @@ void STTMRAMModel::initialize() {
                     * bytesPerAccess(access_width_bits_) / 1000.0;
     leakage_power_ = mram_arch_->energy.chip_leakage_mw / 1000.0;  // mW to W
 
-    std::cout << "[STTMRAMModel] Configuration:" << std::endl;
+    std::cout << tag_ << " Configuration:" << std::endl;
     std::cout << "  Capacity: " << (mram_config_.capacity / (1024.0 * 1024)) << " MB" << std::endl;
     std::cout << "  Banks: " << mram_config_.banks << std::endl;
     std::cout << "  Technology: " << mram_config_.tech_node_nm << " nm" << std::endl;
@@ -165,7 +169,7 @@ void STTMRAMModel::initialize() {
     std::cout << "  Read Energy: " << read_energy_ << " nJ/access" << std::endl;
     std::cout << "  Write Energy: " << write_energy_ << " nJ/access" << std::endl;
     std::cout << "  Leakage Power: " << leakage_power_ << " W" << std::endl;
-    std::cout << "[STTMRAMModel] Initialization complete" << std::endl;
+    std::cout << tag_ << " Initialization complete" << std::endl;
 }
 
 void STTMRAMModel::loadConfig(const std::string& config_path) {
@@ -173,17 +177,17 @@ void STTMRAMModel::loadConfig(const std::string& config_path) {
      * with an empty path and sets the array itself (capacity, access width, process node, temperature) before
      * initialize(). Through 1.12.13 the empty path was tried as a file and reported a fallback that does not happen. */
     if (config_path.empty()) {
-        std::cout << "[STTMRAMModel] No configuration file: the caller sets the array (capacity, access width, process node,"
+        std::cout << tag_ << " No configuration file: the caller sets the array (capacity, access width, process node,"
                      " temperature) and NVSim characterises it (1.12.14)." << std::endl;
         return;
     }
-    std::cout << "[STTMRAMModel] Loading configuration from: " << config_path << std::endl;
+    std::cout << tag_ << " Loading configuration from: " << config_path << std::endl;
 
     config::ConfigParser parser;
     std::map<std::string, std::string> config;
 
     if (!parser.parseFile(config_path, config)) {
-        std::cerr << "[STTMRAMModel] Warning: Failed to parse config, using defaults" << std::endl;
+        std::cerr << tag_ << " Warning: Failed to parse config, using defaults" << std::endl;
         return;
     }
 
@@ -231,7 +235,7 @@ void STTMRAMModel::loadConfig(const std::string& config_path) {
         } catch (...) {}
     }
 
-    std::cout << "[STTMRAMModel] Configuration loaded successfully" << std::endl;
+    std::cout << tag_ << " Configuration loaded successfully" << std::endl;
 }
 
 /* 1.11.56: THE ONE PLACE TIME BECOMES CYCLES IN THIS MODEL.
@@ -305,7 +309,7 @@ Cycle STTMRAMModel::access(const MemoryRequest& req) {
             write_cycles_++;
             updateEndurance(req.addr);
             if (write_cycles_ > endurance_) {
-                std::cerr << "[STTMRAMModel] WARNING: Endurance limit exceeded!" << std::endl;
+                std::cerr << tag_ << " WARNING: Endurance limit exceeded!" << std::endl;
             }
             break;
         case MemoryRequestType::ATOMIC:
@@ -390,7 +394,7 @@ double STTMRAMModel::getTotalEnergy() const {
 }
 
 void STTMRAMModel::printStats() const {
-    std::cout << "\n=== STT-MRAM Model Statistics ===" << std::endl;
+    std::cout << "\n=== " << (sot_ ? "SOT" : "STT") << "-MRAM Model Statistics ===" << std::endl;
     std::cout << "Total Cycles: " << current_cycle_ << std::endl;
     std::cout << "Total Reads: " << total_reads_ << std::endl;
     std::cout << "Total Writes: " << total_writes_ << std::endl;
@@ -470,7 +474,7 @@ void STTMRAMModel::updateEndurance(Address addr) {
 
         // Check for hot pages (potential wear-out)
         if (page_write_counts_[page] > endurance_ / 1000) {
-            std::cerr << "[STTMRAMModel] WARNING: Hot page detected at page "
+            std::cerr << tag_ << " WARNING: Hot page detected at page "
                       << page << " with " << page_write_counts_[page]
                       << " writes (sampling 1:1000)" << std::endl;
         }
@@ -490,7 +494,7 @@ void STTMRAMModel::initializeNVSim() {
          * cache entry and characterizes a different access. */
 
         nvsim_config.word_width_bits = (access_width_bits_ > 0) ? access_width_bits_ : 64;
-        nvsim_config.nvm_type = NVSimWrapper::NVMType::STTRAM;
+        nvsim_config.nvm_type = sot_ ? NVSimWrapper::NVMType::SOTMRAM : NVSimWrapper::NVMType::STTRAM;
         nvsim_config.process_node_nm = mram_config_.tech_node_nm;
         nvsim_config.device_corner = device_corner_;   // (1.12.112): power.device_corner
         nvsim_config.temperature_k = temperature_k_;   // 1.11.52 (D055)  // 77 degC typical operating temp
@@ -521,18 +525,18 @@ void STTMRAMModel::initializeNVSim() {
             mram_config_.write_latency_ns =
                 nvsim_wrapper_->getWriteLatency() * 1e9;
 
-            std::cout << "[STTMRAMModel] Using NVSim-generated parameters" << std::endl;
+            std::cout << tag_ << " Using NVSim-generated parameters" << std::endl;
         } else {
-            std::cerr << "[STTMRAMModel] NVSim failed: "
+            std::cerr << tag_ << " NVSim failed: "
                       << nvsim_wrapper_->getErrorMessage() << std::endl;
-            std::cerr << "[STTMRAMModel] Using architecture-based defaults" << std::endl;
+            std::cerr << tag_ << " Using architecture-based defaults" << std::endl;
         }
     } catch (const std::exception& e) {
-        std::cerr << "[STTMRAMModel] NVSim exception: " << e.what() << std::endl;
-        std::cerr << "[STTMRAMModel] Using architecture-based defaults" << std::endl;
+        std::cerr << tag_ << " NVSim exception: " << e.what() << std::endl;
+        std::cerr << tag_ << " Using architecture-based defaults" << std::endl;
     }
 #else
-    std::cout << "[STTMRAMModel] NVSim not available, using architecture-based values" << std::endl;
+    std::cout << tag_ << " NVSim not available, using architecture-based values" << std::endl;
 #endif
 }
 
@@ -683,7 +687,7 @@ uint64_t STTMRAMModel::getBandwidth() const {
     static bool announced = false;
     if (!announced) {
         announced = true;
-        std::cerr << "[STTMRAMModel] getBandwidth() returns 0 (no sourced value). This model "
+        std::cerr << tag_ << " getBandwidth() returns 0 (no sourced value). This model "
                      "characterizes latency, energy and area through its tool; "
                      "it has no sustained-bandwidth model, and the literal that "
                      "used to stand here (capacity_ / 100) was fabricated. Compose a "

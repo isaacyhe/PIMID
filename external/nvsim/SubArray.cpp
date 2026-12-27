@@ -298,7 +298,8 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	} else if (cell->memCellType == MRAM || cell->memCellType == PCRAM || cell->memCellType == memristor) {
 		/* MRAM, PCRAM, and memristor have three types of access devices: CMOS, BJT, and diode */
 		if (cell->accessType == CMOS_access) {
-			resCellAccess = CalculateOnResistance(cell->widthAccessCMOS * tech->featureSize, NMOS, inputParameter->temperature, *tech);
+			/* PIMID (1.14.41): the read current passes the cell's read transistor where it has one of its own */
+			resCellAccess = CalculateOnResistance((cell->widthReadAccessCMOS > 0 ? cell->widthReadAccessCMOS : cell->widthAccessCMOS) * tech->featureSize, NMOS, inputParameter->temperature, *tech);
 			capCellAccess = CalculateDrainCap(cell->widthAccessCMOS * tech->featureSize, NMOS, cell->widthInFeatureSize * tech->featureSize, *tech);
 			capWordline += CalculateGateCap(cell->widthAccessCMOS * tech->featureSize, *tech) * numColumn;
 			capBitline  += capCellAccess * numRow / 2;	/* Due to shared contact */
@@ -375,7 +376,18 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	precharger.Initialize(tech->vdd, numColumn, capBitline, resBitline);
 	precharger.CalculateRC();
 
-	rowDecoder.Initialize(numRow, capWordline, resWordline, multipleRowPerSet, areaOptimizationLevel, maxWordlineCurrent);
+	/* PIMID (1.14.41): own read path: the read word line is loaded by the read transistors, the read switches carry the read current */
+	double capRowLoad = capWordline, capSwitchLoad = capMuxLoad;
+	if (ownReadPath()) {
+		capRowLoad += (CalculateGateCap(cell->widthReadAccessCMOS * tech->featureSize, *tech)
+				- CalculateGateCap(cell->widthAccessCMOS * tech->featureSize, *tech)) * numColumn;
+		const double readCurrent = (cell->readVoltage > 0) ? cell->readVoltage / resMemCellOn : cell->readCurrent;
+		/* the select line: the bare wire and the switches' gates, as capMuxLoad; the cells' gates are on the word line. The switches
+		 * themselves are one set: Mux.cpp sizes them by the read's voltage drop, which needs more width than the write current. */
+		capSwitchLoad = lenWordline * localWire->capWirePerUnit + CalculateGateCap(MAX(MIN_NMOS_SIZE * tech->featureSize,
+				readCurrent / tech->currentOnNmos[inputParameter->temperature - 300]), *tech) * numColumn;
+	}
+	rowDecoder.Initialize(numRow, capRowLoad, resWordline, multipleRowPerSet, areaOptimizationLevel, maxWordlineCurrent);
 	if (rowDecoder.invalid) {
 		invalid = true;
 		return;
@@ -383,7 +395,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	rowDecoder.CalculateRC();
 
 	if (!invalid) {
-		bitlineMuxDecoder.Initialize(muxSenseAmp, capMuxLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		bitlineMuxDecoder.Initialize(muxSenseAmp, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (bitlineMuxDecoder.invalid)
 			invalid = true;
 		else
@@ -391,7 +403,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	}
 
 	if (!invalid) {
-		senseAmpMuxLev1Decoder.Initialize(muxOutputLev1, capMuxLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		senseAmpMuxLev1Decoder.Initialize(muxOutputLev1, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (senseAmpMuxLev1Decoder.invalid)
 			invalid = true;
 		else
@@ -399,11 +411,23 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	}
 
 	if (!invalid) {
-		senseAmpMuxLev2Decoder.Initialize(muxOutputLev2, capMuxLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		senseAmpMuxLev2Decoder.Initialize(muxOutputLev2, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (senseAmpMuxLev2Decoder.invalid)
 			invalid = true;
 		else
 			senseAmpMuxLev2Decoder.CalculateRC();
+	}
+
+	if (!invalid && ownReadPath()) {
+		writeRowDecoder.Initialize(numRow, capWordline, resWordline, multipleRowPerSet, areaOptimizationLevel, maxWordlineCurrent);
+		if (writeRowDecoder.invalid) { invalid = true; return; }
+		writeRowDecoder.CalculateRC();
+		const int inputs[3] = {muxSenseAmp, muxOutputLev1, muxOutputLev2};
+		for (int i = 0; i < 3 && !invalid; i++) {
+			writeSwitchDecoder[i].Initialize(inputs[i], capMuxLoad, resMuxLoad, false, areaOptimizationLevel, 0);
+			if (writeSwitchDecoder[i].invalid) invalid = true;
+			else writeSwitchDecoder[i].CalculateRC();
+		}
 	}
 
 	senseAmpMuxLev2.Initialize(muxOutputLev2, numColumn / muxSenseAmp / muxOutputLev1 / muxOutputLev2, 0, 0 /* TO-DO: need to fix */, maxBitlineCurrent);
@@ -438,6 +462,8 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	initialized = true;
 }
 
+bool SubArray::ownReadPath() const { return cell->memCellType == MRAM && cell->accessType == CMOS_access && cell->widthReadAccessCMOS > 0; }
+
 void SubArray::CalculateArea() {
 	if (!initialized) {
 		cout << "[Subarray] Error: Require initialization first!" << endl;
@@ -456,6 +482,10 @@ void SubArray::CalculateArea() {
 		} else {
 			/* allow white space */
 			addWidth = rowDecoder.width;
+		}
+		if (ownReadPath()) {	/* PIMID (1.14.41): the drivers of the write word lines */
+			writeRowDecoder.CalculateArea();
+			addWidth += (writeRowDecoder.height > height) ? writeRowDecoder.area / height : writeRowDecoder.width;
 		}
 
 		precharger.CalculateArea();
@@ -511,6 +541,18 @@ void SubArray::CalculateLatency(double _rampInput) {
 		senseAmpMuxLev1Decoder.CalculateLatency(_rampInput);
 		senseAmpMuxLev2Decoder.CalculateLatency(_rampInput);
 		columnDecoderLatency = MAX(MAX(bitlineMuxDecoder.readLatency, senseAmpMuxLev1Decoder.readLatency), senseAmpMuxLev2Decoder.readLatency);
+		if (ownReadPath()) {	/* PIMID (1.14.41): a switch level with one input has no switches and no decoder */
+			const int inputs[3] = {muxSenseAmp, muxOutputLev1, muxOutputLev2};
+			const RowDecoder *readDecoder[3] = {&bitlineMuxDecoder, &senseAmpMuxLev1Decoder, &senseAmpMuxLev2Decoder};
+			writeRowDecoder.CalculateLatency(_rampInput);
+			rowDecoder.writeLatency = writeRowDecoder.writeLatency;
+			columnDecoderLatency = columnDecoderLatencyWrite = 0;
+			for (int i = 0; i < 3; i++) if (inputs[i] > 1) {
+				writeSwitchDecoder[i].CalculateLatency(_rampInput);
+				columnDecoderLatency = MAX(columnDecoderLatency, readDecoder[i]->readLatency);
+				columnDecoderLatencyWrite = MAX(columnDecoderLatencyWrite, writeSwitchDecoder[i].writeLatency);
+			}
+		}
 		double decoderLatency = MAX(rowDecoder.readLatency, columnDecoderLatency);
 		/*need a second thought on this equation*/
 		double capPassTransistor = bitlineMux.capNMOSPassTransistor +
@@ -630,7 +672,7 @@ void SubArray::CalculateLatency(double _rampInput) {
 					writeLatency += chargeLatency;
 					writeLatency += cell->resetPulse + cell->setPulse;
 				} else { // CMOS or Bipolar access
-					writeLatency = MAX(rowDecoder.writeLatency, columnDecoderLatency + chargeLatency);
+					writeLatency = MAX(rowDecoder.writeLatency, (ownReadPath() ? columnDecoderLatencyWrite : columnDecoderLatency) + chargeLatency);
 					resetLatency = writeLatency + cell->resetPulse;
 					setLatency = writeLatency + cell->setPulse;
 					/* PIMID (1.14.39): a gate-written cell is erased, then programmed: two pulses of opposite polarity */
@@ -705,6 +747,22 @@ void SubArray::CalculatePower() {
 		bitlineMuxDecoder.CalculatePower();
 		senseAmpMuxLev1Decoder.CalculatePower();
 		senseAmpMuxLev2Decoder.CalculatePower();
+		if (ownReadPath()) {	/* PIMID (1.14.41): writes use their own drivers; a level with one input has none */
+			writeRowDecoder.CalculatePower();
+			rowDecoder.writeDynamicEnergy = writeRowDecoder.writeDynamicEnergy;
+			rowDecoder.leakage += writeRowDecoder.leakage;
+			const int inputs[3] = {muxSenseAmp, muxOutputLev1, muxOutputLev2};
+			RowDecoder *readDecoder[3] = {&bitlineMuxDecoder, &senseAmpMuxLev1Decoder, &senseAmpMuxLev2Decoder};
+			for (int i = 0; i < 3; i++) {
+				if (inputs[i] > 1) {
+					writeSwitchDecoder[i].CalculatePower();
+					readDecoder[i]->writeDynamicEnergy = writeSwitchDecoder[i].writeDynamicEnergy;
+					readDecoder[i]->leakage += writeSwitchDecoder[i].leakage;
+				} else {
+					readDecoder[i]->readDynamicEnergy = readDecoder[i]->writeDynamicEnergy = readDecoder[i]->leakage = 0;
+				}
+			}
+		}
 		bitlineMux.CalculatePower();
 		if (internalSenseAmp) {
 			senseAmp.CalculatePower();
@@ -1033,6 +1091,9 @@ SubArray & SubArray::operator=(const SubArray &rhs) {
 	senseAmpMuxLev2 = rhs.senseAmpMuxLev2;
 	precharger = rhs.precharger;
 	senseAmp = rhs.senseAmp;
+	writeRowDecoder = rhs.writeRowDecoder;
+	for (int i = 0; i < 3; i++) writeSwitchDecoder[i] = rhs.writeSwitchDecoder[i];
+	columnDecoderLatencyWrite = rhs.columnDecoderLatencyWrite;
 
 	return *this;
 }

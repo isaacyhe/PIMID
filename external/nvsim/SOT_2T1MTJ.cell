@@ -1,0 +1,39 @@
+# PIMID (1.14.41): a spin-orbit-torque MRAM cell: two transistors, one magnetic tunnel junction on a heavy-metal track. The write
+# current flows through the track, not through the junction; the read goes through the junction, by a transistor of its own.
+# No published SOT-MRAM macro states its energies. The write is a simulated cell's, checked against a measured device; the read time
+# and energy come from the array model.
+-MemCellType: MRAM
+
+# Area from the transistors: the STT cell here has 54 F^2 for an 8 F wide transistor; 54 x (11.2 + 2.7) / 8 = 94 F^2. An estimate.
+# DeepNVM++ (arXiv 2012.04559, Table I) finds a SOT cell 0.29 / 0.34 of its STT cell: 46 F^2, the lower estimate.
+-CellArea (F^2): 94
+-CellAspectRatio: 0.54
+
+# 62 nm junction, resistance-area product 10 ohm um^2, magnetoresistance 90 %, measured (Garello et al., VLSI 2018, arXiv 1810.10356).
+-ResistanceOn (ohm): 3312
+-ResistanceOff (ohm): 6293
+# Read as the STT cell here (sample_STTRAM.cell).
+-ReadMode: current
+-ReadVoltage (V): 0.25
+-MinSenseVoltage (mV): 25
+-ReadPower (uW): 30
+
+# Write: 0.52 ns; 325 uW for a 1 and 300 uW for a 0 = 0.169 and 0.156 pJ (arXiv 2303.12310, Table VII and Sec. V-D: simulated at 14 nm, all
+# of 1000 bits written, 30 % guard band). The measured device agrees: about 200 MA/cm^2 (arXiv 1810.10356) in a track as wide as
+# the junction (62 nm) and 4 nm thick is 0.5 mA; in 0.5 ns that takes 0.22 pJ from a 0.9 V supply. DeepNVM++'s shortest pulses that
+# still write: 0.31 and 0.24 ns, 0.08 pJ.
+-ResetMode: current
+-ResetCurrent (uA): 500
+-ResetPulse (ns): 0.52
+-ResetEnergy (pJ): 0.156
+-SetMode: current
+-SetCurrent (uA): 500
+-SetPulse (ns): 0.52
+-SetEnergy (pJ): 0.169
+
+# The write transistor carries 0.5 mA: 11.2 F at NVSim's 2.03 mA/um (22 nm); it loads the word and the bit line. The read
+# transistor is a quarter of the cell's transistor width (1 fin of 4 in DeepNVM++).
+-AccessType: CMOS
+-VoltageDropAccessDevice (V): 0.15
+-AccessCMOSWidth (F): 11.2
+-ReadAccessCMOSWidth (F): 2.7

@@ -47,7 +47,7 @@ MemoryTechnologyType getMemoryTechnologyType(const std::string& tech_name) {
         tech_name == "HBM2" || tech_name == "HBM3") {
         return MemoryTechnologyType::DRAM;
     }
-    if (tech_name == "STT-MRAM" || tech_name == "STTMRAM" || tech_name == "MRAM") {
+    if (tech_name == "STT-MRAM" || tech_name == "STTMRAM" || tech_name == "MRAM" || tech_name == "SOT_MRAM") {
         return MemoryTechnologyType::STT_MRAM;
     }
     if (tech_name == "PCM" || tech_name == "PRAM") {

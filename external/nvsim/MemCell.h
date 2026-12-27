@@ -121,6 +121,7 @@ public:
 	double gateOxThicknessFactor; /* The oxide thickness of FBRAM could be larger than the traditional SOI MOS */
 	double widthSOIDevice; /* The gate width of SOI device as FBRAM element, Unit: F*/
 	double widthAccessCMOS;	/* The gate width of CMOS access transistor, Unit: F */
+	double widthReadAccessCMOS;	/* PIMID (1.14.41): a cell with a read transistor of its own (SOT-MRAM): its width, Unit: F; 0 = the read uses the access transistor */
 	double voltageDropAccessDevice;  /* The voltage drop on the access device, Unit: V */
 	double leakageCurrentAccessDevice;  /* Reverse current of access device, Unit: uA */
 	double capDRAMCell;		/* The DRAM cell capacitance if the memory cell is DRAM, Unit: F */

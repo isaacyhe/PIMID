@@ -32,7 +32,8 @@ public:
         FBDRAM,        // Fine-grained DRAM
         SLCNAND,       // Single-Level Cell NAND Flash
         MLCNAND,       // Multi-Level Cell NAND Flash
-        FEFET          // (1.14.39): one-transistor ferroelectric FET; last, so that the array cache keys of the others stay
+        FEFET,         // (1.14.39): one-transistor ferroelectric FET
+        SOTMRAM        // (1.14.41): spin-orbit-torque MRAM; new kinds go last, so that the array cache keys of the others stay
     };
 
     struct NVMConfig {

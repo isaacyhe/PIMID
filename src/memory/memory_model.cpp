@@ -49,6 +49,10 @@ std::shared_ptr<MemoryModel> MemoryModelFactory::createMemoryModel(
                 std::cout << "  Creating STT-MRAM model (NVSim) with inner-bank timing" << std::endl;
                 return std::make_shared<STTMRAMModel>(config_path);
 
+            case MemoryTechnology::SOT_MRAM:   // (1.14.41): the same model class on the SOT-MRAM array
+                std::cout << "  Creating SOT-MRAM model (NVSim)" << std::endl;
+                return std::make_shared<STTMRAMModel>(config_path, MemoryTechnology::SOT_MRAM);
+
             case MemoryTechnology::PCM:
                 std::cout << "  Creating PCM model (NVSim) with inner-bank timing" << std::endl;
                 return std::make_shared<PCMModel>(config_path);

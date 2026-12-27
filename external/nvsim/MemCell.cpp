@@ -90,6 +90,7 @@ MemCell::MemCell() {
 	gateOxThicknessFactor = 2;
 	widthSOIDevice = 0;
 	widthAccessCMOS   = 0;
+	widthReadAccessCMOS = 0;
 	voltageDropAccessDevice = 0;
 	leakageCurrentAccessDevice = 0;
 	capDRAMCell		  = 0;
@@ -294,6 +295,10 @@ void MemCell::ReadCellFromFile(const string & inputFile)
 		}
 		if (!strncmp("-WriteSupplyVoltage", line, strlen("-WriteSupplyVoltage"))) {
 			sscanf(line, "-WriteSupplyVoltage (V): %lf", &writeSupplyVoltage);
+			continue;
+		}
+		if (!strncmp("-ReadAccessCMOSWidth", line, strlen("-ReadAccessCMOSWidth"))) {
+			sscanf(line, "-ReadAccessCMOSWidth (F): %lf", &widthReadAccessCMOS);
 			continue;
 		}
 		if (!strncmp("-GateCapacitanceFactor", line, strlen("-GateCapacitanceFactor"))) {

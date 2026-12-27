@@ -17,7 +17,8 @@ namespace pimid {
  */
 class STTMRAMModel : public MemoryModel {
 public:
-    explicit STTMRAMModel(const std::string& config_path);
+    /* (1.14.41): tech = SOT_MRAM runs the same model on the SOT-MRAM array; a track survived 5e10 pulses (arXiv 1810.10356) */
+    explicit STTMRAMModel(const std::string& config_path, MemoryTechnology tech = MemoryTechnology::STT_MRAM);
     ~STTMRAMModel() override = default;
 
     // MemoryModel interface implementation
@@ -140,6 +141,9 @@ private:
     void setDeviceCorner(int c) override { device_corner_ = c; }   // (1.12.112)
     int device_corner_ = 0;               // (1.12.112): 0 hp, 1 lstp, 2 lop
     uint32_t access_width_bits_ = 0;   // 0 = model default
+private:
+    bool sot_ = false;                      // (1.14.41)
+    std::string tag_ = "[STTMRAMModel]";
 };
 
 } // namespace pimid

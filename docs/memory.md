@@ -8,7 +8,7 @@ PIMID models 11 memory technologies through three production backends:
 | LPDDR5, GDDR6 | Ramulator2 | |
 | HBM2, HBM3 | Ramulator2 | HBM3 = 16 channels, HBM2 = 8 |
 | SRAM | CACTI 7.0 | arrays + cache timing/area |
-| STT-MRAM, PCM, ReRAM, FeFET | NVSim | first run characterizes (~5-7 min), then cached |
+| STT-MRAM, PCM, ReRAM, FeFET, SOT-MRAM | NVSim | first run characterizes (~5-7 min), then cached |
 
 **SRAM and NVM timing (no replayed controller).** A PE's memory interface times an SRAM or NVM access with the
 array model of one bank unit (`memory.bank_kb`, default 64 KB): a read takes the array's access time, and a write
@@ -270,7 +270,7 @@ in-package logic die.
 | LPDDR5, GDDR6 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL` |
 | HBM2, HBM3 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL -> LOGIC_DIE` |
 | SRAM | `SUBBANK -> BANK` (one die: at BANK each element and the banks of its slot are one local group under the die (1.12.259); there is no bank-group, chip, rank or channel tier to place at; `memory.local_path` chooses the group's path, its local bus, its router or its shared bus on the network) |
-| STT_MRAM, PCM, RERAM, FEFET | `MAT -> BANK` (as SRAM) |
+| STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM | `MAT -> BANK` (as SRAM) |
 
 **FeFET (1.14.39).** A one-transistor cell whose gate stack is ferroelectric: the stored value is its threshold voltage. A
 read senses the channel current and is fast: 4.6 ns for a 64 KB bank at 22 nm (STT_MRAM 3.5 ns, RERAM 5.1 ns). A write drives the gate, the word line, at 4.5 to
@@ -282,12 +282,27 @@ grows with the subarray: 2.7 nJ for a 64-byte line in a 64 KB bank (RERAM 207 nJ
 model's, not measured ones. A cell survives about 1e5 writes (IEDM 2017); PIMID does not limit writes. The device is an
 embedded memory on a logic process, attached to a host like STT_MRAM.
 
+**SOT-MRAM (1.14.41).** The bit is a magnetic tunnel junction, as in STT-MRAM, on top of a heavy-metal track. A write sends its
+current through the track, not through the junction, so it is fast and has a transistor of its own; a read goes through the junction by
+a second transistor with a word line of its own, so the wide write transistors do not slow it down. A 64 KB bank at 22 nm writes a 64-byte line in 3.4 ns and 0.094 nJ (STT_MRAM 38 ns and 1.4 nJ) and reads it in 2.8 ns and
+0.12 nJ (STT_MRAM 3.5 ns and 0.12 nJ); the price is the larger cell, 0.077 against 0.066 mm^2. **The write pulse and energy (0.52 ns, 0.17 pJ per bit) are
+those of a simulated 14 nm cell** (arXiv 2303.12310); a device measured by imec (arXiv 1810.10356), its current scaled to a track as
+wide as the junction, agrees with them (0.5 mA, 0.22 pJ from a 0.9 V supply in 0.5 ns). The cell area (94 F^2) is an estimate from the transistor widths; DeepNVM++
+(arXiv 2012.04559) estimates about 46 F^2. No write-verify and no charge pump are priced: no failure rate of a SOT-MRAM array is published, and the write needs
+no raised supply. Read time and energy are the array model's, not measured ones. A track survived 5e10 pulses (arXiv 1810.10356); PIMID does not limit writes. In large banks the
+layout rule below gives it slow drivers for the 0.5 mA write current: a 1 MB bank writes in 20 ns and reads in 7.3 ns (STT_MRAM 40 ns and 4.2 ns), so a program
+that mostly reads runs slower there than on STT_MRAM; in the default 64 KB banks it does not. The device is an embedded memory on a logic process, attached to a host like STT_MRAM.
+
+**Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET and SOT_MRAM, NVSim tries every way to divide a bank into subarrays, and the one with the least
+read energy is taken, whatever its speed. Faster layouts exist at nearly the same energy; most of them leak several times more. In banks well above the default
+64 KB the read time therefore depends strongly on this rule (RERAM: 5.1 ns at 64 KB, 27 ns at 1 MB). Compare memories at the same bank size.
+
 **Where an element's data lives on SRAM/NVM.** A page belongs to the element that touches it first
 (first-touch placement), and on SRAM and NVM an element owns several banks (fig2: 256 banks of 64 KB, 16
 elements, 16 banks each). The element's pages, in the order it touches them, form one address space over its
 own banks, cut into rows of one mat row of the bank: consecutive rows go to consecutive banks (column low, bank
 next, row high, the JEDEC order). The mat row is the array model's: NVSim's subarrays across the mat times the
-subarray's columns (PCM 256 B, ReRAM, FeFET and STT-MRAM 128 B at the default 64 KB bank), CACTI's subarrays per
+subarray's columns (PCM 256 B, ReRAM, FeFET and STT-MRAM 128 B, SOT-MRAM 128 B at the default 64 KB bank), CACTI's subarrays per
 mat row times the subarray's columns for SRAM (64 B). The run prints it as `[placement] <tech> mat row`. Thread stacks
 follow the same rule inside their owner's banks. A row the array model cannot source keeps whole-unit blocks
 (pages_per_unit contiguous pages per bank), as DRAM does.

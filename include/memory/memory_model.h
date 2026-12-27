@@ -212,6 +212,7 @@ public:
             case MemoryTechnology::STT_MRAM:
             case MemoryTechnology::PCM:
             case MemoryTechnology::FeFET:
+            case MemoryTechnology::SOT_MRAM:
             case MemoryTechnology::ReRAM:    return "mat";
             default:                         return "subarray";
         }

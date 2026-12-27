@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.41 -- SOT-MRAM, a fifth non-volatile memory
+
+New: `memory.technology: SOT_MRAM` (aliases `SOT-MRAM`, `SOTMRAM`). Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).
+- A SOT-MRAM cell has two transistors and one magnetic junction on a heavy-metal track. The write current flows through the track, the read current through the junction. The array model
+  (NVSim) gets a cell file, `external/nvsim/SOT_2T1MTJ.cell`, and one optional cell field, the width of a read transistor of its own. A cell with that field has separate
+  word lines and column-select lines for reads and writes, each with its drivers; the column switches themselves are one set. Other cells do not use it.
+- 64 KB bank at 22 nm, 64-byte line: read 2.8 ns and 0.12 nJ, write 3.4 ns and 0.094 nJ, area 0.077 mm^2. STT_MRAM in the same model: 3.5 ns and 0.12 nJ,
+  38 ns and 1.4 nJ, 0.066 mm^2.
+- The write pulse and energy per bit (0.52 ns, 0.17 pJ) are those of a simulated 14 nm cell, not of a chip: no published SOT-MRAM chip states them. A measured device, its current
+  scaled to a cell, agrees with them. The cell area is an estimate from the transistor widths. Read time and energy are the array model's. Sources: docs/sources.md.
+- Known limit: the array layout is the one with the least read energy, as for every non-volatile memory here. In large banks that gives slow drivers for the 0.5 mA write current: a 1 MB
+  bank writes in 20 ns and reads in 7.3 ns (STT_MRAM 40 ns and 4.2 ns). A program that mostly reads is slower there than on STT_MRAM (`examples/nvm_lookup.yaml` with SOT_MRAM: 116,532
+  cycles, with STT_MRAM 69,087); in the default 64 KB banks it is not. docs/memory.md now states the rule.
+- Not covered: write-verify (no failure rate of an array is published), wear (a track survived 5e10 pulses; PIMID does not count writes) and a default for `memory.nvm_write_budget`
+  (give `mw`).
+- Example: `examples/tech_SOT_MRAM.yaml`.
+
 ## 1.14.40 -- The network replay no longer holds back an element that is ahead of the others
 
 Default results change with the detailed network.

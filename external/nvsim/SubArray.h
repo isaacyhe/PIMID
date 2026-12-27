@@ -111,6 +111,12 @@ public:
 	Mux			senseAmpMuxLev2;
 	Precharger	precharger;
 	SenseAmp	senseAmp;
+	/* PIMID (1.14.41): a cell with a read transistor of its own (SOT-MRAM) has a word line and column switches for reads (the units above) and
+	 * others for writes (these; unused by every other cell). */
+	RowDecoder	writeRowDecoder;
+	RowDecoder	writeSwitchDecoder[3];
+	double columnDecoderLatencyWrite;
+	bool ownReadPath() const;
 };
 
 } // namespace nvsim

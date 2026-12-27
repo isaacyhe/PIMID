@@ -164,6 +164,10 @@ comments and in the changelog.
 | FEFET write inhibit (1.14.39) | V/3 on the other word lines, 2V/3 on the bit and source lines of cells that keep their state | arXiv 2512.03461, Fig. S3 | `external/nvsim/SubArray.cpp` |
 | FEFET gate capacitance (1.14.39) | 1.73 x a logic transistor's | Sharifi et al., arXiv 2106.11757, Sec. III-B | `external/nvsim/FeFET_1T.cell` |
 | FEFET transistor width (1.14.39) | 3.6 F, half of the cell's side | an assumption: not stated in the sources read | `external/nvsim/FeFET_1T.cell` |
+| SOT_MRAM write pulse and energy (1.14.41) | 0.52 ns; 0.169 pJ (a 1), 0.156 pJ (a 0) per bit | arXiv 2303.12310, Table VII and Sec. V-D: SIMULATED, 14 nm, every one of 1000 bits written, 30 % guard band. Lower bound: DeepNVM++, arXiv 2012.04559 (simulated, 16 nm: 0.31 and 0.24 ns, 0.08 pJ). Measured support: about 200 MA/cm^2 at 0.5 ns, Garello et al., VLSI 2018, arXiv 1810.10356 | `external/nvsim/SOT_2T1MTJ.cell` |
+| SOT_MRAM write current (1.14.41) | 0.5 mA | the measured current density through a track as wide as the 62 nm junction and 4 nm thick (scaled, not measured) | `external/nvsim/SOT_2T1MTJ.cell` |
+| SOT_MRAM junction (1.14.41) | 3.3 and 6.3 kOhm | resistance-area product 10 ohm um^2, 62 nm, magnetoresistance 90 %: measured, arXiv 1810.10356 | `external/nvsim/SOT_2T1MTJ.cell` |
+| SOT_MRAM transistors and cell area (1.14.41) | write 11.2 F, read 2.7 F, 94 F^2 | an estimate: the width that carries 0.5 mA; the STT_MRAM cell's area per transistor width. DeepNVM++, Table I (3 write fins and 1 read fin): about 46 F^2 | `external/nvsim/SOT_2T1MTJ.cell` |
 
 ## PE core instruction timings per ISA (1.14.16)
 

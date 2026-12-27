@@ -111,7 +111,7 @@ credit-based flow control, deadlock-free routing.
   (see [Buffer depth](#buffer-depth)); an explicit `noc.buffers_per_vc`
   keeps that one depth on every link.
 - **SRAM and NVM devices: local groups under the die (1.12.247).** At the
-  `BANK` placement an SRAM, PCM, ReRAM, FeFET or STT-MRAM device with no flat
+  `BANK` placement an SRAM, PCM, ReRAM, FeFET, SOT-MRAM or STT-MRAM device with no flat
   topology named is one die on which each processing element's interface and
   the banks of its slot form one local group on a local bus, and the groups
   hang on the die's router, the tree's root. The device has no bank-group,
@@ -569,7 +569,7 @@ A `CUSTOM` topology is read from a text file, one entry per line; `#`
 starts a comment. Ids are 0-based. A DRAM device writes its own file (the
 generated tree above); a hand-written file is used as written.
 
-A file of your own runs on an SRAM, PCM, ReRAM, FeFET or STT-MRAM device with
+A file of your own runs on an SRAM, PCM, ReRAM, FeFET, SOT-MRAM or STT-MRAM device with
 `noc.topology: CUSTOM` and `noc.model: detailed`, and in synthetic mode with a
 schedule. Since 1.14.33 a run that names a file anywhere else stops with a
 message (rc 2): on a DRAM device, whose network is always the generated tree,

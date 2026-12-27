@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://isocpp.org/)
-[![Version](https://img.shields.io/badge/version-1.14.40-green.svg)](docs/changelog.md)
+[![Version](https://img.shields.io/badge/version-1.14.41-green.svg)](docs/changelog.md)
 [![arXiv](https://img.shields.io/badge/arXiv-2607.24196-b31b1b.svg)](https://arxiv.org/abs/2607.24196)
 
 PIMID is a cycle-accurate simulator for Processing-in-Memory (PIM)
@@ -19,8 +19,8 @@ McPAT, and Garnet for timing, power, and area.
 
 ## Features
 
-- **12 memory technologies** -- 7 DRAM (DDR3/4/5, LPDDR5, GDDR6, HBM2, HBM3),
-  SRAM, 4 NVM (STT-MRAM, PCM, ReRAM, FeFET) -> [docs/memory.md](docs/memory.md)
+- **13 memory technologies** -- 7 DRAM (DDR3/4/5, LPDDR5, GDDR6, HBM2, HBM3),
+  SRAM, 5 NVM (STT-MRAM, PCM, ReRAM, FeFET, SOT-MRAM) -> [docs/memory.md](docs/memory.md)
 - **4 PE core models** -- `alu_core`, `in_order_core` (also the scalar
   single-issue PE: `issue_width: 1`, `branch_predictor: none`), `ooo_core`,
   `null_core` -> [docs/cores.md](docs/cores.md)
@@ -195,7 +195,7 @@ also cite its paper:
 | CACTI-P | power gating / sleep-transistor and retention (Vcc_min) model | [Li et al., ICCAD 2011](https://doi.org/10.1109/ICCAD.2011.6105405) | grafted into `external/cacti` (the 6.5-P fields McPAT consumes) |
 | CACTI-D | DRAM cell/device technology (`comm-dram`, `lp-dram`) and DRAM arrays | [Thoziyoor et al., ISCA 2008](https://doi.org/10.1109/ISCA.2008.16) | ships inside CACTI 7 (`external/cacti`, dram cell/device paths) |
 | CACTI-3DD | 3D-stacked DRAM + TSV model: since 1.12.18 its TSV model (Coarse) prices the die crossings of a stacked part's (HBM) in-memory fabric, inside the McPAT fork (`power.models.fabric_tsv`; see [docs/sources.md](docs/sources.md)) | [Chen et al., DATE 2012](https://doi.org/10.1109/DATE.2012.6176428) | ships inside CACTI 7 (`external/cacti/TSV.cc`) |
-| NVSim | STT-MRAM, PCM, ReRAM, FeFET arrays | [Dong et al., IEEE TCAD 2012](https://doi.org/10.1109/TCAD.2012.2185930) | [SEAL-UCSB/NVSim](https://github.com/SEAL-UCSB/NVSim) |
+| NVSim | STT-MRAM, PCM, ReRAM, FeFET, SOT-MRAM arrays | [Dong et al., IEEE TCAD 2012](https://doi.org/10.1109/TCAD.2012.2185930) | [SEAL-UCSB/NVSim](https://github.com/SEAL-UCSB/NVSim) |
 | Garnet | cycle-accurate in-memory network | [Agarwal et al., ISPASS 2009](https://doi.org/10.1109/ISPASS.2009.4919636) | [gem5/gem5](https://github.com/gem5/gem5) |
 | McPAT | power and area | [Li et al., MICRO 2009](https://doi.org/10.1145/1669112.1669172) | [HewlettPackard/mcpat](https://github.com/HewlettPackard/mcpat) |
 | Wattch | clock-network power model (H-tree wiring, repeaters, clocked loads; conditional clocking by measured activity), implemented inside the McPAT fork since 1.12.18 -- the model, no code reused | [Brooks, Tiwari and Martonosi, ISCA 2000](https://doi.org/10.1145/339647.339657) | -- |

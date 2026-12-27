@@ -336,6 +336,8 @@ std::string NVSimWrapper::getCellFileName() const {
             return "RRAM_1T1R.cell";   // (1.12.109): 1T1R (NVMExplorer), was the selector-less sample_RRAM.cell
         case NVMType::FEFET:
             return "FeFET_1T.cell";   // (1.14.39)
+        case NVMType::SOTMRAM:
+            return "SOT_2T1MTJ.cell";   // (1.14.41)
         case NVMType::SLCNAND:
             return "sample_SLCNAND.cell";
         default:
@@ -455,6 +457,7 @@ void NVSimWrapper::loadCellParameters() {
         std::cerr << "[NVSimWrapper] Cell file not found: " << cell_path
                   << ", using manual type assignment" << std::endl;
         if (config_.nvm_type == NVMType::FEFET) throw std::runtime_error("the FeFET cell file " + cell_path + " was not found; there is no built-in FeFET cell");   // (1.14.39)
+        if (config_.nvm_type == NVMType::SOTMRAM) throw std::runtime_error("the SOT-MRAM cell file " + cell_path + " was not found; there is no built-in SOT-MRAM cell");   // (1.14.41)
         switch (config_.nvm_type) {
             case NVMType::STTRAM:  nvsim_cell_->memCellType = MRAM;      break;
             case NVMType::PCRAM:   nvsim_cell_->memCellType = PCRAM;     break;
@@ -500,7 +503,10 @@ void NVSimWrapper::loadCellParameters() {
         (nvsim_cell_->memCellType == MRAM || nvsim_cell_->memCellType == memristor)) {
         static std::set<std::pair<int, int>> said;
         if (said.insert({static_cast<int>(config_.nvm_type), config_.process_node_nm}).second) {
-            if (config_.nvm_type == NVMType::FEFET)   /* (1.14.39) */
+            if (config_.nvm_type == NVMType::SOTMRAM)   /* (1.14.41) */
+                std::cout << "[nvm] SOT_MRAM cell at " << config_.process_node_nm << " nm: the cell file's current, pulse, energies, resistances"
+                             " and " << nvsim_cell_->area << " F^2, as at 22 nm; no rule for scaling them is published (held)" << std::endl;
+            else if (config_.nvm_type == NVMType::FEFET)   /* (1.14.39) */
                 std::cout << "[nvm] FEFET cell at " << config_.process_node_nm << " nm: the cell file's voltages, pulses, resistances"
                              " and " << nvsim_cell_->area << " F^2, as at 22 nm; no rule for scaling them is published (held)" << std::endl;
             else
@@ -525,8 +531,8 @@ void NVSimWrapper::loadCellParameters() {
         (nvsim_cell_->memCellType == MRAM || nvsim_cell_->memCellType == memristor)) {
         const int n = config_.process_node_nm;
         static std::set<std::pair<int, int>> told;
-        const bool first = told.insert({static_cast<int>(config_.nvm_type), n}).second && config_.nvm_type != NVMType::FEFET;
-        if (nvsim_cell_->memCellType == MRAM) {
+        const bool first = told.insert({static_cast<int>(config_.nvm_type), n}).second && config_.nvm_type != NVMType::FEFET && config_.nvm_type != NVMType::SOTMRAM;
+        if (nvsim_cell_->memCellType == MRAM && config_.nvm_type != NVMType::SOTMRAM) {   // (1.14.41): the trend is of STT-MRAM bitcells
             const double f2_file = nvsim_cell_->area;
             const double n_lo = (n >= 14) ? 14.0 : 8.0, n_hi = (n >= 14) ? 22.0 : 14.0;
             const double a_lo = (n >= 14) ? 0.024 : 0.017, a_hi = (n >= 14) ? 0.0456 : 0.024;
@@ -1117,7 +1123,7 @@ void NVSimWrapper::runNVSim() {
                          std::string(NVSIM_DATA_DIR) + "/" +
 #endif
                          getCellFileName(),
-                         (nvsim_cell_ && nvsim_cell_->memCellType == MRAM && config_.process_node_nm >= 7 &&
+                         (nvsim_cell_ && nvsim_cell_->memCellType == MRAM && config_.nvm_type != NVMType::SOTMRAM && config_.process_node_nm >= 7 &&
                           config_.process_node_nm < 22) ? std::string("stt cell area on the published bitcell trend")
                                                         : std::string(),
                          config_.process_node_nm) };   // (1.12.265): the cell file's content; (1.12.299): its area; (1.14.13): the wire row

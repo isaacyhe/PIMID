@@ -46,6 +46,7 @@ MemoryTechnology parseMemoryTechnology(const std::string& dram_type) {
     if (dram_type == "PCM") return MemoryTechnology::PCM;
     if (dram_type == "ReRAM" || dram_type == "RERAM") return MemoryTechnology::ReRAM;
     if (dram_type == "FEFET") return MemoryTechnology::FeFET;   // (1.14.39)
+    if (dram_type == "SOT_MRAM") return MemoryTechnology::SOT_MRAM;   // (1.14.41)
     return MemoryTechnology::UNKNOWN;
 }
 
@@ -276,7 +277,7 @@ void InternalDRAMNetwork::initialize(int num_subarrays_per_bank,
         configureSRAMNetwork();
     } else if (dram_type_ == "STT-MRAM" || dram_type_ == "STTMRAM" ||
                dram_type_ == "STT_MRAM" || dram_type_ == "STTRAM" ||
-               dram_type_ == "MRAM") {
+               dram_type_ == "MRAM" || dram_type_ == "SOT_MRAM") {   // SOT_MRAM (1.14.41): the STT-MRAM array's inner network
         configureSTTMRAMNetwork();
     } else if (dram_type_ == "PCM" || dram_type_ == "PRAM") {
         configurePCMNetwork();
@@ -3259,7 +3260,7 @@ std::shared_ptr<InternalDRAMNetwork> createHierarchicalNetwork(
     std::cout << "\n[Factory] Creating hierarchical network for " << dram_type << ":" << std::endl;
     {   /* 1.11.74: L0 is named per family -- SRAM subbank, NVM mat, DRAM subarray */
         const std::string l0w = (dram_type == "SRAM") ? "Subbanks" :
-            (dram_type == "STT_MRAM" || dram_type == "PCM" || dram_type == "RERAM" || dram_type == "FEFET") ? "Mats" : "Subarrays";
+            (dram_type == "STT_MRAM" || dram_type == "PCM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "SOT_MRAM") ? "Mats" : "Subarrays";
         std::cout << "  " << l0w << " per bank: " << num_subarrays_per_bank << std::endl;
     }
     std::cout << "  Banks per BG: " << num_banks_per_bg << std::endl;
