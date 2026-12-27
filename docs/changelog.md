@@ -47,7 +47,7 @@ the end, with the reason each one stays. No version number is given here: the re
   (and only the OpenMP `gemv` and `stream_triad` stop when the device buffer cannot be mapped).
   [yaml_reference.md](yaml_reference.md) and [network.md](network.md) describe the torus refusal, the override's unit and
   the synthetic network.
-- **Data impact.** Measured against 1.14.33, with the patched QEMU 11.1.2 but without the pinned guest sysroot (the guest
+- **Data impact.** Measured against 1.14.35, with the patched QEMU 11.1.2 but without the pinned guest sysroot (the guest
   ran on the build host's libraries), so the absolute values are this host's; the differences are the fixes'. Execution
   runs keep their run time to the cycle (four configurations compared).
   - Router VCs, every run with a priced network: `examples/tech_DDR4.yaml` NoC 0.786 -> 1.112 mW (+41 %; the clock
@@ -78,6 +78,40 @@ the end, with the reason each one stays. No version number is given here: the re
   - GDDR6 x8 bandwidth still uses the x16 channel width; whether x8 halves it was not settled against JESD250D.
   - The last block a core holds when the region ends is not simulated, in replay and in execution alike, which keeps the
     two equal.
+## 1.14.35 -- `path`: a source takes in every released line in the same cycle
+
+Default results are unchanged. Results change only for runs that set `noc.det_bus_lane_state: path`.
+- Defect of `path` in 1.14.34: a source took its lines into the network one per cycle, in the order of their release. A line that
+  was given its bus times just after a group of lines of the same source entered behind all of them and missed its times,
+  although they came first. It shows when an element has several lines in flight.
+- Data impact: with `path` in 1.14.34, up to 0.22 % of the data bursts crossed a bus more than two network cycles later than
+  planned (HBM3, 8 lines in flight per element, reads and writes mixed; the latest by 23 cycles). The spacing between bursts,
+  refresh and the turnaround times were kept; the planned times were not. DDR4 and DDR5 settings showed at most 0.001 % of such bursts.
+- Now every line that is ready enters in the same cycle. The link carries as many flits per cycle as before, the most urgent first.
+- Measured on the 135 settings of the bus benchmark run so far (DDR4, DDR5, HBM3; 1 to 16 lines in flight per element): no
+  data burst more than two cycles late in any of them, and none more than one cycle late. Run time against `path` of 1.14.34:
+  +0.01 % on average, -0.5 to +1.4 %; 111 of the settings are unchanged to the digit.
+
+## 1.14.34 -- Booking the whole way over the shared DRAM buses: `path` reworked
+
+Default results are unchanged: `noc.det_bus_lane_state` stays `last_burst`. Results change only for runs that set it to `path`.
+- `path` gives a line its time on every bus of its way in one step. Before, it did so in the order of arrival, turned the bus for
+  almost every line of a mixed program, and ignored `noc.bus_starve_clocks`. Now a line waits at its source until it can start
+  without standing for a bus turn, and lines of one direction go together.
+- Two limits bound the wait, both set by `noc.bus_starve_clocks`, which is 254 with `path` when the key is not given: a direction
+  that has waited that long for its turn goes next, and a line that later lines keep overtaking gets its next possible times.
+- On the way, routers and sources serve the flit first that has to leave first for its line to keep its times.
+- Measured with the bus benchmark on 26 settings of DDR4, DDR5 and HBM3 that were not used while the schedule was written. Run
+  time against the default: -27 to +5.5 %, on average -8 %; over all ranks of a DDR4 channel -14 to -27 %. Against `path` of
+  1.14.33: -47 to +9 %, on average -9 %.
+- Known: `path` is slower than the default for some mixed programs over the bank groups of one DDR5 chip (+4.8 and +5.5 %), and
+  slower than `path` of 1.14.33 in two DDR4 settings (+5.4 and +8.7 %). With 48 elements on two DDR4 ranks the longest wait of
+  a line was 6 % above the limit set before the test. For this reason `path` stays an option.
+- The simulation itself takes longer than with `path` of 1.14.33: 1.04 to 1.2 times with DDR4 and DDR5, 1.3 to 1.7 times with
+  HBM3.
+- Defects of the former `path`, now fixed: a flit that carries several bursts could run into a refresh with all but its first.
+- `tests/buspath/` checks the schedule without the simulator.
+
 ## 1.14.33 -- A network file is used or refused
 
 Default results are unchanged. Affected are only configurations that name `noc.topology_file` or `noc.routing_table_file`, or

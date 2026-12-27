@@ -14,6 +14,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_BUSARBITER_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_BUSARBITER_HH__
 
+#include <utility>
 #include <vector>
 
 #include "LaneCalendar.hh"
@@ -121,6 +122,9 @@ class BusArbiter : public Router {
     uint64_t m_laneSlot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     Tick m_lastWake = 0;
     bool dramTag(flit* f, int& dir, int& grp, int& lane) const;
+    // (1.14.34): path: the latest tick at which this flit can cross and the line's booked slots behind it still hold
+    bool bookedUrgency(flit* f, uint64_t& tick) const;
+    std::vector<std::pair<uint64_t, int>> m_urgent;   // (tick, input port) of the requests that are due
     bool dramBookedTick(flit* f, uint64_t& booked) const;
     bool dramGate(int inport, int invc);
     void dramGrant(flit* f);

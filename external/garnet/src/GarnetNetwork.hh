@@ -32,6 +32,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_GARNETNETWORK_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_GARNETNETWORK_HH__
 
+#include <cassert>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -44,6 +45,7 @@
 #include "gem5_compat/mem/ruby/network/fault_model/FaultModel.hh"
 #include "gem5_compat/mem/ruby/slicc_interface/Message.hh"
 #include "BusPath.hh"
+#include "BusPathQueue.hh"
 #include "CommonTypes.hh"
 #include "gem5_compat/params/GarnetNetwork.hh"
 
@@ -68,6 +70,7 @@ class CreditLink;
 class GarnetNetwork : public Network
 {
   public:
+    bool busPathOn() const { return m_busPathOn; }   // (1.14.34)
     typedef GarnetNetworkParams Params;
     GarnetNetwork(const Params &p);
     ~GarnetNetwork() = default;
@@ -187,21 +190,46 @@ class GarnetNetwork : public Network
     void update_traffic_distribution(RouteInfo route);
     int getNextPacketID() { return m_next_packet_id++; }
 
-    // (1.14.27): end-to-end DRAM bus path reservation (path mode)
+    // (1.14.27, 1.14.34): end-to-end DRAM bus path reservation (path mode)
+    struct BusPathOut {
+        uint64_t cookie = 0;
+        bool booked = false;
+        uint64_t enqTick = 0;
+        std::shared_ptr<const SimpleMessage::BusSchedule> sched;
+    };
     bool initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc);
     bool hasBusPath() const { return m_busPathOn; }
-    void setBusPathBatch(uint64_t base, double ratio) { m_busPath.setAxis(base, ratio); }
-    void pruneBusPath(uint64_t base) { m_busPath.prune(base); }
-    void clearBusPath() { m_busPath.clear(); }
-    void rebaseBusPathStats() { m_busPath.rebaseStats(); }
-    BusPath::Stats busPathStats() const { return m_busPath.stats(); }
-    double busPathLaneWork(int routerId, int lane, double last) const {
-        return m_busPath.laneWork(m_busPath.busIndexForRouter(routerId), lane, last);
+    size_t busPathWaiting() const { return m_busPathOn ? m_busPathQueue.size() : 0; }
+    void setBusPathBatch(uint64_t base, double ratio) {
+        assert(!m_busPathOn || m_busPathQueue.size() == 0); // (1.14.34): axis must not change while lines wait
+        m_busPath.setAxis(base, ratio);
     }
-    bool bookBusPath(uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
-                     int dir, int grp, int lane, int flits,
-                     std::shared_ptr<const SimpleMessage::BusSchedule>& outSched,
-                     uint64_t& outEnqTick);
+    void pruneBusPath(uint64_t base) { m_busPath.prune(base); }
+    void clearBusPath() {
+        m_busPathQueue.clear();
+        m_busPathQueue.resetStats();
+        m_cookieEntry.clear();
+        m_busPath.clear();
+    }
+    void clearBusPathQueue() {
+        if (m_busPathOn) {
+            m_busPathQueue.clear();
+            m_cookieEntry.clear();
+        }
+    }
+    void rebaseBusPathStats() {
+        m_busPath.rebaseStats();
+        m_busPathQueue.rebaseStats();
+    }
+    BusPath::Stats busPathStats() const { return m_busPath.stats(); }
+    BusPathQueue::Stats busPathQueueStats() const { return m_busPathQueue.stats(); }
+    double busPathLaneWork(int routerId, int lane, double last) const {
+        return m_busPathQueue.laneWork(m_busPath.busIndexForRouter(routerId), lane, last);
+    }
+    bool offerBusPath(uint64_t cookie, uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
+                      int dir, int grp, int lane, int flits);
+    uint64_t nextBusPathTick() const;
+    void dispatchBusPath(uint64_t now, std::vector<BusPathOut>& out);
 
   protected:
     // Configuration
@@ -270,9 +298,14 @@ class GarnetNetwork : public Network
         bool hasBus = false;
         BusPath::Route route;
         std::vector<int> routerIds;
+        std::vector<int> reserve;   // (1.14.34): ticks added to the way to each bus behind a router without a bus
+        std::shared_ptr<const std::vector<SimpleMessage::BusSchedule::Between>> between; // (1.14.34): routers without a bus -> next hop
     };
     bool m_busPathOn = false;
     BusPath m_busPath;
+    BusPathQueue m_busPathQueue; // (1.14.34)
+    std::unordered_map<uint64_t, const BusPathCacheEntry*> m_cookieEntry;
+    std::vector<BusPathQueue::Out> m_dispatchTmp;
     std::vector<std::vector<std::pair<int, int>>> m_storeIdx; // [router][inport] -> {upStore, dnStore}
     std::vector<std::vector<std::pair<int, int>>> m_portIdx;  // [router][inport] -> {upPort, dnPort}
     std::vector<int> m_niPortIdx;

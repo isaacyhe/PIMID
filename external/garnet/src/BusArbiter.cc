@@ -257,6 +257,7 @@ BusArbiter::arbitrate_inports()
         int firstOtherOp = -1;
         int firstOtherVc = -1;
         bool won = false;
+        uint64_t wonTick = 0;   // (1.14.34)
         Tick minFuture = MaxTick;
         m_dram_until = std::min(m_blk_dram_until[0][inport], m_blk_dram_until[1][inport]);
         m_cur_wait_free = m_wait_free_mask[inport];
@@ -300,12 +301,29 @@ BusArbiter::arbitrate_inports()
                 return false;
             }
 
+            if (m_rules.path) {
+                /* (1.14.34): booked flits that are due go in the order of the latest tick they can take: a line's head flit is
+                 * as urgent as the data behind it. Served in turn, a head whose data was due next waited for the heads of lines
+                 * booked much later, and its data crossed the bus out of plan. */
+                uint64_t u = 0;
+                if (bookedUrgency(input_unit->peekTopFlit(invc), u) && u <= (uint64_t)now) {
+                    if (!won || u < wonTick) {
+                        m_port_requests[inport] = outport;
+                        m_vc_winners[inport] = invc;
+                        wonTick = u;
+                        won = true;
+                    }
+                    return false;
+                }
+                if (won) return false;
+            }
             if (ranDataFirst) {
                 if (startsBurst(input_unit->peekTopFlit(invc))) {
                     m_port_requests[inport] = outport;
                     m_vc_winners[inport] = invc;
                     won = true;
-                    return true;
+                    wonTick = UINT64_MAX;   // path: a booked flit that is due replaces it
+                    return !m_rules.path;
                 }
                 if (firstOtherVc == -1) {
                     firstOtherOp = outport;
@@ -316,7 +334,8 @@ BusArbiter::arbitrate_inports()
                 m_port_requests[inport] = outport;
                 m_vc_winners[inport] = invc;
                 won = true;
-                return true;
+                wonTick = UINT64_MAX;
+                return !m_rules.path;
             }
         }, true);
 
@@ -367,8 +386,27 @@ BusArbiter::arbitrate_bus()
     thread_local std::vector<char> outUsed;
     if (multi) outUsed.assign((size_t)m_num_outports, 0);
 
-    for (int iter = 0; iter < m_num_inports; iter++) {
-        int inport = byAge ? m_bus_order[(size_t)iter] : (m_bus_rr + iter) % m_num_inports;
+    m_urgent.clear();   // (1.14.34): path: the requests that are due first, the most urgent before the others; then the rest in turn
+    if (m_rules.path) {
+        for (int iter = 0; iter < m_num_inports; iter++) {
+            const int ip = byAge ? m_bus_order[(size_t)iter] : (m_bus_rr + iter) % m_num_inports;
+            uint64_t u = 0;
+            if (m_port_requests[ip] >= 0 && bookedUrgency(getInputUnit(ip)->peekTopFlit(m_vc_winners[ip]), u) && u <= (uint64_t)curTick())
+                m_urgent.emplace_back(u, ip);
+        }
+        std::stable_sort(m_urgent.begin(), m_urgent.end(),
+                         [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) { return a.first < b.first; });
+    }
+    const int nUrgent = (int)m_urgent.size();
+
+    for (int iter = 0; iter < nUrgent + m_num_inports; iter++) {
+        int inport = iter < nUrgent ? m_urgent[(size_t)iter].second
+                   : byAge ? m_bus_order[(size_t)(iter - nUrgent)] : (m_bus_rr + iter - nUrgent) % m_num_inports;
+        if (iter >= nUrgent && nUrgent > 0) {
+            bool seen = false;
+            for (const auto& x : m_urgent) seen = seen || x.second == inport;
+            if (seen) continue;
+        }
 
         if (m_port_requests[inport] < 0)
             continue;  // no request from this input
@@ -578,6 +616,20 @@ BusArbiter::dramBookedTick(flit* f, uint64_t& booked) const
     return true;
 }
 
+bool
+BusArbiter::bookedUrgency(flit* f, uint64_t& tick) const
+{
+    if (!f) return false;
+    const MsgPtr& mp = f->get_msg_ptr();
+    if (!mp || !mp->hasBusSchedule()) return false;
+    const auto* sm = dynamic_cast<const SimpleMessage*>(mp.get());
+    const auto* h = sm && sm->getBusSchedule() ? sm->getBusSchedule()->hopAt(m_id) : nullptr;
+    const int fid = f->get_id();
+    if (!h || fid < 0 || (size_t)fid >= h->latest.size()) return false;
+    tick = h->latest[(size_t)fid];
+    return true;
+}
+
 /* (1.14.21): may the flit at the head of (inport, invc) go this cycle? Only the first flit of a data burst is held. */
 bool
 BusArbiter::dramGate(int inport, int invc)
@@ -697,7 +749,9 @@ BusArbiter::dramGrant(flit* f)
     uint64_t booked = 0;
     const bool hasBooked = m_rules.path && dramBookedTick(f, booked);
     const Tick now = curTick();
-    if (hasBooked) {   // (1.14.27): lateness histogram (fabric ticks) for booked flits
+    const int nb = burstsStarted(f, m_rules.bursts);   // (1.14.23): the line's bursts this flit starts (0: inside a burst)
+    if (nb == 0) return;
+    if (hasBooked) {   // (1.14.27): lateness histogram (fabric ticks), (1.14.34) of the flits that start a data burst only: a head flit without one holds no slot
         const uint64_t late = ((uint64_t)now > booked) ? ((uint64_t)now - booked) : 0;
         if (late == 0) m_cnt.late0++;
         else if (late == 1) m_cnt.late1++;
@@ -706,8 +760,6 @@ BusArbiter::dramGrant(flit* f)
         else m_cnt.lateGt8++;
         if (late > m_cnt.maxLate) m_cnt.maxLate = late;
     }
-    const int nb = burstsStarted(f, m_rules.bursts);   // (1.14.23): the line's bursts this flit starts (0: inside a burst)
-    if (nb == 0) return;
     m_gate_tested = 0;
     if (m_rules.starve > 0) {   // (1.14.27): a claim is served once a line of its direction has gone whole; a critical one keeps the bus for its run
         Turn& t = m_turn[(size_t)lane];

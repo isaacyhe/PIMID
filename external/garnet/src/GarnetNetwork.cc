@@ -31,6 +31,7 @@
 
 #include "GarnetNetwork.hh"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <string>
@@ -896,6 +897,9 @@ GarnetNetwork::resetNetworkState()
 bool
 GarnetNetwork::initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc)
 {
+    m_busPathQueue.clear();
+    m_busPathQueue.resetStats();
+    m_cookieEntry.clear();
     m_busPath.clear();
     m_busPathCache.clear();
     m_storeIdx.clear();
@@ -946,6 +950,8 @@ GarnetNetwork::initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc)
                 bs.rules.occ = dr.occ;
                 bs.refi = dr.refi;
                 bs.rfc = dr.rfc;
+                bs.starve = dr.starve;     // (1.14.34)
+                bs.runLines = dr.runLines; // (1.14.34)
                 m_busPath.addBus(bs);
             }
         }
@@ -970,6 +976,8 @@ GarnetNetwork::initBusPath(uint32_t cfgVcsPerVnet, uint32_t cfgBuffersPerVc)
         }
     }
 
+    m_busPathQueue.attach(&m_busPath); // (1.14.34)
+    m_busPathQueue.resetStats();
     m_busPath.rebaseStats();
     m_busPathOn = true;
     return true;
@@ -1018,10 +1026,13 @@ GarnetNetwork::getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp)
                 ri.dest_ni = (int)dstEp;
                 ri.dest_router = dstRouter;
 
+                auto between = std::make_shared<std::vector<SimpleMessage::BusSchedule::Between>>();   // (1.14.34)
+                std::vector<int64_t> busDelay;
                 for (size_t steps = 0; steps <= m_routers.size(); ++steps) {
                     const int busIdx = m_busPath.busIndexForRouter(m_routers[(size_t)r]->get_id());
                     int curBus = lastBus;
                     int64_t curEndOff = (lastBus < 0) ? delay : (delay - prevBusDelay);
+                    if (busIdx < 0) between->push_back({m_routers[(size_t)r]->get_id(), (int)entry.route.hops.size(), delay});
                     if (busIdx >= 0) {
                         BusPath::RouteHop hop;
                         hop.busIdx = busIdx;
@@ -1033,10 +1044,16 @@ GarnetNetwork::getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp)
                             const auto& sp0 = m_storeIdx[(size_t)r][(size_t)inport];
                             hop.stores.push_back(curClass == 0 ? sp0.first : sp0.second);
                         } else {
-                            hop.off = delay - prevBusDelay;
+                            /* the plan books buses, not the links between routers. Where a router without a bus lies on the way to
+                             * this one, another line can want its link on the same tick: one tick of reserve takes that up */
+                            const bool viaRouter = !between->empty() && between->back().hop == (int)entry.route.hops.size();
+                            entry.reserve.resize(entry.route.hops.size() + 1, 0);
+                            entry.reserve.back() = viaRouter ? 1 : 0;
+                            hop.off = delay - prevBusDelay + entry.reserve.back();
                             hop.stores.assign(segStores.rbegin(), segStores.rend());
                         }
                         prevBusDelay = delay;
+                        busDelay.push_back(delay);
                         segStores.clear();
                         entry.route.hops.push_back(std::move(hop));
                         entry.routerIds.push_back(m_routers[(size_t)r]->get_id());
@@ -1080,6 +1097,11 @@ GarnetNetwork::getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp)
                     inport = ipNext;
                     curClass = nextClass;
                 }
+                const int nHops = (int)entry.route.hops.size();
+                between->erase(std::remove_if(between->begin(), between->end(),
+                                              [nHops](const SimpleMessage::BusSchedule::Between& b) { return b.hop >= nHops; }), between->end());
+                for (auto& b : *between) b.toBus = busDelay[(size_t)b.hop] - b.toBus;
+                entry.between = std::move(between);   // behind the last bus no slot is left to keep
             }
         }
     }
@@ -1089,36 +1111,65 @@ GarnetNetwork::getOrBuildBusPath_(uint32_t srcEp, uint32_t dstEp)
 }
 
 bool
-GarnetNetwork::bookBusPath(uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
-                           int dir, int grp, int lane, int flits,
-                           std::shared_ptr<const SimpleMessage::BusSchedule>& outSched,
-                           uint64_t& outEnqTick)
+GarnetNetwork::offerBusPath(uint64_t cookie, uint32_t srcEp, uint32_t dstEp, uint64_t dueTick,
+                            int dir, int grp, int lane, int flits)
 {
-    outSched.reset();
-    outEnqTick = dueTick;
     if (!m_busPathOn) return false;
-
     const BusPathCacheEntry& entry = getOrBuildBusPath_(srcEp, dstEp);
     if (!entry.hasBus) return false;
-
-    thread_local std::vector<std::vector<uint64_t>> outTicks;
-    if (!m_busPath.reserve(entry.route, (int64_t)dueTick, flits, dir, grp, outTicks, lane)) {
-        return false;
-    }
-
-    auto sched = std::make_shared<SimpleMessage::BusSchedule>();
-    const size_t K = entry.routerIds.size();
-    sched->hops.resize(K);
-    for (size_t k = 0; k < K; ++k) {
-        sched->hops[k].routerId = entry.routerIds[k];
-        sched->hops[k].ticks = std::move(outTicks[k]);
-    }
-    const uint64_t x00 = sched->hops[0].ticks[0];
-    outEnqTick = (x00 >= (uint64_t)entry.route.injToBus0)
-        ? (x00 - (uint64_t)entry.route.injToBus0)
-        : 0;
-    outSched = std::move(sched);
+    const uint64_t routeKey = ((uint64_t)srcEp << 32) | (uint64_t)dstEp;
+    m_busPathQueue.offer(cookie, &entry.route, routeKey, (int64_t)dueTick, flits, dir, grp, lane);
+    m_cookieEntry[cookie] = &entry;
     return true;
+}
+
+uint64_t
+GarnetNetwork::nextBusPathTick() const
+{
+    if (!m_busPathOn) return MaxTick;
+    const int64_t nt = m_busPathQueue.nextTick();
+    if (nt == BusPathQueue::INF_TICK) return MaxTick;
+    return nt <= 0 ? 0ULL : (uint64_t)nt;
+}
+
+void
+GarnetNetwork::dispatchBusPath(uint64_t now, std::vector<BusPathOut>& out)
+{
+    out.clear();
+    if (!m_busPathOn) return;
+    m_busPathQueue.dispatch((int64_t)now, m_dispatchTmp);
+    out.reserve(m_dispatchTmp.size());
+    for (auto& qo : m_dispatchTmp) {
+        const BusPathCacheEntry* entry = nullptr;
+        auto it = m_cookieEntry.find(qo.cookie);
+        if (it != m_cookieEntry.end()) {
+            entry = it->second;
+            m_cookieEntry.erase(it);
+        }
+        BusPathOut bo;
+        bo.cookie = qo.cookie;
+        bo.booked = qo.booked;
+        bo.enqTick = qo.enq <= 0 ? 0ULL : (uint64_t)qo.enq;
+        if (qo.booked && entry) {
+            auto sched = std::make_shared<SimpleMessage::BusSchedule>();
+            const size_t K = entry->routerIds.size();
+            sched->hops.resize(K);
+            sched->between = entry->between;
+            sched->toFirstBus = entry->route.injToBus0 > 0 ? (uint64_t)entry->route.injToBus0 : 0;
+            for (size_t k = 0; k < K; ++k) {
+                const int F = (int)qo.ticks[k].size(), b = m_busPath.buses()[(size_t)entry->route.hops[k].busIdx].bursts;
+                int f0 = 0;
+                while (f0 + 1 < F && BusPath::burstsStarted(f0, F, b) == 0) f0++;
+                sched->hops[k].routerId = entry->routerIds[k];
+                sched->hops[k].firstBurst = f0;
+                sched->hops[k].off = k ? entry->route.hops[k].off - (k < entry->reserve.size() ? entry->reserve[k] : 0) : 0;
+                sched->hops[k].ticks = std::move(qo.ticks[k]);
+            }
+            sched->setLatest();
+            bo.sched = std::move(sched);
+        }
+        out.push_back(std::move(bo));
+    }
 }
 
 } // namespace garnet

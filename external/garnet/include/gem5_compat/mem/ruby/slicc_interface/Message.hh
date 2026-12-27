@@ -6,6 +6,8 @@
 #ifndef __GARNET_COMPAT_MEM_RUBY_SLICC_INTERFACE_MESSAGE_HH__
 #define __GARNET_COMPAT_MEM_RUBY_SLICC_INTERFACE_MESSAGE_HH__
 
+#include <algorithm>
+#include <utility>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -148,14 +150,56 @@ public:
     struct BusSchedule {
         struct Hop {
             int routerId = -1;
-            std::vector<uint64_t> ticks;
+            int firstBurst = 0;   // (1.14.34): the first flit that starts a data burst on this bus
+            int64_t off = 0;      // (1.14.34)
+            std::vector<uint64_t> ticks, latest;
         };
         std::vector<Hop> hops;
+        uint64_t toFirstBus = 0;   // (1.14.34): ticks from the line's entry into the network to its first bus
+        const Hop* hopAt(int rid) const {
+            for (const auto& h : hops) {
+                if (h.routerId == rid) return &h;
+            }
+            return nullptr;
+        }
         const std::vector<uint64_t>* forRouter(int rid) const {
             for (const auto& h : hops) {
                 if (h.routerId == rid) return &h.ticks;
             }
             return nullptr;
+        }
+        /* (1.14.34): Hop::latest = the latest tick at which each flit can cross and every burst of the line from it on still keeps its
+         * slot, on this bus and on those behind it (one flit per tick). A head flit that starts no burst here is as urgent as the
+         * data behind it, and as its own burst on a later bus. off: ticks from the bus before to this one */
+        void setLatest() {
+            for (size_t k = hops.size(); k-- > 0;) {
+                Hop& h = hops[k];
+                const size_t F = h.ticks.size();
+                h.latest = h.ticks;
+                for (size_t f = F; f-- > 0;) {
+                    uint64_t u = f < (size_t)h.firstBurst ? UINT64_MAX : h.ticks[f];
+                    if (f + 1 < F) u = std::min<uint64_t>(u, h.latest[f + 1] - 1);
+                    if (k + 1 < hops.size() && f < hops[k + 1].latest.size()) u = std::min<uint64_t>(u, hops[k + 1].latest[f] - (uint64_t)hops[k + 1].off);
+                    h.latest[f] = u == UINT64_MAX ? h.ticks[f] : std::max<uint64_t>(u, h.ticks[f]);
+                }
+            }
+        }
+        /* (1.14.34): the routers without a bus on the way, each with the index of the next hop behind it and the ticks from there
+         * to that bus; shared by the lines of a route */
+        struct Between { int routerId; int hop; int64_t toBus; };
+        std::shared_ptr<const std::vector<Between>> between;
+        /* the latest tick at which flit f can leave router rid so that the line keeps its slots on the next bus */
+        bool nextTick(int rid, int flit, uint64_t& tick) const {
+            if (!between) return false;
+            for (const auto& b : *between) {
+                if (b.routerId != rid) continue;
+                const Hop& h = hops[(size_t)b.hop];
+                if (flit < 0 || (size_t)flit >= h.latest.size()) return false;
+                const uint64_t u = h.latest[(size_t)flit], d = b.toBus > 0 ? (uint64_t)b.toBus : 0;
+                tick = u > d ? u - d : 0;
+                return true;
+            }
+            return false;
         }
     };
     void setBusSchedule(std::shared_ptr<const BusSchedule> s) { busSched_ = std::move(s); }

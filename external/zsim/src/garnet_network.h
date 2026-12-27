@@ -1333,7 +1333,11 @@ public:
         if (stageMode_) {   // the packets left (messages of the last phases): to their end, at most 10 M cycles past the last one's time
             std::vector<StageEnd> e;
             futex_lock(&garnetLock_);
-            const gem5::Tick last = std::max(gem5::curTickRef(), stageDue_.empty() ? gem5::Tick(0) : stageDue_.rbegin()->first.first);
+            gem5::Tick last = std::max(gem5::curTickRef(), stageDue_.empty() ? gem5::Tick(0) : stageDue_.rbegin()->first.first);
+            if (garnetNet_ && garnetNet_->hasBusPath() && garnetNet_->busPathWaiting() > 0) {
+                const gem5::Tick bp = (gem5::Tick)garnetNet_->nextBusPathTick();
+                if (bp != gem5::MaxTick && bp > last) last = bp;
+            }
             const double to = loopBase_ + loopDev_(last) + 1e7; const bool on = stageOn_;
             futex_unlock(&garnetLock_);
             if (on) stageRun(to, e);
@@ -1995,6 +1999,7 @@ private:
     std::map<LoopKey, LoopRef> loopReady_;
     std::unordered_map<uint64_t, LoopPkt> loopFly_;
     std::map<uint64_t, std::vector<std::pair<uint32_t, gem5::ruby::MsgPtr>>> loopStaged_;
+    std::unordered_map<uint64_t, std::pair<uint32_t, std::shared_ptr<gem5::ruby::SimpleMessage>>> loopQueued_;   // (1.14.34): lines waiting in BusPathQueue
     uint64_t loopId_ = 0, loopTag_ = 1, loopLate_ = 0, loopIssued_ = 0, loopEnd_ = 0;
     double loopBase_ = 0.0, loopSlip_ = 0.0; bool loopOn_ = false;
     struct LoopSum { uint64_t n = 0; double charged = 0.0, met = 0.0, mem = 0.0, rem = 0.0, gap = 0.0; } loopSum_;   // the phase's completed accesses, per access in the log line
@@ -2078,7 +2083,8 @@ private:
     double loopDev_(gem5::Tick t) const { return (double)t * (double)fabDen_ / (double)fabNum_; }
     gem5::Tick loopTick_(double d) const { return d <= 0.0 ? 0 : (gem5::Tick)std::ceil(d * (double)fabNum_ / (double)fabDen_ - 1e-6); }
     void loopClear_() {   // garnetLock_ held
-        loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopOn_ = false; loopSlip_ = 0.0;
+        loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
+        if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
         loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false;
         for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); }
     }
@@ -2133,22 +2139,45 @@ private:
         loopFly_.emplace(tag, std::move(p));
     }
     uint64_t loopInject_(uint32_t src, uint32_t dst, bool ctrl, uint32_t busTag, gem5::Tick& maxTick) {
+        (void)maxTick;
         const gem5::Tick now = gem5::curTickRef();
         auto msg = std::make_shared<gem5::ruby::SimpleMessage>(src, dst, ctrl ? gem5::ruby::MessageSizeType::Control : gem5::ruby::MessageSizeType::Data, now);
         const uint64_t tag = loopTag_++;
         msg->setTag(tag); msg->setBusTag(busTag);
-        gem5::Tick enq = now;
         const uint32_t dir = busTag & 3u;
-        if (garnetNet_->hasBusPath() && !ctrl && (dir == 1u || dir == 2u)) {
-            std::shared_ptr<const gem5::ruby::SimpleMessage::BusSchedule> sched; uint64_t et = now;
-            if (garnetNet_->bookBusPath(src, dst, now, (int)dir, (int)((busTag >> 8) & 0xffu), (int)((busTag >> 16) & 0xffu), (int)flitsFor_(src, false), sched, et)) {
-                msg->setBusSchedule(sched); enq = std::max<gem5::Tick>(now, et);
-                if (enq + 1000000 > maxTick) maxTick = enq + 1000000;
+        if (garnetNet_->hasBusPath() && !ctrl && (dir == 1u || dir == 2u)) {   // (1.14.34): offer instead of booking on arrival
+            if (garnetNet_->offerBusPath(tag, src, dst, now, (int)dir, (int)((busTag >> 8) & 0xffu),
+                                         (int)((busTag >> 16) & 0xffu), (int)flitsFor_(src, false))) {
+                loopQueued_.emplace(tag, std::make_pair(src, std::move(msg)));
+                countPacket_(src, dst, getHopCount(src, dst), ctrl);
+                return tag;
             }
         }
-        if (enq <= now) toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1)); else loopStaged_[enq].push_back({src, msg});
+        toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1));
         countPacket_(src, dst, getHopCount(src, dst), ctrl);
         return tag;
+    }
+    void loopDispatch_(gem5::Tick now, gem5::Tick& maxTick) {   // (1.14.34): book lines ready at now (or bound-run ahead)
+        if (!garnetNet_->hasBusPath()) return;
+        std::vector<gem5::ruby::garnet::GarnetNetwork::BusPathOut> ready;
+        garnetNet_->dispatchBusPath(now, ready);
+        for (auto& bo : ready) {
+            auto it = loopQueued_.find(bo.cookie);
+            if (it == loopQueued_.end()) continue;
+            const uint32_t src = it->second.first;
+            auto msg = std::move(it->second.second);
+            loopQueued_.erase(it);
+            if (bo.booked && bo.sched) {
+                msg->setBusSchedule(bo.sched);
+                const gem5::Tick enq = std::max<gem5::Tick>(now, (gem5::Tick)bo.enqTick);
+                if (maxTick != gem5::MaxTick && enq + 1000000 > maxTick) maxTick = enq + 1000000;
+                if (enq <= now) toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1));
+                else loopStaged_[enq].push_back({src, std::move(msg)});
+            } else {
+                if (maxTick != gem5::MaxTick && now + 1000000 > maxTick) maxTick = now + 1000000;
+                toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1));
+            }
+        }
     }
     /* ---- the network as a stage of the DRAM replay (1.14.27; simulation.det_closed_loop, MPI ranks as threads) ----
      * There the DRAM replay runs the clock, on the ranks' real time, and settles every rank's clock. It hands each leg of a remote access to the
@@ -2163,8 +2192,12 @@ private:
     void stageStart_() {
         resetGarnetState(); gem5::curTickRef() = 0;
         loopBase_ = 0.0; stageOn_ = true; stageReady_ = gem5::MaxTick;
+        loopStaged_.clear(); loopQueued_.clear();
         if (busMask_) gem5::ruby::garnet::BusArbiter::setBatch(1, (uint64_t)loopBase_, (double)fabDen_ / (double)fabNum_);
-        if (garnetNet_->hasBusPath()) garnetNet_->setBusPathBatch((uint64_t)loopBase_, (double)fabDen_ / (double)fabNum_);
+        if (garnetNet_->hasBusPath()) {
+            garnetNet_->clearBusPathQueue();
+            garnetNet_->setBusPathBatch((uint64_t)loopBase_, (double)fabDen_ / (double)fabNum_);
+        }
         for (uint32_t d = 0; d < numNodes_; ++d) fromNetBufs_[d][0]->setReadyHook(&stageReady_);
     }
     void stagePut_(uint64_t id, bool reply, uint32_t src, uint32_t dst, bool ctrl, uint32_t busTag, double at) {
@@ -2204,6 +2237,7 @@ private:
         gem5::Tick n = gem5::MaxTick;
         if (!stageDue_.empty()) n = std::min(n, stageDue_.begin()->first.first);
         if (!loopStaged_.empty()) n = std::min(n, (gem5::Tick)loopStaged_.begin()->first);
+        if (garnetNet_ && garnetNet_->hasBusPath()) n = std::min(n, (gem5::Tick)garnetNet_->nextBusPathTick());   // (1.14.34)
         if (stageReady_ != gem5::MaxTick) n = std::min(n, std::max(stageReady_, gem5::curTickRef() + 1));
         return n;
     }
@@ -2244,6 +2278,10 @@ public:
                     gem5::Tick unused = gem5::MaxTick; p.t = now;
                     const uint64_t tag = loopInject_(p.src, p.dst, p.ctrl != 0, p.busTag, unused);
                     stageFly_.emplace(tag, p);
+                }
+                if (garnetNet_->hasBusPath()) {   // (1.14.34)
+                    gem5::Tick unused = gem5::MaxTick;
+                    loopDispatch_(now, unused);
                 }
                 if (now >= stageReady_) {
                     stageReady_ = gem5::MaxTick;
@@ -2359,6 +2397,10 @@ private:
         for (uint32_t d = 0; d < numNodes_; ++d) { auto* b = fromNetBufs_[d][0]; b->setReadyHook(&minReady); if (b->readyTime() < minReady) minReady = b->readyTime(); }
         /* the limit counts from the end of these records, not from now: ranks that wait for each other leave the network idle for many phases */
         gem5::Tick maxTick = std::max(gem5::curTickRef(), loopTick_(E + std::max(0.0, loopSlip_))) + devToFab_((uint64_t)(valid + loopFly_.size() + loopReady_.size()) * 256 + 1000000 + (uint64_t)(4.0 * pl));
+        if (garnetNet_->hasBusPath() && garnetNet_->busPathWaiting() > 0) {   // (1.14.34)
+            const gem5::Tick bpNext = (gem5::Tick)garnetNet_->nextBusPathTick();
+            if (bpNext != gem5::MaxTick && bpNext + 1000000 > maxTick) maxTick = bpNext + 1000000;
+        }
         while (gem5::curTickRef() < maxTick) {
             const gem5::Tick now = gem5::curTickRef();
             while (!loopStaged_.empty() && loopStaged_.begin()->first <= now) {
@@ -2381,6 +2423,14 @@ private:
                 for (auto& w : k->onIssue) loopWake_(w.first, k->ia + w.second);
                 k->onIssue.clear();
                 if (!P.known) bound(P);
+            }
+            if (garnetNet_->hasBusPath()) {   // (1.14.34)
+                loopDispatch_(now, maxTick);
+                if (garnetNet_->busPathWaiting() > 0) {
+                    const gem5::Tick bpNext = (gem5::Tick)garnetNet_->nextBusPathTick();
+                    const gem5::Tick want = (bpNext != gem5::MaxTick) ? (bpNext + 1000000) : (now + 1000000);
+                    if (want > maxTick) maxTick = want;
+                }
             }
             if (now >= minReady) {
                 minReady = gem5::MaxTick;
@@ -2419,6 +2469,7 @@ private:
             gem5::Tick need = gem5::MaxTick;
             if (!loopReady_.empty()) need = std::min(need, loopReady_.begin()->first.first);
             if (!loopStaged_.empty()) need = std::min(need, (gem5::Tick)loopStaged_.begin()->first);
+            if (garnetNet_->hasBusPath()) need = std::min(need, (gem5::Tick)garnetNet_->nextBusPathTick());   // (1.14.34)
             if (minReady != gem5::MaxTick) need = std::min(need, std::max(minReady, now + 1));
             const gem5::Tick ev = gem5::EventQueue::instance().nextEventTime();
             const gem5::Tick next = std::min(need, ev);
@@ -2645,6 +2696,7 @@ private:
         // collapses into deadlock (the only reason a cap ever existed). Inject
         // every packet whose recorded time has come and let credits throttle it.
         std::map<uint64_t, std::vector<std::pair<uint32_t, gem5::ruby::MsgPtr>>> stagedMsgs;
+        std::unordered_map<uint64_t, std::pair<uint32_t, std::shared_ptr<gem5::ruby::SimpleMessage>>> queuedMsgs;   // (1.14.34)
         while (delivered < validCount && gem5::curTickRef() < maxTick) {
             if (busPathOn) {
                 while (!stagedMsgs.empty() && stagedMsgs.begin()->first <= gem5::curTickRef()) {
@@ -2671,20 +2723,12 @@ private:
                     msg->setTag(tag);
                     msg->setBusTag(acc.busTag);   // (1.14.21): what a DRAM bus gates the message on (0 = nothing)
                     const uint32_t bDir = acc.busTag & 3u;
-                    if (busPathOn && !acc.ctrl && (bDir == 1u || bDir == 2u)) {
+                    if (busPathOn && !acc.ctrl && (bDir == 1u || bDir == 2u)) {   // (1.14.34): offer instead of booking on arrival
                         const int bGrp = (int)((acc.busTag >> 8) & 0xffu);
                         const int bLane = (int)((acc.busTag >> 16) & 0xffu);
-                        std::shared_ptr<const gem5::ruby::SimpleMessage::BusSchedule> sched;
-                        uint64_t enqTick = dueTick;
-                        if (garnetNet_->bookBusPath(acc.src, acc.dst, dueTick, (int)bDir, bGrp, bLane,
-                                                    (int)flitsFor_(acc.src, false), sched, enqTick)) {
-                            msg->setBusSchedule(sched);
-                            if (enqTick + 1000000 > maxTick) maxTick = enqTick + 1000000;
-                            if (enqTick <= gem5::curTickRef()) {
-                                toNetBufs_[acc.src][0]->enqueue(msg, gem5::curTickRef(), uint64_t(1));
-                            } else {
-                                stagedMsgs[enqTick].push_back({acc.src, msg});
-                            }
+                        if (garnetNet_->offerBusPath(tag, acc.src, acc.dst, dueTick, (int)bDir, bGrp, bLane,
+                                                     (int)flitsFor_(acc.src, false))) {
+                            queuedMsgs.emplace(tag, std::make_pair(acc.src, std::move(msg)));
                         } else {
                             toNetBufs_[acc.src][0]->enqueue(msg, gem5::curTickRef(), uint64_t(1));
                         }
@@ -2698,6 +2742,36 @@ private:
                     tag++;
                 }
                 nextInjectIdx++;
+            }
+            if (busPathOn) {   // (1.14.34): dispatch once after everything due at now has been offered
+                const gem5::Tick now = gem5::curTickRef();
+                std::vector<gem5::ruby::garnet::GarnetNetwork::BusPathOut> ready;
+                garnetNet_->dispatchBusPath(now, ready);
+                for (auto& bo : ready) {
+                    auto it = queuedMsgs.find(bo.cookie);
+                    if (it == queuedMsgs.end()) continue;
+                    const uint32_t src = it->second.first;
+                    auto msg = std::move(it->second.second);
+                    queuedMsgs.erase(it);
+                    if (bo.booked && bo.sched) {
+                        msg->setBusSchedule(bo.sched);
+                        const uint64_t enqTick = std::max<uint64_t>(now, bo.enqTick);
+                        if (enqTick + 1000000 > maxTick) maxTick = enqTick + 1000000;
+                        if (enqTick <= now) {
+                            toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1));
+                        } else {
+                            stagedMsgs[enqTick].push_back({src, std::move(msg)});
+                        }
+                    } else {
+                        if (now + 1000000 > maxTick) maxTick = now + 1000000;
+                        toNetBufs_[src][0]->enqueue(msg, now, uint64_t(1));
+                    }
+                }
+                if (garnetNet_->busPathWaiting() > 0) {
+                    const uint64_t bpNext = garnetNet_->nextBusPathTick();
+                    const uint64_t want = (bpNext != gem5::MaxTick) ? (bpNext + 1000000) : ((uint64_t)now + 1000000);
+                    if (want > maxTick) maxTick = want;
+                }
             }
 
             // -- Drain: check destinations for arrivals (only when one can be ready) --
@@ -2748,6 +2822,7 @@ private:
                 if (!stagedMsgs.empty()) {
                     nextNeed = std::min(nextNeed, (gem5::Tick)stagedMsgs.begin()->first);
                 }
+                nextNeed = std::min(nextNeed, (gem5::Tick)garnetNet_->nextBusPathTick());   // (1.14.34)
                 if (nextNeed < nextEv && nextNeed < maxTick) {
                     gem5::curTickRef() = nextNeed;
                 } else if (!gem5::EventQueue::instance().processOneEvent()) {
@@ -2757,6 +2832,7 @@ private:
                 gem5::curTickRef()++;
             }
         }
+        if (busPathOn) garnetNet_->clearBusPathQueue();   // (1.14.34)
         for (auto* b : dstBufs) b->setReadyHook(nullptr);
 
         // Update smoothed average latency (atomic publish: PE threads read it
@@ -3380,11 +3456,15 @@ public:
         }
         if (hasPathStats) {
             const auto ps = garnetNet_->busPathStats();
-            info("[noc] bus path reservation: lines %lu, bursts %lu, late 0: %lu, 1: %lu, 2: %lu, 3-8: %lu, >8: %lu, max %lu; peak store %d of %d flits; refused %lu",
+            const auto qs = garnetNet_->busPathQueueStats();
+            info("[noc] bus path reservation: lines %lu, bursts %lu, late 0: %lu, 1: %lu, 2: %lu, 3-8: %lu, >8: %lu, max %lu; peak store %d of %d flits; refused %lu; waiting lines peak %zu, trials %lu, turn holds %lu, bound runs %lu, overtaken lines served %lu; wait at the source mean %.1f, max %.0f device cycles",
                  (unsigned long)ps.lines, (unsigned long)ps.bursts,
                  (unsigned long)totLate0, (unsigned long)totLate1, (unsigned long)totLate2,
                  (unsigned long)totLate3_8, (unsigned long)totLateGt8, (unsigned long)totMaxLate,
-                 ps.peakStore, ps.peakStoreCap, (unsigned long)ps.refused);
+                 ps.peakStore, ps.peakStoreCap, (unsigned long)ps.refused,
+                 qs.peakWaiting, (unsigned long)qs.trials,
+                 (unsigned long)qs.turnHolds, (unsigned long)qs.boundRuns, (unsigned long)qs.aged,
+                 loopDev_(qs.waitSum) / (double)std::max<uint64_t>(1, ps.lines), loopDev_(qs.waitMax));
         }
 #endif
     }

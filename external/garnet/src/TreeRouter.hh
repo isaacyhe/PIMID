@@ -104,6 +104,9 @@ class TreeRouter : public Router {
     mutable uint64_t m_cur_wait_credit = 0;
     mutable int m_cur_fail_reason = 0; // 1=free_vc, 2=credit
     bool m_any_wide = false;
+    // (1.14.34): flits whose bus slots are booked (noc.det_bus_lane_state: path) go in the order of their next slot
+    bool bookedSlot(int inport, int invc, uint64_t& tick) const;
+    std::vector<int> m_order;
     bool m_round_granted = false;
 
     int m_num_inports;

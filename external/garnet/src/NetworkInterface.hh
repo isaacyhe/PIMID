@@ -433,6 +433,7 @@ class NetworkInterface : public ClockedObject, public Consumer
 
 
     void scheduleOutputPort(OutputPort *oPort);
+    int mostUrgentBooked(OutputPort *oPort);   // (1.14.34)
     void scheduleOutputLink();
     void checkReschedule();
 
