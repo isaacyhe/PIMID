@@ -1277,7 +1277,7 @@ public:
             pendingByPhase_[p].push_back(a);
         }
         if (cutAxis_ && cut != ~0ull && cut > lastFoldCut_) lastFoldCut_ = cut;
-        if (!frozenPublish_) {   // (1.12.237): thread-MPI: epochs whose every phase is below the cut are folded below
+        if (!frozenPublish_ && !bankLoop()) {   // (1.12.237): thread-MPI: epochs whose every phase is below the cut are folded below
             const uint64_t ePl = (uint64_t)(pl > 0 ? pl : 1) * (detEpochPhases_ > 0 ? detEpochPhases_ : 1);
             const uint64_t nE = (cut == ~0ull) ? ~0ull : cut / ePl;
             if (nE > tmFoldedEpochs_.load(std::memory_order_relaxed)) tmFoldedEpochs_.store(nE, std::memory_order_release);
@@ -1326,7 +1326,7 @@ public:
         }
         loopEnd_ = 0;
         if (stageMode_ && pl > 0 && cut != ~0ull && cut >= pl) stagePublish_(cut / pl - 1);   // (1.14.27): under the newest phase wholly below the cut
-        tmPriceEpochs_(tmStepTo);   // (load pricing) the thread-MPI epochs the drain just completed
+        if (!bankLoop()) tmPriceEpochs_(tmStepTo);   // (load pricing) the thread-MPI epochs the drain just completed
     }
 
     /* The region's cold start (simulation.roi_start: cold), after the records made before the region were replayed:
@@ -1350,7 +1350,7 @@ public:
             if (on) info("[GarnetNetwork] network stage: %lu legs entered behind the network's clock, %zu packets left; %lu legs after the timed region's end kept out [(1.14.27)]", (unsigned long)stageLate_, stageHeld(), (unsigned long)stagePast_);
             return;
         }
-        if (!closedLoop_ || !loopOn_) return;
+        if ((!closedLoop_ && !bankLoop()) || !loopOn_) return;
         futex_lock(&garnetLock_);
         std::vector<BatchAccess> none;
         runLoop_(none, phaseNum, true);
@@ -1378,6 +1378,7 @@ public:
         futex_lock(&garnetLock_); loopClear_(); futex_unlock(&garnetLock_);   // (1.14.27): another clock
         futex_lock(&epochLock_);
         loopWait_.clear(); loopWaitNow_.clear(); loopWaitRaw_.clear();
+        if (bankLoop()) { cutAxis_ = true; futex_unlock(&epochLock_); return; }   // (1.14.45): no pair latencies
         ensurePairTable_();
         bootSnap_.pair.assign(pairCells_(), 0);
         for (size_t i = 0; pairLat_ && i < bootSnap_.pair.size(); ++i) bootSnap_.pair[i] = pairLat_[i].load(std::memory_order_relaxed);
@@ -1855,6 +1856,7 @@ public:
     }
 
     bool closedLoop() const { return closedLoop_; }
+    bool bankLoop() const { return bankLoop_ && !cycleAccurate_; }   // (1.14.45)
     typedef std::function<bool(uint32_t, double&, uint32_t&, double&, double&, double&)> ServeWrFn;
     struct JoinEnd { uint32_t pe; uint64_t seq; double at; };   // an access the DRAM controller is done with, and when
     void setJoinFn(std::function<bool(uint32_t, uint64_t, double)> arrive, std::function<void(double, std::vector<JoinEnd>&)> run) { joinArrive_ = std::move(arrive); joinRun_ = std::move(run); }
@@ -1882,7 +1884,7 @@ public:
         return (double)w <= l ? w : std::max<int32_t>(1, (int32_t)std::lround(l + part * ((double)w - l)));
     }
     int32_t latestWait(uint32_t node) {
-        if (!closedLoop_) return 0;
+        if (!closedLoop_ && !bankLoop()) return 0;
         futex_lock(&epochLock_);
         auto n = loopWaitNow_.find(node); const int32_t v = n == loopWaitNow_.end() ? 0 : n->second;
         futex_unlock(&epochLock_);
@@ -1913,7 +1915,7 @@ public:
      * (apply: false = not now, it stays owed); one that was charged too much gets it back from its next charges (loopTake). A delay is recorded with
      * every later access and is no time of the PE's own (loopAdd_), so the replay does not depend on what was paid. */
     void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply) {
-        if (!closedLoop_ || roiEndCycle_.load(std::memory_order_acquire) != UINT64_MAX) return;
+        if ((!closedLoop_ && !bankLoop()) || roiEndCycle_.load(std::memory_order_acquire) != UINT64_MAX) return;
         futex_lock(&garnetLock_);
         for (auto& kv : loopPe_) {
             LoopPe& P = kv.second;
@@ -1941,14 +1943,14 @@ public:
     }
     /* what a PE owed (> 0) or was owed (< 0) when the records ended: its accesses in the last replay against its clock. False: it has none. */
     bool loopOwedEnd(uint32_t pe, double& owed) {
-        if (!closedLoop_) return false;
+        if (!closedLoop_ && !bankLoop()) return false;
         futex_lock(&garnetLock_);
         auto it = loopOwed_.find(pe); const bool ok = it != loopOwed_.end(); if (ok) owed = it->second;
         futex_unlock(&garnetLock_);
         return ok;
     }
     uint32_t loopTake(uint32_t pe, uint32_t most) {   // by the PE's own thread, between barriers
-        if (!closedLoop_ || pe >= kLoopPes) return 0;
+        if ((!closedLoop_ && !bankLoop()) || pe >= kLoopPes) return 0;
         LoopClk& c = loopClk_[pe];
         const int64_t p = c.pool.load(std::memory_order_relaxed);
         if (p <= 0 || !most) return 0;
@@ -2011,6 +2013,10 @@ private:
     struct LoopPkt { LoopRef acc; uint8_t reply = 0; gem5::Tick t = 0; uint32_t src = 0, dst = 0; uint8_t ctrl = 0; };
     typedef std::pair<gem5::Tick, std::pair<uint64_t, uint8_t>> LoopKey;   // (tick, (access, 0 request / 1 reply)): a total order
     bool closedLoop_ = []{ const char* d = getenv("PIMID_DET_CLOSED_LOOP"); return d && atoi(d) != 0; }();
+    /* (1.14.45) the analytical network with the banks of an SRAM/NVM device replayed: the same loop, settlement and bank tables, but no network runs. A message
+     * arrives after the time the analytical model charged for its path (BatchAccess::lq, lr). */
+    bool bankLoop_ = []{ const char* d = getenv("PIMID_BANK_LOOP"); return d && atoi(d) != 0; }();
+    std::map<std::pair<gem5::Tick, std::pair<uint64_t, uint8_t>>, LoopRef> loopArr_;   // on their way: (arrival, (access, 1 reply))
     std::map<uint32_t, LoopPe> loopPe_;
     std::map<LoopKey, LoopRef> loopReady_;
     std::unordered_map<uint64_t, LoopPkt> loopFly_;
@@ -2117,7 +2123,7 @@ private:
     void loopClear_() {   // garnetLock_ held
         loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
-        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear();
+        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear();
         for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); }
     }
     void loopWake_(const LoopRef& w, double t) {
@@ -2173,6 +2179,7 @@ private:
         loopWake_(k, t);
     }
     void loopEnqueue_(uint32_t src, uint32_t dst, bool ctrl, uint32_t busTag, const LoopRef& acc, uint8_t reply, gem5::Tick& maxTick) {
+        if (bankLoop()) { loopArr_.emplace(std::make_pair(gem5::curTickRef() + loopTick_((double)(reply ? acc->a.lr : acc->a.lq)), std::make_pair(acc->id, reply)), acc); return; }   // (1.14.45)
         const uint64_t tag = loopInject_(src, dst, ctrl, busTag, maxTick);
         LoopPkt p; p.acc = acc; p.reply = reply; p.t = gem5::curTickRef(); p.src = src; p.dst = dst; p.ctrl = ctrl ? 1 : 0;
         loopFly_.emplace(tag, std::move(p));
@@ -2400,6 +2407,7 @@ private:
     }
     /* the closed-loop replay of one phase's records; flush: run until nothing is left (the end of the records on this clock) */
     void runLoop_(std::vector<BatchAccess>& batch, uint64_t phaseNum, bool flush) {   // garnetLock_ held
+        const bool fixed = bankLoop(), busPath = !fixed && garnetNet_->hasBusPath(); const uint32_t nets = fixed ? 0 : numNodes_;   // (1.14.45): fixed: no network behind it
         std::sort(batch.begin(), batch.end(), [](const BatchAccess& a, const BatchAccess& b) {
             if (a.cycle != b.cycle) return a.cycle < b.cycle;
             if (a.pe != b.pe) return a.pe < b.pe;
@@ -2407,12 +2415,13 @@ private:
             return a.dst < b.dst; });
         if (!loopOn_) {
             if (batch.empty()) return;
-            resetGarnetState(); gem5::curTickRef() = 0;
+            if (!fixed) resetGarnetState();
+            gem5::curTickRef() = 0;
             loopBase_ = (double)batch.front().cycle; loopOn_ = true;
-            if (busMask_) gem5::ruby::garnet::BusArbiter::setBatch(1, batch.front().cycle, (double)fabDen_ / (double)fabNum_);
-            if (garnetNet_->hasBusPath()) garnetNet_->setBusPathBatch(batch.front().cycle, (double)fabDen_ / (double)fabNum_);
+            if (!fixed && busMask_) gem5::ruby::garnet::BusArbiter::setBatch(1, batch.front().cycle, (double)fabDen_ / (double)fabNum_);
+            if (busPath) garnetNet_->setBusPathBatch(batch.front().cycle, (double)fabDen_ / (double)fabNum_);
         }
-        if (garnetNet_->hasBusPath()) garnetNet_->pruneBusPath((uint64_t)(loopBase_ + loopDev_(gem5::curTickRef())));
+        if (busPath) garnetNet_->pruneBusPath((uint64_t)(loopBase_ + loopDev_(gem5::curTickRef())));
         const double pl = (double)(epochDevCycles_ > 0 ? epochDevCycles_ / (detEpochPhases_ > 0 ? detEpochPhases_ : 1) : 10000);
         {   // the PEs' slips: their median is the replay's. (1.14.40): a PE far ahead of it is not held back: with slow writes PEs are thousands of cycles apart for good reasons
             std::vector<double> v;
@@ -2427,7 +2436,7 @@ private:
         }
         loopSum_ = LoopSum(); loopServe_.clear();
         uint32_t valid = 0;
-        for (const auto& a : batch) if ((a.src != a.dst || a.local) && a.src < numNodes_ && a.dst < numNodes_) { loopAdd_(a); valid += a.rt == 1 ? 2 : 1; }
+        for (const auto& a : batch) if ((a.src != a.dst || a.local) && (fixed ? a.rt != 0 : a.src < numNodes_ && a.dst < numNodes_)) { loopAdd_(a); valid += a.rt == 1 ? 2 : 1; }
         const double E = loopEnd_ ? (double)loopEnd_ - loopBase_ : (batch.empty() ? 0.0 : (double)batch.back().cycle + 1.0 - loopBase_);
         double horizon = std::numeric_limits<double>::infinity();
         auto bound = [&](const LoopPe& P) { if (flush) return; const double b = loopBound_(P, E - loopPaidOf_(P)); if (b >= 0.0) horizon = std::min(horizon, b); };
@@ -2437,13 +2446,26 @@ private:
         std::map<uint64_t, uint32_t> perPairMin;
         uint64_t totalLat = 0; uint32_t delivered = 0;
         gem5::Tick minReady = gem5::MaxTick;
-        for (uint32_t d = 0; d < numNodes_; ++d) { auto* b = fromNetBufs_[d][0]; b->setReadyHook(&minReady); if (b->readyTime() < minReady) minReady = b->readyTime(); }
+        for (uint32_t d = 0; d < nets; ++d) { auto* b = fromNetBufs_[d][0]; b->setReadyHook(&minReady); if (b->readyTime() < minReady) minReady = b->readyTime(); }
         /* the limit counts from the end of these records, not from now: ranks that wait for each other leave the network idle for many phases */
-        gem5::Tick maxTick = std::max(gem5::curTickRef(), loopTick_(E + std::max(0.0, loopSlip_))) + devToFab_((uint64_t)(valid + loopFly_.size() + loopReady_.size()) * 256 + 1000000 + (uint64_t)(4.0 * pl));
-        if (garnetNet_->hasBusPath() && garnetNet_->busPathWaiting() > 0) {   // (1.14.34)
+        gem5::Tick maxTick = std::max(gem5::curTickRef(), loopTick_(E + std::max(0.0, loopSlip_))) + devToFab_((uint64_t)(valid + loopFly_.size() + loopArr_.size() + loopReady_.size()) * 256 + 1000000 + (uint64_t)(4.0 * pl));
+        if (busPath && garnetNet_->busPathWaiting() > 0) {   // (1.14.34)
             const gem5::Tick bpNext = (gem5::Tick)garnetNet_->nextBusPathTick();
             if (bpNext != gem5::MaxTick && bpNext + 1000000 > maxTick) maxTick = bpNext + 1000000;
         }
+        auto arrived = [&](const LoopRef& k, bool reply, double arr) {   // a message is where it goes: the request at the memory, the reply at its PE
+            const BatchAccess& a = k->a;
+            if (!reply && a.mseq && joinArrive_ && joinArrive_(a.pe, a.mseq, loopBase_ + arr)) {
+                k->mem = arr; loopAtMem_[std::make_pair(a.pe, a.mseq)] = k; joinUsed_ = true; return;
+            }
+            if (!reply) {
+                const double rel = loopMemTime_(a, arr); k->mem = rel - arr;
+                if (a.rt == 1) { loopReady_.emplace(LoopKey(loopTick_(rel), std::make_pair(k->id, (uint8_t)1)), k); return; }
+                loopDone_(k, rel + (double)a.lr);
+            } else loopDone_(k, arr);
+            LoopPe& P = loopPe_[a.pe]; P.out--;
+            if (!P.known && (!P.out || P.bank)) bound(P);
+        };
         while (gem5::curTickRef() < maxTick) {
             const gem5::Tick now = gem5::curTickRef();
             while (!loopStaged_.empty() && loopStaged_.begin()->first <= now) {
@@ -2475,7 +2497,7 @@ private:
                 if (a.local && a.bk.post) { loopDone_(k, loopOwnEnd_(k)); P.out--; if (!P.known) bound(P); }   // acknowledged before it reaches its bank: booked and answered at its issue
                 else if (!P.known) bound(P);
             }
-            if (garnetNet_->hasBusPath()) {   // (1.14.34)
+            if (busPath) {   // (1.14.34)
                 loopDispatch_(now, maxTick);
                 if (garnetNet_->busPathWaiting() > 0) {
                     const gem5::Tick bpNext = (gem5::Tick)garnetNet_->nextBusPathTick();
@@ -2483,9 +2505,13 @@ private:
                     if (want > maxTick) maxTick = want;
                 }
             }
+            if (!loopArr_.empty() && loopArr_.begin()->first.first <= now) {   // (1.14.45)
+                const bool reply = loopArr_.begin()->first.second.second != 0; const LoopRef k = loopArr_.begin()->second; loopArr_.erase(loopArr_.begin());
+                arrived(k, reply, loopDev_(now)); continue;
+            }
             if (now >= minReady) {
                 minReady = gem5::MaxTick;
-                for (uint32_t d = 0; d < numNodes_; ++d) {
+                for (uint32_t d = 0; d < nets; ++d) {
                     auto* buf = fromNetBufs_[d][0];
                     while (buf->isReady(now)) {
                         auto m = std::dynamic_pointer_cast<gem5::ruby::SimpleMessage>(buf->peekMsgPtr());
@@ -2499,19 +2525,7 @@ private:
                         const uint64_t key = (p.ctrl ? kPairCtrlKey : 0) | ((uint64_t)p.src << 32) | p.dst;
                         auto& pp = perPairLat[key]; pp.first += lat; pp.second++;
                         auto& pm = perPairMin[key]; if (pm == 0 || lat < pm) pm = lat;
-                        const BatchAccess& a = p.acc->a;
-                        if (!a.rt) continue;
-                        const double arr = loopDev_(now);
-                        if (!p.reply && a.mseq && joinArrive_ && joinArrive_(a.pe, a.mseq, loopBase_ + arr)) {
-                            p.acc->mem = arr; loopAtMem_[std::make_pair(a.pe, a.mseq)] = p.acc; joinUsed_ = true; continue;
-                        }
-                        if (!p.reply) {
-                            const double rel = loopMemTime_(a, arr); p.acc->mem = rel - arr;
-                            if (a.rt == 1) { loopReady_.emplace(LoopKey(loopTick_(rel), std::make_pair(p.acc->id, (uint8_t)1)), p.acc); continue; }
-                            loopDone_(p.acc, rel + (double)a.lr);
-                        } else loopDone_(p.acc, arr);
-                        LoopPe& P = loopPe_[a.pe]; P.out--;
-                        if (!P.known && (!P.out || P.bank)) bound(P);
+                        if (p.acc->a.rt) arrived(p.acc, p.reply != 0, loopDev_(now));
                     }
                     if (buf->readyTime() < minReady) minReady = buf->readyTime();
                 }
@@ -2520,9 +2534,10 @@ private:
             gem5::Tick need = gem5::MaxTick;
             if (!loopReady_.empty()) need = std::min(need, loopReady_.begin()->first.first);
             if (!loopStaged_.empty()) need = std::min(need, (gem5::Tick)loopStaged_.begin()->first);
-            if (garnetNet_->hasBusPath()) need = std::min(need, (gem5::Tick)garnetNet_->nextBusPathTick());   // (1.14.34)
+            if (!loopArr_.empty()) need = std::min(need, loopArr_.begin()->first.first);
+            if (busPath) need = std::min(need, (gem5::Tick)garnetNet_->nextBusPathTick());   // (1.14.34)
             if (minReady != gem5::MaxTick) need = std::min(need, std::max(minReady, now + 1));
-            const gem5::Tick ev = gem5::EventQueue::instance().nextEventTime();
+            const gem5::Tick ev = fixed ? gem5::MaxTick : gem5::EventQueue::instance().nextEventTime();
             const gem5::Tick next = std::min(need, ev);
             if (!loopAtMem_.empty()) {   // the memory first: up to the network's next event, or to its own
                 const double lim = next == gem5::MaxTick ? horizon : std::min(horizon, loopDev_(next));
@@ -2545,11 +2560,12 @@ private:
             if (need < ev) gem5::curTickRef() = need;
             else if (!gem5::EventQueue::instance().processOneEvent()) gem5::curTickRef()++;
         }
-        for (uint32_t d = 0; d < numNodes_; ++d) fromNetBufs_[d][0]->setReadyHook(nullptr);
-        joinNow_ = loopBase_ + ((loopReady_.empty() && loopFly_.empty() && loopAtMem_.empty()) ? horizon : std::min(horizon, std::max(loopDev_(gem5::curTickRef()), 0.0)));
+        for (uint32_t d = 0; d < nets; ++d) fromNetBufs_[d][0]->setReadyHook(nullptr);
+        joinNow_ = loopBase_ + ((loopReady_.empty() && loopFly_.empty() && loopArr_.empty() && loopAtMem_.empty()) ? horizon : std::min(horizon, std::max(loopDev_(gem5::curTickRef()), 0.0)));
         if (gem5::curTickRef() >= maxTick)
-            warn("[GarnetNetwork] closed-loop replay: phase %lu stopped at the safety limit with %zu packets in flight", phaseNum, loopFly_.size());
+            warn("[GarnetNetwork] closed-loop replay: phase %lu stopped at the safety limit with %zu packets in flight", phaseNum, loopFly_.size() + loopArr_.size());
 
+        if (fixed) { futex_lock(&epochLock_); loopWaits_(phaseNum / (detEpochPhases_ > 0 ? detEpochPhases_ : 1)); futex_unlock(&epochLock_); }   // (1.14.45)
         if (delivered > 0) {
             const uint32_t newAvg = (uint32_t)(totalLat / delivered), oldAvg = batchAvgLatency_.load(std::memory_order_relaxed);
             uint32_t next = (oldAvg == 0) ? newAvg : (oldAvg + newAvg) / 2;
@@ -2583,7 +2599,7 @@ private:
                      loopSum_.n ? loopSum_.mem / loopSum_.n : 0.0, loopSum_.n ? loopSum_.gap / loopSum_.n : 0.0, (unsigned long)loopSum_.n, loopSum_.n ? loopSum_.rem / loopSum_.n : 0.0);
         }
         foldEpochLat_(phaseNum, totalLat, delivered);
-        if (!frozenPublish_) foldEpochPairs_(phaseNum, perPairLat);
+        if (!frozenPublish_ && !fixed) foldEpochPairs_(phaseNum, perPairLat);
         stats_.total_packets += delivered;
         stats_.total_latency += totalLat;
         garnetTick_ = gem5::curTickRef();
@@ -2617,6 +2633,7 @@ private:
         }
         futex_lock(&garnetLock_);
 
+        if (bankLoop()) { runLoop_(batch, phaseNum, false); futex_unlock(&garnetLock_); return; }   // (1.14.45)
         if (!garnetInitialized_) {
             initGarnetNetwork();
         }
@@ -3200,7 +3217,7 @@ public:
     uint64_t drainPendingRecords(bool threadMpi, uint32_t phaseLength,
                                  uint64_t phaseNum) {
 #ifdef HAVE_GARNET
-        if (!cycleAccurate_) return 0;
+        if (!cycleAccurate_ && !bankLoop()) return 0;
         if (threadMpi) {
             futex_lock(&batchLock_);
             uint64_t n = phaseBatch_.size();

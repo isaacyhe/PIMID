@@ -2875,7 +2875,7 @@ void EndOfPhaseActions() {
     /* 1.12.18: single-process runs (g_spCut) fold at the
      * same consistent cut after the ROI baseline, on cutRoiRel. */
     const bool foldNoc = (g_mpi_thread_mode || g_spCut) && zinfo->garnetNetwork &&
-                         zinfo->garnetNetwork->isCycleAccurate();
+                         (zinfo->garnetNetwork->isCycleAccurate() || (g_spCut && zinfo->garnetNetwork->bankLoop()));   // (1.14.45)
     const bool foldDram = (g_mpi_thread_mode || g_spCut) && zinfo->dramReplay &&
                           zinfo->hierarchy.dramEpochReplay && zinfo->dramReplay->cutMode();
     /* 1.12.18: the decoupled host memory's replay folds at
@@ -3031,7 +3031,7 @@ void EndOfPhaseActions() {
             if (foldDram) zinfo->dramReplay->reconcileAtBarrier(canTake);
             if (foldHostDram && (!foldDram || zinfo->hostDramReplay != zinfo->dramReplay)) zinfo->hostDramReplay->reconcileAtBarrier(canTake);
         }
-        if (foldNoc && zinfo->garnetNetwork->closedLoop())   // (1.14.27) simulation.det_closed_loop: what the closed-loop network replay says each PE owes
+        if (foldNoc && (zinfo->garnetNetwork->closedLoop() || zinfo->garnetNetwork->bankLoop()))   // (1.14.27) simulation.det_closed_loop: what the closed-loop network replay says each PE owes
             zinfo->garnetNetwork->loopSettle([](uint32_t c, uint32_t d) -> bool {
                 if (c >= MAX_THREADS || c >= zinfo->numCores || !zinfo->cores[c] || g_setFrozen[c].load(std::memory_order_acquire)) return false;
                 const uint32_t st = g_coreRoiState[c].load(std::memory_order_acquire);
@@ -3726,7 +3726,7 @@ static void recExtendRunTime() {
         zinfo->garnetNetwork->drainPendingRecords(true, pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);
     }
     for (DramEpochReplay* r : reps) if (r && r->cutMode()) { r->settleFinal(); any = true; }
-    GarnetNetwork* const loop = (zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop()) ? zinfo->garnetNetwork : nullptr;   // (1.14.27)
+    GarnetNetwork* const loop = (zinfo->garnetNetwork && ((zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop()) || zinfo->garnetNetwork->bankLoop())) ? zinfo->garnetNetwork : nullptr;   // (1.14.27)
     if (loop) loop->drainPendingRecords(g_mpi_thread_mode || loop->cutAxis(), pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);   // to its end: what each PE still owes
     if ((!any && !loop) || !zinfo->roiWall.ended || (zinfo->roiWall.source != 2 && zinfo->roiWall.source != 3)) return;
     const uint64_t run = zinfo->roiWall.mpiEnd;

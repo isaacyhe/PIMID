@@ -12177,14 +12177,19 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                     out << "        bankServiceCycles = " << sv.str() << ";\n";
                     /* (1.14.38): the closed-loop replay of the detailed network serves a bank that several elements use, in the order of arrival; elsewhere the wait for the others is an estimate */
                     const char* loopOn = getenv("PIMID_DET_CLOSED_LOOP");
-                    const bool replay = config.noc_cycle_accurate && loopOn && atoi(loopOn) != 0 && config.workload_type != "mpi" && !config.nvm_wb_enabled;
+                    /* (1.14.45): with the analytical network too, for elements at banks, unless an element's accesses overlap (its model divides their time) or messages are relayed at a phase's end */
+                    const bool fixedLoop = !config.noc_cycle_accurate && (!config.det_loop_given || (loopOn && atoi(loopOn) != 0)) && !config.relay_on && analyticalOverlapWindow(config) <= 1 && config.num_pes > 1 && config.pe_hierarchy_level == 1;
+                    if (fixedLoop && config.workload_type != "mpi" && !config.nvm_wb_enabled) setenv("PIMID_BANK_LOOP", "1", 1);
+                    const bool replay = (fixedLoop || (config.noc_cycle_accurate && loopOn && atoi(loopOn) != 0)) && config.workload_type != "mpi" && !config.nvm_wb_enabled;
                     static bool said = false;
                     if (!said && config.num_pes > 1 && !replay) {
                         said = true;
                         std::cout << "[config] WARNING: " << t << " banks used by several elements: this run estimates how long an element waits for another's access to the same bank ("
-                                  << (!config.noc_cycle_accurate ? "noc.model: analytical" : config.workload_type == "mpi" ? "an MPI program" : config.nvm_wb_enabled ? "memory.nvm_write_budget on" : "simulation.det_closed_loop off")
+                                  << (config.workload_type == "mpi" ? "an MPI program" : config.nvm_wb_enabled ? "memory.nvm_write_budget on" : config.relay_on ? "pim.relay"
+                                      : (config.noc_cycle_accurate || (config.det_loop_given && !(loopOn && atoi(loopOn) != 0))) ? "simulation.det_closed_loop off"
+                                      : config.pe_hierarchy_level != 1 ? "noc.model: analytical with elements inside the banks" : "noc.model: analytical with overlapping accesses")
                                   << "). Where elements write to the same bank and writes are slow, the run time can be far off (ReRAM, matrix-vector product: 28 to 38 % too short). "
-                                     "noc.model: detailed serves the accesses in their order." << std::endl;
+                                     "OpenMP programs on elements at banks, one access at a time per element, serve the accesses in their order." << std::endl;
                     }
                     if (config.nvm_wb_enabled) {   // (1.12.114): the device write-power budget, on
                         std::string src;

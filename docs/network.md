@@ -637,6 +637,10 @@ An access is charged at once, and its replay comes at the next phase barrier:
   much gets it back from its next charges. What is still open at the end of
   the region moves the reported run time.
 
+With `noc.model: analytical` no network is replayed, but the banks of an SRAM or
+non-volatile memory are, for elements at banks (since 1.14.45): the same loop, charge and settlement, with
+each message arriving after the time the analytical model gives its path.
+
 The half is a chosen value. The wait is known only after the phase it was
 measured in, so a full charge is too high when the load falls, and a PE that
 reaches a barrier of the program late delays all the others, which nothing

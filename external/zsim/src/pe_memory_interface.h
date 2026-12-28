@@ -2384,6 +2384,16 @@ public:
                 totalLat += mcHopLatency(targetUnit, req.cycle, req.srcId, (req.type == PUTX) || (req.type == GETX && getxIsStore_));
             }
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
+            if (const GarnetNetwork::BankUse* bk = zinfo->garnetNetwork && zinfo->garnetNetwork->bankLoop() ? bankOther_(targetUnit) : nullptr) {   // (1.14.45): the bank is served in the replay (runLoop_)
+                GarnetNetwork* gn = zinfo->garnetNetwork; bankNote().on = false;
+                if (!inTail() && totalLat >= remoteLat) {
+                    const uint32_t path = totalLat - remoteLat, lq = path / 2, lr = path - lq, own = remoteLat;
+                    int32_t mem = gn->loopCharge(gn->latestWait((uint32_t)mcId_), targetUnit);   // charged as on the detailed network: half of the measured wait, the rest at the phase barrier
+                    if (mem > 1) mem -= (int32_t)gn->loopTake(req.srcId, (uint32_t)mem - 1);
+                    if (mem > 0) { remoteLat = (uint32_t)mem; totalLat = path + remoteLat; }
+                    gn->recordRoundTrip(req.srcId, (uint32_t)mcId_, (uint32_t)unitToEndpoint(targetUnit), cutRoiRel(req.srcId, req.cycle), false, 0, lq, remoteLat, own, lr, false, false, 0, targetUnit, false, 0, bk);
+                }
+            }
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             sysPathNote(req.lineAddr, false);
@@ -2611,7 +2621,8 @@ protected:
      * whose slots only this table knows. */
     bool bankInLoop() const {
         return bankSvcCycles_ > 0.0 && writeSlotCycles_ <= 0.0 && singleProcCut() && zinfo->hierarchy.mpiNocBaselined && !zinfo->terminationConditionMet &&
-               zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop() && !zinfo->garnetNetwork->stageMode();
+               zinfo->garnetNetwork && (zinfo->garnetNetwork->isCycleAccurate() ? zinfo->garnetNetwork->closedLoop() && !zinfo->garnetNetwork->stageMode()
+                                                                                : zinfo->garnetNetwork->bankLoop());   // (1.14.45): the analytical network too
     }
     const GarnetNetwork::BankUse* bankOther_(uint32_t unit) const {   // a bank of another element's slot: its controller's table
         if (bankSvcCycles_ <= 0.0 || !bankNote().on) return nullptr;
@@ -2625,7 +2636,7 @@ protected:
         GarnetNetwork* gn = zinfo->garnetNetwork;
         n.use.ctl = mcId_; n.use.toBank = (uint32_t)(n.at - (double)req.cycle); n.use.ack = 1 + localLinkLat_ + mcHop;
         n.use.after = blocking > n.use.toBank + n.mem ? blocking - n.use.toBank - n.mem : 0;
-        const uint32_t node = ((gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0) ? representativeUnit() : (uint32_t)mcId_) % gn->getNumNodes();
+        const uint32_t node = gn->bankLoop() ? (uint32_t)mcId_ : ((gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0) ? representativeUnit() : (uint32_t)mcId_) % gn->getNumNodes();
         gn->recordBankLocal(req.srcId, node, cutRoiRel(req.srcId, req.cycle), lat, n.use);
     }
 public:

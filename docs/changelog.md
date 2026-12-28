@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.45 -- Analytical network: shared SRAM and non-volatile banks are served access by access
+
+**Results of runs with `noc.model: analytical` change where several processing elements at banks use one SRAM or non-volatile bank.** Runs with the detailed network (the default) do not change.
+- Corrected: the analytical network estimated the wait for a bank that several elements use from averages over a simulation phase. Where many accesses, above all slow writes, meet at one bank, the estimate was
+  too short, by up to 91 % of the run time in our tests. Now each access is served by its bank in order, by the closed-loop replay of the detailed network with the analytical network's own path times.
+  All earlier releases are affected.
+- Difference from the detailed network, mean over the cases (largest): 35 small programs on eight elements 10 % before and 1 % now (53 and 6 %); 30 further cases with 16 elements and 256 KB banks 29 and 1 %
+  (91 and 10 %); 48 cases with other bank counts, topologies, core types and a host 11 and 1.4 % (53 and 9 %).
+- Run time against 1.14.44 in these cases: -6 to +60 % in most, up to 3 times as long in some with RERAM and PCM; RERAM, FEFET, PCM and FERAM change most, STT_MRAM and SOT_MRAM by up to 14 %, SRAM by up to 5 %. A short sparse matrix-vector program gets 1.3 to 11 times
+  as long.
+- The result now depends little on `simulation.phase_length`. The simulation itself takes about 3 % longer (64 elements).
+- Still estimated, with a warning: elements at mats or subarrays, overlapping accesses (`noc.mlp` above 1, out-of-order cores), MPI programs, `memory.nvm_write_budget`, `pim.relay`, and
+  `simulation.det_closed_loop: false`, which gives the old estimate back.
+- Known limit, not new: with elements at mats or subarrays the analytical network charges paths of a generic table instead of the configured topology. PCM runs come out 3 to 4 times as long as with the
+  detailed network, STT_MRAM up to 36 % longer. Use the detailed network there.
+- Analytical results of these memories are not comparable with those of earlier releases.
+
 ## 1.14.44 -- Non-volatile memories: column-select lines corrected, faster array layouts
 
 **Results of STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM and FERAM change.** SRAM and DRAM results do not.
