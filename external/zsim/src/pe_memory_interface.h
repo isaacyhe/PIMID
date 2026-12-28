@@ -2249,6 +2249,18 @@ public:
              * is left alone. */
             // One-way = hierarchy traversal (serialisation included per tier); RTT = 2x
             uint32_t networkLat = 2 * hierLat;
+            /* On the built tree of a DRAM the access is the two messages the detailed network carries, a line one way and a short message
+             * the other: each pays its length once, on the narrowest link of its way, and every link and router it crosses. The ladder
+             * above pays a line's length at every level, both ways; it stays where no built tree is known, and for a mesh, ring or
+             * crossbar inside the die: the detailed network refuses the first two there, and the crossbar came out further from it.
+             * MPI runs keep the ladder too: short ones came out further from the detailed network, long ones move by about 1 %. */
+            GarnetNetwork* const gt = (zinfo->hierarchy.indieFabric || mpiThreadDetPricing()) ? nullptr : zinfo->garnetNetwork;
+            if (gt) {
+                const uint32_t s = (uint32_t)mcId_, d = (uint32_t)unitToEndpoint(targetUnit);
+                const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
+                const uint32_t go = gt->tripMessage(s, d, !wr), back = gt->tripMessage(d, s, wr);
+                if (go && back) { networkLat = s == d ? 0 : go + back; hierLat = networkLat / 2; }
+            }
             if (zinfo->hierarchy.busMask && l0InRoi()) {   // (1.14.24); (1.14.27) with noc.private_paths a line's time on the element's own path
                 const uint64_t F = std::max(1u, zinfo->hierarchy.busFine), pl = zinfo->hierarchy.privPathLine;
                 l0AnaN_++; l0AnaNet_ += pl ? (pl + F - 1) / F : networkLat; l0Loc_ += pl ? 0 : 2 * localLinkLat_;

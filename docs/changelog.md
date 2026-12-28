@@ -6,6 +6,28 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.51 -- Analytical network: an access pays its own two messages
+
+**Results of runs with `noc.model: analytical` change on DRAM devices with elements below the channel, mostly to shorter run times (small and large programs at banks: median -15 %, single cases -46 to +8 %).** The detailed network, which is the default, does not change; nor do MPI runs, SRAM and non-volatile memories.
+- Corrected: the analytical network charged an access the length of a full cache line at every level of the hierarchy, both ways. It now charges the two messages the detailed network carries: a line one way and a short message the other, each with its length once, on the narrowest link of its way, and every link and router it crosses.
+- Difference to the detailed network's run time (triad, gemv, histogram; default steps, medians over 11 element clocks, mean over the cases):
+
+  | elements | cases | 1.14.50 | 1.14.51 |
+  |---|---|---|---|
+  | banks, 4, 16, 32 ALUs | 63 | 27.0 % | 3.1 % |
+  | banks, 16 ALUs, 8 to 9 times the data | 21 | 19.8 % | 2.2 % |
+  | banks, 16 in-order cores | 21 | 11.8 % | 5.4 % |
+  | bank groups, 8 ALUs | 12 | 27.1 % | 1.1 % |
+  | subarrays, 8 ALUs | 12 | 43.6 % | 2.7 % |
+  | chips, 8 ALUs | 12 | 10.8 % | 3.3 % |
+  | ranks, 8 ALUs | 12 | 9.4 % | 7.5 % |
+
+  The largest differences left are +15 % (histogram on DDR5, 32 ALUs) and +33 % (triad on HBM2, in-order cores, whose run time scatters with the clock).
+- Energy per run: median -5 % at banks, -6 % at bank groups, -10 % at subarrays, -1 % at chips; the average power rises, because the same work takes less time.
+- MPI runs keep the old price: short ones (16 ranks, about 20,000 cycles) came out further from the detailed network with the new one on DDR3, DDR4 and DDR5, programs with 8 to 9 times the data moved by about 1 %. So does a mesh, ring or crossbar inside a DRAM die.
+- Known limits: elements at ranks on DDR4 and HBM3 are 9 to 10 % too short against the detailed network, as before; a crossbar inside an LPDDR5 die is about 58 % too short, as before.
+- Standard set: no configuration changes; it holds no analytical run on a DRAM's hierarchy. Of 17 further checks 8 change, by -3.2 to +3.6 %.
+
 ## 1.14.50 -- Reads of block transfers have a price of their own
 
 **Default results change where processing elements with scratchpads move data in block transfers beside single accesses**, over DRAM; most of all DDR5 with large inputs (3 to 8 % shorter) and one element alone (1 to 4 % shorter with gemv). Elements with caches, SRAM and non-volatile memories do not change.
