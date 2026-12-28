@@ -6,6 +6,22 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.52 -- Analytical network: at ranks and channels the way to the memory is charged
+
+**Results of runs with `noc.model: analytical` change on DRAM devices with elements at ranks or channels, mostly to longer run times (median +2 to +7 %, single cases -9 to +25 %).** The detailed network, which is the default, does not change; nor do elements at chips and below, MPI runs, SRAM and non-volatile memories.
+- Corrected: one memory interface serves a whole rank or channel there, and the analytical network took all of its memory for local: no way between the interface and the memory was charged. It now charges the two messages over the die tree, as the detailed network does.
+- Difference to the detailed network's run time (triad, gemv, histogram on 7 memories; default steps, medians over 11 element clocks, mean over 21 cases each):
+
+  | elements | 1.14.51 | 1.14.52 |
+  |---|---|---|
+  | ranks, 8 ALUs | 9.0 % | 3.7 % |
+  | ranks, 16 ALUs | 10.8 % | 8.1 % |
+  | channels, 8 ALUs | 4.9 % | 2.4 % |
+  | channels, 16 ALUs | 8.3 % | 5.8 % |
+
+- Known limit: with 16 ALUs at ranks single cases stay 10 to 17 % off (histogram on DDR5, HBM2, DDR4 and HBM3 too long, triad on DDR3 and LPDDR5 too short).
+- Standard set and further checks: nothing changes; they hold no analytical run with elements at ranks or channels of a DRAM.
+
 ## 1.14.51 -- Analytical network: an access pays its own two messages
 
 **Results of runs with `noc.model: analytical` change on DRAM devices with elements below the channel, mostly to shorter run times (small and large programs at banks: median -15 %, single cases -46 to +8 %).** The detailed network, which is the default, does not change; nor do MPI runs, SRAM and non-volatile memories.

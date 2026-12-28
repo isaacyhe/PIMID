@@ -1739,6 +1739,13 @@ public:
          * the garnet local paths are unchanged. (ORG3's prototype, measured: detailed 33/33 identical.) */
         if (!caNet && !zinfo->hierarchy.localBusCycles && !zinfo->hierarchy.routeAllAccesses)
             wantLocal = (targetUnit == representativeUnit());
+        /* A unit whose memory hangs at another point of the built tree than the element's interface (one interface for a whole
+         * rank or channel) is reached over the tree, as on the detailed network. */
+        if (wantLocal && !caNet && zinfo->garnetNetwork && !zinfo->hierarchy.localBusCycles && !zinfo->hierarchy.routeAllAccesses &&
+            !zinfo->hierarchy.indieFabric && !mpiThreadDetPricing()) {
+            const int ep = unitToEndpoint(targetUnit);
+            if (ep >= 0 && (uint32_t)ep != (uint32_t)mcId_ && zinfo->garnetNetwork->tripMessage((uint32_t)mcId_, (uint32_t)ep, true)) wantLocal = false;
+        }
         if (wantLocal) {
             bool byReplay = false;
             uint32_t lat = (zinfo->hierarchy.routeAllAccesses ? localRouterAccess(req, &byReplay, targetUnit)   // (1.12.258)
