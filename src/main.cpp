@@ -13589,6 +13589,10 @@ static void emitZSimNetworkBlock(std::ostream& out, const UnifiedConfig& config)
         out << "        tripTree = \"" << config.trip_tree_file << "\";\n";
         out << "        tripTreeKHz = " << config.trip_tree_clock_khz << ";\n";
     }
+    if (config.noc_cycle_accurate && config.noc_topology_file_generated && config.noc_fabric_clock_khz > 0) {   // the price of a pair the network has not measured yet
+        out << "        tripTree = \"" << config.noc_topology_file << "\";\n";
+        out << "        tripTreeKHz = " << config.noc_fabric_clock_khz << ";\n";
+    }
     if (!config.noc_topology_file.empty()) {
         out << "        topologyFile = \"" << config.noc_topology_file << "\";\n";
     }

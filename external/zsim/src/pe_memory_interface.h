@@ -1987,6 +1987,14 @@ public:
                     //  - PIMID_MPI_ANALYTICAL_PRICING=1: static analytical override;
                     //  - OMP/non-MPI: live rolling EWMA (unchanged).
                     uint32_t garnetLat;
+                    /* A pair without a measurement pays what its two messages take on the idle tree, each with its own length on the
+                     * narrowest link of the way: what the network measures without load. The tier walk below charges a line's length at every
+                     * level, both ways; it stays where no built tree is known. */
+                    auto idleLegs = [&]() {
+                        const uint32_t q = legReq ? legReq : gn->tripMessage(srcNode, dstNode, reqCtrl);
+                        const uint32_t p = legResp ? legResp : ctrlMsgs ? gn->tripMessage(dstNode, srcNode, isWr) : q;
+                        if (q && p) { legReq = q; legResp = p; }
+                    };
                     if (mpiThreadDetPricing()) {
                         if (forceAnalyticalPricing() || sn) {
                             garnetLat = forceAnalyticalPricing()
@@ -2011,6 +2019,8 @@ public:
                                 const uint64_t eR = std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1);
                                 legReq = gn->tmFrozenPairLatency(eR, srcNode, dstNode, reqCtrl);   // (1.14.27): in the closed loop the pair's smallest latency; the rest in loopMem
                                 legResp = ctrlMsgs ? gn->tmFrozenPairLatency(eR, dstNode, srcNode, ctrlMsgs && isWr) : legReq;
+                                const bool sampled = legReq && legResp;
+                                idleLegs();
                                 if (!legReq || !legResp) {
                                     uint32_t lad = 0; uint32_t pl[8]; uint64_t wc = 0;
                                     if (treeWalk((int)mcId_, dstEp, pl, nullptr, &wc)) lad = (uint32_t)wc;
@@ -2022,10 +2032,8 @@ public:
                                         zinfo->hierarchy.chipsPerRank, zinfo->hierarchy.ranksPerChannel);
                                     if (!legReq) legReq = lad;
                                     if (!legResp) legResp = lad;
-                                    roiInc(profPairFallback_);
-                                } else {
-                                    roiInc(profPairSampled_);
                                 }
+                                if (sampled) roiInc(profPairSampled_); else roiInc(profPairFallback_);
                             }
                             if (gn->closedLoop() && !gn->stageMode() && kE >= kNocReadLagEpochs && nF > 0)   // (1.14.27)
                                 loopMem = gn->frozenWait((int64_t)std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1), srcNode);
@@ -2060,6 +2068,9 @@ public:
                         };
                         legReq = pairOf(srcNode, dstNode, reqCtrl);   // (1.14.27): in the closed loop the pair's smallest latency; the rest in loopMem
                         legResp = ctrlMsgs ? pairOf(dstNode, srcNode, ctrlMsgs && isWr) : legReq;
+                        if (!legReq || !legResp) roiInc(profPairFallback_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
+                        else roiInc(profPairSampled_);
+                        idleLegs();
                         garnetLat = (legReq && legResp) ? legReq : 0;
                         if (garnetLat == 0) {
                             /* 1.11.97 (+): the unsampled pair's ladder
@@ -2074,12 +2085,9 @@ public:
                                     zinfo->hierarchy.banksPerBG, zinfo->hierarchy.bgPerChip,
                                     zinfo->hierarchy.chipsPerRank, zinfo->hierarchy.ranksPerChannel);
                             }
-                            roiInc(profPairFallback_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                             /* a leg with no sample yet takes the ladder cost (control messages) */
                             if (!legReq) legReq = garnetLat;
                             if (!legResp) legResp = garnetLat;
-                        } else {
-                            roiInc(profPairSampled_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                         }
                         if (gn->closedLoop()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode) : gn->frozenWait(fe, srcNode);   // (1.14.27)
                     }

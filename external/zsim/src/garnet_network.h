@@ -4804,11 +4804,12 @@ private:
         std::vector<int> level; std::map<int, uint32_t> stage;   // a router's level; cycles of a router at a level (absent: 1)
         uint64_t num = 0, den = 1;                       // tree clock / device clock, in kHz
     } trip_;
+    mutable std::unique_ptr<std::atomic<uint32_t>[]> tripMemo_;   // per ends' pair and message class: tripOneWay_ + 1; 0 = not asked yet
 
-    /* One way of a cache line from src to dst on an idle tree, in device cycles: 2 cycles at the two ends, every link and
-     * router on the way, and the line's flits over the narrowest link; counted in the tree's clock and rounded up. This is
+    /* One way of a message (bits = 0: a cache line) from src to dst on an idle tree, in device cycles: 2 cycles at the two ends, every link and
+     * router on the way, and the message's flits over the narrowest link; counted in the tree's clock and rounded up. This is
      * what the detailed network measures. 0 = not known (the caller keeps its own price). */
-    uint32_t tripOneWay_(uint32_t src, uint32_t dst) const {
+    uint32_t tripOneWay_(uint32_t src, uint32_t dst, uint32_t bits = 0) const {
         const TripTree& t = trip_;
         if (t.num == 0 || src >= t.epRouter.size() || dst >= t.epRouter.size()) return 0;
         const uint32_t a = t.epRouter[src], b = t.epRouter[dst];
@@ -4825,11 +4826,23 @@ private:
             if (r == a) break;
             c += by[r]->lat; narrow = std::min(narrow, by[r]->bits);
         }
-        c += (uint64_t)std::ceil(stats_.data_msg_bits / narrow - 1e-9);
+        c += (uint64_t)std::ceil((bits ? bits : stats_.data_msg_bits) / narrow - 1e-9);
         return (uint32_t)((c * t.den + t.num - 1) / t.num);
     }
 
 public:
+    /* One way of an access's message between two ends of the built tree (ctrl: the short message of the pair). 0 = not known. */
+    uint32_t tripMessage(uint32_t src, uint32_t dst, bool ctrl) const {
+        const size_t ends = trip_.epRouter.size();
+        if (trip_.num == 0 || src >= ends || dst >= ends) return 0;
+        const uint32_t bits = ctrl ? stats_.control_msg_bits : stats_.data_msg_bits;
+        if (!tripMemo_) return tripOneWay_(src, dst, bits);
+        std::atomic<uint32_t>& m = tripMemo_[2 * ((size_t)src * ends + dst) + (ctrl ? 1 : 0)];
+        uint32_t v = m.load(std::memory_order_relaxed);
+        if (v == 0) { v = tripOneWay_(src, dst, bits) + 1; m.store(v, std::memory_order_relaxed); }
+        return v - 1;
+    }
+
     void loadTripTree(const char* path, uint64_t treeKHz, uint64_t devKHz) {
         std::ifstream f(path);
         if (!f.is_open() || treeKHz == 0 || devKHz == 0) { warn("[GarnetNetwork] cannot read the die tree %s: cache trips are priced on a binary tree", path); return; }
@@ -4854,7 +4867,9 @@ public:
         }
         if (bad || t.adj.empty() || t.epRouter.empty()) { warn("[GarnetNetwork] the die tree %s cannot be read: cache trips are priced on a binary tree", path); return; }
         t.num = treeKHz; t.den = devKHz; trip_ = std::move(t);
-        info("[GarnetNetwork] cache trips: priced on the built die tree (%zu routers, %zu ends, %.2f MHz)", trip_.adj.size(), trip_.epRouter.size(), treeKHz / 1000.0);
+        const size_t ends = trip_.epRouter.size();
+        tripMemo_.reset(ends <= 2048 ? new std::atomic<uint32_t>[2 * ends * ends]() : nullptr);
+        info("[GarnetNetwork] %s: priced on the built die tree (%zu routers, %zu ends, %.2f MHz)", cycleAccurate_ ? "pairs not measured yet" : "cache trips", trip_.adj.size(), trip_.epRouter.size(), treeKHz / 1000.0);
     }
 private:
 

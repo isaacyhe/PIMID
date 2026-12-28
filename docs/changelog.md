@@ -6,6 +6,34 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.49 -- Detailed network: a pair of elements not measured yet pays its own two messages
+
+**Default results of short OpenMP runs change where processing elements reach a DRAM's banks over the detailed network**, by up to -27 %. Long runs change little. Analytical runs and the flat networks (mesh, ring, bus and others) of SRAM dies do not change, a crossbar inside a DRAM die changes by -1.3 to +1.0 %; short MPI programs do not change, longer ones by at most 1 %.
+- Corrected: the detailed network prices an access with what the network measured one pricing step earlier (`simulation.phase_length`, 10,000 cycles). A pair of elements without a measurement, in the first step every pair, was charged the length of a full cache line at every level of the
+  hierarchy, both ways. It now pays what its two messages take on the empty network that is simulated: a line one way and a short message the other, each with its length once, on the narrowest link of its way. This is also what the network measures without load.
+- Change of the run time, small programs (triad, gemv, histogram) with 4 to 32 ALUs at banks, median over the programs (range):
+
+  | DDR3 | DDR4 | DDR5 | LPDDR5 | GDDR6 | HBM2 | HBM3 |
+  |---|---|---|---|---|---|---|
+  | -0.8 % (-11..+2) | -0.5 % (-14..+4) | -1.7 % (-12..+4) | -0.5 % (-26..+3) | -6.8 % (-27..+2) | -0.5 % (-8..+2) | -2.5 % (-10..+2) |
+
+  With 32 elements the medians are -2 to -23 %. One element alone: no change. Energy per run: medians 0 to -1 % (32 elements: -1 to -6 %).
+- Results depend less on the length of the pricing step. The same programs at the default step against 500-cycle steps of the same version (63 cases, medians over 11 element clocks):
+
+  | | mean difference | largest | above 10 % |
+  |---|---|---|---|
+  | 1.14.48 | 5.6 % | +38 % | 9 cases |
+  | 1.14.49 | 1.7 % | +9 % | none |
+
+  The memory's own pricing step (`simulation.dram_epoch_cycles`) stayed at 10,000 cycles there. With both steps at 1,000 cycles as the reference: 5.7 to 1.5 %, the largest +40 to +9 %, cases above 10 % 11 to none.
+- Elsewhere the mean difference changes little (12 small cases each, 8 ALUs, default against 500-cycle steps): bank groups 1.8 to 1.4 %, subarrays 2.6 to 2.0 %, chips 3.6 to 4.1 %, ranks 5.0 to 5.2 %; 16 in-order cores at banks 6.0 to 4.5 % (against 2,000-cycle steps).
+  One program gets worse on one memory: triad on DDR4 with elements at subarrays, 3 % too long before and 10 % now; with elements at chips it was 15 % too short and is 17 % now.
+- Standard set: 406 of 541 configurations change (80 more of the set ask for a network that PIMID refuses inside a DRAM die, and run in no version), on average by at most 1 % per group; single configurations by -7 to +11 % (elements at ranks). Co-simulations of a host with a device: -1.7 to +1.8 %. Host-only runs by up to 0.7 %.
+  Detailed networks of SRAM dies (up to 0.3 %) and STT-MRAM dies (below 0.1 %) follow the same rule.
+- MPI runs keep the average latency of the network as the price of their first two steps: with the new price their results depended more on the step.
+- Known limits, all of them older than this version: steps of 5,000 cycles give worse results than both shorter ones and the default (on average 4 %, up to 27 % in 1.14.48); short MPI programs (9,000 to 25,000 cycles, 16 and 32 ranks) lie 5 to 8 % from their results with 500-cycle steps, up to 12 %;
+  500-cycle steps make in-order cores with caches two to three times too slow in some programs (gemv on DDR3, DDR4, HBM2); until the first measurement a DDR3, DDR4 or DDR5 access is charged about half of the memory's idle latency (`pim.mc.local_latency` sets this price).
+
 ## 1.14.48 -- A DRAM bank's link moves data at the bank's own column rate
 
 **Default results change where processing elements sit at the banks (the default), bank groups or subarrays of a DRAM: very much on LPDDR5, GDDR6 and DDR3, less on DDR4 and DDR5, little on HBM.** Results with elements at chips, ranks and channels,
@@ -35,7 +63,7 @@ with SRAM and with non-volatile memories do not change.
 - Average power rises where runs get shorter: at banks by up to 210 % on LPDDR5 and 391 % on GDDR6. Energy of a run, median (smallest to largest change), 4 to 32 elements at banks without caches: LPDDR5 -20 (-55 to -7) %, GDDR6 -9 (-31 to 0) %,
   DDR3 -3 (-10 to +15) %, DDR4 -3 (-8 to +7) %, DDR5 -2 (-6 to +3) %, HBM2 0 (-1 to +5) %, HBM3 +1 (-4 to +6) %. At bank groups the energy rises on DDR4 (without caches +2 %, in-order cores +11 %), DDR5 (+1 and +8 %), HBM2 (0 and +5 %) and
   HBM3 (+1 and +4 %) and falls on LPDDR5 (-7 and -20 %) and GDDR6 (-3 and -12 %).
-- Standard set: 333 of 621 configurations change, all of them with elements at banks, bank groups or subarrays of a DRAM. Run time at banks: LPDDR5 -51 to -37 %, GDDR6 -39 to -22 %, DDR3 -23 to -17 %, DDR4 -14 to 0 % (-25 % where 512 elements keep the banks'
+- Standard set: 333 of 541 configurations change, all of them with elements at banks, bank groups or subarrays of a DRAM. Run time at banks: LPDDR5 -51 to -37 %, GDDR6 -39 to -22 %, DDR3 -23 to -17 %, DDR4 -14 to 0 % (-25 % where 512 elements keep the banks'
   links busy), DDR5 -10 to -4 %, HBM2 within 0.3 %, HBM3 -6 to +5 %; at bank groups of DDR4 +2 to +7 %, at subarrays -9 to -2 %. Average power -4 to +13 % on DDR4, DDR5 and HBM, up to +27 % on DDR3, +50 % on GDDR6 and +72 % on LPDDR5.
   Co-simulations of a host with such a device: -12 to +1 %. Logic area of elements without caches changes by -6 to +5 %, because the routers' buffers follow the links' rates.
 - Analytical runs (`noc.model: analytical`) change as well, with 4 to 32 elements at banks: DDR3 -89 to +14 %, DDR4 -14 to +3 %, DDR5 -25 to 0 %, LPDDR5 -89 to -1 %, GDDR6 -64 to -7 %, HBM2 -6 to +6 %, HBM3 -1 to +9 %; full-system runs with a DDR4 or
@@ -72,7 +100,7 @@ with SRAM and with non-volatile memories do not change.
 
 - A DDR4 rank with 16 elements now delivers up to 9.7 GB/s, a DDR3 rank 7.3 of 12.8, a DDR5 rank 11.7, an LPDDR5 rank 9.1 and a GDDR6 channel 13.2 of 28. The mean difference between the two networks at ranks and channels with 16 elements
   falls from 49-85 % to 12-19 % on these memories.
-- Standard set: 380 of 621 configurations change. At ranks the run time falls by 74 to 85 % and the average power rises by 95 to 173 %, because the same work takes less time. At bank groups, chips and subarrays the run time changes by -12 to +1 %,
+- Standard set: 380 of 541 configurations change. At ranks the run time falls by 74 to 85 % and the average power rises by 95 to 173 %, because the same work takes less time. At bank groups, chips and subarrays the run time changes by -12 to +1 %,
   everywhere else by -4 to +6 %.
 - Runs with `noc.model: analytical` change only where elements with caches sit at bank groups, chips, ranks or channels, and on HBM3, because their trips between caches are priced on the same tree: -74 to 0 %, at banks of HBM3 -7 to +15 %.
 - Results no longer depend on a fabric clock set by hand (`noc.fabric_clock_mhz`) as they did: at banks a run moved by up to 45 % with it, now by up to 6 %. At ranks and channels it still moves by up to 27 %, mostly
@@ -127,7 +155,7 @@ with SRAM and with non-volatile memories do not change.
   energy, 10 % more leakage, area and write energy, and no longer write. `memory.nvm_layout: read_energy` gives the old rule. The limits are PIMID's choice, not published values.
 - 64-byte read of the default 64 KB bank at 22 nm, 1.14.43 and 1.14.44: STT_MRAM 3.5 and 2.6 ns, PCM 53 and 50, RERAM 5.1 and 4.5, FEFET 4.6 and 3.1, SOT_MRAM 2.8 and 2.2, FERAM 6.2 and 6.2. In 1 MB
   banks: PCM 73 and 49, RERAM 27 and 16, SOT_MRAM 7.3 and 15.4, the others within 1 %.
-- Standard set: 48 of 621 configurations change (PCM, RERAM and STT_MRAM), run time -3.9 to -0.1 %, average power +0.3 to +3.7 %.
+- Standard set: 48 of 541 configurations change (PCM, RERAM and STT_MRAM), run time -3.9 to -0.1 %, average power +0.3 to +3.7 %.
 - Four small programs on eight elements, detailed network, against 1.14.43: PCM -4.4 to -2.7 % with 64 KB banks and -33 to -22 % with 1 MB; STT_MRAM 64 KB -8.2 to -1.2 %; SOT_MRAM 64 KB -4.4 to -0.5 %
   and 1 MB +11 to +112 % (the correction); RERAM -46 to +4.9 %; FEFET 64 KB -20 to +3.5 %.
 - With processing elements at mats or subarrays the change is larger for PCM and RERAM, because the layout also sets how many mats a bank has. 64 KB banks at 22 nm: PCM 1 mat before, 4 now; RERAM 1 and 2; the
