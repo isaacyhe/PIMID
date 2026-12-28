@@ -273,7 +273,7 @@ in-package logic die.
 | STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM, FERAM | `MAT -> BANK` (as SRAM) |
 
 **FeFET (1.14.39).** A one-transistor cell whose gate stack is ferroelectric: the stored value is its threshold voltage. A
-read senses the channel current and is fast: 4.6 ns for a 64 KB bank at 22 nm (STT_MRAM 3.5 ns, RERAM 5.1 ns). A write drives the gate, the word line, at 4.5 to
+read senses the channel current and is fast: 3.1 ns for a 64 KB bank at 22 nm (STT_MRAM 2.6 ns, RERAM 4.5 ns). A write drives the gate, the word line, at 4.5 to
 5 V: the word is erased, then programmed, two pulses of 500 ns each by default. **That pulse length decides how fast FeFET
 writes are, and published values spread from about 10 ns to 1 us**; set `memory.nvm_write_pulse.fefet_ns` to study another
 one. During a write every other word line of the subarray is held at a third of the write voltage and the bit and source
@@ -284,37 +284,46 @@ embedded memory on a logic process, attached to a host like STT_MRAM.
 
 **SOT-MRAM (1.14.41).** The bit is a magnetic tunnel junction, as in STT-MRAM, on top of a heavy-metal track. A write sends its
 current through the track, not through the junction, so it is fast and has a transistor of its own; a read goes through the junction by
-a second transistor with a word line of its own, so the wide write transistors do not slow it down. A 64 KB bank at 22 nm writes a 64-byte line in 3.4 ns and 0.094 nJ (STT_MRAM 38 ns and 1.4 nJ) and reads it in 2.8 ns and
-0.12 nJ (STT_MRAM 3.5 ns and 0.12 nJ); the price is the larger cell, 0.077 against 0.066 mm^2. **The write pulse and energy (0.52 ns, 0.17 pJ per bit) are
+a second transistor with a word line of its own, so the wide write transistors do not slow it down. A 64 KB bank at 22 nm writes a 64-byte line in 2.0 ns and 0.10 nJ (STT_MRAM 35 ns and 1.4 nJ) and reads it in 2.2 ns and
+0.12 nJ (STT_MRAM 2.6 ns and 0.12 nJ); the price is the larger cell, 0.051 against 0.040 mm^2. **The write pulse and energy (0.52 ns, 0.17 pJ per bit) are
 those of a simulated 14 nm cell** (arXiv 2303.12310); a device measured by imec (arXiv 1810.10356), its current scaled to a track as
 wide as the junction, agrees with them (0.5 mA, 0.22 pJ from a 0.9 V supply in 0.5 ns). The cell area (94 F^2) is an estimate from the transistor widths; DeepNVM++
 (arXiv 2012.04559) estimates about 46 F^2. No write-verify and no charge pump are priced: no failure rate of a SOT-MRAM array is published, and the write needs
 no raised supply. Read time and energy are the array model's, not measured ones. A track survived 5e10 pulses (arXiv 1810.10356); PIMID does not limit writes. In large banks the
-layout rule below gives it slow drivers for the 0.5 mA write current: a 1 MB bank writes in 20 ns and reads in 7.3 ns (STT_MRAM 40 ns and 4.2 ns), so a program
+column switches, wide enough for the 0.5 mA write current, load their select lines: a 1 MB bank writes in 14 ns and reads in 15 ns (STT_MRAM 40 ns and 4.2 ns), so a program
 that mostly reads runs slower there than on STT_MRAM; in the default 64 KB banks it does not. The device is an embedded memory on a logic process, attached to a host like STT_MRAM.
 
 **FeRAM (1.14.43).** The bit is the polarization of a ferroelectric capacitor (hafnium zirconium oxide) behind one transistor, as in DRAM but without
 refresh. A read moves the charge to the bit line and erases the cell, so every read ends with a write-back: a 64 KB bank at 22 nm delivers a 64-byte line after 6.2 ns and
-stays busy for 8.6 ns. A write takes 37.5 ns: the ones and the zeros of a row are written one after the other. Both cost little energy, 24 and 22 pJ (STT_MRAM 122 pJ and 1.4 nJ).
+stays busy for 8.5 ns. A write takes 37.5 ns: the ones and the zeros of a row are written one after the other. Both cost little energy, 24 and 22 pJ (STT_MRAM 122 pJ and 1.4 nJ).
 A write of 8 bytes opens a longer row, so it reads and rewrites the rest. **Times and energies are those of a simulated 28 nm array at 1.0 V**
 (Adnaan et al., IEEE JxCDC 2024), read off its figures (within 5 %) and written as straight lines in the rows and columns of a subarray; subarrays have 128 to 256 rows and columns,
 the published range. A measured 64 kbit chip at 130 nm writes in 10 ns at 2.5 V (Okuno et al., IEEE JEDS 2022). The write-back time is published for one array
 size only and is taken as the same share of the read at the others. A cell survived 1e9 cycles (JEDS 2022), and a read wears it like a write; PIMID does not limit them. No charge pump and no
 write-verify are priced. The device is an embedded memory on a logic process, attached to a host like STT_MRAM.
 
-**Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM and FERAM, NVSim tries every way to divide a bank into subarrays, and the one with the least
-read energy is taken, whatever its speed. Faster layouts exist at nearly the same energy; most of them leak several times more. In banks well above the default
-64 KB the read time therefore depends strongly on this rule (RERAM: 5.1 ns at 64 KB, 27 ns at 1 MB). Compare memories at the same bank size.
-**Known limit: column-select lines.** Where a layout has column switches, their select lines are loaded too lightly, so some reads are priced too short. With the load of the switches as the
-model builds them, a 64-byte read takes: PCM, 64 KB bank (the default) 67 ns, not 53; SOT_MRAM, 1 MB bank 15 ns, not 7.3. An 8-byte read of a 64 KB bank takes 3.0 ns, not 2.2 (STT_MRAM) or
-2.0 (SOT_MRAM). The 64-byte reads of 64 KB STT_MRAM and SOT_MRAM banks have no switches and are right; RERAM and FEFET reads did not change in the banks tested (64 KB and 1 MB).
+**Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM and FERAM, NVSim tries every way to divide a bank into subarrays. `memory.nvm_layout` says which one is
+taken. `balanced` (default since 1.14.44): of the layouts with at most 1 % more read energy and 10 % more leakage, area and write energy than the one with the least read energy, and no longer
+write, the one with the shortest read. `read_energy`: the one with the least read energy, whatever its speed (the rule of the releases before). The limits are PIMID's choice. Read times of
+a 64-byte line at 22 nm, in ns, `read_energy` and `balanced`:
+
+| Bank | STT_MRAM | PCM | RERAM | FEFET | SOT_MRAM | FERAM |
+|---|---|---|---|---|---|---|
+| 64 KB (default) | 3.5, 2.6 | 67, 50 | 5.1, 4.5 | 4.6, 3.1 | 2.8, 2.2 | 6.2, 6.2 |
+| 256 KB | 3.6, 2.8 | 67, 53 | 10, 4.6 | 4.7, 4.7 | 2.9, 2.9 | 7.3, 7.2 |
+| 1 MB | 4.2, 4.2 | 76, 49 | 27, 16 | 4.9, 4.9 | 15, 15 | 8.8, 8.8 |
+
+The read time still depends on the bank size: compare memories at the same bank size.
+
+The layout also sets the number of mats per bank and the width of each mat's link, and so what an element at a mat or a subarray reaches, and how many such elements fit. For PCM and RERAM the two rules differ there (64 KB
+at 22 nm: PCM 1 mat of 512 bits with `read_energy`, 4 of 128 bits with `balanced`; RERAM 1 of 512 and 2 of 256). The log line `L0 = mat` prints both.
 
 **Where an element's data lives on SRAM/NVM.** A page belongs to the element that touches it first
 (first-touch placement), and on SRAM and NVM an element owns several banks (fig2: 256 banks of 64 KB, 16
 elements, 16 banks each). The element's pages, in the order it touches them, form one address space over its
 own banks, cut into rows of one mat row of the bank: consecutive rows go to consecutive banks (column low, bank
 next, row high, the JEDEC order). The mat row is the array model's: NVSim's subarrays across the mat times the
-subarray's columns (PCM 256 B, ReRAM, FeFET and STT-MRAM 128 B, SOT-MRAM 128 B at the default 64 KB bank), CACTI's subarrays per
+subarray's columns (ReRAM and FeFET 128 B, STT-MRAM, PCM, SOT-MRAM and FeRAM 64 B at the default 64 KB bank), CACTI's subarrays per
 mat row times the subarray's columns for SRAM (64 B). The run prints it as `[placement] <tech> mat row`. Thread stacks
 follow the same rule inside their owner's banks. A row the array model cannot source keeps whole-unit blocks
 (pages_per_unit contiguous pages per bank), as DRAM does.

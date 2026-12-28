@@ -3833,7 +3833,7 @@ static const char* kSchemaPaths[] = {
     "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles",
     "description", "method", "name", "scope",
     "host.branch_predictor", "host.cache.l1d_kb", "host.cache.l1i_kb", "host.cache.l2_kb", "host.cache.l3_kb", "host.core_type", "host.frequency_mhz", "host.issue_width", "host.memory.technology", "host.num_cores", "host.tech_node_nm",
-    "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.nvm_write_pulse.fefet_ns", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
+    "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_layout", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.nvm_write_pulse.fefet_ns", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
     "memory.power_down_threshold_ns", "memory.channels", "memory.channels_per_die", "memory.ranks_per_channel", "memory.subarray_height", "memory.subarrays_per_bank", "memory.subbanks_per_bank", "memory.technology", "memory.topology",
     "memory.controller.bandwidth", "memory.controller.bound_latency", "memory.controller.ramulator_config", "memory.controller.type",
     "memory.controller.write_high_watermark", "memory.controller.write_low_watermark",   // 1.12.18 (write drain)
@@ -5134,6 +5134,7 @@ struct UnifiedConfig {
     bool nvm_wv_stt_cumulative = false;  // (1.12.162): memory.nvm_write_verify.stt_retries: cumulative
     double nvm_pump_eff = 0.0;           // (1.12.163): memory.nvm_write_pump.efficiency (0 = the default 0.5)
     bool nvm_pump_ideal = false;         // (1.12.163): memory.nvm_write_pump.efficiency: ideal
+    bool nvm_layout_balanced = true;     // (1.14.44): memory.nvm_layout: balanced
     double nvm_fefet_pulse_ns = 0.0;     // (1.14.39): memory.nvm_write_pulse.fefet_ns (0 = the cell file's)
     std::string pcie_model = "simple";    // "simple" or "md1" for PCIe timing model
     // Host<->device link technology. Selects preset latency/BW/overhead unless
@@ -17127,6 +17128,8 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
                         : wopt.pump_eff > 0 ? [&]{ std::ostringstream t; t << wopt.pump_eff << " efficiency (memory.nvm_write_pump.efficiency)"; return t.str(); }()
                                             : std::string("0.5 efficiency, just under the 0.52 and 0.64 measured on published on-chip pumps (Huang et al., IEICE 2012)"));
         }
+        if (wopt.layout_balanced)   // (1.14.44)
+            cell_os << "; layout: the shortest read within 1 % more read energy and 10 % more leakage, area and write energy than the least-energy layout (memory.nvm_layout: balanced)";
         const std::string cell = cell_os.str();
         pimid::fmt_scoped(std::cout) << std::setprecision(6)
             << "  [nvm] " << tech << " array, NVSim, cell " << cell << ": one "
@@ -27235,6 +27238,15 @@ static int parseDeviceMemoryBlocks(YAML::Node root, UnifiedConfig& config, const
                 }
             }
         }
+        if (root["memory"] && root["memory"]["nvm_layout"]) {   // (1.14.44): how the array layout of an NVM bank is chosen
+            const std::string v = yamlString(root["memory"]["nvm_layout"], "balanced", sc.pfx + "memory.nvm_layout");
+            if (v != "read_energy" && v != "balanced") {
+                std::cerr << "ERROR: " << sc.pfx << "memory.nvm_layout must be 'read_energy' or 'balanced', got '" << v << "'" << std::endl;
+                return 1;
+            }
+            config.nvm_layout_balanced = (v == "balanced");
+        }
+        pimid::NVSimWrapper::writeOptions().layout_balanced = config.nvm_layout_balanced;
         pimid::NVSimWrapper::writeOptions().fefet_pulse_ns = config.nvm_fefet_pulse_ns;
         pimid::NVSimWrapper::writeOptions().reram_rounds = config.nvm_wv_reram_rounds;
         pimid::NVSimWrapper::writeOptions().stt_cumulative = config.nvm_wv_stt_cumulative;
@@ -28409,6 +28421,8 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         config.nvm_pump_eff = d.nvm_pump_eff;
         config.nvm_pump_ideal = d.nvm_pump_ideal;
         config.nvm_fefet_pulse_ns = d.nvm_fefet_pulse_ns;   // (1.14.39)
+        config.nvm_layout_balanced = d.nvm_layout_balanced;   // (1.14.44)
+        pimid::NVSimWrapper::writeOptions().layout_balanced = config.nvm_layout_balanced;
         pimid::NVSimWrapper::writeOptions().fefet_pulse_ns = config.nvm_fefet_pulse_ns;
         pimid::NVSimWrapper::writeOptions().pump_eff = config.nvm_pump_eff;
         pimid::NVSimWrapper::writeOptions().pump_ideal = config.nvm_pump_ideal;

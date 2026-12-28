@@ -367,6 +367,7 @@ std::string NVSimWrapper::writeOptionsKey() const {
         else if (o.pump_eff > 0) os << "_pe" << o.pump_eff;
         else os << "_pecell";   // the cell file's published-design efficiency
     }
+    if (o.layout_balanced) os << "_bal" << o.layout_energy << "e" << o.layout_leakage << "l" << o.layout_area << "a" << o.layout_write_energy << "w";   // (1.14.44)
     return os.str();
 }
 
@@ -1064,7 +1065,7 @@ namespace {
  * or another tree's cell file under the same name, gets its own entry; comments do not change it. The
  * calibration revision joins it: bump kNvsimCalibrationRev whenever the NVSim characterization code changes
  * what a cell's numbers produce. FNV-1a, 64 bit. */
-static const char* kNvsimCalibrationRev = "2";   // 1.14: per-component values stored (and the device tables below)
+static const char* kNvsimCalibrationRev = "3";   // 1.14: per-component values stored (and the device tables below); 3 (1.14.44): the load of the column-select lines
 /* (1.12.299): extra = what the run changed in the cell after reading it ("" = nothing: the hash exactly as before). */
 static std::string nvsimCellHash(const std::string& path, const std::string& extra = "", int node_nm = 0) {
     uint64_t h = 1469598103934665603ULL;
@@ -1309,7 +1310,7 @@ void NVSimWrapper::runNVSim() {
         const int design_t = config_.design_temperature_k;
         const bool hold_design = (run_t != design_t);
 
-        auto searchAt = [&](int tk, Result* best) -> long long {
+        auto searchAt = [&](int tk, Result* best, const Result* wires = nullptr) -> long long {   // (1.14.44): wires: search with that result's wires
             nvsim_input_->temperature = tk;
             // Declare loop variables used by BIGFOR macro
             int numRowMat, numColumnMat, numActiveMatPerRow, numActiveMatPerColumn;
@@ -1324,13 +1325,20 @@ void NVSimWrapper::runNVSim() {
             Bank *dataBank;
             long long numSolution = 0;
             INITIAL_BASIC_WIRE;
+            if (wires) {
+                localWire->Initialize(nvsim_input_->processNode, wires->localWire->wireType,
+                                      wires->localWire->wireRepeaterType, tk, wires->localWire->isLowSwing);
+                globalWire->Initialize(nvsim_input_->processNode, wires->globalWire->wireType,
+                                       wires->globalWire->wireRepeaterType, tk, wires->globalWire->isLowSwing);
+            }
             BIGFOR {
                 if (blockSize / (numActiveMatPerRow * numActiveMatPerColumn *
                                  numActiveSubarrayPerRow * numActiveSubarrayPerColumn) == 0) {
                     continue;  // Too aggressive partitioning
                 }
                 CALCULATE(dataBank, data_array);
-                if (!dataBank->invalid) {
+                /* (1.14.44): balanced: a row of the mat holds at least one access, as the data placement needs to interleave rows */
+                if (!dataBank->invalid && !(wires && (long)dataBank->numColumnSubarray * dataBank->mat.subarray.numColumn < blockSize)) {
                     Result tempResult;
                     numSolution++;
                     *(tempResult.bank) = *dataBank;
@@ -1419,6 +1427,23 @@ void NVSimWrapper::runNVSim() {
 
         long long numSolution = searchAt(hold_design ? design_t : run_t, bestDataResults);
         if (numSolution > 0) chosen = &bestDataResults[optIdx];
+        /* (1.14.44): memory.nvm_layout: balanced. A second search, for the shortest read, with the first result's wires and with NVSim's own
+         * limits set from it; the first result stays where nothing within the limits reads faster. */
+        std::unique_ptr<Result[]> balancedSearch;
+        auto balance = [&](int tk) {
+            if (!writeOptions().layout_balanced || !chosen) return;
+            const WriteOptions& o = writeOptions();
+            const Bank& e = *chosen->bank;
+            balancedSearch.reset(new Result[(int)full_exploration]);
+            Result& r = balancedSearch[(int)read_latency_optimized];
+            r.limitReadDynamicEnergy = e.readDynamicEnergy * (1 + o.layout_energy);
+            r.limitLeakage = e.leakage * (1 + o.layout_leakage);
+            r.limitArea = e.area * (1 + o.layout_area);
+            r.limitWriteLatency = e.writeLatency;
+            r.limitWriteDynamicEnergy = e.writeDynamicEnergy * (1 + o.layout_write_energy);
+            if (searchAt(tk, balancedSearch.get(), chosen) > 0 && r.bank->readLatency < e.readLatency) chosen = &r;
+        };
+        balance(hold_design ? design_t : run_t);
         if (hold_design) {
             design_held = 0;
             if (chosen) {
@@ -1447,6 +1472,7 @@ void NVSimWrapper::runNVSim() {
                 runSearch.reset(new Result[(int)full_exploration]);
                 numSolution = searchAt(run_t, runSearch.get());
                 chosen = (numSolution > 0) ? &runSearch[optIdx] : nullptr;
+                balance(run_t);   // (1.14.44)
             }
             nvsim_input_->temperature = run_t;
         }

@@ -6,6 +6,30 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.44 -- Non-volatile memories: column-select lines corrected, faster array layouts
+
+**Results of STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM and FERAM change.** SRAM and DRAM results do not.
+- Corrected: where an array layout has column switches, their select lines were loaded with the wire and too few switch gates, so some reads and writes were too short. Now each line carries the gates of
+  the switches it drives, at the width the model builds them. This is the known limit stated under 1.14.42. All earlier releases are affected: PCM most (a 64-byte read of the default 64 KB bank
+  takes 67 ns in the old layout, not 53), 8-byte reads of STT_MRAM and SOT_MRAM, and SOT_MRAM in 1 MB banks (15.4 ns, not 7.3).
+- New default: `memory.nvm_layout: balanced`. Before, PIMID took the array layout with the least read energy, however slow. Now it takes the fastest read among the layouts with at most 1 % more read
+  energy, 10 % more leakage, area and write energy, and no longer write. `memory.nvm_layout: read_energy` gives the old rule. The limits are PIMID's choice, not published values.
+- 64-byte read of the default 64 KB bank at 22 nm, 1.14.43 and 1.14.44: STT_MRAM 3.5 and 2.6 ns, PCM 53 and 50, RERAM 5.1 and 4.5, FEFET 4.6 and 3.1, SOT_MRAM 2.8 and 2.2, FERAM 6.2 and 6.2. In 1 MB
+  banks: PCM 73 and 49, RERAM 27 and 16, SOT_MRAM 7.3 and 15.4, the others within 1 %.
+- Standard set: 48 of 621 configurations change (PCM, RERAM and STT_MRAM), run time -3.9 to -0.1 %, average power +0.3 to +3.7 %.
+- Four small programs on eight elements, detailed network, against 1.14.43: PCM -4.4 to -2.7 % with 64 KB banks and -33 to -22 % with 1 MB; STT_MRAM 64 KB -8.2 to -1.2 %; SOT_MRAM 64 KB -4.4 to -0.5 %
+  and 1 MB +11 to +112 % (the correction); RERAM -46 to +4.9 %; FEFET 64 KB -20 to +3.5 %.
+- With processing elements at mats or subarrays the change is larger for PCM and RERAM, because the layout also sets how many mats a bank has. 64 KB banks at 22 nm: PCM 1 mat before, 4 now; RERAM 1 and 2; the
+  other four memories keep their number. Five small programs on eight elements: PCM -73 to -17 %, RERAM -48 to +9 %, the others -2.5 to +2.6 %. The largest number of elements such a device accepts follows the number
+  of mats. It can also be smaller than before: PCM has 2 mats instead of 4 in 512 KB banks, and 4 instead of 8 in 1 MB banks at 90 nm. A device with an element at each of the old mats is then refused.
+- Known limit, not new: with elements at mats or subarrays of these memories the way between two mats is priced too slow, in the analytical network and in part of a detailed run. The run times above were measured
+  with it and will change once it is corrected.
+- Some short RERAM, FEFET and FERAM programs get longer although no read is longer: up to 5 % (FERAM 2.5 %, one co-simulation), and in one case 21 % (histogram, 256 KB banks, analytical network, only at the default
+  `simulation.phase_length` of 10,000 cycles; 2 to 3 % shorter at 1,000 to 5,000). Programs of 16 times the size were 0.1 to 2.1 % shorter in the four cases tested. The mechanism is not known in detail.
+- Results of these memories are not comparable with those of earlier releases, above all PCM and SOT_MRAM in 1 MB banks.
+- Array characterizations cached by earlier releases are not used again; the first run of each configuration computes its array anew. That takes about twice as long as with the
+  old rule, because the layouts are searched twice: 51 to 130 s for a 64 KB bank instead of 26 to 67 s, on one processor core, and about 5 minutes for a 1 MB RERAM bank. Later runs read the stored array (about 2 s for these runs, as before).
+
 ## 1.14.43 -- FeRAM, a sixth non-volatile memory
 
 New: `memory.technology: FERAM` (`FeRAM` and `FRAM` are accepted too). Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).

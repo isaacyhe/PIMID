@@ -111,6 +111,10 @@ public:
         double pump_eff = 0.0;            // memory.nvm_write_pump.efficiency: 0 = the cell file's (0.5), >0 = the number
         double fefet_pulse_ns = 0.0;      // (1.14.39): memory.nvm_write_pulse.fefet_ns: 0 = the cell file's
         bool   pump_ideal = false;        // memory.nvm_write_pump.efficiency: ideal (the Dickson bound)
+        /* (1.14.44): memory.nvm_layout: balanced. Of the array layouts with at most these shares more read energy, leakage, area and write energy
+         * than the least-read-energy one, and no longer write, the one with the shortest read. */
+        bool   layout_balanced = true;
+        double layout_energy = 0.01, layout_leakage = 0.10, layout_area = 0.10, layout_write_energy = 0.10;
     };
     static WriteOptions& writeOptions() { static WriteOptions o; return o; }
 

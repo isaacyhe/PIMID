@@ -384,15 +384,19 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	precharger.CalculateRC();
 
 	/* PIMID (1.14.41): own read path: the read word line is loaded by the read transistors, the read switches carry the read current */
-	double capRowLoad = capWordline, capSwitchLoad = capMuxLoad;
+	double capRowLoad = capWordline;
+	/* PIMID (1.14.44): a select line carries its wire and one switch, as wide as Mux builds it, per multiplexer of its level; no switches, no line */
+	const int levelInputs[3] = {muxSenseAmp, muxOutputLev1, muxOutputLev2};
+	double capSelect[3]; long long muxes = numColumn;
+	for (int i = 0; i < 3; i++) {
+		muxes /= levelInputs[i];
+		if (levelInputs[i] <= 1) { capSelect[i] = 0; continue; }
+		Mux probe; probe.Initialize(levelInputs[i], muxes, 0, 0, maxBitlineCurrent);
+		capSelect[i] = lenWordline * localWire->capWirePerUnit + CalculateGateCap(probe.widthNMOSPassTransistor, *tech) * muxes;
+	}
 	if (ownReadPath()) {
 		capRowLoad += (CalculateGateCap(cell->widthReadAccessCMOS * tech->featureSize, *tech)
 				- CalculateGateCap(cell->widthAccessCMOS * tech->featureSize, *tech)) * numColumn;
-		const double readCurrent = (cell->readVoltage > 0) ? cell->readVoltage / resMemCellOn : cell->readCurrent;
-		/* the select line: the bare wire and the switches' gates, as capMuxLoad; the cells' gates are on the word line. The switches
-		 * themselves are one set: Mux.cpp sizes them by the read's voltage drop, which needs more width than the write current. */
-		capSwitchLoad = lenWordline * localWire->capWirePerUnit + CalculateGateCap(MAX(MIN_NMOS_SIZE * tech->featureSize,
-				readCurrent / tech->currentOnNmos[inputParameter->temperature - 300]), *tech) * numColumn;
 	}
 	rowDecoder.Initialize(numRow, capRowLoad, resWordline, multipleRowPerSet, areaOptimizationLevel, maxWordlineCurrent);
 	if (rowDecoder.invalid) {
@@ -402,7 +406,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	rowDecoder.CalculateRC();
 
 	if (!invalid) {
-		bitlineMuxDecoder.Initialize(muxSenseAmp, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		bitlineMuxDecoder.Initialize(muxSenseAmp, capSelect[0], resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (bitlineMuxDecoder.invalid)
 			invalid = true;
 		else
@@ -410,7 +414,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	}
 
 	if (!invalid) {
-		senseAmpMuxLev1Decoder.Initialize(muxOutputLev1, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		senseAmpMuxLev1Decoder.Initialize(muxOutputLev1, capSelect[1], resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (senseAmpMuxLev1Decoder.invalid)
 			invalid = true;
 		else
@@ -418,7 +422,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 	}
 
 	if (!invalid) {
-		senseAmpMuxLev2Decoder.Initialize(muxOutputLev2, capSwitchLoad, resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
+		senseAmpMuxLev2Decoder.Initialize(muxOutputLev2, capSelect[2], resMuxLoad /* TO-DO: need to fix */, false, areaOptimizationLevel, 0);
 		if (senseAmpMuxLev2Decoder.invalid)
 			invalid = true;
 		else
@@ -431,7 +435,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 		writeRowDecoder.CalculateRC();
 		const int inputs[3] = {muxSenseAmp, muxOutputLev1, muxOutputLev2};
 		for (int i = 0; i < 3 && !invalid; i++) {
-			writeSwitchDecoder[i].Initialize(inputs[i], capMuxLoad, resMuxLoad, false, areaOptimizationLevel, 0);
+			writeSwitchDecoder[i].Initialize(inputs[i], capSelect[i], resMuxLoad, false, areaOptimizationLevel, 0);
 			if (writeSwitchDecoder[i].invalid) invalid = true;
 			else writeSwitchDecoder[i].CalculateRC();
 		}
