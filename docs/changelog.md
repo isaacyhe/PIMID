@@ -6,6 +6,21 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.46 -- Analytical network: trips between caches are priced on the network that is built
+
+**Results of runs with `noc.model: analytical` change where processing elements have caches** (in-order and out-of-order cores). Runs with the detailed network (the default), elements without caches, and hosts do not change.
+- Corrected: a cache miss pays a trip over the in-memory network, to the shared second-level cache and on to the memory. The analytical network took this trip from a generic binary tree instead of the tree PIMID builds for the memory, and on
+  the other topologies it left out the cache line's own length on the links. With DRAM the trip was 2 to 10 times too short. All earlier releases are affected.
+- Now the trip is the one the detailed network charges, on H_TREE, MESH_2D, RING, TORUS_2D, CROSSBAR, BUS and FAT_TREE.
+- Run time against the detailed network, in-order cores, mean over the cases (largest): default tree with DRAM 52 % too short before, 3.5 % off now (87 and 11 %, 27 cases); default tree with SRAM and non-volatile memories 22 and
+  0.03 % (51 and 0.1 %, 16 cases); the other topologies 16 and 1.9 % (23 and 3.5 %, 48 cases); the shipped examples made in-order, where the detailed network runs the same topology, 24 and 5 % (67 % both times at ranks, see below; 21 cases).
+- Run times with DRAM become 1.3 to 8 times as long in these cases. Those with SRAM and non-volatile memories become 8 to 34 % shorter on the default tree and up to 29 % longer on the other topologies.
+- A mesh or ring inside a DRAM die runs on the analytical network only, so its trips follow the same rule but cannot be compared with the detailed network.
+- Known limits: with several elements at ranks or channels (and at chips on GDDR6), the two networks still differ by up to 91 % on DDR3, DDR4, DDR5, LPDDR5 and GDDR6. There the detailed network is too slow: all the traffic of a rank or channel
+  passes a link with the rate of one bank. At subarrays the analytical network is 20 % long, and with DRAM and a fabric clock set by hand (`noc.fabric_clock_mhz`) up to 25 % long. Out-of-order cores on a mesh, ring or bus stay 13 to 17 % too short.
+  Both networks price these trips on an idle network, without queues, and their energy still counts the hops of the generic tree.
+- Analytical results of elements with caches are not comparable with those of earlier releases.
+
 ## 1.14.45 -- Analytical network: shared SRAM and non-volatile banks are served access by access
 
 **Results of runs with `noc.model: analytical` change where several processing elements at banks use one SRAM or non-volatile bank.** Runs with the detailed network (the default) do not change.

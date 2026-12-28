@@ -4788,6 +4788,67 @@ private:
         return std::min(rho, 0.95);
     }
 
+    // -- The built die tree of an analytical run ----------------
+
+    struct TripEdge { uint32_t to, lat, bits; };
+    struct TripTree {
+        std::vector<uint32_t> epRouter, epLat, epBits;   // each end's router, its link's cycles and width
+        std::vector<std::vector<TripEdge>> adj;          // router-to-router links
+        std::vector<int> level; std::map<int, uint32_t> stage;   // a router's level; cycles of a router at a level (absent: 1)
+        uint64_t num = 0, den = 1;                       // tree clock / device clock, in kHz
+    } trip_;
+
+    /* One way of a cache line from src to dst on an idle tree, in device cycles: 2 cycles at the two ends, every link and
+     * router on the way, and the line's flits over the narrowest link; counted in the tree's clock and rounded up. This is
+     * what the detailed network measures. 0 = not known (the caller keeps its own price). */
+    uint32_t tripOneWay_(uint32_t src, uint32_t dst) const {
+        const TripTree& t = trip_;
+        if (t.num == 0 || src >= t.epRouter.size() || dst >= t.epRouter.size()) return 0;
+        const uint32_t a = t.epRouter[src], b = t.epRouter[dst];
+        if (a >= t.adj.size() || b >= t.adj.size()) return 0;
+        std::vector<int> from(t.adj.size(), -1); std::vector<const TripEdge*> by(t.adj.size(), nullptr);
+        std::vector<uint32_t> q{a}; from[a] = (int)a;
+        for (size_t i = 0; i < q.size() && from[b] < 0; i++)
+            for (const TripEdge& e : t.adj[q[i]]) if (from[e.to] < 0) { from[e.to] = (int)q[i]; by[e.to] = &e; q.push_back(e.to); }
+        if (from[b] < 0) return 0;
+        uint32_t narrow = std::min(t.epBits[src], t.epBits[dst]);
+        uint64_t c = injectionLatency_ + (uint64_t)t.epLat[src] + t.epLat[dst];
+        for (uint32_t r = b;; r = (uint32_t)from[r]) {
+            auto s = t.stage.find(t.level[r]); c += s != t.stage.end() ? s->second : 1u;
+            if (r == a) break;
+            c += by[r]->lat; narrow = std::min(narrow, by[r]->bits);
+        }
+        c += ((uint64_t)stats_.data_msg_bits + narrow - 1) / narrow;
+        return (uint32_t)((c * t.den + t.num - 1) / t.num);
+    }
+
+public:
+    void loadTripTree(const char* path, uint64_t treeKHz, uint64_t devKHz) {
+        std::ifstream f(path);
+        if (!f.is_open() || treeKHz == 0 || devKHz == 0) { warn("[GarnetNetwork] cannot read the die tree %s: cache trips are priced on a binary tree", path); return; }
+        TripTree t; std::string line; bool bad = false;
+        auto width = [this](uint32_t w) { return w > 0 ? w : flitSizeBits_; };
+        while (std::getline(f, line)) {
+            std::istringstream is(line.substr(0, line.find('#'))); std::string k; if (!(is >> k)) continue;
+            if (k == "routers") { size_t n = 0; is >> n; t.adj.resize(n); t.level.resize(n, -1); }
+            else if (k == "endpoints") { size_t n = 0; is >> n; t.epRouter.resize(n, UINT32_MAX); t.epLat.resize(n, 1); t.epBits.resize(n, flitSizeBits_); }
+            else if (k == "ext") { uint32_t e, r; long lat = -1; uint32_t w = 0;
+                if (!(is >> e >> r) || e >= t.epRouter.size() || r >= t.adj.size()) { bad = true; break; }
+                if (is >> lat) { if (!(is >> w)) w = 0; }
+                t.epRouter[e] = r; t.epLat[e] = lat >= 0 ? (uint32_t)lat : linkLatency_; t.epBits[e] = width(w); }
+            else if (k == "int") { uint32_t s, d, weight; long lat = -1; uint32_t w = 0;
+                if (!(is >> s >> d >> weight) || s >= t.adj.size() || d >= t.adj.size()) { bad = true; break; }
+                if (is >> lat) { if (!(is >> w)) w = 0; }
+                t.adj[s].push_back(TripEdge{ d, lat >= 0 ? (uint32_t)lat : linkLatency_, width(w) }); }
+            else if (k == "rlevel") { uint32_t r; int lv; if ((is >> r >> lv) && r < t.level.size()) t.level[r] = lv; }
+            else if (k == "pipe") { int lv; uint32_t c; if (is >> lv >> c) t.stage[lv] = c; }
+        }
+        if (bad || t.adj.empty() || t.epRouter.empty()) { warn("[GarnetNetwork] the die tree %s cannot be read: cache trips are priced on a binary tree", path); return; }
+        t.num = treeKHz; t.den = devKHz; trip_ = std::move(t);
+        info("[GarnetNetwork] cache trips: priced on the built die tree (%zu routers, %zu ends, %.2f MHz)", trip_.adj.size(), trip_.epRouter.size(), treeKHz / 1000.0);
+    }
+private:
+
     // -- Simple model latency (hop count + M/D/1 queuing) -----
 
     uint32_t getAnalyticalLatency(uint32_t src, uint32_t dst, bool count = true) {
@@ -4799,6 +4860,18 @@ private:
         uint32_t baseLat = injectionLatency_ +
                            hops * (routerLatency_ + linkLatency_) +
                            injectionLatency_;
+        /* An analytical run prices an idle network as the detailed one measures it: 2 cycles at the two ends, one router more
+         * than links between routers, one link more at each end, and the packet's flits one after another. The hop count of
+         * CROSSBAR and BUS holds one of these links already, FAT_TREE's both. The die tree (H_TREE, CUSTOM) keeps the line above,
+         * and so does a detailed run (after a time-out, and for a receiving rank in process mode). */
+        if (!cycleAccurate_ && topology_ != NoCTopology::H_TREE && topology_ != NoCTopology::CUSTOM) {
+            const uint32_t held = topology_ == NoCTopology::FAT_TREE ? 2u
+                                : (topology_ == NoCTopology::CROSSBAR || topology_ == NoCTopology::BUS) ? 1u : 0u;
+            const uint32_t between = hops > held ? hops - held : 0u;   // links between routers
+            baseLat = injectionLatency_ + (between + 1) * routerLatency_ + (between + 2) * linkLatency_ + flitsFor_(src, false);
+        }
+
+        if (!cycleAccurate_) { const uint32_t w = tripOneWay_(src, dst); if (w > 0) baseLat = w; }   // the built die tree
 
         // M/D/1 queuing: W_q = rho / (2u(1-rho))
         double rho = estimateUtilization();

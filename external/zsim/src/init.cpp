@@ -638,6 +638,11 @@ static void InitSystem(Config& config) {
         // the network is just saturated. processBatch is already bounded by its
         // own maxTick drain window, so this only suppresses the false positive.
         garnet->setDeadlockThreshold(100000000u);
+        {   /* analytical network: the built die tree the cache trips are priced on */
+            const string tt = config.get<const char*>("sys.network.tripTree", "");
+            const uint32_t tk = config.get<uint32_t>("sys.network.tripTreeKHz", 0);
+            if (!tt.empty() && tk > 0) garnet->loadTripTree(tt.c_str(), tk, (uint64_t)std::llround(clockMhz * 1000.0));
+        }
         {   /* (1.12.236): the detailed DRAM tree's own clock domain (0 = the device clock) */
             const uint32_t fk = config.get<uint32_t>("sys.network.fabricClockKHz", 0);
             if (fk > 0) garnet->setFabricClock(fk, (uint64_t)std::llround(clockMhz * 1000.0));

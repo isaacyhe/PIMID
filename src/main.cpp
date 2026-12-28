@@ -4649,6 +4649,9 @@ struct UnifiedConfig {
      * source-destination pair's mean measured latency over this many of the newest wholly folded
      * epochs (simulation.det_epoch_phases phases each). Passed to the simulator as PIMID_MPI_PAIR_WINDOW. */
     int noc_mpi_pair_window_epochs = 8;
+    std::string trip_tree_file;            // analytical run: the built die tree its cache trips are priced on
+    bool trip_tree_only = false;           // the copy of the configuration that file is written from
+    long trip_tree_clock_khz = 0;          // and the clock its links and routers are counted in
     std::string noc_topology_file;        // the network of topology CUSTOM on a device without a generated tree
     bool noc_topology_file_generated = false;   // (1.14.33): the file is the tree PIMID wrote for this run, not a user's
     std::string noc_routing_table_file;   // (1.14.33): refused, nothing ever read it
@@ -8084,7 +8087,7 @@ static bool dramHTreeBuilder(const std::string& tech,
     if (!config.indie_fabric.empty()) {
         fab.kind = (config.indie_fabric == "MESH_2D") ? 1 : (config.indie_fabric == "RING") ? 2 : 3;
         fab.gridW = config.indie_grid_w; fab.gridH = config.indie_grid_h;
-        if (fab.kind != 3) {
+        if (fab.kind != 3 && !config.trip_tree_only) {   // a file for pricing only is not routed
             std::cerr << "[fabric] FATAL: the detailed (Garnet) path routes the device's CUSTOM topology by TABLE with "
                          "the tree's UP/DOWN virtual-channel classes, which do not make an in-die " << config.indie_fabric
                       << " deadlock-free; the analytical fabric model prices it (noc.model: analytical), and a CROSSBAR "
@@ -8911,6 +8914,57 @@ static void registerGeneratedTopologyFile(const std::string& path) {
     g_generated_topo_path[n] = '\0';
     g_generated_topo_pid = getpid();
     if (!armed) { std::atexit(removeGeneratedTopologyFile); armed = true; }
+}
+
+/* the fabric clock of a built tree and its links and router stages in cycles of it; used by the detailed run and by the
+ * tree an analytical run prices its cache trips on */
+template <class H> static void setTreeFabricClock(UnifiedConfig& config, H& hierarchy) {
+    {
+        double fab_mhz = config.noc_fabric_clock_mhz;
+        if (!(fab_mhz > 0.0)) {
+            double f = 0.0;
+            for (int lv = 0; lv <= 2; ++lv) {
+                if (lv == 2 && config.hierarchy_bg_per_chip <= 1) continue;   // no bank groups
+                if (lv == 0 && config.htree_top_level != 6) continue;   // (1.12.247): an SRAM/NVM mat is inside its bank
+                f = std::max(f, hierarchy->levelClockGHz(lv));
+            }
+            fab_mhz = f * 1000.0;
+        }
+        config.noc_fabric_clock_khz = std::lround(fab_mhz * 1000.0);
+        if (config.noc_fabric_clock_khz < 1) config.noc_fabric_clock_khz = std::lround(deviceCycleClockMHz(config) * 1000.0);
+        const double net_ghz = static_cast<double>(config.noc_fabric_clock_khz) / 1.0e6;
+        for (int lv = 0; lv < 7; ++lv) {
+            config.htree_level_link_ns[lv] = hierarchy->levelLinkLatencyNs(lv);
+            const long lc = static_cast<long>(std::ceil(config.htree_level_link_ns[lv] * net_ghz - 1e-9));
+            config.htree_level_link_cycles[lv] = static_cast<int>(lc < 1 ? 1 : lc);
+        }
+        for (int lv = 0; lv < 7; ++lv) {
+            const int s = hierarchy->levelRouterStages(lv);
+            const double ratio = net_ghz > 0.0 ? net_ghz / hierarchy->levelClockGHz(lv) : 1.0;
+            long c = static_cast<long>(std::ceil(static_cast<double>(s) * ratio - 1e-9));
+            if (c < s) c = s;
+            config.htree_level_pipe_cycles[lv] = static_cast<int>(c);
+            config.htree_level_pipe_stages[lv] = s;
+            config.htree_level_clock_ghz[lv] = hierarchy->levelClockGHz(lv);
+        }
+    }
+}
+
+/* An analytical run moves cache lines and messages between its elements over the same tree a detailed run builds. The tree is
+ * written by the detailed run's own builder, from a copy of the configuration, so nothing else of this run changes; the
+ * simulator reads the way of each pair from the file (GarnetNetwork::loadTripTree). */
+template <class H> static void writeTripTree(const std::string& tech, UnifiedConfig& config, H& hierarchy) {
+    UnifiedConfig c = config;
+    c.noc_cycle_accurate = true; c.trip_tree_only = true;
+    const std::string path = "/tmp/pimid_trip_" + tech + "_pe" + std::to_string(c.num_pes) + "_" + std::to_string((long)getpid()) + ".topo";
+    registerGeneratedTopologyFile(path);
+    std::ostringstream quiet;
+    std::streambuf* const shown = std::cout.rdbuf(quiet.rdbuf());   // the builder's report belongs to a detailed run
+    setTreeFabricClock(c, hierarchy);
+    const bool ok = dramHTreeBuilder(tech, path, c);
+    std::cout.rdbuf(shown);
+    if (!ok) return;
+    config.trip_tree_file = path; config.trip_tree_clock_khz = c.noc_fabric_clock_khz;
 }
 
 /* (1.12.266): memory.write_buffer_entries in effect -- an SRAM/NVM element controller on the device's tree (its local bus or
@@ -10772,35 +10826,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                  * rounded up (at least one cycle per link and per stage). The stages and the bypass rule are
                  * the tier walk's (levelRouterStages), so the two models charge a link and a router the same
                  * time to within one fabric cycle. */
-                {
-                    double fab_mhz = config.noc_fabric_clock_mhz;
-                    if (!(fab_mhz > 0.0)) {
-                        double f = 0.0;
-                        for (int lv = 0; lv <= 2; ++lv) {
-                            if (lv == 2 && config.hierarchy_bg_per_chip <= 1) continue;   // no bank groups
-                            if (lv == 0 && config.htree_top_level != 6) continue;   // (1.12.247): an SRAM/NVM mat is inside its bank
-                            f = std::max(f, hierarchy->levelClockGHz(lv));
-                        }
-                        fab_mhz = f * 1000.0;
-                    }
-                    config.noc_fabric_clock_khz = std::lround(fab_mhz * 1000.0);
-                    if (config.noc_fabric_clock_khz < 1) config.noc_fabric_clock_khz = std::lround(deviceCycleClockMHz(config) * 1000.0);
-                    const double net_ghz = static_cast<double>(config.noc_fabric_clock_khz) / 1.0e6;
-                    for (int lv = 0; lv < 7; ++lv) {
-                        config.htree_level_link_ns[lv] = hierarchy->levelLinkLatencyNs(lv);
-                        const long lc = static_cast<long>(std::ceil(config.htree_level_link_ns[lv] * net_ghz - 1e-9));
-                        config.htree_level_link_cycles[lv] = static_cast<int>(lc < 1 ? 1 : lc);
-                    }
-                    for (int lv = 0; lv < 7; ++lv) {
-                        const int s = hierarchy->levelRouterStages(lv);
-                        const double ratio = net_ghz > 0.0 ? net_ghz / hierarchy->levelClockGHz(lv) : 1.0;
-                        long c = static_cast<long>(std::ceil(static_cast<double>(s) * ratio - 1e-9));
-                        if (c < s) c = s;
-                        config.htree_level_pipe_cycles[lv] = static_cast<int>(c);
-                        config.htree_level_pipe_stages[lv] = s;
-                        config.htree_level_clock_ghz[lv] = hierarchy->levelClockGHz(lv);
-                    }
-                }
+                setTreeFabricClock(config, hierarchy);
                 if (dramHTreeBuilder(tech, topo_path, config)) {
                     config.noc_topology = "CUSTOM";
                     config.noc_topology_file = topo_path; config.noc_topology_file_generated = true;
@@ -10898,6 +10924,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
             if (!detailed_dram && config.hierarchy_enabled && config.htree_branch_routers < 0 &&
                 (pimid::isDRAM(pimid::parseMemoryTechnology(tech)) || nvm_tree)) {
                 analyticalTreeCensus(tech, config);
+                if (!config.noc_cycle_accurate) writeTripTree(tech, config, hierarchy);
                 if (nvm_tree) { config.noc_topology = "H_TREE"; config.noc_link_latency = 1; }
                 /* 1.11.97: the SAME fabric description as the
                  * detailed path -- 2 VCs per vnet (1 UP + 1 DOWN, the tree
@@ -13464,6 +13491,10 @@ static void emitZSimNetworkBlock(std::ostream& out, const UnifiedConfig& config)
         }
         if (config.noc_cycle_accurate && li) out << "        levelInDepth = \"" << si.str() << "\";\n";
         if (config.noc_cycle_accurate && lo) out << "        levelOutDepth = \"" << so.str() << "\";\n";
+    }
+    if (!config.noc_cycle_accurate && !config.trip_tree_file.empty() && config.noc_topology == "H_TREE") {
+        out << "        tripTree = \"" << config.trip_tree_file << "\";\n";
+        out << "        tripTreeKHz = " << config.trip_tree_clock_khz << ";\n";
     }
     if (!config.noc_topology_file.empty()) {
         out << "        topologyFile = \"" << config.noc_topology_file << "\";\n";

@@ -641,6 +641,17 @@ With `noc.model: analytical` no network is replayed, but the banks of an SRAM or
 non-volatile memory are, for elements at banks (since 1.14.45): the same loop, charge and settlement, with
 each message arriving after the time the analytical model gives its path.
 
+**Trips between caches.** An element with caches pays one round trip over the
+in-memory network for each miss: to the shared second-level cache, and from
+there to the memory. Both networks price these trips once, at the start, on an
+idle network, so they never wait in a queue. On the default tree the trip adds
+the cycles of every router and link on the way, as built for this memory, and
+the cache line's length on the narrowest link. On the other topologies it
+counts one router more than the links between routers, and the line's length on
+the configured link width. Since 1.14.46 the analytical network charges the
+same trip as the detailed one. `[GarnetNetwork] cache trips: priced on the
+built die tree` in the log says that the tree is in use.
+
 The half is a chosen value. The wait is known only after the phase it was
 measured in, so a full charge is too high when the load falls, and a PE that
 reaches a barrier of the program late delays all the others, which nothing
