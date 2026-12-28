@@ -1437,6 +1437,8 @@ double InternalDRAMNetwork::getTransferLatencyNs(NetworkLevel level,
     double hops_charged = std::max(1.0, hops);
 
     double per_hop = static_cast<double>(per_hop_router + link.latency_cycles);
+    if (link.data_rate_GBs > 0.0)   // the level's data rate is its own number
+        return hops_charged * per_hop / f_ghz + static_cast<double>(data_bytes) / link.data_rate_GBs;
     double width = link.link_width_bits > 0 ? link.link_width_bits : 1;
     double serialization = std::ceil(static_cast<double>(data_bytes) * 8.0 / width);
     return (hops_charged * per_hop + serialization) / f_ghz;
@@ -2381,6 +2383,7 @@ void InternalDRAMNetwork::overrideLevelConfig(int level, int link_width_bits,
     auto& cfg = network_configs_[level];
     if (link_width_bits > 0)    cfg.link_width_bits = link_width_bits;
     if (frequency_ghz > 0)      cfg.frequency_GHz = frequency_ghz;
+    if (link_width_bits > 0 || frequency_ghz > 0) cfg.data_rate_GBs = 0.0;   // set by the run: width x frequency
     if (latency_cycles >= 0)    cfg.latency_cycles = latency_cycles;
 
     // Validate topology against node count at this level

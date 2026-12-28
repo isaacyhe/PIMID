@@ -960,8 +960,6 @@ void topoParse(const std::string& filename, TopoParsed& t)
     if (num_routers == 0) {
         throw std::runtime_error("Topology file missing 'routers' count");
     }
-    if (t.rate_line && t.linkrate_auto)   // (1.14.27)
-        topoFail(filename, t.rate_line, "a link's rate and 'linkrate auto' exclude each other (both say what a link moves per cycle)");
     for (const auto& br : t.bus_rules)
         if (t.rate_line && (br.second.calendar || br.second.path))
             topoFail(filename, t.rate_line, "a link's rate and a bus that books its bursts ahead (calendar, path) exclude each other (it books by the links' widths)");
@@ -1108,15 +1106,24 @@ TopologyBuilders::buildFromFile(const std::string& filename,
     const uint32_t data_flits = std::max(1u, s_depth.packet);   // path mode
     /* linkrate auto: a flit is as wide as the narrowest link of the file, for every message, so no link is faster than its
      * width; a wider one passes floor(width / flit) flits per tick. (`width` is the network's own figure, the widest level's
-     * in a DRAM network.) Without it a message is cut by the width of its source's own link. */
+     * in a DRAM network.) Without it a message is cut by the width of its source's own link. A link with a rate counts with
+     * the largest power of two not above it, and passes the flits its rate gives, paced to the fraction (NetworkLink). */
+    auto flitOf = [&](uint32_t w, double rate) -> uint32_t {
+        if (!(rate > 0)) return w > 0 ? w : width;
+        uint32_t p = 1; while (p < (1u << 30) && 2.0 * p <= rate) p *= 2;
+        return p;
+    };
     uint32_t flit_w = 0;
     if (t.linkrate_auto) {
         flit_w = UINT32_MAX;
-        for (const auto& e : ext_entries) flit_w = std::min(flit_w, e.width > 0 ? e.width : width);
-        for (const auto& e : int_entries) flit_w = std::min(flit_w, e.width > 0 ? e.width : width);
+        for (const auto& e : ext_entries) flit_w = std::min(flit_w, flitOf(e.width, e.rate));
+        for (const auto& e : int_entries) flit_w = std::min(flit_w, flitOf(e.width, e.rate));
         if (flit_w == 0 || flit_w == UINT32_MAX) flit_w = std::max(1u, width);
     }
-    auto linkRate = [&](uint32_t eff_w) -> uint32_t { return flit_w ? std::max(1u, eff_w / flit_w) : 1u; };
+    auto linkRate = [&](uint32_t eff_w, double rate = 0) -> uint32_t {
+        if (flit_w && rate > 0) return std::max(1u, (uint32_t)std::ceil(rate / flit_w - 1e-9));
+        return flit_w ? std::max(1u, eff_w / flit_w) : 1u;
+    };
     const uint32_t line_flits = flit_w ? (std::max(1u, s_depth.data_bits) + flit_w - 1) / flit_w : data_flits;
     auto wideMinDepth = [&](uint32_t k, Cycles L, Cycles Lc, Cycles p, uint32_t extra) -> uint32_t {
         const uint32_t rt = (uint32_t)(uint64_t(L) + uint64_t(Lc) + uint64_t(p) + 1 + extra);
@@ -1279,7 +1286,7 @@ TopologyBuilders::buildFromFile(const std::string& filename,
         for (auto& e : ext_entries) {
             Cycles  eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
             uint32_t eff_w  = (e.width   >  0) ? e.width           : width;
-            const uint32_t k = linkRate(eff_w);
+            const uint32_t k = linkRate(eff_w, e.rate);
             const Cycles cred = e.span ? Cycles(1) : eff_lat;   // (1.12.233)
             const int x_in = (e.router < num_routers) ? explicitIn(e.router) : 0;    // (1.12.233): explicit, by level
             const int x_out = (e.router < num_routers) ? explicitOut(e.router) : 0;
@@ -1330,7 +1337,7 @@ TopologyBuilders::buildFromFile(const std::string& filename,
         }
         Cycles  eff_lat = (e.latency >= 0) ? Cycles(e.latency) : link_latency;
         uint32_t eff_w  = (e.width   >  0) ? e.width           : width;
-        const uint32_t k = linkRate(eff_w);
+        const uint32_t k = linkRate(eff_w, e.rate);
         const Cycles cred = e.span ? Cycles(1) : eff_lat;   // (1.12.233)
         int x = (e.dst < num_routers) ? explicitIn(e.dst) : 0;       // (1.12.233): the receiver's level first,
         if (!x && e.src < num_routers) x = explicitOut(e.src);       // then the sender's

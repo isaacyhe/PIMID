@@ -71,8 +71,10 @@ std::cout << "HBM2 bank serialization: "
 **Datapath (`DRAMDatapathStages`)** -- width of each stage between the cell
 array and the package pins, every one carrying its own verification status
 and citation (`VerifiedValue`): `row_buffer_bits`, `gsa_datapath_bits`,
-`prefetch_datapath_bits`, `bank_serialization_bits` (the bank-level PIM
-bottleneck, and the one stage nobody publishes), `chip_io_bits`,
+`prefetch_datapath_bits`, `bank_serialization_bits` (the one stage nobody
+publishes; the power model's width of a bank's link, not the link's data
+rate, which follows the part's column timing: see
+[network.md](network.md)), `chip_io_bits`,
 `rank_databus_bits`, `channel_databus_bits`. Bank and bank-group bandwidth
 are computed, not stored: `getBankEffectiveBW()`,
 `getBankGroupEffectiveBW()`.

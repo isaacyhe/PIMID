@@ -101,6 +101,7 @@ struct InternalNetworkLink {
     int link_width_bits = 64;       // Link width (e.g., 8, 16, 32, 64 bits)
     double frequency_GHz = 1.0;     // Operating frequency
     double bandwidth_GBs = 8.0;     // Effective bandwidth
+    double data_rate_GBs = 0.0;     // what the link moves where that is not width x frequency (a bank: one column access per column spacing); 0 = width x frequency
     int latency_cycles = 2;         // Per-hop link latency (cycles)
 
     // Routing information
@@ -415,6 +416,8 @@ public:
      * real nanosecond figure. Base latency, FIFO depth, bridge count and the
      * router parameters are untouched -- they are not link properties. */
     void applySourcedLadder(const int width_bits[7], const double bandwidth_GBs[7]);
+    /* A level whose data rate is its own number: a transfer takes bytes / rate there; its fixed cycles keep the level's clock. */
+    void setLevelDataRate(int level, double rate_GBs) { if (level >= 0 && level < NUM_HIERARCHY_LEVELS) network_configs_[level].data_rate_GBs = rate_GBs; }
 
     /**
      * @brief Set the rank (L4) and channel (L5) node counts.

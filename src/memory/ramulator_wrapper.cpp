@@ -4145,14 +4145,16 @@ int RamulatorWrapper::getBankGroupPortBits() const {
             std::cerr << "[mem] NOTE: the bank-group port width is bank "
                          "serialization width x 2 -- an UNSOURCED multiplier, not "
                          "a JEDEC value; a bank group is not an interface boundary "
-                         "and no specification fixes its port width. It sets "
-                         "hierarchy level 2's link width and bandwidth."
+                         "and no specification fixes its port width. The power "
+                         "model uses it as hierarchy level 2's link width; the "
+                         "link's data rate follows the part's column timing."
                       << std::endl;
         else
             std::cerr << "[mem] NOTE: the bank-group port width is bank "
                          "serialization width x 2 (a bank group is not an interface "
-                         "boundary, and no specification fixes its port width). It sets "
-                         "hierarchy level 2's link width and bandwidth."
+                         "boundary, and no specification fixes its port width). The power "
+                         "model uses it as hierarchy level 2's link width; the "
+                         "link's data rate follows the part's column timing."
                       << std::endl;
     }
     if (dram_arch_) {

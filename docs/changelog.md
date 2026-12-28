@@ -6,6 +6,53 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.48 -- A DRAM bank's link moves data at the bank's own column rate
+
+**Default results change where processing elements sit at the banks (the default), bank groups or subarrays of a DRAM: very much on LPDDR5, GDDR6 and DDR3, less on DDR4 and DDR5, little on HBM.** Results with elements at chips, ranks and channels,
+with SRAM and with non-volatile memories do not change.
+- Corrected: the link of a bank moved 8 bits per transfer of the memory's data pins (HBM: its data path's width) and the link of a bank group twice that. No standard or data sheet gives these widths. The column timing of the part does give the rate: a bank
+  delivers one column access per column spacing inside a bank group (tCCD_L), and the banks of a group share one column path. Both links now move that rate, read from the timing the memory controller simulates:
+
+  | GB/s | DDR3-1600 | DDR4-2400 | DDR5-4800 | LPDDR5-6400 | GDDR6 14 Gb/s | HBM2 | HBM3 |
+  |---|---|---|---|---|---|---|---|
+  | a bank's link before | 0.8 | 1.2 | 2.4 | 0.8 | 1.75 | 9.6 | 25.6 |
+  | a bank group's link before | - | 2.4 | 4.8 | 1.6 | 3.5 | 19.2 | 51.2 |
+  | both now | 1.6 | 1.6 | 3.2 | 6.4 | 18.7 | 9.6 | 12.8 |
+
+- The rate also sets how fast an element's block transfers (scratchpad DMA, message engine) issue their lines, and the rate limit of the analytical network. So elements without caches change even when one runs alone.
+- Run time against 1.14.47, detailed network, small programs (gemv, triad, histogram and gemv with MPI), median (smallest to largest change):
+
+  | Elements at banks | DDR3 | DDR4 | DDR5 | LPDDR5 | GDDR6 | HBM2 | HBM3 |
+  |---|---|---|---|---|---|---|---|
+  | 4 to 32, without caches | -29 (-46 to -10) % | -11 (-19 to +17) % | -5 (-14 to +7) % | -59 (-85 to -25) % | -42 (-86 to -15) % | +1 (-3 to +10) % | +2 (-6 to +11) % |
+  | 4 to 32, in-order cores | -45 (-89 to -26) % | -12 (-19 to -11) % | -8 (-22 to -2) % | -67 (-92 to -52) % | -50 (-64 to -44) % | +1 (0 to +44) % | +2 (+1 to +6) % |
+  | one, without caches | -14 (-20 to -10) % | -3 (-5 to -2) % | 0 (-1 to +1) % | -28 (-43 to -21) % | -16 (-29 to -9) % | 0 | -2 (-3 to 0) % |
+
+  One in-order core alone: 0 to -1 %. Single runs of programs whose elements wait for each other scatter by up to 37 % with the element clock; over 11 clocks the +44 % above is +9 % and the +17 % is -11 %.
+- Several elements at bank groups: LPDDR5 -37 to -10 %, GDDR6 -28 to -7 %; DDR4 -3 to +16 %, DDR5 -2 to +10 %, HBM2 -2 to +7 % and HBM3 -5 to +8 %, slower where the bank group's link was too fast. At subarrays: LPDDR5 -51 to -9 %, DDR4 -11 to 0 %.
+- One bank read by other elements now delivers 80 to 89 % of its column rate (the header of each message takes 11 %): DDR3 1.42 GB/s (was 0.71), DDR4 1.42 (1.06), DDR5 2.84 (2.13), LPDDR5 5.4 (0.71), HBM2 7.9 (7.9), HBM3 10.3 (11.5); GDDR6 10.2
+  (1.55), where 24 elements do not ask for more.
+- Average power rises where runs get shorter: at banks by up to 210 % on LPDDR5 and 391 % on GDDR6. Energy of a run, median (smallest to largest change), 4 to 32 elements at banks without caches: LPDDR5 -20 (-55 to -7) %, GDDR6 -9 (-31 to 0) %,
+  DDR3 -3 (-10 to +15) %, DDR4 -3 (-8 to +7) %, DDR5 -2 (-6 to +3) %, HBM2 0 (-1 to +5) %, HBM3 +1 (-4 to +6) %. At bank groups the energy rises on DDR4 (without caches +2 %, in-order cores +11 %), DDR5 (+1 and +8 %), HBM2 (0 and +5 %) and
+  HBM3 (+1 and +4 %) and falls on LPDDR5 (-7 and -20 %) and GDDR6 (-3 and -12 %).
+- Standard set: 333 of 621 configurations change, all of them with elements at banks, bank groups or subarrays of a DRAM. Run time at banks: LPDDR5 -51 to -37 %, GDDR6 -39 to -22 %, DDR3 -23 to -17 %, DDR4 -14 to 0 % (-25 % where 512 elements keep the banks'
+  links busy), DDR5 -10 to -4 %, HBM2 within 0.3 %, HBM3 -6 to +5 %; at bank groups of DDR4 +2 to +7 %, at subarrays -9 to -2 %. Average power -4 to +13 % on DDR4, DDR5 and HBM, up to +27 % on DDR3, +50 % on GDDR6 and +72 % on LPDDR5.
+  Co-simulations of a host with such a device: -12 to +1 %. Logic area of elements without caches changes by -6 to +5 %, because the routers' buffers follow the links' rates.
+- Analytical runs (`noc.model: analytical`) change as well, with 4 to 32 elements at banks: DDR3 -89 to +14 %, DDR4 -14 to +3 %, DDR5 -25 to 0 %, LPDDR5 -89 to -1 %, GDDR6 -64 to -7 %, HBM2 -6 to +6 %, HBM3 -1 to +9 %; full-system runs with a DDR4 or
+  DDR5 device by -5 to +1.5 %.
+- A link's rate can now be a fraction of a bit per network clock, on every level. A network clock set by hand (`noc.fabric_clock_mhz`, 800 to 3200) moves a run at banks, median over six element clocks, by up to 1.5 % on DDR3 (before 11 %), 1 % on DDR4 (2 %),
+  8 % on LPDDR5 (11 %) and 11 % on GDDR6 (8 %), where a link moves at most `noc.flit_size_bits` per clock. On DDR5 it is 3 % (4 %) for gemv and 11 % (1 %) for the small histogram, a run of 8 pricing steps (see the known limits).
+- `noc.levels.bank` and `noc.levels.bank_group` (`link_width_bits`, `frequency_ghz`) still replace the rate of these links by width x clock. The spacing of block transfers keeps the column rate.
+- Known limits: the difference between the two networks at banks shrinks on LPDDR5 (37 to 24 % on average, 4 to 32 elements without caches) and GDDR6 (30 to 16 %) and grows on DDR4 (19 to 29 %) and DDR5 (21 to 27 %): without caches the analytical
+  network is too slow at banks, by 13 to 26 % at the median and up to 83 %. With in-order cores the two agree within 1 to 6 % on average. The power model still prices the links of banks and bank groups at the old widths.
+  Short runs depend more on the pricing step (`simulation.phase_length`, 10,000 cycles) than before. At banks, small programs without caches come out longer than with steps of 2,000 cycles: on average by 11 % on GDDR6, 8 % on LPDDR5, 4 % on DDR5, 3 % or
+  less on the others, at most 42 % (gemv with 32 elements on GDDR6; in 1.14.47 at most 10 %). With 8 to 9 times the data the difference is below 3 % on average, on DDR5 7 %. The average change against 1.14.47 is the same with both steps within 4 points for the
+  small programs (HBM3: 5) and within 2 points for the larger ones (DDR5: 6).
+  One element alone: reads outside block transfers are charged the average latency of their step, which the faster block transfers raise. A small gemv loses 2 to 3 % of its run time this way on DDR3, DDR4, DDR5 and LPDDR5, although the memory serves these
+  reads about as fast as before. This is not new.
+  The buffers of routers between a wide and a narrow link are still priced too large. One element alone at a bank group of DDR4 or DDR5 shows 2 to 8 % more power and up to 5 % more logic area at nearly the same run time.
+- Default results at banks, bank groups and subarrays are not comparable with those of earlier releases. The estimate is in all releases since 1.11.56.
+
 ## 1.14.47 -- Detailed network: every link of a DRAM's tree moves its own level's data rate
 
 **Default results change where processing elements sit at ranks or channels of a DRAM, very much, and less where they sit at the levels inside a chip.** Results with SRAM and non-volatile memories do not change. One element alone keeps its run time; its power changes a little.

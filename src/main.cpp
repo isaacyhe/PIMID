@@ -4763,6 +4763,7 @@ struct UnifiedConfig {
      * per-technology table. */
     std::array<int, 7>    sourced_ladder_w  = {0,0,0,0,0,0,0};
     std::array<double, 7> sourced_ladder_bw = {0,0,0,0,0,0,0};
+    std::array<double, 7> sourced_ladder_rate = {0,0,0,0,0,0,0};   // GB/s the level's link moves where that is not width x clock (a bank, a bank group: sourceColumnRates); 0 = sourced_ladder_bw
     bool sourced_ladder_valid = false;
     /* 1.11.63: which rungs of the adopted ladder
      * are NOT sourced -- bit i set = rung i came back with a non-positive
@@ -7615,6 +7616,35 @@ static int linkBitsPerNetClock(double width_bits, double level_ghz, double net_g
     if (level_ghz <= 0.0 || net_ghz <= 0.0) return (int)width_bits;
     return (int)std::max(1.0, std::floor(width_bits * level_ghz / net_ghz + 0.5));
 }
+/* What a bank's link moves: one column access (the part record's network.levels.bank.width_bits, burst length x data pins) per column
+ * spacing inside a bank group (tCCD_L; a part without bank groups: tCCD), the spacing read from the simulated standard of the part this run
+ * instantiates. The banks of a group share the group's column path, so the group's link moves the same. The two levels keep their width
+ * and clock: hop latencies, the fabric clock and the power model use those. */
+static void sourceColumnRates(UnifiedConfig& config, const std::string& tech) {
+    config.sourced_ladder_rate.fill(0.0);
+    if (!pimid::params::hasDramPartRecord(tech)) return;
+    const pimid::params::DramPartRecord& rec = pimid::params::dramPartRecord(tech);
+    const int bits = rec.network_levels[1].width_bits;
+    const std::string& lv = !rec.network_levels[2].ramulator_level.empty() ? rec.network_levels[2].ramulator_level : rec.network_levels[3].ramulator_level;
+    pimid::RamulatorWrapper rb("", tech);
+    applyDramKnobs(rb, config);
+    rb.setAnchorQuiet(true);
+    rb.initialize();
+    pimid::RamulatorWrapper::BusTimingCk bt;
+    if (bits > 0 && !lv.empty()) bt = rb.getBusTiming(lv, "", "", rec.network_read_command, rec.network_write_command, rec.network_burst_timing, "");
+    const double tck = bt.tck_ps > 0 ? bt.tck_ps / 1000.0 : 0.0;
+    if (!bt.valid || bt.gap[0][0] <= 0 || tck <= 0.0) {
+        std::cout << "    a bank's link keeps width x clock (" << config.sourced_ladder_bw[1] << " GB/s): the part record " << rec.file
+                  << " or its timing gives no column access and spacing\n";
+        return;
+    }
+    const double rate = bits / 8.0 / (bt.gap[0][0] * tck);
+    config.sourced_ladder_rate[1] = config.sourced_ladder_rate[2] = rate;
+    std::cout << "    a bank's and a bank group's link moves " << rate << " GB/s: one column access (" << bits << " bits) per " << bt.gap[0][0]
+              << " clocks of " << tck << " ns, the column spacing the memory controller keeps inside a bank group\n";
+}
+static double ladderRateGBs(const UnifiedConfig& c, int r) { return c.sourced_ladder_rate[r] > 0.0 ? c.sourced_ladder_rate[r] : c.sourced_ladder_bw[r]; }
+
 static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
                            DramTreeLayer L[4], int& N, bool emit) {
 
@@ -8240,27 +8270,39 @@ static bool dramHTreeBuilder(const std::string& tech,
      * three outer layers are one level each; the folded inner layer L0 stands for several levels at the rate of the
      * slowest, so a level inside it takes its own rung of the ladder. bits = the width the power model prices there
      * (the fallback without a ladder). */
-    auto served = [&](int lv, int bits) -> int {
+    /* A level's rate can be no whole number of bits per network clock (a bank's column rate on some parts, any level with a fabric clock
+     * set by hand); the file then gives the link's rate. One flit per clock on every link, and buses that book ahead, take the nearest whole number. */
+    const bool fractions = config.noc_link_flits_per_cycle == "auto" && config.noc_det_bus_lane_state != "calendar" && config.noc_det_bus_lane_state != "path";
+    auto perClock = [&](double width_bits, double level_ghz) -> double {
+        const double n = linkBitsPerNetClock(width_bits, level_ghz, DEV_GHZ);
+        if (!fractions || width_bits < 1.0 || level_ghz <= 0.0) return n;
+        const double b = width_bits * level_ghz / DEV_GHZ;
+        return std::fabs(b - n) < 2.5e-3 * b ? n : b;   // the standards round a clock period to 1 ps (0.16 % on DDR5)
+    };
+    auto served = [&](int lv, double bits) -> double {
         if (config.noc_fabric_clock_khz <= 0 || lv < 0) return bits;
+        if (lv < 6 && config.sourced_ladder_valid && config.sourced_ladder_rate[lv] > 0.0 && config.network_level_overrides[lv].link_width_bits <= 0 &&
+            config.network_level_overrides[lv].frequency_ghz <= 0.0)
+            return perClock(8.0, config.sourced_ladder_rate[lv]);   // GB/s = 8 bits x GHz
         const int li = pimid_htree::layerForLevel(lv, chanL_e);
         if (li == 0 && lv < 6 && config.sourced_ladder_valid && config.sourced_ladder_w[lv] > 0 && config.sourced_ladder_bw[lv] > 0.0) {
             double wb = config.sourced_ladder_w[lv], ghz = config.sourced_ladder_bw[lv] * 8.0 / wb;
             const auto& ov = config.network_level_overrides[lv];
             if (ov.link_width_bits > 0) wb = ov.link_width_bits;
             if (ov.frequency_ghz > 0.0) ghz = ov.frequency_ghz;
-            return linkBitsPerNetClock(wb, ghz, DEV_GHZ);
+            return perClock(wb, ghz);
         }
-        if (li >= 0 && li < 4 && config.sourced_ladder_valid) return linkBitsPerNetClock(L[li].width_bits, L[li].freq_ghz, DEV_GHZ);
+        if (li >= 0 && li < 4 && config.sourced_ladder_valid) return perClock(L[li].width_bits, L[li].freq_ghz);
         return (bits <= 0) ? bits : linkBitsPerNetClock(bits, (li >= 0 && li < 4) ? L[li].freq_ghz : 0.0, DEV_GHZ);
     };
     int levelW[7] = {0, 0, 0, 0, 0, 0, 0};   // (1.14.21): the part record's (or the run's) width of each level's links, clamped at the flit; filled below
     auto segLine = [&](int q) {
         const int lv = lvOf(q);
-        int bits = (lv >= 0 && lv <= 6) ? served(lv, treeLevelLinkWidthBits(config, lv, 0)) : 0;
+        double bits = (lv >= 0 && lv <= 6) ? served(lv, treeLevelLinkWidthBits(config, lv, 0)) : 0;
         if (lv >= 0 && lv <= 6 && levelW[lv] > 0) bits = levelW[lv];   // (1.14.21): a folded level's link is served at the width of its level too
         const int die = (q < (int)tree.stackDie.size()) ? tree.stackDie[(size_t)q] : 0;
         std::ostringstream o;
-        o << lv << " " << std::max(0, bits) << " " << std::max(0, die) << " " << lvOf(fold.parent[(size_t)q]);
+        o << lv << " " << std::max(0.0, bits) << " " << std::max(0, die) << " " << lvOf(fold.parent[(size_t)q]);
         return o.str();
     };
     /* (1.14.21): the links on a shared bus (its up-link, its children's up-links, the endpoints hung on it) carry a data
@@ -8284,7 +8326,7 @@ static bool dramHTreeBuilder(const std::string& tech,
         auto it = tree.frontsLevel.find(ep);
         return (it != tree.frontsLevel.end()) ? it->second : -1;
     };
-    auto busLinkW = [&](int ra, int rb, int w, int epLv = -1) -> int {
+    auto busLinkW = [&](int ra, int rb, double w, int epLv = -1) -> double {
         const int la = (ra >= 0) ? lvOf(ra) : -1, lb = (rb >= 0) ? lvOf(rb) : -1;
         if (la >= 0 && la <= 6 && busW[la] > 0) return busW[la];
         if (lb >= 0 && lb <= 6 && busW[lb] > 0) return busW[lb];
@@ -8296,12 +8338,14 @@ static bool dramHTreeBuilder(const std::string& tech,
      * links it stands in for. An element's own link is the port of its unit; the inner layer L0 stood here at every
      * placement, so a rank's or a channel's whole traffic passed the rate of one bank (the banks' own speed is the
      * replayed controller's). An in-die grid's links (li < 0) keep theirs. */
-    auto linkW = [&](int lv, int w, int li, const std::vector<int>& via) -> int {
+    auto linkW = [&](int lv, int w, int li, const std::vector<int>& via) -> double {
         if (li < 0 || !config.sourced_ladder_valid) return w;
-        int m = served(lv, w);
+        double m = served(lv, w);
         for (int q : via) m = std::min(m, served(lvOf(q), m));
-        return std::max(1, std::min(m, config.noc_flit_size_bits_cfg));
+        return std::max(1.0, std::min(m, (double)config.noc_flit_size_bits_cfg));
     };
+    auto whole = [](double w) { return (long)std::ceil(w); };   // a link's width; its rate, where that is a fraction, goes to the end of its line
+    auto rateTag = [](double w) { std::ostringstream o; if (w != std::floor(w)) o << " rate " << w; return o.str(); };
     const std::vector<int> noVia;
     if (config.sourced_ladder_valid) {
         f << "# bits per network clock of the link above each level (0..5):";
@@ -8340,9 +8384,9 @@ static bool dramHTreeBuilder(const std::string& tech,
         if (nid(e.b) < 0) continue;   // its up-link is part of the link written for the node below it
         const Span sp = spanUp(e.a, e.lat);
         const char* tag = sp.via.empty() ? "" : " span";
-        const int lw = busLinkW(sp.top, e.b, linkW(lvOf(e.b), e.w, e.li, sp.via));   // (1.14.21)
-        f << "int " << nid(sp.top) << " " << nid(e.b) << " 1 " << sp.lat << " " << lw << tag << "\n";
-        f << "int " << nid(e.b) << " " << nid(sp.top) << " 1 " << sp.lat << " " << lw << tag << "\n";
+        const double lw = busLinkW(sp.top, e.b, linkW(lvOf(e.b), e.w, e.li, sp.via));   // (1.14.21)
+        f << "int " << nid(sp.top) << " " << nid(e.b) << " 1 " << sp.lat << " " << whole(lw) << tag << rateTag(lw) << "\n";
+        f << "int " << nid(e.b) << " " << nid(sp.top) << " 1 " << sp.lat << " " << whole(lw) << tag << rateTag(lw) << "\n";
         for (int q : sp.via) segs << "lseg r " << nid(e.b) << " " << segLine(q) << "\n";
     }
     for (auto& e : tree.gridLinks) {   // 1.11.103: the in-die fabric's node links (a CROSSBAR's hub spokes)
@@ -8350,9 +8394,13 @@ static bool dramHTreeBuilder(const std::string& tech,
         f << "int " << nid(e.b) << " " << nid(e.a) << " 1 " << e.lat << " " << e.w << "\n";
     }
     for (auto& e : tree.extLinks) {
-        if (nid(e.b) >= 0) { f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << busLinkW(e.b, -1, linkW(epLevel(e.a), e.w, e.li, noVia), epLevel(e.a)) << "\n"; continue; }
+        if (nid(e.b) >= 0) {
+            const double w = busLinkW(e.b, -1, linkW(epLevel(e.a), e.w, e.li, noVia), epLevel(e.a));
+            f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << whole(w) << rateTag(w) << "\n"; continue;
+        }
         const Span sp = spanUp(e.b, e.lat);
-        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << busLinkW(sp.top, -1, linkW(epLevel(e.a), e.w, e.li, sp.via), epLevel(e.a)) << " span\n";
+        const double w = busLinkW(sp.top, -1, linkW(epLevel(e.a), e.w, e.li, sp.via), epLevel(e.a));
+        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << whole(w) << " span" << rateTag(w) << "\n";
         for (int q : sp.via) segs << "lseg e " << e.a << " " << segLine(q) << "\n";
     }
     /* 1.11.92 (F4/F3): the level and kind of every router built, so the
@@ -8401,11 +8449,11 @@ static bool dramHTreeBuilder(const std::string& tech,
             if (nid(r) < 0) continue;
             int lv = lvOf(r);
             if (lv < 0 || lv > 6) continue;
-            int w = served(lv, treeLevelLinkWidthBits(config, lv, 0));
+            double w = served(lv, treeLevelLinkWidthBits(config, lv, 0));
             if (config.bus_on || config.bus_widths_on) w = busLinkW(r, fold.parent[(size_t)r], w);   // (1.14.21): a link on a bus carries the burst in its time; a level its record's width
             if (w > 0) {
                 f << "rlinkw " << nid(r) << " " << w << "\n";
-                if (rlN[lv]++ == 0) rlMin[lv] = rlMax[lv] = w; else { rlMin[lv] = std::min(rlMin[lv], w); rlMax[lv] = std::max(rlMax[lv], w); }
+                const int iw = (int)w; if (rlN[lv]++ == 0) rlMin[lv] = rlMax[lv] = iw; else { rlMin[lv] = std::min(rlMin[lv], iw); rlMax[lv] = std::max(rlMax[lv], iw); }
             }
         }
         if (config.bus_on || config.bus_widths_on) {   // (1.14.21): the widths the up-links of each level are served at (the busiest-link floor and the topology's links)
@@ -9887,6 +9935,8 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                 config.sourced_ladder_bw[li] = bw[li];
             }
             config.sourced_ladder_valid = true;
+            sourceColumnRates(config, tech);
+            for (int li = 0; li < 7; ++li) hierarchy->setLevelDataRate(li, config.sourced_ladder_rate[li]);
             /* 1.11.57: the REAL node counts at the rank
              * and channel tiers. InternalDRAMNetwork assumed 2 and 2 for L4
              * and L5 -- the hop-count input for those levels -- in the same
@@ -9933,6 +9983,8 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                       << "    L2 (bank group) is not sourced: it is"
                          " L1 x 2, an interleaving assumption. The other six"
                          " rungs come from the architecture object.\n";
+            if (config.sourced_ladder_rate[1] > 0.0)
+                std::cout << "    (L1 and L2 above are the widths and clocks the power model and the fixed latencies use; what their links move is the column rate)\n";
             /* 1.11.63: and if any rung came back empty, name it.
              * The line above states the ONE rung known to be an assertion;
              * without this, a rung the architecture object failed to supply
@@ -12306,9 +12358,9 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             const int rung = config.pe_hierarchy_level;
             if (config.sourced_ladder_valid && rung >= 0 && rung <= 6 && config.sourced_ladder_bw[rung] > 0.0 &&
                 !(config.sourced_ladder_placeholder_mask & (1 << rung)))
-                tier_mbs = static_cast<int>(std::llround(config.sourced_ladder_bw[rung] * 1000.0));
+                tier_mbs = static_cast<int>(std::llround(ladderRateGBs(config, rung) * 1000.0));
             out << "        tierBandwidthMBs = " << tier_mbs << ";\n";
-            if (tier_mbs > 0) std::cout << "  [pe-mi] placement tier bandwidth " << tier_mbs << " MB/s (sourced ladder rung " << rung << ": width x clock)" << std::endl;
+            if (tier_mbs > 0) std::cout << "  [pe-mi] placement tier bandwidth " << tier_mbs << " MB/s (sourced ladder rung " << rung << (config.sourced_ladder_rate[rung] > 0.0 ? ": one column access per column spacing)" : ": width x clock)") << std::endl;
         }
 
         // Emit per-group overrides

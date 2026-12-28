@@ -308,7 +308,7 @@ private:
      * service slot of its own in segBusy_ (rebased with edgeBusy_), so the
      * per-level link counts, the link service and the die crossings are those
      * of the links the tree describes. */
-    struct LinkSeg { int lv; uint32_t bits; int die; int plv; uint32_t slot; };
+    struct LinkSeg { int lv; double bits; int die; int plv; uint32_t slot; };
     std::vector<std::vector<LinkSeg>> segOfRouter_, segOfEp_;
     std::vector<uint64_t> segBusy_;
     uint32_t segCount_ = 0;
@@ -332,7 +332,10 @@ private:
      * The link serves one flit of this width per network cycle, both directions together: the capacity the
      * reported link duty is measured against. edgeBusy_[r] is the cycles of service the packets counted so far
      * have put on the up-link of router r (rebased at roi_begin with the other counters). */
-    std::vector<uint32_t> routerUpBits_;
+    std::vector<double> routerUpBits_;   // bits per network cycle; a fraction where the link's rate is one
+    /* The service counters (edgeBusy_, segBusy_, their directions, an epoch's edge and seg loads) count 1/svcUnit_ cycles: 1, or 1024
+     * where a link of the file has a fractional rate. */
+    uint64_t svcUnit_ = 1;
     std::atomic<uint64_t> roiEndCycle_{UINT64_MAX};   // (1.12.171): UINT64_MAX = no window end yet
     std::vector<uint64_t> edgeBusy_;
     /* (1.14.27) the same per direction (0 up, 1 down): the network gives each direction of a link its own channel, so a link's service time is the larger of
@@ -1631,7 +1634,7 @@ private:
             uint64_t m = 0;
             for (uint64_t v : lateL.edge) m = std::max(m, v);
             for (uint64_t v : lateL.seg) m = std::max(m, v);
-            loadBacklog_ += (double)fabToDev_(m);
+            loadBacklog_ += (double)fabToDev_(m / svcUnit_);
             lateBatches_++;
         }
         futex_unlock(&epochLock_);
@@ -1650,6 +1653,7 @@ private:
             const EpochLoad& L = it->second;
             for (uint64_t v : L.edge) mEdge = std::max(mEdge, v);
             for (uint64_t v : L.seg) mSeg = std::max(mSeg, v);
+            mEdge /= svcUnit_; mSeg /= svcUnit_;
             for (uint64_t v : L.bus) mBus = std::max(mBus, v);
             const uint64_t m = fabToDev_(std::max(mEdge, std::max(mSeg, mBus)));   // the counters count network cycles
             u = (double)m / T;
@@ -3043,11 +3047,11 @@ public:
         uint64_t m = 0;
         if (dirFloor_()) {   // (1.14.27): see edgeDirBusy_
             for (int d = 0; d < 2; d++) { for (uint64_t v : edgeDirBusy_[d]) m = std::max(m, v); for (uint64_t v : segDirBusy_[d]) m = std::max(m, v); }
-            return m;
+            return m / svcUnit_;
         }
         for (uint64_t v : edgeBusy_) m = std::max(m, v);
         for (uint64_t v : segBusy_) m = std::max(m, v);   // (1.12.231)
-        return m;
+        return m / svcUnit_;
     }
     /* (1.12.171): the same, with the records still waiting for their drain (read only, nothing is counted): the
      * floor the run time takes when it closes, before the last phase is drained; in device cycles. */
@@ -3070,11 +3074,11 @@ public:
         uint64_t m = 0;
         if (dirFloor_()) {   // (1.14.27): see edgeDirBusy_
             for (int d = 0; d < 2; d++) { for (uint64_t v : db[d]) m = std::max(m, v); for (uint64_t v : ds[d]) m = std::max(m, v); }
-            return fabToDev_(m);
+            return fabToDev_(m / svcUnit_);
         }
         for (uint64_t v : busy) m = std::max(m, v);
         for (uint64_t v : sbusy) m = std::max(m, v);   // (1.12.231)
-        return fabToDev_(m);   // (1.12.236): network cycles to the device cycles the run time is counted in
+        return fabToDev_(m / svcUnit_);   // (1.12.236): network cycles to the device cycles the run time is counted in
     }
 
     /* 1.11.90: drop the pre-ROI traffic. The network is driven by the memory
@@ -3552,9 +3556,9 @@ public:
         info("  Total hops: %lu (router-to-router links per packet; the latency input)",
              stats_.total_hops);
         for (const auto& kv : edgeDir_)   // debug only
-            info("[linkdir] router %u level %d width %u bits: up %lu cycles %lu flits %lu packets, down %lu cycles %lu flits %lu packets", kv.first,
-                 kv.first < routerLevel_.size() ? routerLevel_[kv.first] : -1, routerUpBits_[kv.first], (unsigned long)kv.second.c[0], (unsigned long)kv.second.f[0],
-                 (unsigned long)kv.second.n[0], (unsigned long)kv.second.c[1], (unsigned long)kv.second.f[1], (unsigned long)kv.second.n[1]);
+            info("[linkdir] router %u level %d width %g bits: up %lu cycles %lu flits %lu packets, down %lu cycles %lu flits %lu packets", kv.first,
+                 kv.first < routerLevel_.size() ? routerLevel_[kv.first] : -1, routerUpBits_[kv.first], (unsigned long)(kv.second.c[0] / svcUnit_), (unsigned long)kv.second.f[0],
+                 (unsigned long)kv.second.n[0], (unsigned long)(kv.second.c[1] / svcUnit_), (unsigned long)kv.second.f[1], (unsigned long)kv.second.n[1]);
         if (!routerUpBits_.empty())
             info("  Busiest tree link: %lu cycle(s) of service in the ROI (each link serves one flit of its width per cycle, both directions together)",
                  (unsigned long)linkBusyMaxCycles());
@@ -4221,18 +4225,18 @@ private:
         return true;
     }
 
-    /* (1.12.171): cycles a packet occupies the up-link of router `child`: ceil(message bits / link width). */
+    /* (1.12.171): cycles a packet occupies the up-link of router `child`: ceil(message bits / link width), in 1/svcUnit_ cycles; a link
+     * whose rate is a fraction passes the message's flits at that rate, without a rounding per message. */
     uint64_t linkServiceCycles_(uint32_t child, bool ctrl) const {
-        const uint32_t w = child < routerUpBits_.size() ? routerUpBits_[child] : 0;
-        if (w == 0) return 0;
-        const uint32_t b = ctrl ? stats_.control_msg_bits : stats_.data_msg_bits;
-        return std::max<uint64_t>(1, (b + w - 1) / w);
+        return segServiceCycles_(child < routerUpBits_.size() ? routerUpBits_[child] : 0.0, ctrl);
     }
     /* (1.12.231): cycles a packet occupies a replaced link of `bits` width. */
-    uint64_t segServiceCycles_(uint32_t bits, bool ctrl) const {
-        if (bits == 0) return 0;
+    uint64_t segServiceCycles_(double bits, bool ctrl) const {
+        if (!(bits > 0)) return 0;
         const uint32_t b = ctrl ? stats_.control_msg_bits : stats_.data_msg_bits;
-        return std::max<uint64_t>(1, (b + bits - 1) / bits);
+        if (bits == std::floor(bits)) { const uint64_t w = (uint64_t)bits; return svcUnit_ * std::max<uint64_t>(1, (b + w - 1) / w); }
+        const uint32_t f = cutFlitBits_ > 0 ? cutFlitBits_ : 1;
+        return std::max<uint64_t>(1, (uint64_t)std::llround((double)((b + f - 1) / f * f) / bits * (double)svcUnit_));
     }
     const std::vector<LinkSeg>* segsOf_(const std::vector<std::vector<LinkSeg>>& v, uint32_t id) const {
         return (id < v.size() && !v[id].empty()) ? &v[id] : nullptr;
@@ -4690,10 +4694,11 @@ private:
                 if (epWidth_.size() <= ep) epWidth_.resize(ep + 1, 0);
                 epWidth_[ep] = w;
             } else if (token == "rlinkw") {
-                uint32_t r = 0, bits = 0;
+                uint32_t r = 0; double bits = 0;
                 iss >> r >> bits;
                 if (routerUpBits_.size() <= r) routerUpBits_.resize(r + 1, 0);
                 routerUpBits_[r] = bits;
+                if (bits != std::floor(bits)) svcUnit_ = 1024;
             } else if (token == "rdie") {
                 /* 1.12.18 (TSV layout): "rdie <router> <core die>", the stack
                  * die main.cpp placed a chip-slot router on. */
@@ -4729,6 +4734,7 @@ private:
                 std::string kind; uint32_t id = 0; LinkSeg g{ -1, 0, 0, -1, 0 };
                 if (iss >> kind >> id >> g.lv >> g.bits >> g.die >> g.plv && (kind == "r" || kind == "e")) {
                     g.slot = segCount_++;
+                    if (g.bits != std::floor(g.bits)) svcUnit_ = 1024;
                     auto& v = (kind == "r") ? segOfRouter_ : segOfEp_;
                     if (v.size() <= id) v.resize(id + 1);
                     v[id].push_back(g);
@@ -4790,9 +4796,10 @@ private:
 
     // -- The built die tree of an analytical run ----------------
 
-    struct TripEdge { uint32_t to, lat, bits; };
+    struct TripEdge { uint32_t to, lat; double bits; };
     struct TripTree {
-        std::vector<uint32_t> epRouter, epLat, epBits;   // each end's router, its link's cycles and width
+        std::vector<uint32_t> epRouter, epLat;           // each end's router and its link's cycles
+        std::vector<double> epBits;                      // and the bits it moves per cycle
         std::vector<std::vector<TripEdge>> adj;          // router-to-router links
         std::vector<int> level; std::map<int, uint32_t> stage;   // a router's level; cycles of a router at a level (absent: 1)
         uint64_t num = 0, den = 1;                       // tree clock / device clock, in kHz
@@ -4811,14 +4818,14 @@ private:
         for (size_t i = 0; i < q.size() && from[b] < 0; i++)
             for (const TripEdge& e : t.adj[q[i]]) if (from[e.to] < 0) { from[e.to] = (int)q[i]; by[e.to] = &e; q.push_back(e.to); }
         if (from[b] < 0) return 0;
-        uint32_t narrow = std::min(t.epBits[src], t.epBits[dst]);
+        double narrow = std::min(t.epBits[src], t.epBits[dst]);
         uint64_t c = injectionLatency_ + (uint64_t)t.epLat[src] + t.epLat[dst];
         for (uint32_t r = b;; r = (uint32_t)from[r]) {
             auto s = t.stage.find(t.level[r]); c += s != t.stage.end() ? s->second : 1u;
             if (r == a) break;
             c += by[r]->lat; narrow = std::min(narrow, by[r]->bits);
         }
-        c += ((uint64_t)stats_.data_msg_bits + narrow - 1) / narrow;
+        c += (uint64_t)std::ceil(stats_.data_msg_bits / narrow - 1e-9);
         return (uint32_t)((c * t.den + t.num - 1) / t.num);
     }
 
@@ -4827,7 +4834,9 @@ public:
         std::ifstream f(path);
         if (!f.is_open() || treeKHz == 0 || devKHz == 0) { warn("[GarnetNetwork] cannot read the die tree %s: cache trips are priced on a binary tree", path); return; }
         TripTree t; std::string line; bool bad = false;
-        auto width = [this](uint32_t w) { return w > 0 ? w : flitSizeBits_; };
+        auto width = [this, &line](uint32_t w) {   // the bits a link moves per cycle: its rate, or its width
+            const size_t k = line.find(" rate "); const double r = k == std::string::npos ? 0.0 : std::atof(line.c_str() + k + 6);
+            return r > 0.0 ? r : (double)(w > 0 ? w : flitSizeBits_); };
         while (std::getline(f, line)) {
             std::istringstream is(line.substr(0, line.find('#'))); std::string k; if (!(is >> k)) continue;
             if (k == "routers") { size_t n = 0; is >> n; t.adj.resize(n); t.level.resize(n, -1); }

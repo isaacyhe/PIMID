@@ -93,10 +93,17 @@ credit-based flow control, deadlock-free routing.
 - **Each link moves its own level's data rate.** On the tree of a DRAM the
   link above a subarray, bank, bank group, chip, rank or channel moves
   width x data rate of that level: per network clock that is
-  width x level clock / fabric clock bits, at most `noc.flit_size_bits`. For
-  DDR4-2400 (fabric clock 1.2 GHz) a bank's link moves 8 bits per clock, a
-  bank group's and a chip's 16, a rank's and a channel's 128 (64 pins, two
-  transfers per clock). An element's own link is the port of the unit it sits
+  width x level clock / fabric clock bits, at most `noc.flit_size_bits`. A
+  bank's link moves one column access (burst length x data pins) per column
+  spacing inside a bank group (tCCD_L; DDR3: tCCD), the spacing the memory
+  controller keeps, read from the simulated standard's timing; a bank group's
+  link moves the same, because its banks share one column path. In GB/s:
+  DDR3-1600 1.6, DDR4-2400 1.6, DDR5-4800 3.2, LPDDR5-6400 6.4, GDDR6 at
+  14 Gb/s 18.7, HBM2 9.6, HBM3 12.8. For DDR4-2400 (fabric clock 1.2 GHz)
+  that is 10.67 bits per clock; a chip's link moves 16, a rank's and a
+  channel's 128 (64 pins, two transfers per clock). The run prints the rate;
+  `noc.levels.bank` and `noc.levels.bank_group` (`link_width_bits`,
+  `frequency_ghz`) replace it by width x clock. An element's own link is the port of the unit it sits
   at, so an element at a rank reads at the rank's rate; how fast the banks
   deliver is the memory controller's part. A link that stands in for several
   levels moves the rate of the slowest. The topology file lists the rates in a
@@ -594,7 +601,7 @@ releases ignored the file in these cases and ran another network.
 | `endpoints <M>` | count | The endpoints (network interfaces), ids `0 .. M-1`. Absent: one per router. |
 | `ext <ep> <router> [latency] [width] [span]` | latency cycles (`-1` or absent: `noc.link_latency`), width bits (`0` or absent: `noc.flit_size_bits`), `span` as for `int` | Endpoint `ep`'s link to its router. The endpoint cuts a message into flits of this width. |
 | `int <src> <dst> [weight] [latency] [width] [span]` | weight (default 1, the routing cost), latency, width as for `ext`; `span`: the link stands in for nodes that are not routers (written by the DRAM-tree writer, after the latency and width) | One direction of a router-to-router link; give both directions for a two-way link. The link carries one flit per cycle, or `floor(width / flit width)` with `linkrate auto`, and returns credits over its own latency; a `span` link returns them in one cycle. |
-| `... rate <bits>` | bits per network cycle, a decimal number above 0, as the last field of an `ext` line (both directions) or an `int` line | The link moves this many bits per cycle: a flit of F bits holds it for F / rate cycles (the fraction carries over to the next flit) and arrives after that time plus the link's latency. Detailed network only. Refused together with `linkrate auto` or with a bus that books its bursts ahead (`noc.det_bus_lane_state`). A line without it: one flit per cycle. |
+| `... rate <bits>` | bits per network cycle, a decimal number above 0, as the last field of an `ext` line (both directions) or an `int` line | The link moves this many bits per cycle: a flit of F bits holds it for F / rate cycles (the fraction carries over to the next flit) and arrives after that time plus the link's latency. Detailed network only. With `linkrate auto` the link counts with the largest power of two not above its rate when the flit width is chosen, and passes as many flits per cycle as its rate gives, to the fraction. Refused together with a bus that books its bursts ahead (`noc.det_bus_lane_state`). A line without it: one flit per cycle, or what `linkrate auto` gives. The DRAM-tree writer uses it for a bank's and a bank group's links where their rate is no whole number of bits per cycle. |
 | `linkrate <auto or 1>` | `1` when the line is absent | `auto`: a flit is as wide as the file's narrowest link, and a link passes `floor(width / flit width)` flits per cycle. `1`: every link passes one flit per cycle whatever its width. Written by the DRAM-tree writer from `noc.link_flits_per_cycle` (`auto` by default since 1.14.32); a file of your own keeps `1` unless it has the line. |
 | `buffers rtt` | - | Every link's receiving buffer per virtual channel holds the link's credit round trip (link latency + the receiving router's pipeline stages + credit latency + 1), so an uncontended link carries its full rate. Written by the DRAM-tree writer unless `noc.buffers_per_vc` is given. A file without it follows the network's rule all the same ([Buffer depth](#buffer-depth)). |
 | `rlevel <router> <level> [branch]` | level `0` subarray, `1` bank, `2` bank group, `3` chip, `4` rank, `5` channel, `6` system; branch `1` = two or more router children | The hierarchy level of a router: what `pipe` lines and the per-level traffic counts are keyed by. |
