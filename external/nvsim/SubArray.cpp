@@ -90,6 +90,12 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 			initialized = true;
 			return;
 		}
+		if (cell->ferroLinesMax > 0 && (numRow < cell->ferroLinesMin || numRow > cell->ferroLinesMax
+				|| numColumn < cell->ferroLinesMin || numColumn > cell->ferroLinesMax)) {	/* PIMID (1.14.43): FeRAM: outside the published array sizes */
+			invalid = true;
+			initialized = true;
+			return;
+		}
 	}
 
 	if (cell->memCellType == SLCNAND) {
@@ -207,6 +213,7 @@ void SubArray::Initialize(long long _numRow, long long _numColumn, bool _multipl
 
 	if (cell->memCellType == DRAM || cell->memCellType == eDRAM) {
 		senseVoltage = tech->vdd / 2 * cell->capDRAMCell / (cell->capDRAMCell + capBitline);
+		if (cell->ferroLinesMax > 0) senseVoltage = cell->minSenseVoltage;	/* PIMID (1.14.43): the published array is sensed at this voltage at all sizes allowed above */
 		if (senseVoltage < cell->minSenseVoltage) {		/* Bitline is too long */
 			invalid = true;
 			initialized = true;
@@ -601,6 +608,14 @@ void SubArray::CalculateLatency(double _rampInput) {
 					+ senseAmpMuxLev1.readLatency + senseAmpMuxLev2.readLatency;
 			/* assume symmetric read/write for DRAM/eDRAM bitline delay */
 			writeLatency = readLatency;
+			/* PIMID (1.14.43): FeRAM: the published array's times in place of bit line and sense amplifier. The write-back that ends a read is not part of
+			 * the latency: the caller keeps the bank busy for it. A write of a part of the open row reads the row first, since the others are erased too. */
+			if (cell->ferroLinesMax > 0) {
+				const double data = cell->ferroDataShare * cell->ferroCycle(numRow, numColumn);
+				bitlineDelay = data;
+				readLatency = decoderLatency + data + senseAmpMuxLev1.readLatency + senseAmpMuxLev2.readLatency;
+				writeLatency = decoderLatency + cell->ferroWriteTime[0] + cell->ferroWriteTime[1] * numColumn + ((muxOutputLev1 * muxOutputLev2 > 1) ? data : 0);
+			}
 		} else if (cell->memCellType == MRAM || cell->memCellType == PCRAM || cell->memCellType == memristor || cell->memCellType == FBRAM) {
 			double bitlineRamp = 0;
 			if (cell->readMode == false) {	/* current-sensing */
@@ -788,6 +803,11 @@ void SubArray::CalculatePower() {
 			double writeVoltage = cell->resetVoltage;	/* should also equal to setVoltage, for DRAM, it is Vdd */
 			writeDynamicEnergy = (capBitline + bitlineMux.capForPreviousPowerCalculation) * writeVoltage * writeVoltage * numColumn;
 			leakage = readDynamicEnergy / DRAM_REFRESH_PERIOD * numRow;
+			if (cell->ferroLinesMax > 0) {	/* PIMID (1.14.43): FeRAM: the published energies, for every cell of the open row; no refresh */
+				readDynamicEnergy = (cell->ferroReadEnergy[0] + cell->ferroReadEnergy[1] * numRow) * numColumn;
+				writeDynamicEnergy = (cell->ferroWriteEnergy[0] + cell->ferroWriteEnergy[1] * numRow) * numColumn + ((muxOutputLev1 * muxOutputLev2 > 1) ? readDynamicEnergy : 0);
+				leakage = 0;
+			}
 		} else if (cell->memCellType == MRAM || cell->memCellType == PCRAM || cell->memCellType == memristor || cell->memCellType == FBRAM) {
 			if (cell->readMode == false) {	/* current-sensing */
 				/* Use ICCAD 2009 model */

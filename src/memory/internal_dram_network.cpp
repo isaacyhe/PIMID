@@ -47,6 +47,7 @@ MemoryTechnology parseMemoryTechnology(const std::string& dram_type) {
     if (dram_type == "ReRAM" || dram_type == "RERAM") return MemoryTechnology::ReRAM;
     if (dram_type == "FEFET") return MemoryTechnology::FeFET;   // (1.14.39)
     if (dram_type == "SOT_MRAM") return MemoryTechnology::SOT_MRAM;   // (1.14.41)
+    if (dram_type == "FERAM") return MemoryTechnology::FeRAM;   // (1.14.43)
     return MemoryTechnology::UNKNOWN;
 }
 
@@ -282,7 +283,7 @@ void InternalDRAMNetwork::initialize(int num_subarrays_per_bank,
     } else if (dram_type_ == "PCM" || dram_type_ == "PRAM") {
         configurePCMNetwork();
     } else if (dram_type_ == "ReRAM" || dram_type_ == "RERAM" ||
-               dram_type_ == "RRAM" || dram_type_ == "FEFET") {   // FEFET (1.14.39): the ReRAM array's inner network
+               dram_type_ == "RRAM" || dram_type_ == "FEFET" || dram_type_ == "FERAM") {   // FEFET (1.14.39): the ReRAM array's inner network
         configureReRAMNetwork();
     } else if (dram_type_ == "DDR3") {
         configureDDR3Network();
@@ -3065,7 +3066,7 @@ namespace {
         if (dram_type == "SRAM") return {128, 1, 40.0};
         if (dram_type == "STT-MRAM" || dram_type == "STTMRAM") return {64, 3, 12.0};
         if (dram_type == "PCM" || dram_type == "PRAM") return {64, 4, 9.6};
-        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET") return {64, 3, 11.2};
+        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "FERAM") return {64, 3, 11.2};
         // Default: DDR4
         return {64, 5, 9.6};
     }
@@ -3079,7 +3080,7 @@ namespace {
         if (dram_type == "SRAM") return {64, 2, 20.0};
         if (dram_type == "STT-MRAM" || dram_type == "STTMRAM") return {16, 6, 3.0};
         if (dram_type == "PCM" || dram_type == "PRAM") return {16, 8, 2.4};
-        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET") return {16, 7, 2.8};
+        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "FERAM") return {16, 7, 2.8};
         // Default: DDR4
         return {8, 10, 1.2};
     }
@@ -3093,7 +3094,7 @@ namespace {
         if (dram_type == "SRAM") return {64, 3, 20.0};
         if (dram_type == "STT-MRAM" || dram_type == "STTMRAM") return {32, 12, 6.0};
         if (dram_type == "PCM" || dram_type == "PRAM") return {32, 16, 4.8};
-        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET") return {32, 14, 5.6};
+        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "FERAM") return {32, 14, 5.6};
         // Default: DDR4
         return {16, 20, 2.4};
     }
@@ -3107,7 +3108,7 @@ namespace {
         if (dram_type == "SRAM") return {32, 4, 10.0};
         if (dram_type == "STT-MRAM" || dram_type == "STTMRAM") return {16, 25, 3.0};
         if (dram_type == "PCM" || dram_type == "PRAM") return {16, 32, 2.4};
-        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET") return {16, 28, 2.8};
+        if (dram_type == "ReRAM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "FERAM") return {16, 28, 2.8};
         // Default: DDR4
         return {8, 50, 1.2};
     }
@@ -3260,7 +3261,7 @@ std::shared_ptr<InternalDRAMNetwork> createHierarchicalNetwork(
     std::cout << "\n[Factory] Creating hierarchical network for " << dram_type << ":" << std::endl;
     {   /* 1.11.74: L0 is named per family -- SRAM subbank, NVM mat, DRAM subarray */
         const std::string l0w = (dram_type == "SRAM") ? "Subbanks" :
-            (dram_type == "STT_MRAM" || dram_type == "PCM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "SOT_MRAM") ? "Mats" : "Subarrays";
+            (dram_type == "STT_MRAM" || dram_type == "PCM" || dram_type == "RERAM" || dram_type == "FEFET" || dram_type == "SOT_MRAM" || dram_type == "FERAM") ? "Mats" : "Subarrays";
         std::cout << "  " << l0w << " per bank: " << num_subarrays_per_bank << std::endl;
     }
     std::cout << "  Banks per BG: " << num_banks_per_bg << std::endl;

@@ -1,0 +1,20 @@
+workload:
+  binary: benchmarks/pim_kernels/stream_triad/stream_triad
+  args: ["--size", "1024"]
+
+system:
+  devices:
+    - name: device
+      pim:
+        pe:
+          type: alu_core
+          count: 4
+        placement:
+          level: BANK
+        mc:
+          type: simple
+      memory:
+        technology: FeRAM
+      noc:
+        topology: MESH_2D
+        model: analytical

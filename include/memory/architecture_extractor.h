@@ -950,6 +950,8 @@ inline std::unique_ptr<ReRAMArchitecture> extractReRAMArchitecture(
 
     const auto& config = nvsim_wrapper.getConfig();
     auto arch = std::make_unique<ReRAMArchitecture>(name, "ReRAM");
+    const std::string label = config.nvm_type == NVSimWrapper::NVMType::FERAM ? " FeRAM"   // (1.14.43)
+                            : config.nvm_type == NVSimWrapper::NVMType::FEFET ? " FeFET" : " ReRAM";
 
     arch->process_node = std::to_string(config.process_node_nm) + "nm";
 
@@ -1085,11 +1087,11 @@ inline std::unique_ptr<ReRAMArchitecture> extractReRAMArchitecture(
         rer_has_components ? VerificationStatus::INFERRED
                            : VerificationStatus::UNKNOWN;
     arch->timing.inner_bank.source = rer_has_components
-        ? ("NVSim extraction, " + arch->process_node + " ReRAM")
+        ? ("NVSim extraction, " + arch->process_node + label)
         : ("cached characterization: the per-component delays "
            "are ZERO and the inner-bank total is the stated H-tree/IO terms "
            "alone. Re-characterize to obtain them. " + arch->process_node
-           + " ReRAM");
+           + label);
 
     // ===== ENERGY (EXTRACTED from NVSim!) =====
     double read_energy_nJ = nvsim_wrapper.getReadDynamicEnergy();
@@ -1153,9 +1155,9 @@ inline std::unique_ptr<ReRAMArchitecture> extractReRAMArchitecture(
 
     // 1.11.57 (latent D059): say whether the subarray terms are tool reads.
     arch->energy.energy_source = rer_has_components
-        ? ("NVSim extraction, " + arch->process_node + " ReRAM")
+        ? ("NVSim extraction, " + arch->process_node + label)
         : ("NVSim extraction (bank/chip only; subarray components ABSENT -- "
-           "cached characterization), " + arch->process_node + " ReRAM");
+           "cached characterization), " + arch->process_node + label);
 
     // ===== ENDURANCE =====
     /* 1.11.57 (latent D063): NVSim models no endurance and no retention -- see

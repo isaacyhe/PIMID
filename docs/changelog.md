@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.43 -- FeRAM, a sixth non-volatile memory
+
+New: `memory.technology: FERAM` (`FeRAM` and `FRAM` are accepted too). Results of configurations with other memories do not change (621 configurations compared, 541 of them real runs).
+- An FeRAM cell has one transistor and one ferroelectric capacitor (hafnium zirconium oxide). A read erases the cell, so every read ends with a write-back. The bank stays busy for that time, and
+  every bandwidth formed from the array's read time counts it. No refresh.
+- 64 KB bank at 22 nm, 64-byte line: read 6.2 ns and 24 pJ, the bank busy for 8.6 ns; write 37.5 ns and 22 pJ. STT_MRAM in the same model: 3.5 ns and 122 pJ, 38 ns and 1.4 nJ.
+- Programs: `examples/tech_FeRAM.yaml` 19,573 cycles; the same program with SRAM 12,411, SOT_MRAM 13,417, STT_MRAM 18,333, FEFET 149,859. Where all elements read one bank, the write-back costs
+  much more: `examples/nvm_lookup.yaml` takes 179,871 cycles with FERAM and 69,087 with STT_MRAM.
+- Times and energies are those of a simulated 28 nm array at 1.0 V, not of a chip, read off published figures; they are held at every process node. Assumed, because no source gives it: the share of the
+  write-back in a read away from one array size, the sum of the row and column parts away from the published sizes, and a write of a part of the open row (it reads the row first). Sources:
+  docs/sources.md.
+- Known limit, for every SRAM and non-volatile memory with `noc.model: analytical` and not new: the wait at a bank that several elements use is an estimate from the load of an earlier step. At a bank
+  that is busy all the time it comes out too short, and the program can finish faster than the bank could serve it. A pointer chase of eight elements in one bank: FERAM 23 % and PCM 32 % below the detailed
+  network. With FERAM the run time also moves with `simulation.phase_length` there (chase 9 %, others 2 to 4 %, between 1,000 and 10,000 cycles). `noc.model: detailed` serves the bank
+  request by request; the step moves its FERAM results by at most 0.5 %. PIMID prints a warning when elements share banks in an analytical run.
+- Not covered: wear (a cell survived 1e9 cycles, and a read counts like a write), a charge pump for the word line, and a default for `memory.nvm_write_budget` (give `mw`).
+- Log text only: the lines on the array's source name FeFET for `FEFET`; they said ReRAM.
+- Example: `examples/tech_FeRAM.yaml`.
+
 ## 1.14.42 -- The summary's run time leaves out the cycles the closed loop gives back
 
 The `Run time:` line and the power numbers change slightly in some runs with the detailed network. The simulated run itself (`roiWallCycles`, the `[roi] run time` lines) does not change.

@@ -105,6 +105,7 @@ private:
     // ReRAM architecture specifications (NEW!)
     std::unique_ptr<memory::ReRAMArchitecture> reram_arch_;
     bool fefet_ = false;                    // (1.14.39)
+    bool feram_ = false;                    // (1.14.43)
     std::string tag_ = "[ReRAMModel]";
 
     // Request queue

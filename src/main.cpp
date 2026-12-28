@@ -88,7 +88,7 @@
  * used, "1.00"), otherwise the exact value: through 1.12.15 a configured 0.125 was written as 0.12 (the tie rounds to even). */
 /* The memory technologies, in one place. NVM: a nonvolatile array priced by NVSim; array: those and SRAM (banks behind this
  * simulator's own bank table, no DRAM part record). Names are the canonical ones (canonicalMemTech). */
-static inline bool isNvmTech(const std::string& t) { return t == "STT_MRAM" || t == "PCM" || t == "RERAM" || t == "FEFET" || t == "SOT_MRAM"; }
+static inline bool isNvmTech(const std::string& t) { return t == "STT_MRAM" || t == "PCM" || t == "RERAM" || t == "FEFET" || t == "SOT_MRAM" || t == "FERAM"; }
 static inline bool isArrayTech(const std::string& t) { return t == "SRAM" || isNvmTech(t); }
 /* (1.14.39): NVSim's array kind of an NVM technology; a name without one stops the run (it used to become RERAM). */
 static pimid::NVSimWrapper::NVMType nvmTypeOf(const std::string& t) {
@@ -97,11 +97,12 @@ static pimid::NVSimWrapper::NVMType nvmTypeOf(const std::string& t) {
     if (t == "RERAM")    return pimid::NVSimWrapper::NVMType::RERAM;
     if (t == "FEFET")    return pimid::NVSimWrapper::NVMType::FEFET;
     if (t == "SOT_MRAM") return pimid::NVSimWrapper::NVMType::SOTMRAM;   // (1.14.41)
+    if (t == "FERAM")    return pimid::NVSimWrapper::NVMType::FERAM;   // (1.14.43)
     std::cerr << "[config] FATAL: no NVSim array kind for memory technology '" << t << "'" << std::endl;
     std::exit(2);
 }
 static const std::set<std::string>& memTechNames() {
-    static const std::set<std::string> k = {"DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3", "SRAM", "STT_MRAM", "PCM", "RERAM", "FEFET", "SOT_MRAM"};
+    static const std::set<std::string> k = {"DDR3", "DDR4", "DDR5", "LPDDR5", "GDDR6", "HBM2", "HBM3", "SRAM", "STT_MRAM", "PCM", "RERAM", "FEFET", "SOT_MRAM", "FERAM"};
     return k;
 }
 static std::string alu_factor_text(double v) {
@@ -239,6 +240,7 @@ static uint64_t g_bank_unit_bytes = 64ULL * 1024ULL;
  * array's power was characterised at the corner since 1.11.49, its timing always at HP, so one
  * array had two peripheries. Set once at config load. */
 static int g_array_device_corner = 0;
+static double g_array_read_hold_ns = 0.0;   // (1.14.43): set by getMemoryLatencyCycles: the bank time a read takes beyond the latency it returned (FeRAM's write-back; 0 for the others)
 /* (1.12.253): memory.sram_cell_type, the SRAM data-array cell flavor in CACTI's numbering (0 hp, 1 lstp, 2 lop),
  * for the SRAM array's timing AND power queries (one array). Default hp. Set at config load. */
 static int g_sram_cell_type = 0;
@@ -302,6 +304,7 @@ static int getMemoryLatencyCycles(const std::string& memory_tech, double frequen
                                     * array access, so the round trip was the number. */
                                    double* out_latency_ns = nullptr) {
     double latency_ns = 0.0;
+    g_array_read_hold_ns = 0.0;   // (1.14.43)
 
     /* 1.11.56: the SRAM/NVM array queries hardcoded a 512-bit
      * access, i.e. a 64 B line, while system.cache_line_size is a real knob
@@ -442,9 +445,9 @@ static int getMemoryLatencyCycles(const std::string& memory_tech, double frequen
             wrapper.initialize();
             latency_ns = wrapper.getReadLatency() * 1e9;
         }
-        else if (tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET") {
+        else if (tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET" || tech == "FERAM") {
             pimid::NVSimWrapper::NVMConfig cfg;
-            cfg.nvm_type = (tech == "FEFET") ? pimid::NVSimWrapper::NVMType::FEFET : pimid::NVSimWrapper::NVMType::RERAM;
+            cfg.nvm_type = (tech == "FERAM") ? pimid::NVSimWrapper::NVMType::FERAM : (tech == "FEFET") ? pimid::NVSimWrapper::NVMType::FEFET : pimid::NVSimWrapper::NVMType::RERAM;
             cfg.capacity_bytes = nvm_cap;
             cfg.process_node_nm = validateTechNodeNm(array_tech_node_nm, "NVM latency query");
             cfg.temperature_k = array_temperature_k;   // 1.11.52 (D055)
@@ -453,6 +456,7 @@ static int getMemoryLatencyCycles(const std::string& memory_tech, double frequen
             pimid::NVSimWrapper wrapper(cfg);
             wrapper.initialize();
             latency_ns = wrapper.getReadLatency() * 1e9;
+            g_array_read_hold_ns = wrapper.getReadHoldTime() * 1e9;   // (1.14.43)
         }
         // --- Ramulator-backed DRAM technologies ---
         /* 1.11.57 (latent B044): "DRAM" removed from this list. It is an
@@ -5938,6 +5942,7 @@ static std::string canonicalMemTech(std::string t) {
     std::transform(t.begin(), t.end(), t.begin(), ::toupper);
     if (t == "STTMRAM" || t == "STT-MRAM" || t == "MRAM") return "STT_MRAM";
     if (t == "SOTMRAM" || t == "SOT-MRAM") return "SOT_MRAM";   // (1.14.41)
+    if (t == "FRAM") return "FERAM";   // (1.14.43)
     if (t == "RESISTIVE" || t == "MEMRISTOR") return "RERAM";
     if (t == "PCRAM") return "PCM";
     /* (1.12.113): 3DXPOINT is not an alias of PCM any more. It was priced as NVSim's 1T
@@ -5992,8 +5997,8 @@ static std::string canonicalMemTech(std::string t) {
     if (!kSupported.count(t)) {
         std::cerr << "[config] FATAL: unsupported memory technology '" << t
                   << "'. Supported: DDR3 DDR4 DDR5 LPDDR5 GDDR6 HBM2 HBM3 "
-                     "SRAM STT_MRAM PCM RERAM FEFET SOT_MRAM (aliases: DRAM -> DDR4, "
-                     "MRAM/STTMRAM -> STT_MRAM, SOTMRAM -> SOT_MRAM, "
+                     "SRAM STT_MRAM PCM RERAM FEFET SOT_MRAM FERAM (aliases: DRAM -> DDR4, "
+                     "MRAM/STTMRAM -> STT_MRAM, SOTMRAM -> SOT_MRAM, FRAM -> FERAM, "
                      "PCRAM -> PCM, MEMRISTOR/RESISTIVE -> RERAM). "
                      "An unknown value would otherwise be classified as DRAM by "
                      "exclusion and priced with JEDEC DRAM tables." << std::endl;
@@ -6712,10 +6717,10 @@ static int arrayChannelLinkTiming(const std::string& tech, int banks, int node_n
         return 1;
     }
     lat_ns = acc_ns;
-    bw_gbs = static_cast<double>(banks) * static_cast<double>(line_bytes) / acc_ns;   // B/ns = GB/s
+    bw_gbs = static_cast<double>(banks) * static_cast<double>(line_bytes) / (acc_ns + g_array_read_hold_ns);   // B/ns = GB/s
     std::ostringstream o;
-    o << banks << " bank(s) x " << line_bytes << " B / " << acc_ns << " ns "
-      << (tech == "SRAM" ? "CACTI access time" : "NVSim read latency") << " (" << (g_bank_unit_bytes / 1024ULL)
+    o << banks << " bank(s) x " << line_bytes << " B / " << acc_ns + g_array_read_hold_ns << " ns "
+      << (tech == "SRAM" ? "CACTI access time" : "NVSim read latency") << (g_array_read_hold_ns > 0.0 ? " and write-back" : "") << " (" << (g_bank_unit_bytes / 1024ULL)
       << " KB bank unit, " << node_nm << " nm, " << temperature_k << " K)";
     how = o.str();
     return 0;
@@ -6870,7 +6875,7 @@ static void getMemControllerConfig(UnifiedConfig& config) {
     // User-set bandwidth is clamped to this limit.
     else if (tech == "STT_MRAM" || tech == "STTMRAM" || tech == "STT-MRAM" || tech == "MRAM" ||
              tech == "PCM" || tech == "PCRAM" ||
-             tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET" || tech == "SOT_MRAM" ||
+             tech == "RERAM" || tech == "RESISTIVE" || tech == "MEMRISTOR" || tech == "FEFET" || tech == "SOT_MRAM" || tech == "FERAM" ||
              tech == "SRAM") {
         /* 1.11.56: ASK THE TOOL.
          *
@@ -6922,12 +6927,12 @@ static void getMemControllerConfig(UnifiedConfig& config) {
         }
         if (acc_ns > 0.0) {
             int tech_bw = static_cast<int>(config.num_banks * config.cache_line_size
-                                           * 1000.0 / acc_ns);
+                                           * 1000.0 / (acc_ns + g_array_read_hold_ns));
             if (tech_bw < 1) tech_bw = 1;
             std::cout << "  [bw] " << tech << " M/D/1 cap = " << config.num_banks
                       << " banks x " << config.cache_line_size << " B / "
-                      << acc_ns << " ns = " << tech_bw
-                      << " MB/s (access time from the array model, not a preset)"
+                      << acc_ns + g_array_read_hold_ns << " ns = " << tech_bw
+                      << " MB/s (access time from the array model" << (g_array_read_hold_ns > 0.0 ? " with the write-back" : "") << ", not a preset)"
                       << std::endl;
             if (config.md1_bandwidth_user_set && config.md1_bandwidth_mbs > tech_bw) {   // 1.11.106: used to clamp in silence
                 std::cerr << "[config] FATAL: memory.controller.bandwidth " << config.md1_bandwidth_mbs << " MB/s exceeds the "
@@ -9034,7 +9039,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         const std::string& pl = config.placement_level;
         if (pl == "SUBBANK" && !is_sram) {
             std::cerr << "FATAL: pim.placement.level SUBBANK is an SRAM tier; " << t
-                      << " has no subbank. Use MAT for STT_MRAM/PCM/RERAM/FEFET/SOT_MRAM or "
+                      << " has no subbank. Use MAT for STT_MRAM/PCM/RERAM/FEFET/SOT_MRAM/FERAM or "
                          "SUBARRAY for DRAM." << std::endl;
             std::exit(2);
         }
@@ -9059,7 +9064,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
             const bool k_sa  = !k_sub && !k_mat;
             if ((k_sub && !is_sram) || (k_mat && !is_nvm)) {
                 std::cerr << "FATAL: " << where << "." << key << " names a tier " << t
-                          << " does not have (SRAM: subbank; STT_MRAM/PCM/RERAM/FEFET/SOT_MRAM: mat; DRAM: subarray)."
+                          << " does not have (SRAM: subbank; STT_MRAM/PCM/RERAM/FEFET/SOT_MRAM/FERAM: mat; DRAM: subarray)."
                           << std::endl;
                 std::exit(2);
             }
@@ -9649,6 +9654,7 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
                       << config.l0_width_bits << " bits, " << config.l0_bandwidth_gbs
                       << " GB/s from the " << tech << " model ("
                       << (l0_is_sram ? "width / CACTI random cycle time"
+                          : tech == "FERAM" ? "the mat's share of the bank's read with its write-back"
                                      : "the mat's share of the NVSim bank read latency -- "
                                        "NVSim reports no cycle time, so this is optimistic "
                                        "by the array's restore")
@@ -12002,7 +12008,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 if (tech == "SRAM")             local_latency = 3;
                 else if (tech == "STT_MRAM" || tech == "SOT_MRAM") local_latency = 20;
                 else if (tech == "PCM")         local_latency = 50;
-                else if (tech == "RERAM" || tech == "FEFET") local_latency = 30;
+                else if (tech == "RERAM" || tech == "FEFET" || tech == "FERAM") local_latency = 30;
                 else if (tech == "HBM2" || tech == "HBM3") local_latency = 8;
                 else                            local_latency = 10;  // DDR default
                 std::cerr << "  [pe-mi] WARNING: no array-model latency for "
@@ -12044,9 +12050,9 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                 }
                 const double banks_per_mi = std::max(1.0, static_cast<double>(config.num_banks) / std::max(1, mc_count));
                 if (acc_ns > 0.0) {
-                    bw_mbs = static_cast<int>(std::min(2.0e9, banks_per_mi * config.cache_line_size * 1000.0 / acc_ns));
+                    bw_mbs = static_cast<int>(std::min(2.0e9, banks_per_mi * config.cache_line_size * 1000.0 / (acc_ns + g_array_read_hold_ns)));
                     std::cout << "  [pe-mi] bandwidth " << bw_mbs << " MB/s = " << banks_per_mi << " bank(s) per interface x "
-                              << config.cache_line_size << " B / " << acc_ns << " ns array access time ("
+                              << config.cache_line_size << " B / " << acc_ns + g_array_read_hold_ns << (g_array_read_hold_ns > 0.0 ? " ns array access time with the write-back (" : " ns array access time (")
                               << (config.memory_tech == "SRAM" ? "CACTI" : "NVSim") << ", one bank)" << std::endl;
                 } else {
                     refuseWithoutArrayBandwidth(config.memory_tech, "PE memory interface: the array model reported no access time",
@@ -12083,16 +12089,17 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
             if (!(isNvmTech(t))) {
                 std::cerr << "[config] FATAL: memory.nvm_write_budget.enabled is set on a " << t << " memory; the "
                              "write-power budget applies to the NVM arrays PCM, STT_MRAM, RERAM (each has a default; "
-                             "memory.nvm_write_budget.mw overrides it), FEFET and SOT_MRAM (no default)." << std::endl;
+                             "memory.nvm_write_budget.mw overrides it), FEFET, SOT_MRAM and FERAM (no default)." << std::endl;
                 std::exit(2);
             }
-            if ((t == "FEFET" || t == "SOT_MRAM") && !(config.nvm_wb_mw > 0.0)) {   // (1.14.39), SOT_MRAM (1.14.41)
+            if ((t == "FEFET" || t == "SOT_MRAM" || t == "FERAM") && !(config.nvm_wb_mw > 0.0)) {   // (1.14.39), SOT_MRAM (1.14.41)
                 std::cerr << "[config] FATAL: memory.nvm_write_budget.enabled on a " << t << " memory needs memory.nvm_write_budget.mw: "
-                             "no write-power budget is published for " << (t == "FEFET" ? "FeFET" : "SOT-MRAM") << " chips, so there is no default." << std::endl;
+                             "no write-power budget is published for " << (t == "FEFET" ? "FeFET" : t == "FERAM" ? "FeRAM" : "SOT-MRAM") << " chips, so there is no default." << std::endl;
                 std::exit(2);
             }
         }
         int local_write_extra = 0;
+        double local_read_hold = 0.0;   // (1.14.43): a read's bank time beyond its latency (FeRAM's write-back), cycles
         {
             const std::string& t = config.memory_tech;
             const bool nvm = (isNvmTech(t));
@@ -12118,6 +12125,11 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                     rd_ns = w.getReadLatency() * 1e9;
                     wr_ns = w.getWriteLatency() * 1e9;
                     src = "NVSim bank read/write latency";
+                    if (w.getReadHoldTime() > 0.0) {
+                        local_read_hold = w.getReadHoldTime() * 1e6 * pe_clk_mhz;
+                        std::cout << "  [pe-mi] a read of " << t << " erases the cells: its bank stays busy " << w.getReadHoldTime() * 1e9 << " ns ("
+                                  << local_read_hold << " cycles) longer, for the write-back" << std::endl;
+                    }
                 } catch (const std::exception& e) {
                     std::cerr << "  [pe-mi] WARNING: no NVSim write latency for " << t << " (" << e.what()
                               << "); its writes keep the read time" << std::endl;
@@ -12139,6 +12151,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
         out << "        pesPerMC = " << config.pes_per_mc << ";\n";
         out << "        localLatency = " << local_latency << ";\n";
         out << "        localWriteExtra = " << local_write_extra << ";\n";
+        if (local_read_hold > 0.0) { std::ostringstream h; h << std::setprecision(9) << local_read_hold; out << "        localReadHold = " << h.str() << ";\n"; }   // (1.14.43)
         /* (1.12.111): one SRAM/NVM bank's access time at the PE clock, for the interface's bank
          * model (a request to a busy bank waits for it). The array model's access time of one
          * bank unit (NVSim / CACTI), or the YAML read latency when the memory is given in full. */
@@ -12201,7 +12214,8 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                         }
                     }
                     std::cout << "  [pe-mi] bank model: each bank busy " << acc_ns << " ns = " << svc << " cycle(s) at "
-                              << pe_clk_mhz << " MHz per access (+ " << local_write_extra << " cycle(s) on a write); "
+                              << pe_clk_mhz << " MHz per access (+ " << local_write_extra << " cycle(s) on a write"
+                              << (local_read_hold > 0.0 ? ", + " + std::to_string(local_read_hold) + " on a read, the write-back" : std::string()) << "); "
                               << std::max(1.0, static_cast<double>(config.num_banks) / std::max(1, mc_count))
                               << " bank(s) per interface" << std::endl;
                 }
@@ -13725,11 +13739,11 @@ static DRAMGenClass getDRAMGenClass(const std::string& tech) {
  * memory fab, not on a logic wafer), so the logic on a PCM die -- PEs, their
  * caches, the element controllers and the on-die fabric -- takes the same
  * memory-periphery family, factors and generation pin as a DRAM die.
- * STT_MRAM, RERAM, FEFET, SOT_MRAM and SRAM are embedded on a logic process and stay LOGIC.
+ * STT_MRAM, RERAM, FEFET, SOT_MRAM, FERAM and SRAM are embedded on a logic process and stay LOGIC.
  * DRAM-only facts (the part record, the generation label, the calibrated die,
  * the subarray pitch band) keep their own DRAM test. */
 static inline bool memoryProcessTech(const std::string& t) {
-    return !(t == "SRAM" || t == "STT_MRAM" || t == "RERAM" || t == "FEFET" || t == "SOT_MRAM");
+    return !(t == "SRAM" || t == "STT_MRAM" || t == "RERAM" || t == "FEFET" || t == "SOT_MRAM" || t == "FERAM");
 }
 static inline bool isPcmTech(const std::string& t) { return t == "PCM"; }
 
@@ -17092,6 +17106,10 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
             cell_os << "SOT_2T1MTJ.cell (two transistors and a junction on a track; write 0.52 ns, 0.17 pJ per bit from a simulated 14 nm cell, arXiv 2303.12310, "
                        "in line with imec's measured device, arXiv 1810.10356; cell area estimated from the transistor widths; no write-verify; read time and "
                        "energy are the array model's, no measured macro is published)";
+        } else if (tech == "FERAM") {   // (1.14.43)
+            cell_os << "FeRAM_1T1C.cell (one transistor and one HZO capacitor, 0.036 um^2 at 28 nm; times and energies of a simulated 28 nm array at 1.0 V, "
+                       "IEEE JxCDC 2024, doi 10.1109/JXCDC.2024.3488578; a read erases the cell and ends with a write-back, which keeps the bank busy "
+                    << nvsim.getReadHoldTime() * 1e9 << " ns longer than the read takes; no write-verify)";
         } else if (tech == "FEFET") {   // (1.14.39)
             cell_os << "FeFET_1T.cell (one transistor, 0.025 um^2 at 22 nm from Duenkel et al., IEDM 2017; a write erases, then programs the word through its gate, "
                     << (wopt.fefet_pulse_ns > 0 ? wopt.fefet_pulse_ns : 500.0) << " ns each ("
@@ -17116,7 +17134,7 @@ static NonDramArrayPrice priceNonDramArray(const std::string& tech, int banks,
             << nvm_cfg.process_node_nm << " nm, " << nvm_cfg.temperature_k << " K: read "
             << rd_energy * 1e3 << " pJ/access (" << rd_energy * 1e3 / bits << " pJ/bit), write "
             << wr_energy * 1e3 << " pJ/access (" << wr_energy * 1e3 / bits << " pJ/bit, every bit of the access "
-            << "programmed, " << (tech == "PCM" ? "the mean of SET and RESET" : tech == "FEFET" ? "erase and program together" : "the longer of SET and RESET") << "), leakage " << nvsim.getLeakagePower()
+            << "programmed, " << (tech == "PCM" ? "the mean of SET and RESET" : tech == "FEFET" ? "erase and program together" : tech == "FERAM" ? "both phases, one after the other" : "the longer of SET and RESET") << "), leakage " << nvsim.getLeakagePower()
             << " mW per bank (CMOS periphery), read " << nvsim.getReadLatency() * 1e9 << " ns, write "
             << nvsim.getWriteLatency() * 1e9 << " ns" << std::endl;
     }
@@ -23413,7 +23431,7 @@ static HostMemBW getHostMemBandwidth(const std::string& tech_in,
             if (exact_ns > 0.0) acc_ns = exact_ns; else why = "the array model reported no access time";
         } catch (const std::exception& e) { why = e.what(); }
         if (acc_ns > 0.0) {
-            r.per_channel_mbs = static_cast<int>(num_banks * line_size * 1000.0 / acc_ns);
+            r.per_channel_mbs = static_cast<int>(num_banks * line_size * 1000.0 / (acc_ns + g_array_read_hold_ns));
             r.sourced = true;
         } else if (user_bw_set) {
             r.sourced = false;   // the caller applies the user's bandwidth, labelled as theirs
@@ -23512,7 +23530,7 @@ static HostPathSplit getHostPathSplit(const std::string& tech_in) {
     else if (tech == "SRAM")                   { s = {0, 0, 0, 0}; }     // on-die, below any fabric
     else if (tech == "STT_MRAM" || tech == "STTMRAM" ||
              tech == "STT-MRAM" || tech == "MRAM" ||
-             tech == "SOT_MRAM" ||
+             tech == "SOT_MRAM" || tech == "FERAM" ||
              tech == "FEFET")                  { s = {0, 0, 0, 0}; } // on-die, same as SRAM (FEFET: embedded on a logic process, 1.14.39)
     else if (tech == "RERAM" || tech == "RESISTIVE" ||
              tech == "MEMRISTOR")              { s = {45, 15, 13, 4}; }  // DDR5-class fabric, sum 77
@@ -23861,7 +23879,7 @@ static BridgeDefaults bridgeDefaultsForTech(const std::string& tech_in) {
     if (t == "HBM3")     return {"native",    "interposer", 51.2, 30.0, 16,  0.0, 335.0};
     // On-die load/store port at core clock (~1-2ns). STT locked == SRAM.
     if (t == "SRAM")     return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};
-    if (t == "STT_MRAM" || t == "FEFET" || t == "SOT_MRAM") return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};   // FEFET (1.14.39): embedded on a logic process, attached like STT_MRAM
+    if (t == "STT_MRAM" || t == "FEFET" || t == "SOT_MRAM" || t == "FERAM") return {"loadstore", "on_die",    128.0,  2.0,  1,  0.0,  30.0};   // FEFET (1.14.39): embedded on a logic process, attached like STT_MRAM
     // ReRAM = middle rung: DDR-transactional attach over a pcb + a ~30ns
     // media/handshake overhead on top of the ~18ns pcb pipeline.
     if (t == "RERAM")    return {"ddr_t",     "pcb",        25.6, 18.0,  1, 30.0, 250.0};
@@ -24704,7 +24722,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 } catch (const std::exception& e) { why = e.what(); }
                 if (acc_ns > 0.0) {
                     md1_bw = static_cast<int>(config.num_banks *
-                                              config.cache_line_size * 1000.0 / acc_ns);
+                                              config.cache_line_size * 1000.0 / (acc_ns + g_array_read_hold_ns));
                 } else if (node.mem_bandwidth_mbs > 0) {
                     md1_bw = node.mem_bandwidth_mbs;   // the user's number, labelled below
                     std::cout << "  [bw] node '" << node.name << "': M/D/1 bandwidth " << md1_bw

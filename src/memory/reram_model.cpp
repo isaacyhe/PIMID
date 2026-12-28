@@ -59,10 +59,15 @@ ReRAMModel::ReRAMModel(const std::string& config_path, MemoryTechnology tech)
         reram_config_.endurance = 1e5;
         reram_config_.analog_capable = false;
     }
+    if (tech == MemoryTechnology::FeRAM) {   // (1.14.43): 1e9 cycles measured (JEDS 2022); a read wears the cell like a write
+        feram_ = true; tag_ = "[FeRAMModel]";
+        reram_config_.endurance = 1e9;
+        reram_config_.analog_capable = false;
+    }
 }
 
 void ReRAMModel::initialize() {
-    std::cout << tag_ << " Initializing ReRAM model..." << std::endl;
+    std::cout << tag_ << " Initializing " << (feram_ ? "FeRAM" : fefet_ ? "FeFET" : "ReRAM") << " model..." << std::endl;
     loadConfig(config_path_);
 
     // Calculate derived parameters
@@ -72,7 +77,7 @@ void ReRAMModel::initialize() {
      * unsourced ratio, answering the same contract method DRAMModel answers
      * from Ramulator. Absent is 0, and getBandwidth() announces it. */
     bandwidth_ = 0;
-    endurance_ = fefet_ ? UINT64_MAX : reram_config_.endurance;   // (1.14.39): FeFET: printed, not a stop (the test compares all writes together with one cell's limit)
+    endurance_ = (fefet_ || feram_) ? UINT64_MAX : reram_config_.endurance;   // (1.14.39): FeFET: printed, not a stop (the test compares all writes together with one cell's limit)
 
     // Initialize NVSim FIRST (before architecture creation)
     initializeNVSim();
@@ -605,7 +610,7 @@ void ReRAMModel::initializeNVSim() {
          * cache entry and characterizes a different access. */
 
         nvsim_config.word_width_bits = (access_width_bits_ > 0) ? access_width_bits_ : 64;
-        nvsim_config.nvm_type = fefet_ ? NVSimWrapper::NVMType::FEFET : NVSimWrapper::NVMType::RERAM;  // ReRAM type
+        nvsim_config.nvm_type = feram_ ? NVSimWrapper::NVMType::FERAM : fefet_ ? NVSimWrapper::NVMType::FEFET : NVSimWrapper::NVMType::RERAM;  // ReRAM type
         nvsim_config.process_node_nm = reram_config_.tech_node_nm;
         nvsim_config.device_corner = device_corner_;   // (1.12.112): power.device_corner
         nvsim_config.temperature_k = temperature_k_;   // 1.11.52 (D055)  // ~77 degC typical operating temp
@@ -707,7 +712,8 @@ double ReRAMModel::l0BandwidthGBs() const {
     if (!reram_arch_) return -1.0;
     const int mw = reram_arch_->datapath.mat_io_bits;      // NVSim mat.numDataBit
     const int bw = reram_arch_->datapath.bank_io_bits;     // the configured word width
-    const double lat_ns = reram_arch_->timing.bank_read_ns; // NVSim bank->readLatency
+    const double hold_ns = nvsim_wrapper_ ? nvsim_wrapper_->getReadHoldTime() * 1e9 : 0.0;   // (1.14.43): FeRAM: the write-back that ends every read
+    const double lat_ns = reram_arch_->timing.bank_read_ns + hold_ns; // NVSim bank->readLatency
     if (mw <= 0 || bw <= 0 || lat_ns <= 0.0) return -1.0;
     // NVSim bank read bandwidth (word / readLatency) scaled by the mat's share of the word
     return ((bw / 8.0) / lat_ns) * (static_cast<double>(mw) / bw);

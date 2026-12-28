@@ -90,6 +90,12 @@ public:
 	double gateCapFactor;
 	double programGateVoltage, eraseGateVoltage;
 	double inhibitFraction;
+	/* PIMID (1.14.43): a ferroelectric capacitor cell (FeRAM; ferroLinesMax = 0: not one). A published array's times (s) and energies per
+	 * cell of the open row (J), as straight lines in the subarray's rows R and columns C: write time [0] + [1] C, read with write-back
+	 * [0] + [1] R + [2] C, the data being there after ferroDataShare of it; energies [0] + [1] R. */
+	double ferroWriteTime[2], ferroReadCycle[3], ferroDataShare, ferroWriteEnergy[2], ferroReadEnergy[2];
+	int ferroLinesMin, ferroLinesMax;
+	double ferroCycle(double rows, double columns) const { return ferroReadCycle[0] + ferroReadCycle[1] * rows + ferroReadCycle[2] * columns; }
 	double writePulsesPerBit;    /* PIMID (1.12.162): average write pulses per programmed bit (>= 1; 1 = one pulse) */
 	double writeVerifyRoundsAlt; /* PIMID (1.12.162): rounds under the cell's alternative retry model (0 = none given) */
 	/* PIMID (1.12.244): a cell calibrated to a measured macro. macroReadEnergy: the macro's read energy per bit sensed

@@ -338,6 +338,8 @@ std::string NVSimWrapper::getCellFileName() const {
             return "FeFET_1T.cell";   // (1.14.39)
         case NVMType::SOTMRAM:
             return "SOT_2T1MTJ.cell";   // (1.14.41)
+        case NVMType::FERAM:
+            return "FeRAM_1T1C.cell";   // (1.14.43)
         case NVMType::SLCNAND:
             return "sample_SLCNAND.cell";
         default:
@@ -458,6 +460,7 @@ void NVSimWrapper::loadCellParameters() {
                   << ", using manual type assignment" << std::endl;
         if (config_.nvm_type == NVMType::FEFET) throw std::runtime_error("the FeFET cell file " + cell_path + " was not found; there is no built-in FeFET cell");   // (1.14.39)
         if (config_.nvm_type == NVMType::SOTMRAM) throw std::runtime_error("the SOT-MRAM cell file " + cell_path + " was not found; there is no built-in SOT-MRAM cell");   // (1.14.41)
+        if (config_.nvm_type == NVMType::FERAM) throw std::runtime_error("the FeRAM cell file " + cell_path + " was not found; there is no built-in FeRAM cell");   // (1.14.43)
         switch (config_.nvm_type) {
             case NVMType::STTRAM:  nvsim_cell_->memCellType = MRAM;      break;
             case NVMType::PCRAM:   nvsim_cell_->memCellType = PCRAM;     break;
@@ -519,6 +522,12 @@ void NVSimWrapper::loadCellParameters() {
                              " measured 40 nm macro's read and write energies), as at 22 nm; NVSim has no cell-scaling rule"
                              " for a memristor (held)" << std::endl;
         }
+    }
+    if (config_.nvm_type == NVMType::FERAM) {   /* (1.14.43) */
+        static std::set<int> said;
+        if (said.insert(config_.process_node_nm).second)
+            std::cout << "[nvm] FERAM cell at " << config_.process_node_nm << " nm: the times and energies of a simulated 28 nm array at 1.0 V and "
+                      << nvsim_cell_->area << " F^2; no rule for scaling them is published (held)" << std::endl;
     }
     /* (1.12.299): below the 22 nm device table (7-21 nm) a cell file's F^2 count would shrink the cell as F^2, but
      * published STT-MRAM bitcells do not: TSMC 22 nm 0.0456 um^2 (ISSCC 2020, 13.3; about 94 F^2), Samsung 14 nm
@@ -1842,6 +1851,14 @@ double NVSimWrapper::getPrechargeDelay() const {
  * instance always loads the entry the first instance wrote, so the geometry
  * must survive the cache. An older entry yields -1 -> 0 and the extractor
  * refuses, naming PIMID_NVSIM_CACHE_REQUIRE_FULL. */
+double NVSimWrapper::getReadHoldTime() const {   // (1.14.43)
+    if (config_.nvm_type != NVMType::FERAM) return 0.0;
+    if (!nvsim_cell_ || nvsim_cell_->ferroLinesMax <= 0) throw std::runtime_error("the FeRAM cell file gives no -Ferro lines: no write-back time");
+    const double r = getSubarrayRows(), c = getSubarrayCols();
+    if (r <= 0 || c <= 0) throw std::runtime_error("the FeRAM array's rows and columns are unknown: no write-back time");
+    return (1.0 - nvsim_cell_->ferroDataShare) * nvsim_cell_->ferroCycle(r, c);
+}
+
 uint32_t NVSimWrapper::getSubarrayRows() const {
     if (cached_) return (cached_subarray_rows_ > 0) ? static_cast<uint32_t>(cached_subarray_rows_) : 0;
     if (!valid_ || !nvsim_result_ || !nvsim_result_->bank) return 0;

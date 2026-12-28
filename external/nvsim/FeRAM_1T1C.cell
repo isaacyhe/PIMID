@@ -1,0 +1,23 @@
+# PIMID (1.14.43): a FeRAM cell, one transistor and one ferroelectric capacitor (hafnium zirconium oxide, HZO). A read moves the
+# capacitor's charge to the bit line and erases the cell, so every read ends with a write-back. The plate line runs along the word line:
+# a whole row is read or written at once, and a write takes a "1" phase and then a "0" phase.
+# The subarray's times and energies are those of a published SIMULATED 28 nm array (Adnaan et al., IEEE JxCDC 10, 2024,
+# doi 10.1109/JXCDC.2024.3488578; 1.0 V, capacitor aspect ratio 10, plate driver 6X; the capacitor model is fitted to measured films),
+# read off its figures (+-5 %) and written as straight lines in the subarray's rows R and columns C. A MEASURED 64 kbit chip at 130 nm
+# writes every bit in 10 ns at 2.5 V (Okuno et al., IEEE JEDS 10, 2022, doi 10.1109/JEDS.2021.3129279).
+-MemCellType: eDRAM
+# 0.036 um^2 at 28 nm
+-CellArea (F^2): 45.9
+-CellAspectRatio: 1
+-AccessType: CMOS
+-AccessCMOSWidth (F): 2
+-MinSenseVoltage (mV): 50
+# write time = a + b C (ns); read with write-back = a + b R + c C (ns); share of it after which the data are there (5.3 of 7.8 ns, published at 256 x 128)
+-FerroWriteTime (ns): 0.33 0.1419
+-FerroReadCycle (ns): 0.10 0.0229 0.0169
+-FerroDataShare (ratio): 0.68
+# energy per cell of the open row = a + b R (fJ): write; read with write-back
+-FerroWriteEnergy (fJ): 31.7 0.0495
+-FerroReadEnergy (fJ): 33.7 0.0573
+# rows and columns of a subarray: the published range up to the paper's recommendation
+-FerroLines (min max): 128 256

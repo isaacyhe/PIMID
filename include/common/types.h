@@ -62,6 +62,7 @@ enum class MemoryTechnology {
     ReRAM,
     FeFET,   // (1.14.39)
     SOT_MRAM,   // (1.14.41)
+    FeRAM,   // (1.14.43)
     UNKNOWN
 };
 

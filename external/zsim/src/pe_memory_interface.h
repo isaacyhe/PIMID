@@ -3007,7 +3007,7 @@ protected:
         const bool inLoop = bankInLoop();
         if (bankSvcCycles_ > 0.0) {
             const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
-            const double occ = bankSvcCycles_ + (wr ? (double)localWriteExtra_ : 0.0);
+            const double occ = bankSvcCycles_ + (wr ? (double)localWriteExtra_ : zinfo->hierarchy.localReadHold);   // (1.14.43): a FeRAM read holds its bank for the write-back
             const uint32_t u = addrToUnit(req.lineAddr);
             const double arrive = (arriveAt != ~0ull) ? (double)arriveAt : (double)req.cycle;   // (1.12.257)
             futex_lock(&bankLock_);

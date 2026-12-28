@@ -270,7 +270,7 @@ in-package logic die.
 | LPDDR5, GDDR6 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL` |
 | HBM2, HBM3 | `SUBARRAY -> BANK -> BANK_GROUP -> CHANNEL -> LOGIC_DIE` |
 | SRAM | `SUBBANK -> BANK` (one die: at BANK each element and the banks of its slot are one local group under the die (1.12.259); there is no bank-group, chip, rank or channel tier to place at; `memory.local_path` chooses the group's path, its local bus, its router or its shared bus on the network) |
-| STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM | `MAT -> BANK` (as SRAM) |
+| STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM, FERAM | `MAT -> BANK` (as SRAM) |
 
 **FeFET (1.14.39).** A one-transistor cell whose gate stack is ferroelectric: the stored value is its threshold voltage. A
 read senses the channel current and is fast: 4.6 ns for a 64 KB bank at 22 nm (STT_MRAM 3.5 ns, RERAM 5.1 ns). A write drives the gate, the word line, at 4.5 to
@@ -293,7 +293,16 @@ no raised supply. Read time and energy are the array model's, not measured ones.
 layout rule below gives it slow drivers for the 0.5 mA write current: a 1 MB bank writes in 20 ns and reads in 7.3 ns (STT_MRAM 40 ns and 4.2 ns), so a program
 that mostly reads runs slower there than on STT_MRAM; in the default 64 KB banks it does not. The device is an embedded memory on a logic process, attached to a host like STT_MRAM.
 
-**Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET and SOT_MRAM, NVSim tries every way to divide a bank into subarrays, and the one with the least
+**FeRAM (1.14.43).** The bit is the polarization of a ferroelectric capacitor (hafnium zirconium oxide) behind one transistor, as in DRAM but without
+refresh. A read moves the charge to the bit line and erases the cell, so every read ends with a write-back: a 64 KB bank at 22 nm delivers a 64-byte line after 6.2 ns and
+stays busy for 8.6 ns. A write takes 37.5 ns: the ones and the zeros of a row are written one after the other. Both cost little energy, 24 and 22 pJ (STT_MRAM 122 pJ and 1.4 nJ).
+A write of 8 bytes opens a longer row, so it reads and rewrites the rest. **Times and energies are those of a simulated 28 nm array at 1.0 V**
+(Adnaan et al., IEEE JxCDC 2024), read off its figures (within 5 %) and written as straight lines in the rows and columns of a subarray; subarrays have 128 to 256 rows and columns,
+the published range. A measured 64 kbit chip at 130 nm writes in 10 ns at 2.5 V (Okuno et al., IEEE JEDS 2022). The write-back time is published for one array
+size only and is taken as the same share of the read at the others. A cell survived 1e9 cycles (JEDS 2022), and a read wears it like a write; PIMID does not limit them. No charge pump and no
+write-verify are priced. The device is an embedded memory on a logic process, attached to a host like STT_MRAM.
+
+**Layout of an NVM array.** For STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM and FERAM, NVSim tries every way to divide a bank into subarrays, and the one with the least
 read energy is taken, whatever its speed. Faster layouts exist at nearly the same energy; most of them leak several times more. In banks well above the default
 64 KB the read time therefore depends strongly on this rule (RERAM: 5.1 ns at 64 KB, 27 ns at 1 MB). Compare memories at the same bank size.
 **Known limit: column-select lines.** Where a layout has column switches, their select lines are loaded too lightly, so some reads are priced too short. With the load of the switches as the

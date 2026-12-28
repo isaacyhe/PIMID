@@ -33,7 +33,8 @@ public:
         SLCNAND,       // Single-Level Cell NAND Flash
         MLCNAND,       // Multi-Level Cell NAND Flash
         FEFET,         // (1.14.39): one-transistor ferroelectric FET
-        SOTMRAM        // (1.14.41): spin-orbit-torque MRAM; new kinds go last, so that the array cache keys of the others stay
+        SOTMRAM,       // (1.14.41): spin-orbit-torque MRAM
+        FERAM          // (1.14.43): ferroelectric capacitor RAM; new kinds go last, so that the array cache keys of the others stay
     };
 
     struct NVMConfig {
@@ -181,6 +182,7 @@ public:
     double getPrechargeDelay() const;         // Precharge delay
 
     // Subarray organization
+    double getReadHoldTime() const;           // (1.14.43): a read's bank time beyond its latency, s: FeRAM's write-back; 0 for the others
     uint32_t getSubarrayRows() const;         // Number of rows per subarray
     uint32_t getSubarrayCols() const;         // Number of columns per subarray
     uint32_t getMatRowBits() const;    // (1.12.256): one row of the bank's mat (0 = not sourceable)

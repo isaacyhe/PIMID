@@ -168,6 +168,10 @@ comments and in the changelog.
 | SOT_MRAM write current (1.14.41) | 0.5 mA | the measured current density through a track as wide as the 62 nm junction and 4 nm thick (scaled, not measured) | `external/nvsim/SOT_2T1MTJ.cell` |
 | SOT_MRAM junction (1.14.41) | 3.3 and 6.3 kOhm | resistance-area product 10 ohm um^2, 62 nm, magnetoresistance 90 %: measured, arXiv 1810.10356 | `external/nvsim/SOT_2T1MTJ.cell` |
 | SOT_MRAM transistors and cell area (1.14.41) | write 11.2 F, read 2.7 F, 94 F^2 | an estimate: the width that carries 0.5 mA; the STT_MRAM cell's area per transistor width. DeepNVM++, Table I (3 write fins and 1 read fin): about 46 F^2 | `external/nvsim/SOT_2T1MTJ.cell` |
+| FERAM times (1.14.43) | write 0.33 + 0.1419 C ns; read with write-back 0.10 + 0.0229 R + 0.0169 C ns (R rows, C columns of a subarray); the data after 68 % of it | Adnaan et al., IEEE JxCDC 10, 2024, doi 10.1109/JXCDC.2024.3488578: SIMULATED, 28 nm, 1.0 V, aspect ratio 10, plate driver 6X, read off the figures; lines fitted to 128 and 512 rows or columns, the points at 256 predicted within 4 %. The sum of the two parts away from the published points is assumed. Measured support: 10 ns at 2.5 V, 64 kbit, 130 nm, Okuno et al., IEEE JEDS 10, 2022, doi 10.1109/JEDS.2021.3129279 | `external/nvsim/FeRAM_1T1C.cell` |
+| FERAM energies (1.14.43) | per cell of the open row: write 31.7 + 0.0495 R fJ, read with write-back 33.7 + 0.0573 R fJ | the same simulated array | `external/nvsim/FeRAM_1T1C.cell` |
+| FERAM cell area (1.14.43) | 0.036 um^2 at 28 nm (45.9 F^2) | the same paper (14.4 F^2 with its F = 50 nm, half the metal pitch) | `external/nvsim/FeRAM_1T1C.cell` |
+| FERAM write of a part of the open row (1.14.43) | the row's read, then the write | an assumption: no source gives this case | `external/nvsim/SubArray.cpp` |
 
 ## PE core instruction timings per ISA (1.14.16)
 

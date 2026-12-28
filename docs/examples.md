@@ -8,7 +8,7 @@ dimension; they are also shipped in the Docker image as a smoke set.
 | Group | Files | Values |
 |---|---|---|
 | Memories with slow writes (5) | `nvm_*.yaml` | Uses where data is read far more than written, on ReRAM: `nvm_lookup` (index or database lookup), `nvm_sparse` (sparse matrix-vector), `nvm_inference` (fixed weights), `nvm_scan` (sums over a table), `nvm_filter` (stencil with one write check instead of 13) |
-| Memory tech (13) | `tech_*.yaml` | DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3, SRAM, STT_MRAM, PCM, ReRAM, FeFET, SOT_MRAM |
+| Memory tech (14) | `tech_*.yaml` | DDR3, DDR4, DDR5, LPDDR5, GDDR6, HBM2, HBM3, SRAM, STT_MRAM, PCM, ReRAM, FeFET, SOT_MRAM, FeRAM |
 | Core / PE type (4, plus the scalar in-order PE) | `core_*.yaml` | ooo_core (out-of-order), in_order_core, in_order_scalar (in_order_core with issue_width 1 and branch_predictor none; replaced simple_core in 1.12.1), alu_core, null_core |
 | NoC topology (6) | `topo_*.yaml` | MESH_2D, CROSSBAR, RING, TORUS_2D, FAT_TREE, BUS |
 | Network model (2) | `netmodel_*.yaml` | detailed (cycle-accurate Garnet; the default), analytical (hop-count + M/D/1 + MLP closed form, `noc.mlp` knob) |
@@ -90,7 +90,7 @@ power:
 
 ## NVSim characterization is slow
 
-The five NVSim-backed technologies (STT_MRAM, PCM, ReRAM, FeFET, SOT_MRAM) characterize their
+The six NVSim-backed technologies (STT_MRAM, PCM, ReRAM, FeFET, SOT_MRAM, FeRAM) characterize their
 array with NVSim the first time a part is run -- about 5 minutes or more. Later
 runs reuse the cached result (see [cache_warehouse.md](cache_warehouse.md)), so
 allow a long timeout for a first run.

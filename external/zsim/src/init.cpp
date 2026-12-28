@@ -923,6 +923,7 @@ static void InitSystem(Config& config) {
         zinfo->hierarchy.totalMCs = config.get<uint32_t>("sys.hierarchy.totalMCs", 0);
         zinfo->hierarchy.pesPerMC = config.get<uint32_t>("sys.hierarchy.pesPerMC", 1);
         zinfo->hierarchy.localLatency = config.get<uint32_t>("sys.hierarchy.localLatency", 10);
+        zinfo->hierarchy.localReadHold = config.get<double>("sys.hierarchy.localReadHold", 0.0);   // (1.14.43)
         zinfo->hierarchy.localWriteExtra = config.get<uint32_t>("sys.hierarchy.localWriteExtra", 0);   // (1.12.90)
         zinfo->hierarchy.bankServiceCycles = config.get<double>("sys.hierarchy.bankServiceCycles", 0.0);   // (1.12.111)
         zinfo->hierarchy.writeSlotCycles = config.get<double>("sys.hierarchy.writeSlotCycles", 0.0);   // (1.12.114)

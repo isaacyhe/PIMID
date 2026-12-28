@@ -50,7 +50,7 @@ factors -- area x2.44 (22nm class; x2.46 at the 32nm DDR3 class), dynamic
 x0.82/x0.66 and the comm-dram leakage rebase -- computed from CACTI's own
 hp vs comm-dram device columns at 350K. Rank/channel placements on DDR-class
 parts and the HBM base die keep the logic family (their logic sits on a
-buffer or base die), as do STT_MRAM, RERAM, FEFET, SOT_MRAM and SRAM (embedded over logic
+buffer or base die), as do STT_MRAM, RERAM, FEFET, SOT_MRAM, FERAM and SRAM (embedded over logic
 CMOS). PCM is a standalone memory process: at subarray..chip placements its
 on-die logic (PEs, their caches, the element controllers and the on-die
 fabric) takes the same DRAM-periphery family, factors and node pin.
@@ -168,7 +168,7 @@ measurement's authors' released HBM3E device configuration (github.com/CMU-SAFAR
 54.2 C. The configuration the authors compared against measured H200 power carries twice that standby
 (docs/derivations/hbm_gddr6_idd.md sec. 1.14).
 
-Non-DRAM technologies (SRAM, STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM) are charged in a
+Non-DRAM technologies (SRAM, STT_MRAM, PCM, RERAM, FEFET, SOT_MRAM, FERAM) are charged in a
 co-simulation by the same function a device run uses (1.12.18): CACTI 7 for SRAM, NVSim for
 the NVMs, per-access energy on the measured accesses of every class plus the
 array leakage (x banks, after any measured array gating), in watts on the run's

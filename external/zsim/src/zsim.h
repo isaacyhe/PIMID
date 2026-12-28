@@ -397,6 +397,7 @@ struct GlobSimInfo {
         uint32_t totalMCs = 0;            // 0 = no PE-MIs (host MC mode)
         uint32_t pesPerMC = 1;            // PEs sharing each MI
         uint32_t localLatency = 10;       // default PE-MI local access latency
+        double localReadHold = 0.0;       // (1.14.43): a read's bank time beyond its latency, cycles (0 = none)
         uint32_t localWriteExtra = 0;     // (1.12.90): SRAM/NVM array write time beyond a read, cycles (0 = none)
         double writeSlotCycles = 0.0;     // (1.12.114): memory.nvm_write_budget, per-interface write slot (0 = off)
         double bankServiceCycles = 0.0;   // (1.12.111): SRAM/NVM one bank's access time, cycles (0 = no bank model)

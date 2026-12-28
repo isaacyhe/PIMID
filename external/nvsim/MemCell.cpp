@@ -63,6 +63,10 @@ MemCell::MemCell() {
 	writePumpEfficiency = 0;
 	gateCapFactor       = 0;
 	programGateVoltage  = eraseGateVoltage = 0;
+	ferroWriteTime[0] = ferroWriteTime[1] = ferroReadCycle[0] = ferroReadCycle[1] = ferroReadCycle[2] = 0;	/* PIMID (1.14.43) */
+	ferroWriteEnergy[0] = ferroWriteEnergy[1] = ferroReadEnergy[0] = ferroReadEnergy[1] = 0;
+	ferroDataShare = 1;
+	ferroLinesMin = ferroLinesMax = 0;
 	inhibitFraction     = 0;
 	macroReadEnergy     = 0;
 	wvWordBits          = 0;
@@ -299,6 +303,19 @@ void MemCell::ReadCellFromFile(const string & inputFile)
 		}
 		if (!strncmp("-ReadAccessCMOSWidth", line, strlen("-ReadAccessCMOSWidth"))) {
 			sscanf(line, "-ReadAccessCMOSWidth (F): %lf", &widthReadAccessCMOS);
+			continue;
+		}
+		if (!strncmp("-Ferro", line, strlen("-Ferro"))) {	/* PIMID (1.14.43) */
+			sscanf(line, "-FerroDataShare (ratio): %lf", &ferroDataShare);
+			sscanf(line, "-FerroLines (min max): %d %d", &ferroLinesMin, &ferroLinesMax);
+			if (sscanf(line, "-FerroWriteTime (ns): %lf %lf", &ferroWriteTime[0], &ferroWriteTime[1]) == 2)
+				for (double &x : ferroWriteTime) x /= 1e9;
+			if (sscanf(line, "-FerroReadCycle (ns): %lf %lf %lf", &ferroReadCycle[0], &ferroReadCycle[1], &ferroReadCycle[2]) == 3)
+				for (double &x : ferroReadCycle) x /= 1e9;
+			if (sscanf(line, "-FerroWriteEnergy (fJ): %lf %lf", &ferroWriteEnergy[0], &ferroWriteEnergy[1]) == 2)
+				for (double &x : ferroWriteEnergy) x /= 1e15;
+			if (sscanf(line, "-FerroReadEnergy (fJ): %lf %lf", &ferroReadEnergy[0], &ferroReadEnergy[1]) == 2)
+				for (double &x : ferroReadEnergy) x /= 1e15;
 			continue;
 		}
 		if (!strncmp("-GateCapacitanceFactor", line, strlen("-GateCapacitanceFactor"))) {

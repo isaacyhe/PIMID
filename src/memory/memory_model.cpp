@@ -65,6 +65,10 @@ std::shared_ptr<MemoryModel> MemoryModelFactory::createMemoryModel(
                 std::cout << "  Creating FeFET model (NVSim)" << std::endl;
                 return std::make_shared<ReRAMModel>(config_path, MemoryTechnology::FeFET);
 
+            case MemoryTechnology::FeRAM:   // (1.14.43): the same model class on the FeRAM array
+                std::cout << "  Creating FeRAM model (NVSim)" << std::endl;
+                return std::make_shared<ReRAMModel>(config_path, MemoryTechnology::FeRAM);
+
             default:
                 throw std::runtime_error("Unknown memory technology: " +
                                        std::to_string(static_cast<int>(tech)));
