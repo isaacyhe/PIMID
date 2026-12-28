@@ -6,6 +6,38 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.47 -- Detailed network: every link of a DRAM's tree moves its own level's data rate
+
+**Default results change where processing elements sit at ranks or channels of a DRAM, very much, and less where they sit at the levels inside a chip.** Results with SRAM and non-volatile memories do not change. One element alone keeps its run time; its power changes a little.
+- Corrected: an element's link to the in-memory network had the rate of one bank wherever the element sat. At a rank or a channel all the traffic of the unit passed this link: a DDR4 rank delivered about 1 GB/s of its 19.2, an LPDDR5 rank
+  1.5 of 12.8. Now the link has the rate of the level the element sits at. How fast the banks deliver is still the memory controller's part.
+- Corrected: the links of chips, ranks and channels moved one transfer per network clock, but these pins move two or more. Now every link moves the data rate of its own level (width x data rate), at most `noc.flit_size_bits` per clock, and
+  the busiest-link floor uses the same rates.
+- Run time against 1.14.46, several elements, detailed network, small programs (gemv, triad, histogram and gemv with MPI; in-order cores and elements without caches):
+
+  | Elements at | Change of the run time |
+  |---|---|
+  | ranks, channels | DDR3 -61 to -90 %, DDR4 -50 to -88 %, DDR5 -1 to -73 %, LPDDR5 -3 to -86 %, GDDR6 -16 to -82 %, HBM2 0, HBM3 -6 to 0 % |
+  | chips | GDDR6 -48 to -67 %, DDR4 -28 to +2 %, HBM3 -4 to 0 % |
+  | bank groups | DDR4 and GDDR6 -26 to 0 %, HBM3 -6 to 0 % |
+  | subarrays | DDR4 -10 to 0 % |
+  | banks (the default) | the median over 11 element clocks moves by -8 to +1 %; single runs of programs whose elements wait for each other move by up to 29 % either way |
+
+- A DDR4 rank with 16 elements now delivers up to 9.7 GB/s, a DDR3 rank 7.3 of 12.8, a DDR5 rank 11.7, an LPDDR5 rank 9.1 and a GDDR6 channel 13.2 of 28. The mean difference between the two networks at ranks and channels with 16 elements
+  falls from 49-85 % to 12-19 % on these memories.
+- Standard set: 380 of 621 configurations change. At ranks the run time falls by 74 to 85 % and the average power rises by 95 to 173 %, because the same work takes less time. At bank groups, chips and subarrays the run time changes by -12 to +1 %,
+  everywhere else by -4 to +6 %.
+- Runs with `noc.model: analytical` change only where elements with caches sit at bank groups, chips, ranks or channels, and on HBM3, because their trips between caches are priced on the same tree: -74 to 0 %, at banks of HBM3 -7 to +15 %.
+- Results no longer depend on a fabric clock set by hand (`noc.fabric_clock_mhz`) as they did: at banks a run moved by up to 45 % with it, now by up to 6 %. At ranks and channels it still moves by up to 27 %, mostly
+  with a slow clock, because a link moves at most `noc.flit_size_bits` per clock.
+- `noc.levels.<level>.link_width_bits` and `frequency_ghz` for a subarray, bank or bank group now set the links of that level only. Before, they set the links of all three. The power model still prices these three levels at one width.
+- Power and area also change where the run time stays the same, because the network sizes its routers' buffers to the links' rates: average power 0 to +1.2 % in the standard set (co-simulations included), up to +4.7 % for one element alone at a
+  bank and down to -3.8 % at a rank; logic area -3 to +6 %. HBM2, SRAM, non-volatile memories and analytical runs of elements without caches: none.
+- Known limits: the rate of a bank's own link is an estimate (8 bits per transfer on DDR3, DDR4, DDR5, LPDDR5 and GDDR6). The parts' column timings allow more, on LPDDR5 and GDDR6 8 to 11 times as much, so traffic between banks is too slow there. On HBM3 the
+  estimate is twice what its column timing allows, on HBM2 it agrees.
+  The buffers of routers between a wide and a narrow link are priced too large: their depth is counted in pieces of the narrow link's width, their price is for the wide one's.
+- Default results at ranks and channels are not comparable with those of earlier releases. The fault is in every version checked, back to 1.11.76.
+
 ## 1.14.46 -- Analytical network: trips between caches are priced on the network that is built
 
 **Results of runs with `noc.model: analytical` change where processing elements have caches** (in-order and out-of-order cores). Runs with the detailed network (the default), elements without caches, and hosts do not change.

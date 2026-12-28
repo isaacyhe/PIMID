@@ -90,6 +90,17 @@ credit-based flow control, deadlock-free routing.
   applies the same rule: such a node adds the latency of the links it
   replaces and no router stages; converters, merges and branch routers keep
   theirs.
+- **Each link moves its own level's data rate.** On the tree of a DRAM the
+  link above a subarray, bank, bank group, chip, rank or channel moves
+  width x data rate of that level: per network clock that is
+  width x level clock / fabric clock bits, at most `noc.flit_size_bits`. For
+  DDR4-2400 (fabric clock 1.2 GHz) a bank's link moves 8 bits per clock, a
+  bank group's and a chip's 16, a rank's and a channel's 128 (64 pins, two
+  transfers per clock). An element's own link is the port of the unit it sits
+  at, so an element at a rank reads at the rank's rate; how fast the banks
+  deliver is the memory controller's part. A link that stands in for several
+  levels moves the rate of the slowest. The topology file lists the rates in a
+  comment line, and the link-occupancy floor below uses the same ones.
 - **Links at full rate (1.12.233).** On the tree the writer emits, every link
   carries its width per cycle when nothing contends for it. A flit is as wide
   as the narrowest link, and a wider link passes several flits per cycle
@@ -263,8 +274,8 @@ credit-based flow control, deadlock-free routing.
   tree's endpoint ids, which put every bank without an element on one node).
 - **A link serves one flit of its width per cycle (1.12.171).** On the detailed
   model's DRAM tree the network counts, per up-link, the cycles of service the
-  ROI's packets put on it (ceil(message bits / link width) each, at the width
-  the power model prices the level's links at; the topology file carries it as
+  ROI's packets put on it (ceil(message bits / bits per network clock) each,
+  at the rate of the link's level; the topology file carries it as
   `rlinkw`). When the busiest link needs more time than the PEs' own ends, the
   run time closes at that link's service time (the link was the bottleneck) and
   the run prints a line saying so; the link duty is taken over a window of at
@@ -553,10 +564,10 @@ would cost several times its real time.
   goes back to device cycles rounded up. Both conversions are exact integer
   arithmetic, made per record and per packet, so nothing drifts across
   phases.
-- Bandwidth is unchanged: the link service the run time is floored at (each
-  packet occupies a tree link for its bits over the link's width) stays in
-  device cycles. The network itself carries one flit per fabric cycle per
-  link.
+- Bandwidth does not depend on the fabric clock's choice: a link moves its
+  level's data rate, counted in bits per fabric cycle. The link service the run
+  time is floored at is counted in fabric cycles and converted to device
+  cycles.
 - The power model prices the network at the fabric clock, and its link and
   router duty are counted against fabric cycles.
 - Every other detailed topology (`MESH_2D`, `H_TREE`, a hand-written `CUSTOM`

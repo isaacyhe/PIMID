@@ -7608,6 +7608,13 @@ static SinglePathLinks planSinglePathLinks(const pimid_htree::SparseHTree& t, co
  * for the builder and the analytical census, so both decide alike which nodes
  * are links. emit = the builder's prints and its gate-only test hook. */
 struct DramTreeLayer { double width_bits; double freq_ghz; };
+/* The bits a tree link moves in one network clock: its level's data rate (width x the level's clock) over the clock the
+ * network runs at. The pins of a chip, a rank and a channel move data faster than the inner clock the network runs at. */
+static int linkBitsPerNetClock(double width_bits, double level_ghz, double net_ghz) {
+    if (width_bits < 1.0) return 1;
+    if (level_ghz <= 0.0 || net_ghz <= 0.0) return (int)width_bits;
+    return (int)std::max(1.0, std::floor(width_bits * level_ghz / net_ghz + 0.5));
+}
 static bool dramTreeLayers(const std::string& tech, UnifiedConfig& config,
                            DramTreeLayer L[4], int& N, bool emit) {
 
@@ -8041,7 +8048,7 @@ static bool dramHTreeBuilder(const std::string& tech,
     int layer_w[4], layer_lat[4];
     bool any_clamped = false;
     for (int i = 0; i < 4; ++i) {
-        int w = L[i].width_bits;
+        int w = (config.noc_fabric_clock_khz > 0) ? linkBitsPerNetClock(L[i].width_bits, L[i].freq_ghz, DEV_GHZ) : (int)L[i].width_bits;
         if (w < 1) w = 1;
         if (w > config.noc_flit_size_bits_cfg) { w = config.noc_flit_size_bits_cfg; any_clamped = true; }   // 1.11.97: the clamp is the configured flit
         layer_w[i] = w;
@@ -8228,10 +8235,28 @@ static bool dramHTreeBuilder(const std::string& tech,
         return sp;
     };
     std::ostringstream segs;
+    const int chanL_e = pimid_htree::channelBearingLevel(N, config.hierarchy_chips_per_rank, isDramChannelFolded(tech) ? 1 : 0);
+    /* What the link above a node (or an element) of level `lv` moves per network clock: its level's own data rate. The
+     * three outer layers are one level each; the folded inner layer L0 stands for several levels at the rate of the
+     * slowest, so a level inside it takes its own rung of the ladder. bits = the width the power model prices there
+     * (the fallback without a ladder). */
+    auto served = [&](int lv, int bits) -> int {
+        if (config.noc_fabric_clock_khz <= 0 || lv < 0) return bits;
+        const int li = pimid_htree::layerForLevel(lv, chanL_e);
+        if (li == 0 && lv < 6 && config.sourced_ladder_valid && config.sourced_ladder_w[lv] > 0 && config.sourced_ladder_bw[lv] > 0.0) {
+            double wb = config.sourced_ladder_w[lv], ghz = config.sourced_ladder_bw[lv] * 8.0 / wb;
+            const auto& ov = config.network_level_overrides[lv];
+            if (ov.link_width_bits > 0) wb = ov.link_width_bits;
+            if (ov.frequency_ghz > 0.0) ghz = ov.frequency_ghz;
+            return linkBitsPerNetClock(wb, ghz, DEV_GHZ);
+        }
+        if (li >= 0 && li < 4 && config.sourced_ladder_valid) return linkBitsPerNetClock(L[li].width_bits, L[li].freq_ghz, DEV_GHZ);
+        return (bits <= 0) ? bits : linkBitsPerNetClock(bits, (li >= 0 && li < 4) ? L[li].freq_ghz : 0.0, DEV_GHZ);
+    };
     int levelW[7] = {0, 0, 0, 0, 0, 0, 0};   // (1.14.21): the part record's (or the run's) width of each level's links, clamped at the flit; filled below
     auto segLine = [&](int q) {
         const int lv = lvOf(q);
-        int bits = (lv >= 0 && lv <= 6) ? treeLevelLinkWidthBits(config, lv, 0) : 0;
+        int bits = (lv >= 0 && lv <= 6) ? served(lv, treeLevelLinkWidthBits(config, lv, 0)) : 0;
         if (lv >= 0 && lv <= 6 && levelW[lv] > 0) bits = levelW[lv];   // (1.14.21): a folded level's link is served at the width of its level too
         const int die = (q < (int)tree.stackDie.size()) ? tree.stackDie[(size_t)q] : 0;
         std::ostringstream o;
@@ -8267,6 +8292,22 @@ static bool dramHTreeBuilder(const std::string& tech,
         if (cl >= 0 && cl <= 6 && levelW[cl] > 0) return levelW[cl];
         return w;
     };
+    /* The width a link is written with: the bits per network clock of its own level, or of the slowest level among the
+     * links it stands in for. An element's own link is the port of its unit; the inner layer L0 stood here at every
+     * placement, so a rank's or a channel's whole traffic passed the rate of one bank (the banks' own speed is the
+     * replayed controller's). An in-die grid's links (li < 0) keep theirs. */
+    auto linkW = [&](int lv, int w, int li, const std::vector<int>& via) -> int {
+        if (li < 0 || !config.sourced_ladder_valid) return w;
+        int m = served(lv, w);
+        for (int q : via) m = std::min(m, served(lvOf(q), m));
+        return std::max(1, std::min(m, config.noc_flit_size_bits_cfg));
+    };
+    const std::vector<int> noVia;
+    if (config.sourced_ladder_valid) {
+        f << "# bits per network clock of the link above each level (0..5):";
+        for (int lv = 0; lv < 6; ++lv) f << " " << served(lv, 0);
+        f << "\n";
+    }
     f << "routers " << fold.built << "\n";
     f << "endpoints " << tree.totalEndpoints() << "\n";
     /* (1.12.233): every link of the tree
@@ -8299,7 +8340,7 @@ static bool dramHTreeBuilder(const std::string& tech,
         if (nid(e.b) < 0) continue;   // its up-link is part of the link written for the node below it
         const Span sp = spanUp(e.a, e.lat);
         const char* tag = sp.via.empty() ? "" : " span";
-        const int lw = busLinkW(sp.top, e.b, e.w);   // (1.14.21)
+        const int lw = busLinkW(sp.top, e.b, linkW(lvOf(e.b), e.w, e.li, sp.via));   // (1.14.21)
         f << "int " << nid(sp.top) << " " << nid(e.b) << " 1 " << sp.lat << " " << lw << tag << "\n";
         f << "int " << nid(e.b) << " " << nid(sp.top) << " 1 " << sp.lat << " " << lw << tag << "\n";
         for (int q : sp.via) segs << "lseg r " << nid(e.b) << " " << segLine(q) << "\n";
@@ -8309,9 +8350,9 @@ static bool dramHTreeBuilder(const std::string& tech,
         f << "int " << nid(e.b) << " " << nid(e.a) << " 1 " << e.lat << " " << e.w << "\n";
     }
     for (auto& e : tree.extLinks) {
-        if (nid(e.b) >= 0) { f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << busLinkW(e.b, -1, e.w, epLevel(e.a)) << "\n"; continue; }
+        if (nid(e.b) >= 0) { f << "ext " << e.a << " " << nid(e.b) << " " << e.lat << " " << busLinkW(e.b, -1, linkW(epLevel(e.a), e.w, e.li, noVia), epLevel(e.a)) << "\n"; continue; }
         const Span sp = spanUp(e.b, e.lat);
-        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << busLinkW(sp.top, -1, e.w, epLevel(e.a)) << " span\n";
+        f << "ext " << e.a << " " << nid(sp.top) << " " << sp.lat << " " << busLinkW(sp.top, -1, linkW(epLevel(e.a), e.w, e.li, sp.via), epLevel(e.a)) << " span\n";
         for (int q : sp.via) segs << "lseg e " << e.a << " " << segLine(q) << "\n";
     }
     /* 1.11.92 (F4/F3): the level and kind of every router built, so the
@@ -8360,7 +8401,7 @@ static bool dramHTreeBuilder(const std::string& tech,
             if (nid(r) < 0) continue;
             int lv = lvOf(r);
             if (lv < 0 || lv > 6) continue;
-            int w = treeLevelLinkWidthBits(config, lv, 0);
+            int w = served(lv, treeLevelLinkWidthBits(config, lv, 0));
             if (config.bus_on || config.bus_widths_on) w = busLinkW(r, fold.parent[(size_t)r], w);   // (1.14.21): a link on a bus carries the burst in its time; a level its record's width
             if (w > 0) {
                 f << "rlinkw " << nid(r) << " " << w << "\n";
