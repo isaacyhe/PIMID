@@ -49,6 +49,7 @@ static thread_local uint32_t t_recChg = 0;
 static thread_local uint32_t t_recCore = ~0u;
 static thread_local uint32_t t_recFence = 0, t_fenceNext = 0;   // (1.13.2): see fenceTag, fenceNextDeviceCore
 static thread_local uint8_t t_recHold = 0;
+static std::atomic<bool> g_lineSeen{false};   // a block transfer has been recorded
 static thread_local uint32_t t_recDma = 0;   // (1.12.189): the DMA transfer being recorded on this thread (0: none)
 static thread_local bool t_lastOk = false;
 static thread_local uint64_t t_lastEp = 0, t_lastStamp = 0;
@@ -1294,7 +1295,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
     if (cutMode_ && anyFolded_ && epoch <= lastFolded_) { epoch = lastFolded_ + 1; late_++; }
     Rec rc{stamp, addr, mi, (uint8_t)(isWrite ? 1 : 0), ch, shadow, grp,
            (mpiHost_ && isHostMi(mi)) ? t_recSrc : ~0u, t_recChg, (uint8_t)(t_recTail ? 1 : 0)};   // (1.12.153): source, charge; (1.12.181): tail
-    rc.core = t_recCore; rc.hold = t_recHold; rc.dmab = t_recDma;   // (1.12.189)
+    rc.core = t_recCore; rc.hold = t_recHold; rc.dmab = t_recDma; rc.line = t_recDma ? 1 : 0;   // (1.12.189)
     rc.unit = t_recUnit; rc.net = (t_recNet && t_recUnit != ~0u) ? 1 : 0;   // (1.14.27)
     /* (1.13.2): a flush's writeback. The caches issue it at the walk, and the walking core pays the flush's time: it is
      * no access a core waits for, so it reaches the controller at its own stamp, outside every core's closed loop (on a
@@ -1649,7 +1650,8 @@ uint64_t DramEpochReplay::ttPriceLat(uint32_t mi, uint64_t issueTick, uint64_t d
 
 uint32_t DramEpochReplay::serviceLatency(uint32_t mi, uint64_t curEpoch, bool write, bool pf, bool pum) {
     if (curEpoch == 0 || mi >= numMIs_) return 0;
-    const uint32_t sl = priceSlot(mi, write, pf, pum);   // (1.12.189); (1.14.19): the PuM wait slot
+    const bool rd = !write && !pf && !pum;
+    uint32_t sl = priceSlot(mi, write, pf, pum, rd && t_recDma);   // (1.12.189); (1.14.19): the PuM wait slot
     futex_lock(&lock_);
     /* every epoch below curEpoch is complete (the phase barrier that ended it
      * has passed for every core): replay the ones not replayed yet, in order. */
@@ -1659,14 +1661,17 @@ uint32_t DramEpochReplay::serviceLatency(uint32_t mi, uint64_t curEpoch, bool wr
         pending_.erase(ep); pendNe_.erase(ep);
     }
     uint32_t v = 0;
-    auto it = frozen_.find(curEpoch - 1);
-    if (it != frozen_.end() && sl < it->second.size()) v = it->second[sl];
-    else if (it == frozen_.end()) v = partialMean(curEpoch - 1, sl);   // 1.12.18: still in flight
-    /* 1.11.98: an interface with no access in the previous epoch
-     * keeps the last service latency the replay measured for it (bursty
-     * interfaces otherwise fell back to the analytical service every other
-     * epoch); the analytical bootstrap only before its first replayed value. */
-    if (v == 0 && sl < lastValue_.size()) v = lastValue_[sl];
+    for (int kind = 0; kind < 2 && v == 0; kind++) {
+        if (kind) { if (!rd || !g_lineSeen.load(std::memory_order_relaxed)) break; sl = priceSlot(mi, false, false, false, !t_recDma); }   // nothing measured of its kind yet: the other reads'
+        auto it = frozen_.find(curEpoch - 1);
+        if (it != frozen_.end() && sl < it->second.size()) v = it->second[sl];
+        else if (it == frozen_.end()) v = partialMean(curEpoch - 1, sl);   // 1.12.18: still in flight
+        /* 1.11.98: an interface with no access in the previous epoch
+         * keeps the last service latency the replay measured for it (bursty
+         * interfaces otherwise fell back to the analytical service every other
+         * epoch); the analytical bootstrap only before its first replayed value. */
+        if (v == 0 && sl < lastValue_.size()) v = lastValue_[sl];
+    }
     /* keep the frozen epochs near the current one. Pruning the SMALLEST keys
      * (1208B) evicted every new ROI epoch: the ROI snapshot restarts epoch
      * numbering at 0 while stale pre-ROI keys were larger. */
@@ -1697,7 +1702,13 @@ void DramEpochReplay::foldByCut(uint64_t cut, uint64_t epochLen) {
 
 uint32_t DramEpochReplay::serviceLatencyCut(uint32_t mi, uint64_t epoch, uint64_t lag, bool write, bool pf) {
     if (!cutMode_ || mi >= numMIs_) return 0;
-    const uint32_t sl = priceSlot(mi, write, pf);   // (1.12.189): the access's own kind
+    const bool rd = !write && !pf;
+    uint32_t v = cutPrice(priceSlot(mi, write, pf, false, rd && t_recDma), epoch, lag);   // (1.12.189): the access's own kind
+    if (v == 0 && rd && g_lineSeen.load(std::memory_order_relaxed)) v = cutPrice(priceSlot(mi, false, false, false, !t_recDma), epoch, lag);   // nothing measured of its kind yet: the other reads'
+    return v;
+}
+
+uint32_t DramEpochReplay::cutPrice(uint32_t sl, uint64_t epoch, uint64_t lag) {   // sl: a price slot (priceSlot)
     /* an access of epoch 1 (before the first epoch the lag can name exists) reads epoch 0 once it has been fed, as
      * an access of epoch k reads k-2; an access of epoch 0 keeps the bootstrap */
     if (epoch == 0) return 0;
@@ -2775,13 +2786,13 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             }
             if (account) {
             const uint64_t priceLat = ttPriceLat(f.mi, f.issueTick, curTick_ + 1, latCyc);   // (1.14.27): take hold wait out of the rolling price
-            if (!f.posted && !f.accp) { const uint32_t sl = priceSlot(f.mi, f.wr, f.pfr);   // (1.12.189): the request's kind (a write with posted stores: noted at acceptance)
+            if (!f.posted && !f.accp) { const uint32_t sl = priceSlot(f.mi, f.wr, f.pfr, false, f.line);   // (1.12.189): the request's kind (a write with posted stores: noted at acceptance)
               if (a != acc_.end() && sl < a->second.sum.size()) { a->second.sum[sl] += priceLat; a->second.cnt[sl] += 1; } }
             if (!f.ns || !f.gated) {
                 recDone(a, f.core, f.mi, f.wr, f.hold, f.out, f.boot, priceLat + (uint64_t)((double)f.late / tpc + 0.5), f.chg, curTick_ + 1,   // (1.14.27): with its reply (netDone)
                         f.gated ? f.dmab : 0, f.seq, f.net);   // (1.12.189); (1.12.216): seq, and the wait behind the clock (late)
             }
-            if (!f.out && !f.posted && !f.accp) compNote(priceSlot(f.mi, f.wr, f.pfr), priceLat);   // (1.12.189)
+            if (!f.out && !f.posted && !f.accp) compNote(priceSlot(f.mi, f.wr, f.pfr, false, f.line), priceLat);   // (1.12.189)
             if (f.out && f.chg && !f.boot && f.mi < outPriced_.size()) { outPriced_[f.mi]++; outChgLat_[f.mi] += f.chg - std::min(f.chg, f.ref); }   // (1.12.153); (1.12.189): not a bootstrap charge; the charge after its refund
             if (f.out) raw_.olat += latCyc;   // 1.12.18
             else if (isHostMi(f.mi)) {
@@ -2854,7 +2865,7 @@ bool DramEpochReplay::acceptOne(Waiting& w) {
             inflight_[w.id] = Inflight{nb, std::min<uint64_t>(w.feed, curTick_), r.mi, r.wr != 0, w.out, w.epoch, r.grp, r.chg, r.core, r.hold != 0, r.boot != 0, w.gated, r.ref};
             inflight_[w.id].fence = r.fence;   // (1.13.2)
             inflight_[w.id].unit = r.unit; inflight_[w.id].net = r.net != 0; inflight_[w.id].join = r.join != 0; inflight_[w.id].ns = r.ns;   // (1.14.27)
-            inflight_[w.id].dmab = r.dmab;   // (1.12.189)
+            inflight_[w.id].dmab = r.dmab; inflight_[w.id].line = r.line != 0;   // (1.12.189)
             inflight_[w.id].seq = r.seq; inflight_[w.id].late = w.late;   // (1.12.216)
             inflight_[w.id].pfg = w.pfg; inflight_[w.id].pfTag = r.pfTag; inflight_[w.id].pfr = r.pf != 0;
             if (traceF_ && !r.shadow && traceRows_ < kTraceRowMax) {   // (1.14.21): the request has entered the controller
@@ -2964,9 +2975,9 @@ uint32_t DramEpochReplay::partialMean(uint64_t e, uint32_t mi, uint64_t* nOut) {
             pc.sum[m] += c; pc.cnt[m] += 1;
         };
         for (const auto& kv : inflight_)
-            if (kv.second.epoch == e && !kv.second.posted && !kv.second.accp) add(priceSlot(kv.second.mi, kv.second.wr, kv.second.pfr), kv.second.issueTick, kv.second.grp);
+            if (kv.second.epoch == e && !kv.second.posted && !kv.second.accp) add(priceSlot(kv.second.mi, kv.second.wr, kv.second.pfr, false, kv.second.line), kv.second.issueTick, kv.second.grp);
         for (const auto& q : doors_) for (const Waiting& w : q.second)
-            if (w.epoch == e && !w.r.shadow) add(priceSlot(w.r.mi, w.r.wr != 0, w.r.pf != 0), w.feed, 0);
+            if (w.epoch == e && !w.r.shadow) add(priceSlot(w.r.mi, w.r.wr != 0, w.r.pf != 0, false, w.r.line != 0), w.feed, 0);
         for (const Chan& K : chans_) {   // (1.12.144) the per-channel replay keeps its own in-flight requests and doors
             for (const auto& kv : K.inflight) if (kv.second.epoch == e) add(priceSlot(kv.second.mi, kv.second.wr), kv.second.issueTick, kv.second.grp);
             for (const auto& q : K.doors) for (const Waiting& w : q.second)
@@ -3004,6 +3015,7 @@ void DramEpochReplay::noteSync(uint32_t core) {
 void DramEpochReplay::dmaBurst(bool on) {
     static std::atomic<uint32_t> seq{0};
     t_recDma = on ? seq.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
+    if (on && !g_lineSeen.load(std::memory_order_relaxed)) g_lineSeen.store(true, std::memory_order_relaxed);
 }
 
 /* (1.12.189): a DMA transfer whose lines have all completed: the core waited for its last line; the balance takes that

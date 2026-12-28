@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.50 -- Reads of block transfers have a price of their own
+
+**Default results change where processing elements with scratchpads move data in block transfers beside single accesses**, over DRAM; most of all DDR5 with large inputs (3 to 8 % shorter) and one element alone (1 to 4 % shorter with gemv). Elements with caches, SRAM and non-volatile memories do not change.
+- Corrected: every read of a memory interface was charged the mean latency of all reads there one pricing step earlier. The lines of a block transfer (scratchpad DMA, message engine) queue behind each other, a single read does not. An element whose single reads go to an interface that also serves transfers, above all the
+  element beside the shared data, was charged the transfers' queueing with each read (18 to 50 microseconds too much in a run) and got it back later, so it ran behind and the others waited for it at barriers. Reads of block transfers now have a price of their own; both are measured, and a kind without a measurement takes the other's.
+- Distance of the default results from those with 500-cycle pricing steps, 63 small programs (triad, gemv, histogram; 4, 16, 32 ALUs at banks; medians over 11 element clocks), each version against its own 500-cycle results:
+
+  | | mean | largest | above 10 % |
+  |---|---|---|---|
+  | 1.14.48 | 5.6 % | +38 % | 9 cases |
+  | 1.14.49 | 1.7 % | +9 % | none |
+  | 1.14.50 | 1.6 % | -6.5 % | none |
+
+  With the memory's own pricing step (`simulation.dram_epoch_cycles`) short as well, both at 1,000 cycles: 5.7, 1.5 and 1.4 %, the largest +40, +9 and -8 %.
+  With 8 to 9 times the data: 0.9 %. Elements at ranks (12 small cases): 5.2 to 1.3 %, the largest from +20 to +4 %; bank groups 1.4 to 1.4 %, chips 4.1 to 3.3 %, subarrays 2.0 to 2.5 %.
+  Triad on DDR4 stays the exception: 10 % too long with elements at subarrays (3 % in 1.14.48), and with 262,144 elements at chips 11 % (8 % in 1.14.48).
+- Standard set: 297 of 541 configurations change, on average by at most 1 % per group, elements at chips with triad by +3.6 % (-0.9 to +8.2 %). Co-simulations of a host with a device: -1.8 to +2.3 %.
+- Known limit: short MPI runs (gemv, 16 and 32 ranks, 9,000 to 25,000 cycles) lie up to 12 % from their results with 500-cycle steps, 5 % on average, as in 1.14.48.
+
 ## 1.14.49 -- Detailed network: a pair of elements not measured yet pays its own two messages
 
 **Default results of short OpenMP runs change where processing elements reach a DRAM's banks over the detailed network**, by up to -27 %. Long runs change little. Analytical runs and the flat networks (mesh, ring, bus and others) of SRAM dies do not change, a crossbar inside a DRAM die changes by -1.3 to +1.0 %; short MPI programs do not change, longer ones by at most 1 %.
