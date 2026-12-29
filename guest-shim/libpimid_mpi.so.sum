@@ -1,1 +1,1 @@
-libpimid_mpi.so size=85600 fnv1a64=0xd61330a15d3621ce md5=3becb70a15998e8b1a162ddf9431e343 version=1.14.53 compiler=g++-13.3.0-6ubuntu2~24.04.2
+libpimid_mpi.so size=85600 fnv1a64=0x41e6d2b7046f25ae md5=43753c875b9572ed63754b3dac190a80 version=1.14.54 compiler=g++-13.3.0-6ubuntu2~24.04.2

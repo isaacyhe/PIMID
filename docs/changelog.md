@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.54 -- Option: a hashed index for a device's shared caches
+
+**No result changes unless the new key is given.** `cache.l2.index_hash` and `cache.l3.index_hash` (`none`, the default, or `h3`; in `system.devices[]` also `cache.l2_index_hash` and `cache.l3_index_hash`) choose how a shared cache of a device's in-order or out-of-order cores picks a line's set: by the low bits of the address, or by a hash of the address.
+- Why: the benchmarks give every element its data in a slot of its own, and the slots start at equal distances (512 MB at the banks of DDR4). With the low address bits as the index, the data of all elements then share the same few sets. With 16 cores and 8 ways the shared L2 evicts lines that would fit into it many times over, and takes them out of the L1 caches as well. How often depends on small shifts in time, so such run times also scatter with the clock and the pricing step.
+- `h3` against `none`, 16 cores, 2 MB shared L2 with 8 ways, DDR4 and HBM3, banks, ranks and channels, 8 programs (96 cases, medians over 3 clocks): no case gets longer, 25 get shorter by more than 3 %:
+
+  | program | where | run time with `h3` |
+  |---|---|---|
+  | histogram | banks, ranks, channels | -15 to -76 % |
+  | stencil | banks | -14 to -59 % |
+  | triad | banks, 3 of 4 cases | -18 to -54 % |
+  | gemv | banks | -9 to -52 % |
+  | breadth-first search | banks, HBM3 | -5 and -6 % |
+
+  Vector add, reduction and sparse matrix-vector do not change.
+- In-order cores at banks: distance of the default pricing step from steps of 1,000 cycles 12.7 % with `none`, 2.6 % with `h3` (largest of 3 clocks, mean over 16 cases).
+- In a co-simulation every device core has an L2 of its own, so there the key matters for a shared L3. Tested with histogram, 8 out-of-order cores and a 2 MB L3: with the default number of ways there are no conflicts and nothing changes. With a 2-way L3 and 32 KB direct-mapped L2s, chosen to force conflicts, 261,340 cycles with `none` and 81,176 with `l3_index_hash: h3`; hashing the small L2s instead made that run 2.5 % longer.
+- ALUs have no caches and are not concerned. For the host's last-level cache see `system.hosts[].cache.l3_index_hash`.
+
 ## 1.14.53 -- Detailed network: a store is charged what stores hold their element
 
 **Default results change on DRAM devices, mostly to slightly shorter run times (mean -0.9 % over 185 runs of five programs, -0.2 % over 111 runs of three more; single runs -10 to +5 %).** Runs with `noc.model: analytical`, SRAM and non-volatile memories do not change; nor do in-order cores and message-passing runs in the 84 cases tested.

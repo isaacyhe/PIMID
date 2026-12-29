@@ -3641,6 +3641,14 @@ static std::string yamlString(const YAML::Node& n, const std::string& def, const
     if (n.IsScalar()) return n.Scalar();
     yamlRefuseScalar(path, n, "a word (one YAML scalar)");
 }
+/* (1.14.54) cache.<level>.index_hash of a device's shared cache: none, a line's set is the low bits of its address; h3, a hash of the address */
+static int cacheIndexHash(const YAML::Node& n, const std::string& path) {
+    const std::string w = yamlString(n, "none", path);
+    if (w == "none") return 0;
+    if (w != "h3") { std::cerr << "[config] FATAL: " << path << " is none or h3, not " << w << "." << std::endl; std::exit(2); }
+    std::cout << "[params] " << path << ": h3: a line's set is a hash of its address, not its low bits" << std::endl;
+    return 1;
+}
 static std::string yamlStringReq(const YAML::Node& n, const std::string& path) {
     if (n.IsDefined() && n.IsScalar()) return n.Scalar();
     yamlRefuseScalar(path, n, "a word (one YAML scalar)");
@@ -3828,8 +3836,8 @@ static const char* kSchemaPaths[] = {
     "cache.cacti.power_gating.columnline", "cache.cacti.power_gating.interconnect", "cache.cacti.power_gating.perf_loss", "cache.cacti.power_gating.wordline",
     "cache.dir", "cache.enabled", "cache.l1d.banks", "cache.l1d.energy_nj", "cache.l1d.latency_ns", "cache.l1d.size_kb", "cache.l1d.static_power_mw", "cache.l1d.ways",
     "cache.l1i.banks", "cache.l1i.energy_nj", "cache.l1i.latency_ns", "cache.l1i.size_kb", "cache.l1i.static_power_mw", "cache.l1i.ways",
-    "cache.l2.banks", "cache.l2.count", "cache.l2.enabled", "cache.l2.energy_nj", "cache.l2.latency_ns", "cache.l2.size_kb", "cache.l2.static_power_mw", "cache.l2.ways",
-    "cache.l3.banks", "cache.l3.enabled", "cache.l3.energy_nj", "cache.l3.latency_ns", "cache.l3.size_kb", "cache.l3.static_power_mw", "cache.l3.ways", "cache.mode", "cache.pg",
+    "cache.l2.banks", "cache.l2.count", "cache.l2.enabled", "cache.l2.energy_nj", "cache.l2.index_hash", "cache.l2.latency_ns", "cache.l2.size_kb", "cache.l2.static_power_mw", "cache.l2.ways",
+    "cache.l3.banks", "cache.l3.enabled", "cache.l3.energy_nj", "cache.l3.index_hash", "cache.l3.latency_ns", "cache.l3.size_kb", "cache.l3.static_power_mw", "cache.l3.ways", "cache.mode", "cache.pg",
     "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles",
     "description", "method", "name", "scope",
     "host.branch_predictor", "host.cache.l1d_kb", "host.cache.l1i_kb", "host.cache.l2_kb", "host.cache.l3_kb", "host.core_type", "host.frequency_mhz", "host.issue_width", "host.memory.technology", "host.num_cores", "host.tech_node_nm",
@@ -3935,8 +3943,8 @@ static const char* kSchemaPaths[] = {
     "system.devices[].process.dram_die.family",
     "system.devices[].cache.l1d_banks", "system.devices[].cache.l1d_kb", "system.devices[].cache.l1d_latency_ns", "system.devices[].cache.l1d_ways",
     "system.devices[].cache.l1i_banks", "system.devices[].cache.l1i_kb", "system.devices[].cache.l1i_latency_ns", "system.devices[].cache.l1i_ways",
-    "system.devices[].cache.l2_banks", "system.devices[].cache.l2_kb", "system.devices[].cache.l2_latency_ns", "system.devices[].cache.l2_ways",
-    "system.devices[].cache.l3_banks", "system.devices[].cache.l3_kb", "system.devices[].cache.l3_latency_ns", "system.devices[].cache.l3_ways",
+    "system.devices[].cache.l2_banks", "system.devices[].cache.l2_index_hash", "system.devices[].cache.l2_kb", "system.devices[].cache.l2_latency_ns", "system.devices[].cache.l2_ways",
+    "system.devices[].cache.l3_banks", "system.devices[].cache.l3_index_hash", "system.devices[].cache.l3_kb", "system.devices[].cache.l3_latency_ns", "system.devices[].cache.l3_ways",
     "system.devices[].workload.args", "system.devices[].workload.binary", "system.devices[].workload.env",
     /* system.memories[] (1.12.7): a memory without PEs -- its node keys and every memory.* path (schemaPathsAll). */
     "system.memories[].attachment", "system.memories[].frequency_mhz", "system.memories[].is_default_mem", "system.memories[].name",
@@ -4533,6 +4541,7 @@ struct UnifiedConfig {
     /* 1.11.95: bank counts per level; -1 = the cache
      * record's field (an integer or the slice rule). cache.<level>.banks. */
     int l1d_banks = -1, l1i_banks = -1, l2_banks = -1, l3_banks = -1;
+    int l2_hash = 0, l3_hash = 0;   // (1.14.54) cache.<level>.index_hash: 0 none (the low address bits), 1 h3
 
     // Cache timing/energy/power overrides (mirrors MemoryParams pattern)
     struct CacheParams {
@@ -5238,6 +5247,7 @@ struct UnifiedConfig {
         int l2_ways = -1, l3_ways = -1;      // 1.11.95: -1 = the cache record's ways
         int l1d_ways = -1, l1i_ways = -1;
         int l1d_banks = -1, l1i_banks = -1, l2_banks = -1, l3_banks = -1;   // 1.11.95: cache.<level>_banks; -1 = record/slice rule
+        int l2_hash = 0, l3_hash = 0;   // (1.14.54) a DEVICE node: cache.<level>_index_hash
         /* a HOST node whose last-level cache latency is the cache record's measured load-to-use: the host fabric's mean round trip
          * is taken out of the cache's, and the host-path adder of the memory is reduced by that load-to-use (the cache path the
          * caches now time) */
@@ -23417,7 +23427,7 @@ public:
                 cfg << "        l2 = {\n";
                 cfg << "            caches = " << config_.l2_count << ";\n";
                 cfg << "            size = " << (config_.l2_size_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l2_ways << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l2_ways << (config_.l2_hash ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"l1i|l1d\";\n";
                 cfg << "            latency = " << l2_latency << ";\n";
                 cfg << "        };\n";
@@ -23426,7 +23436,7 @@ public:
                 cfg << "        l3 = {\n";
                 cfg << "            caches = 1;\n";
                 cfg << "            size = " << (config_.l3_size_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l3_ways << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l3_ways << (config_.l3_hash ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"l2\";\n";
                 cfg << "            latency = " << l3_latency << ";\n";
                 cfg << "        };\n";
@@ -24704,7 +24714,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 cfg << "        " << node.name << "_l2 = {\n";
                 cfg << "            caches = " << node.num_cores << ";\n";
                 cfg << "            size = " << (node.l2_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l2_ways << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l2_ways << (node.role != UnifiedConfig::SystemNode::HOST && node.l2_hash ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"" << node.name << "_l1i|" << node.name << (l2pf ? "_l2pf" : "_l1d") << "\";\n";
                 cfg << "            latency = " << l2_lat << ";\n";
                 cfg << "        };\n";
@@ -24722,7 +24732,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                     cfg << "            indexHash = \"h3\";\n";   // (1.14.27) cache.l3_index_hash
                 cfg << "            caches = 1;\n";
                 cfg << "            size = " << (node.l3_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l3_ways << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l3_ways << (node.role != UnifiedConfig::SystemNode::HOST && node.l3_hash ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"" << parent << "\";\n";
                 cfg << "            latency = " << l3_lat << ";\n";
                 if (node.l3_groups > 1) {   // one array of `size` per group of cores (ninc_cache.h)
@@ -26655,6 +26665,7 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
             config.l2_size_kb = yamlInt(root["cache"]["l2"]["size_kb"], config.l2_size_kb, sc.pfx + "cache.l2.size_kb");
             config.l2_ways = yamlInt(root["cache"]["l2"]["ways"], config.l2_ways, sc.pfx + "cache.l2.ways");
             config.l2_banks = yamlInt(root["cache"]["l2"]["banks"], config.l2_banks, sc.pfx + "cache.l2.banks");   // 1.11.95
+            if (root["cache"]["l2"]["index_hash"]) config.l2_hash = cacheIndexHash(root["cache"]["l2"]["index_hash"], sc.pfx + "cache.l2.index_hash");   // (1.14.54)
             config.l2_count = yamlInt(root["cache"]["l2"]["count"], config.l2_count, sc.pfx + "cache.l2.count");
         }
         if (root["cache"]["l3"]) {
@@ -26662,6 +26673,7 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
             config.l3_size_kb = yamlInt(root["cache"]["l3"]["size_kb"], config.l3_size_kb, sc.pfx + "cache.l3.size_kb");
             config.l3_ways = yamlInt(root["cache"]["l3"]["ways"], config.l3_ways, sc.pfx + "cache.l3.ways");
             config.l3_banks = yamlInt(root["cache"]["l3"]["banks"], config.l3_banks, sc.pfx + "cache.l3.banks");   // 1.11.95
+            if (root["cache"]["l3"]["index_hash"]) config.l3_hash = cacheIndexHash(root["cache"]["l3"]["index_hash"], sc.pfx + "cache.l3.index_hash");   // (1.14.54)
         }
 
         // Parse cache timing/energy/power overrides
@@ -27782,6 +27794,7 @@ static const char* const kNodeAliasPairs[][2] = {
     {"cache.l2_ways", "cache.l2.ways"}, {"cache.l3_ways", "cache.l3.ways"},
     {"cache.l1d_banks", "cache.l1d.banks"}, {"cache.l1i_banks", "cache.l1i.banks"},
     {"cache.l2_banks", "cache.l2.banks"}, {"cache.l3_banks", "cache.l3.banks"},
+    {"cache.l2_index_hash", "cache.l2.index_hash"}, {"cache.l3_index_hash", "cache.l3.index_hash"},
     {"cache.l1d_latency_ns", "cache.l1d.latency_ns"}, {"cache.l1i_latency_ns", "cache.l1i.latency_ns"},
     {"cache.l2_latency_ns", "cache.l2.latency_ns"}, {"cache.l3_latency_ns", "cache.l3.latency_ns"},
     {"pim.pe.core_type", "pim.pe.type"}, {"pim.pe.placement", "pim.placement"},
@@ -27833,7 +27846,7 @@ static bool nodePathPerNode(const std::string& c) {
         "pim.pe.imem_bytes", "pim.pe.spm_bytes", "pim.pe.spm_stack_bytes", "pim.pe.spm_staging", "pim.pe.stack", "pim.mc.pg", "noc.pg",
         "cache.l1d_kb", "cache.l1i_kb", "cache.l2_kb", "cache.l3_kb", "cache.l2.enabled", "cache.l3.enabled",
         "cache.l1d_ways", "cache.l1i_ways", "cache.l2_ways", "cache.l3_ways",
-        "cache.l1d_banks", "cache.l1i_banks", "cache.l2_banks", "cache.l3_banks",
+        "cache.l1d_banks", "cache.l1i_banks", "cache.l2_banks", "cache.l3_banks", "cache.l2_index_hash", "cache.l3_index_hash",
         "cache.l1d_latency_ns", "cache.l1i_latency_ns", "cache.l2_latency_ns", "cache.l3_latency_ns" };
     return kPerNode.count(c) > 0 || c.compare(0, 9, "workload.") == 0 ||
            c.compare(0, 20, "pim.pe.compute_unit.") == 0 ||   // (1.14.20): model, preset, cycles.<class>
@@ -30986,6 +30999,8 @@ int main(int argc, char** argv) {
                         if (!topGives("cache.l1i_banks")) dev->l1i_banks = -1;
                         if (!topGives("cache.l2_banks")) dev->l2_banks = -1;
                         if (!topGives("cache.l3_banks")) dev->l3_banks = -1;
+                        if (!topGives("cache.l2_index_hash")) dev->l2_hash = 0;
+                        if (!topGives("cache.l3_index_hash")) dev->l3_hash = 0;
                         {   // the YAML energy / leakage overrides are device scope only (refused in a node); a top-level latency is the node's default
                             const double lat[4] = { dev->l1d_params.latency_ns, dev->l1i_params.latency_ns, dev->l2_params.latency_ns, dev->l3_params.latency_ns };
                             dev->l1d_params = UnifiedConfig::CacheParams(); dev->l1i_params = UnifiedConfig::CacheParams();
@@ -31027,6 +31042,8 @@ int main(int argc, char** argv) {
                                 *w = yamlInt(d["cache"][std::string(lv) + "_ways"], *w, dpath + ".cache." + lv + "_ways");
                                 *b = yamlInt(d["cache"][std::string(lv) + "_banks"], *b, dpath + ".cache." + lv + "_banks");
                             }
+                            if (d["cache"]["l2_index_hash"]) dev->l2_hash = cacheIndexHash(d["cache"]["l2_index_hash"], dpath + ".cache.l2_index_hash");   // (1.14.54)
+                            if (d["cache"]["l3_index_hash"]) dev->l3_hash = cacheIndexHash(d["cache"]["l3_index_hash"], dpath + ".cache.l3_index_hash");
                         }
                         {
                             DeviceParseScope nsc;
@@ -31153,6 +31170,7 @@ int main(int argc, char** argv) {
                             node.l3_latency_ns = dev->l3_params.latency_ns;
                             node.l1d_ways = dev->l1d_ways; node.l1i_ways = dev->l1i_ways; node.l2_ways = dev->l2_ways; node.l3_ways = dev->l3_ways;
                             node.l1d_banks = dev->l1d_banks; node.l1i_banks = dev->l1i_banks; node.l2_banks = dev->l2_banks; node.l3_banks = dev->l3_banks;
+                            node.l2_hash = dev->l2_hash; node.l3_hash = dev->l3_hash;
                         } else {
                             // Memory-only device: no PEs/cores
                             node.num_cores = 0;
