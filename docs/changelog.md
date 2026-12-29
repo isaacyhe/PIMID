@@ -6,6 +6,22 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.61 -- Message passing: the memory replay no longer runs ahead of the ranks
+
+**Default results change** for message passing between elements on DRAM devices with the detailed network: out-of-order cores -9 to +7 % (112 cases, mean -0.2 %), in-order cores up to 0.9 % and ALUs up to 0.4 % in a few cases (24 of 128). Runs of one process do not change.
+- The error: at a communication the memory replay may run up to the earliest time at which a rank can still issue an access. That time left out delays the rank had been given but no access had carried into the replay yet, so they counted twice. The replay ran ahead, the rank's next accesses came late, and up to 80 of them were issued at the same instant. They waited longer than they should have, which caused new delays. The shorter the pricing step, the more often this happened.
+- Test without a reference: the run time should not depend on the length of the step. Steps of 1,000, 3,000 and 10,000 cycles, longest over shortest run time, mean over eight programs on out-of-order cores at banks and ranks:
+
+  | | cases | before | after |
+  |---|---|---|---|
+  | DDR4, HBM3 | 64 | 12.6 % | 7.5 % |
+  | DDR4, HBM3, `cache.l2.index_hash: h3` | 64 | 9.4 % | 3.7 % |
+  | DDR5, GDDR6, HBM2, `h3` (not used to find the error) | 48 | 4.5 % | 3.4 % |
+
+- One mark set beforehand was missed: on the last group the dependence was to fall by 2 points and fell by 1.1. The largest dependence left there is 15 % (triad at DDR5 ranks), unchanged.
+- What is left without `h3` is mostly the shared L2 cache: with `none` its contents depend on the order in which the ranks run. In-order cores with message passing: 22.9 % without, 1.1 % with `h3` (64 cases). The default stays `none`.
+- Standard set and checks: 3 of 673 runs change, all message passing (-2.5 to -0.1 %).
+
 ## 1.14.60 -- Gaps left by 1.14.57 and 1.14.59
 
 **Default results did not change in any test**: 368 cases with one process (190 with ALUs, 27 with in-order cores, 151 with out-of-order cores), and the standard set. The gaps were found by reading the code; no tested case reached them.

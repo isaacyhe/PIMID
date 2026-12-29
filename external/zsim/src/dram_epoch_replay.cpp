@@ -3809,7 +3809,7 @@ double DramEpochReplay::shiftOf(uint32_t core) {
     auto it = cl_.find(core);
     if (it != cl_.end()) {
         const CoreCL& k = it->second;
-        s = k.diff + k.refSeen - k.dlySeen;   // as clRelease
+        s = k.diff + k.refSeen - (double)k.dlyTot;   // as clRelease for the next access it records: its clock holds every delay it was given, dlySeen only those its released records carried
         if (k.ooo && s < 0.0) s = 0.0;
     }
     futex_unlock(&lock_);
