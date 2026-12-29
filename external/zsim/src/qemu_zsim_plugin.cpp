@@ -3031,6 +3031,7 @@ void EndOfPhaseActions() {
             if (foldDram) zinfo->dramReplay->reconcileAtBarrier(canTake);
             if (foldHostDram && (!foldDram || zinfo->hostDramReplay != zinfo->dramReplay)) zinfo->hostDramReplay->reconcileAtBarrier(canTake);
         }
+        if (foldNoc && foldDram && zinfo->garnetNetwork->closedLoop()) zinfo->dramReplay->delaysPaid([](uint32_t c, int64_t t) { zinfo->garnetNetwork->loopMemPaid(c, t); });
         if (foldNoc && (zinfo->garnetNetwork->closedLoop() || zinfo->garnetNetwork->bankLoop()))   // (1.14.27) simulation.det_closed_loop: what the closed-loop network replay says each PE owes
             zinfo->garnetNetwork->loopSettle([](uint32_t c, uint32_t d) -> bool {
                 if (c >= MAX_THREADS || c >= zinfo->numCores || !zinfo->cores[c] || g_setFrozen[c].load(std::memory_order_acquire)) return false;

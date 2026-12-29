@@ -987,7 +987,7 @@ public:
         /* (1.14.27) the closed-loop replay: rt 1 = a whole access (request src -> dst, reply back), 2 = one whose reply is not a message of its own;
          * the reply's class and bus tag, the issuing PE, the legs it was charged and the memory's time between them */
         uint8_t rt = 0, rctrl = 0; uint32_t rtag = 0, pe = 0, lq = 0, lr = 0, rem = 0, own = 0, unit = ~0u;   // rem: charged for the memory, its queues included; own: the memory's time alone
-        uint64_t dly = 0, ref = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
+        uint64_t dly = 0, ref = 0, mdly = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
    // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
@@ -1922,6 +1922,7 @@ public:
      * minus the recorded time of its last access issued there, or the time now minus the recorded time of its oldest access still waiting if that is more, less what it was delayed and plus what it was refunded since. A PE that is behind is delayed
      * (apply: false = not now, it stays owed); one that was charged too much gets it back from its next charges (loopTake). A delay is recorded with
      * every later access and is no time of the PE's own (loopAdd_), so the replay does not depend on what was paid. */
+    void loopMemPaid(uint32_t pe, int64_t t) { if (pe < kLoopPes) loopClk_[pe].mem.store(t > 0 ? (uint64_t)t : 0, std::memory_order_relaxed); }   // at the barrier: all the memory's settlement has delayed this PE
     void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply) {
         if ((!closedLoop_ && !bankLoop()) || roiEndCycle_.load(std::memory_order_acquire) != UINT64_MAX) return;
         futex_lock(&garnetLock_);
@@ -1941,6 +1942,13 @@ public:
             if (!any && (P.known || P.out)) continue;
             const double ov = P.nGrp ? std::min(32.0, std::max(1.0, (double)P.nAcc / (double)P.nGrp)) : 1.0;   // accesses the PE waits for at once: a refund on each is one
             double owed = sl - (double)c.dly.load(std::memory_order_relaxed) + ((double)c.ref.load(std::memory_order_relaxed) - rf) / ov;
+            /* (1.14.57) an access recorded behind the replay's clock was issued at that clock: that part of the delay is forced, not the network's. What the
+             * memory's settlement has paid this PE since the access was recorded (its accesses to its own bank) is the same stretch of time and counts as paid. */
+            if (P.forced >= 1.0) {
+                const uint64_t m = c.mem.load(std::memory_order_relaxed); const double both = std::min({owed, P.forced, m > P.fMem ? (double)(m - P.fMem) : 0.0});
+                if (both >= 1.0) { const uint64_t cr = (uint64_t)both; c.dly.store(c.dly.load(std::memory_order_relaxed) + cr, std::memory_order_relaxed); owed -= (double)cr; }
+                P.forced = 0.0;
+            }
             if (owed >= 1.0) {
                 const uint32_t d = (uint32_t)std::min(owed, 4294967295.0);
                 if (apply(kv.first, d)) { c.dly.store(c.dly.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); loopPaid_ += d; owed -= (double)d; }
@@ -1970,7 +1978,7 @@ public:
     void recordBankLocal(uint32_t pe, uint32_t node, uint64_t cycle, uint32_t charged, const BankUse& bk) {
         BatchAccess a{node, node, cycle, 0, 0, 1};
         a.rt = 2; a.local = 1; a.pe = pe; a.rem = charged; a.own = charged; a.bk = bk;
-        if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.ref = c.ref.load(std::memory_order_relaxed); }
+        if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.mdly = c.mem.load(std::memory_order_relaxed); a.ref = c.ref.load(std::memory_order_relaxed); }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
         futex_unlock(&batchLock_);
@@ -1981,7 +1989,7 @@ public:
         BatchAccess a{src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, 1};
         if (bk) a.bk = *bk;
         a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0;
-        if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
+        if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.mdly = c.mem.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
         futex_unlock(&batchLock_);
@@ -2001,7 +2009,7 @@ private:
      * An access is never issued before the PE's previous one. Times are device cycles on the replay's own axis; "slip" = actual - recorded. */
     std::map<uint32_t, int32_t> loopWaitNow_; std::map<uint32_t, double> loopWaitRaw_, loopOwed_;   // the price in use; the last mean wait measured, as it is
     static constexpr uint32_t kLoopPes = 16384;
-    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; };   // per PE: see loopSettle
+    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; };   // per PE: see loopSettle
     std::unique_ptr<LoopClk[]> loopClk_{new LoopClk[kLoopPes]}; uint64_t loopPaid_ = 0;
     struct LoopAcc {
         BatchAccess a; double s = 0.0, c = 0.0;          // recorded issue and completion, without the delays paid at the barriers
@@ -2017,6 +2025,7 @@ private:
         bool bank = false;                               // it has accesses to the banks of its own SRAM/NVM slot (loopBound_)
         uint32_t pe = 0; double iref = 0.0; bool issued = false; uint64_t nAcc = 0, nGrp = 0;   // see loopSettle
         std::deque<LoopRef> wait;                        // recorded, not issued yet, oldest first
+        double forced = 0.0; uint64_t fMem = 0;          // the most an access was issued late because the replay's clock had passed its time; the memory's payments when it was recorded
     };
     struct LoopPkt { LoopRef acc; uint8_t reply = 0; gem5::Tick t = 0; uint32_t src = 0, dst = 0; uint8_t ctrl = 0; };
     typedef std::pair<gem5::Tick, std::pair<uint64_t, uint8_t>> LoopKey;   // (tick, (access, 0 request / 1 reply)): a total order
@@ -2485,7 +2494,14 @@ private:
             }
             while (!loopReady_.empty() && loopReady_.begin()->first.first <= now) {
                 const bool reply = loopReady_.begin()->first.second.second == 1, atBank = loopReady_.begin()->first.second.second == 2;
-                if (loopReady_.begin()->first.first < now) loopLate_++;
+                if (loopReady_.begin()->first.first < now) {
+                    loopLate_++;
+                    const LoopRef& k = loopReady_.begin()->second;
+                    if (k->a.rt && loopReady_.begin()->first.second.second == 0) {
+                        auto p = loopPe_.find(k->a.pe); const double f = loopDev_(now) - loopDev_(loopReady_.begin()->first.first);
+                        if (p != loopPe_.end() && f > p->second.forced) { p->second.forced = f; p->second.fMem = k->a.mdly; }
+                    }
+                }
                 LoopRef k = loopReady_.begin()->second; loopReady_.erase(loopReady_.begin());
                 const BatchAccess& a = k->a;
                 if (reply) { loopEnqueue_(a.dst, a.src, a.rctrl != 0, a.rtag, k, 1, maxTick); continue; }

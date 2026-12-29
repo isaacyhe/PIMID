@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.57 -- One wait is charged once
+
+**Default results change** in runs with the detailed network and a DRAM device where an element works in its own bank and uses the network only now and then. Most runs do not change.
+- The error: an access recorded just after the end of a pricing step was issued at the replay's clock. While other elements queue at one bank, that clock can be 18,000 cycles ahead. The whole gap was charged to the element, although the memory's own settlement had just charged it for its accesses to its own bank during the same time. Run times came out up to 1.7 times as long as they should be.
+- 1.14.56 called this one known run. It is a range of element clocks: linked list, 16 out-of-order cores at banks, 1041 to 1089 MHz on HBM3, 1017 to 1065 on DDR5, 945 to 993 on LPDDR5, each about 1.5 times as long as at the clocks next to it.
+- Now what the memory's settlement has charged since the access was recorded counts against that gap.
+- Test on inputs, core counts and element clocks not used to find it (linked list with 256 and 1,024 objects and in random order, hash map look up; cores with caches at banks, `index_hash: h3`; 7 DRAM types, 13 clocks). In-order cores, distance from steps of 1,000 cycles:
+
+  | runs with 16 in-order cores | number | before | after |
+  |---|---|---|---|
+  | changed by 5 % or more | 8 | 46.5 % (largest 71 %) | 1.7 % (largest 4 %) |
+  | changed by less | 4 | 2.1 % | 1.2 % |
+
+- Out-of-order cores: steps of 1,000 cycles were themselves too short on these cores before 1.14.59, so they are compared with 1.14.59 at 1,000 cycles. Linked list with 640 and 896 objects and 1,024 in random order, 294 runs: this version changes 8 of them, 53.7 % (largest 67 %) before, 4.6 % (largest 6 %) after.
+- Small double charges are common with ALUs in a few cases (vector add on DDR3, DDR4 and DDR5 at banks, stencil on DDR4 at subarrays). Eight such cases at 25 new clocks: 120 of 200 runs change, by -9.9 to +8.4 % (mean -0.3 %); their distance goes from 3.1 to 2.9 %.
+- With steps of 1,000 cycles run times move by less than 0.1 % on average.
+- Standard set: 2 of 541 runs change, both by -0.1 % (breadth-first search on HBM3); of 132 further checks none.
+- Not solved: 65 of the 364 in-order runs of this test stay more than 10 % from their fine steps (71 before).
+
 ## 1.14.56 -- A note when a run is short for its pricing step
 
 **No result changes.** With the detailed network and a DRAM device, the log now says when the region of interest took fewer than 20 pricing steps (`simulation.phase_length`, 10,000 cycles by default), and what to do: compare with steps of 1,000 cycles (`simulation.phase_length: 1000` and `simulation.dram_epoch_cycles: 1000`, both), or use a larger input. Runs shorter than one step keep their warning.

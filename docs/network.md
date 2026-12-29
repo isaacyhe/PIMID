@@ -657,7 +657,9 @@ An access is charged at once, and its replay comes at the next phase barrier:
   last access, or, when its accesses still wait in the replay, the replay's
   time minus the recorded time of the oldest of them. A PE that was charged too
   much gets it back from its next charges. What is still open at the end of
-  the region moves the reported run time.
+  the region moves the reported run time. An access recorded behind the
+  replay's clock is issued at that clock; what the memory's own settlement has
+  paid the PE since it was recorded counts against that delay (since 1.14.57).
 
 With `noc.model: analytical` no network is replayed, but the banks of an SRAM or
 non-volatile memory are, for elements at banks (since 1.14.45): the same loop, charge and settlement, with

@@ -3390,6 +3390,12 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
     futex_unlock(&lock_);
 }
 
+void DramEpochReplay::delaysPaid(const std::function<void(uint32_t, int64_t)>& f) {
+    futex_lock(&lock_);
+    for (auto& kv : cl_) f(kv.first, kv.second.dlyTot);
+    futex_unlock(&lock_);
+}
+
 int64_t DramEpochReplay::reconcileCore(uint32_t core, uint64_t maxRewind) {
     if (!sys_ || !clOn() || core >= kRecCores || core >= zinfo->numCores || !zinfo->cores[core]) return 0;
     int64_t applied = 0;
@@ -5075,6 +5081,7 @@ void DramEpochReplay::dmaBurst(bool) {}
 void DramEpochReplay::noteSync(uint32_t) {}
 void DramEpochReplay::notePumTraffic(bool) {}
 int64_t DramEpochReplay::reconcileCore(uint32_t, uint64_t) { return 0; }
+void DramEpochReplay::delaysPaid(const std::function<void(uint32_t, int64_t)>&) {}
 DramEpochReplay::SetMark DramEpochReplay::settleMark(uint32_t, uint64_t) { return SetMark(); }   // (1.12.216)
 void DramEpochReplay::settleOrigin(uint32_t) {}
 void DramEpochReplay::noteCloseCandidate(uint64_t) {}

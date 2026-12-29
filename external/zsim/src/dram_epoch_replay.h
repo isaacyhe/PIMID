@@ -416,6 +416,7 @@ class DramEpochReplay {
     void setClocks(const std::vector<std::pair<uint32_t, uint64_t>>& v);
     bool followsBalance() const;
     double balanceAt(uint32_t core, uint64_t seq);
+    void delaysPaid(const std::function<void(uint32_t, int64_t)>& f);   // per core: the delays applied so far
     /* (1.14.0) the settlement diagnostic (PIMID_SETTLE_DIAG): the measured latency of the accesses the core waited for,
      * before sequence number seq, since the ROI (the replay's cycles, as balanceAt's) */
     double measuredBefore(uint32_t core, uint64_t seq);
