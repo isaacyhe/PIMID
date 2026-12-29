@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.55 -- Detailed network: no second charge for the memory channel's queue
+
+**Default results change on DRAM devices with the detailed network, mostly in short runs of programs that chase pointers on DDR3, DDR4 and DDR5 at ranks and channels, which get up to 21 % shorter.** In 296 ALU cases of the 8 regular kernels single cases move by -2.9 to +1.9 %, -0.1 % on average. Runs with `noc.model: analytical`, SRAM and non-volatile memories, and runs with `simulation.det_closed_loop: false` do not change; message-passing runs moved by at most 0.2 % in the 42 cases tested. Cached cores move little (92 of 96 cases with `index_hash: h3` by less than 0.3 %, the others by -1.6 to +1.3 %); without the hash, triad on DDR4 at banks gets 12 % shorter, the other 41 cases move by -2.5 to +1.0 %.
+- Corrected: until the replay of the DRAM controller has measured a price, about the first two steps of a run, every access was charged an estimate of the wait for the memory channel on top of its other time. The replay serves these accesses on the channel itself. It was not told of the estimate, took it for time the element spent on its own work, and never gave it back: up to about 150 cycles for every read of the second step.
+- Distance of the default pricing step (10,000 cycles) from steps of 1,000 cycles, medians over 5 element clocks, mean over 7 DRAM types at banks, ranks and channels (16 ALUs, 21 cases each):
+
+  | program | 1.14.54 | 1.14.55 | largest |
+  |---|---|---|---|
+  | linked list, random order | 4.6 % | 0.7 % | 24.0 to 2.3 % |
+  | linked list, in order | 4.8 % | 0.5 % | 23.2 to 2.3 % |
+  | hash map, iterate | 3.8 % | 0.4 % | 17.9 to 1.9 % |
+  | hash map, look up | 0.4 % | 0.1 % | 1.7 to 0.4 % |
+  | pointer chase | 0.5 % | 0.6 % | 1.8 to 1.8 % |
+
+  The cause was found on the second and the third of these; the first and the fourth were run for the first time as the test.
+- The 8 regular kernels (296 cases, 5 clocks): 1.84 to 1.80 %. At chips and subarrays (48 cases) repeated with 25 other clocks: 2.61 to 2.70 % and 1.72 to 1.72 %.
+- With steps of 1,000 cycles the run times move by 0.2 % on average.
+- Standard set: 187 of 541 runs change, by -0.04 % on average over all runs and by -2 to +2.4 % each, except triad on DDR4 with 8 ALUs at ranks (-11.5 to +2.8 %), whose runs scatter that much by themselves (see 1.14.53). Of 82 co-simulation checks 79 change, by -1.8 to +1.6 % (mean -0.03 %); of 50 further checks 2, by less than 0.1 %.
+
 ## 1.14.54 -- Option: a hashed index for a device's shared caches
 
 **No result changes unless the new key is given.** `cache.l2.index_hash` and `cache.l3.index_hash` (`none`, the default, or `h3`; in `system.devices[]` also `cache.l2_index_hash` and `cache.l3_index_hash`) choose how a shared cache of a device's in-order or out-of-order cores picks a line's set: by the low bits of the address, or by a hash of the address.

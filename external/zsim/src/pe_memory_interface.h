@@ -1761,7 +1761,7 @@ public:
                 GarnetNetwork* gnLocal = zinfo->garnetNetwork;
                 if (gnLocal && gnLocal->isCycleAccurate() &&
                     zinfo->hierarchy.nocAggBandwidthMBs > 0) {
-                    if (!byReplay) lat += channelBandwidthWait(req.srcId, req.cycle);
+                    if (!byReplay && !channelInReplay_()) lat += channelBandwidthWait(req.srcId, req.cycle);
                 }
             }
 
@@ -1823,7 +1823,7 @@ public:
                     // Degenerate: the tree has no PEs (no placement) -> nothing to
                     // route to. Price as plain Ramulator DRAM (no Garnet traversal).
                     uint32_t lat = remoteLat + 2 * localLinkLat_;
-                    if (zinfo->hierarchy.nocAggBandwidthMBs > 0) if (!byReplay) lat += channelBandwidthWait(req.srcId, req.cycle);
+                    if (zinfo->hierarchy.nocAggBandwidthMBs > 0) if (!byReplay && !channelInReplay_()) lat += channelBandwidthWait(req.srcId, req.cycle);
                     // E16: no traversal happens here (see the comment above), so
                     // the fabric is marked only for the MC hop, as in the local
                     // path -- not by falling through to the routed-path marker.
@@ -2141,7 +2141,7 @@ public:
                 // per-MI BW. Add a shared M/D/c channel-BW queueing wait so
                 // effective aggregate DRAM BW is capped at the datasheet value.
                 if (zinfo->hierarchy.nocAggBandwidthMBs > 0) {
-                    if (!byReplay) totalLat += channelBandwidthWait(req.srcId, req.cycle);
+                    if (!byReplay && !channelInReplay_()) totalLat += channelBandwidthWait(req.srcId, req.cycle);
                 }
                 // Standalone MC: extra core -> MC node hop on top of routing.
                 uint32_t mcHopR = 0;   // (1.12.266)
@@ -4320,6 +4320,13 @@ protected:
     //
     // Only active when nocAggBandwidthMBs > 0 (DRAM techs) AND detailed cycle-
     // accurate mode (gated by the caller). Returns the queueing wait in cycles.
+    /* (1.14.55) In the closed loop the DRAM replay serves every access on the channel, also those it had no price for yet (the region's first two epochs).
+     * The estimate below stood for the same queue. It was not part of the charge the replay is told, so the replay took it for the element's own work
+     * between two accesses and never gave it back: up to about 150 cycles for every read of the second epoch. */
+    static bool channelInReplay_() {
+        const GarnetNetwork* gn = zinfo->garnetNetwork;
+        return zinfo->dramReplay && zinfo->hierarchy.dramEpochReplay && gn && gn->isCycleAccurate() && gn->closedLoop();
+    }
     uint32_t channelBandwidthWait(uint32_t srcId = 0, uint64_t reqCycle = 0) {
         static volatile uint64_t cbwAccesses = 0;     // aggregate accesses this phase
         static volatile double   cbwSmoothedRate = 0.0;  // EWMA accesses/phase

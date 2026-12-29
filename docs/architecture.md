@@ -361,7 +361,9 @@ source) can leave no free rank able to move: a phase with a held PE in which not
 holds until the cut advances. The run log's `[cut-hold]` line counts the held phases, the pinned phases and these
 releases. The device-time waits of accesses the DRAM replay does not price (the shared channel's bandwidth wait, an
 interface's M/D/1 wait) are keyed on the access's own ROI-relative epoch and are final at the same cut; they were
-keyed on the phase in which the simulator ran the access. A held phase is simulated time of no core, so the ranks
+keyed on the phase in which the simulator ran the access. With `simulation.det_closed_loop` (the default of the
+detailed network) the shared channel's wait is not charged: the replay serves those accesses on the channel (1.14.55).
+A held phase is simulated time of no core, so the ranks
 run as if they had started together on their ROI-relative clocks, and the result no longer follows the order in
 which the ranks happened to be simulated.
 
