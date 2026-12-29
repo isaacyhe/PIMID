@@ -6,6 +6,26 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.56 -- A note when a run is short for its pricing step
+
+**No result changes.** With the detailed network and a DRAM device, the log now says when the region of interest took fewer than 20 pricing steps (`simulation.phase_length`, 10,000 cycles by default), and what to do: compare with steps of 1,000 cycles (`simulation.phase_length: 1000` and `simulation.dram_epoch_cycles: 1000`, both), or use a larger input. Runs shorter than one step keep their warning.
+- Why: the network prices each step with what it measured in the step before. In a short run the first steps, which have nothing measured before them, and the settlement at the end weigh enough to show.
+- Distance of runs with the default step from the same runs with steps of 1,000 cycles (13 program variants, 7 DRAM types, subarrays to channels, 3 or 5 element clocks), by the length of the run:
+
+  | cores | steps | runs | more than 5 % | more than 10 % | largest |
+  |---|---|---|---|---|---|
+  | ALUs | 1 to 20 | 1872 | 9 % | 2 % | 26 % |
+  | ALUs | 20 and more | 232 | none | none | 3.5 % |
+  | in-order and out-of-order, `index_hash: h3` | 1 to 20 | 350 | 20 % | 7 % | 75 % |
+  | the same | 20 and more | 59 | 8.5 % | none | 9 % |
+  | in-order, no hash | 1 to 20 | 190 | 53 % | 31 % | 85 % |
+  | the same | 20 and more | 20 | none | none | 2 % |
+
+- 20 steps are no guarantee. Triad on DDR4 at ranks with 8 ALUs takes about 60 steps and scatters: three of its eight runs lay more than 10 % from their fine steps, the largest 14 % (measured on 1.14.53).
+- The 75 % are one run (linked list, out-of-order cores, HBM3 at banks, 1040 MHz): a wait is charged twice when a core that works in its own bank uses the network for the first time late in a step. Known, rare, not corrected yet.
+- Small message-passing runs also differ (a quarter of 189 runs by more than 10 %). At banks that is mostly the placement of the data: arrays smaller than a page share pages between ranks, and a page goes to the rank that touches it first. Triad at banks with 8 and 32 times the data stays within 1 % (12 runs).
+- For cores with caches the shorter step is a comparison, not a proven reference.
+
 ## 1.14.55 -- Detailed network: no second charge for the memory channel's queue
 
 **Default results change on DRAM devices with the detailed network, mostly in short runs of programs that chase pointers on DDR3, DDR4 and DDR5 at ranks and channels, which get up to 21 % shorter.** In 296 ALU cases of the 8 regular kernels single cases move by -2.9 to +1.9 %, -0.1 % on average. Runs with `noc.model: analytical`, SRAM and non-volatile memories, and runs with `simulation.det_closed_loop: false` do not change; message-passing runs moved by at most 0.2 % in the 42 cases tested. Cached cores move little (92 of 96 cases with `index_hash: h3` by less than 0.3 %, the others by -1.6 to +1.3 %); without the hash, triad on DDR4 at banks gets 12 % shorter, the other 41 cases move by -2.5 to +1.0 %.

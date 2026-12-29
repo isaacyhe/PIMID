@@ -3898,6 +3898,12 @@ static void shortRegionNote() {
         info("[roi] WARNING: the region of interest took %lu cycles, less than one simulation step (%lu cycles, simulation.phase_length). Waits between "
              "cores and the load of the memory are settled between steps, so this run time can be far off: use a larger input, or compare with a "
              "shorter simulation.phase_length", (unsigned long)c, (unsigned long)pl);
+    /* (1.14.56) The detailed network prices a step with what it measured in the step before; until about 20 steps have passed the
+     * start and the end of the run weigh enough to show (docs/changelog.md, 1.14.56, has the test: DRAM devices, the closed loop). Said, not changed. */
+    if (c >= pl && pl > 1000 && c < 20 * pl && zinfo->dramReplay && zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop())
+        info("[roi] NOTE: a short run: %lu cycles are %.1f simulation steps of %lu (simulation.phase_length). The detailed network prices each step with "
+             "what it measured in the step before; with fewer than 20 steps the run time can differ by more than 10 %% from the same run with shorter "
+             "steps. Compare with simulation.phase_length: 1000 and simulation.dram_epoch_cycles: 1000 (both), or use a larger input", (unsigned long)c, (double)c / pl, (unsigned long)pl);
 }
 
 static void dumpTerminationStats() {
