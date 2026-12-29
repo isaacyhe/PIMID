@@ -3750,6 +3750,15 @@ static void recExtendRunTime() {
         devStart = std::max(owedRun, hostPast);
         if (devStart < 1.0) devStart = 0.0;
     }
+    /* (1.14.58) the network's balance nt of a PE without the wait the memory's settlement has charged it for already or charges it now (bal), as at a barrier (GarnetNetwork::loopSettle) */
+    std::map<uint32_t, int64_t> memPaid; if (loop && !loop->stageMode() && loop->closedLoop() && zinfo->dramReplay) zinfo->dramReplay->delaysPaid([&memPaid](uint32_t c, int64_t t) { memPaid[c] = t; });
+    std::map<uint32_t, double> onceOff;
+    auto once = [&](uint32_t c, double nt, double bal) -> double {
+        auto m = memPaid.find(c); if (m == memPaid.end() || nt < 1.0) return nt;
+        uint64_t fm = 0; const double f = loop->loopForcedEnd(c, fm); if (f < 1.0) return nt;
+        const double both = std::min({nt, f, std::max(0.0, (double)m->second + std::max(0.0, bal) - (double)fm)});
+        onceOff[c] = both; return nt - both;
+    };
     for (uint32_t c = 0; c < zinfo->numCores && c < MAX_THREADS; c++) {
         if (!g_rtEndKnown[c]) continue;
         double owed = 0.0, held = 0.0;
@@ -3765,7 +3774,7 @@ static void recExtendRunTime() {
             if (pe < MAX_THREADS && g_rtEndKnown[pe]) {
                 double o = 0.0, h = 0.0, nt = 0.0;
                 for (DramEpochReplay* r : reps) if (r) { o += r->owedEnd(pe); double hE = 0.0; if (r->heldEnd(pe, g_rtEnd[pe], hE) && hE > h) h = hE; }
-                peOwed = (loop && loop->loopOwedEnd(pe, nt)) ? std::max(0.0, o) + std::max(nt, -(double)g_rtEnd[pe]) : std::max(0.0, std::max(o, h - (double)g_rtEnd[pe]));
+                peOwed = (loop && loop->loopOwedEnd(pe, nt)) ? std::max(0.0, o) + std::max(once(pe, nt, o), -(double)g_rtEnd[pe]) : std::max(0.0, std::max(o, h - (double)g_rtEnd[pe]));
             }
         }
         double add = std::max(0.0, std::max(owed, held - (double)g_rtEnd[c])) + devStart + peOwed;   // (1.12.220): + the move of the device start
@@ -3777,11 +3786,15 @@ static void recExtendRunTime() {
             for (DramEpochReplay* r : reps) if (r) { bal += r->owedEnd(c, true); double hE = 0.0; if (r->heldEnd(c, g_rtEnd[c], hE)) at = std::max(at, hE); }
             add = at >= 0.0 ? std::max(bal, at - (double)g_rtEnd[c]) : bal; signedEnd = true;
             if (pimid::debugChecks()) info("[roi] rank core %u: clock at its end %lu, balance %.0f, last access over at %.0f: settled end %.0f", c, (unsigned long)g_rtEnd[c], bal, at, (double)g_rtEnd[c] + add);
-        } else if (loop && loop->loopOwedEnd(c, net)) { add = std::max(0.0, owed) + devStart + std::max(net, -(double)g_rtEnd[c]); signedEnd = true; }
+        } else if (loop && loop->loopOwedEnd(c, net)) { add = std::max(0.0, owed) + devStart + std::max(once(c, net, owed), -(double)g_rtEnd[c]); signedEnd = true; }
         else if (add < 1.0 && !loop) continue;
         if (add >= 1.0 || add <= -1.0) n++;
         const uint64_t e = (uint64_t)std::max<int64_t>(0, (int64_t)g_rtEnd[c] + (int64_t)add);
         if (e > best) { best = e; bestCore = (int)c; bestOwed = add; }
+    }
+    {
+        uint32_t oc = 0; double ox = 0.0; for (const auto& kv : onceOff) if (kv.second > ox) { ox = kv.second; oc = kv.first; }
+        if (ox >= 1.0) info("[roi] %zu PE(s) ended with a wait that both the memory's and the network's settlement held; it is charged once (largest: PE %u, %.0f cycles) [1.14.58]", onceOff.size(), oc, ox);
     }
     if (devStart > 0.0)
         info("[roi] the DRAM balance of doorbell host core %u moves the device's start by %.0f cycles (its balance %.0f host cycles; its last waited access completes %.0f cycles past the doorbell)",

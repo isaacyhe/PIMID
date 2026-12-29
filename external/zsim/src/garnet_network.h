@@ -1947,7 +1947,7 @@ public:
             if (P.forced >= 1.0) {
                 const uint64_t m = c.mem.load(std::memory_order_relaxed); const double both = std::min({owed, P.forced, m > P.fMem ? (double)(m - P.fMem) : 0.0});
                 if (both >= 1.0) { const uint64_t cr = (uint64_t)both; c.dly.store(c.dly.load(std::memory_order_relaxed) + cr, std::memory_order_relaxed); owed -= (double)cr; }
-                P.forced = 0.0;
+                P.forced = P.inh = 0.0;
             }
             if (owed >= 1.0) {
                 const uint32_t d = (uint32_t)std::min(owed, 4294967295.0);
@@ -1964,6 +1964,13 @@ public:
         auto it = loopOwed_.find(pe); const bool ok = it != loopOwed_.end(); if (ok) owed = it->second;
         futex_unlock(&garnetLock_);
         return ok;
+    }
+    /* (1.14.58) of what a PE owes at the end, the part the replay's clock forced and nothing settled yet, and the memory's payments to it when that access was recorded */
+    double loopForcedEnd(uint32_t pe, uint64_t& fMem) {
+        futex_lock(&garnetLock_);
+        auto it = loopForced_.find(pe); const double f = it == loopForced_.end() ? 0.0 : it->second.first; fMem = it == loopForced_.end() ? 0 : it->second.second;
+        futex_unlock(&garnetLock_);
+        return f;
     }
     uint32_t loopTake(uint32_t pe, uint32_t most) {   // by the PE's own thread, between barriers
         if ((!closedLoop_ && !bankLoop()) || pe >= kLoopPes) return 0;
@@ -2007,7 +2014,7 @@ private:
      *   some outstanding, one completed since the PE's previous issue: it waited for that one (the latest);
      *   some outstanding, none completed since: it followed the previous issue.
      * An access is never issued before the PE's previous one. Times are device cycles on the replay's own axis; "slip" = actual - recorded. */
-    std::map<uint32_t, int32_t> loopWaitNow_; std::map<uint32_t, double> loopWaitRaw_, loopOwed_;   // the price in use; the last mean wait measured, as it is
+    std::map<uint32_t, int32_t> loopWaitNow_; std::map<uint32_t, double> loopWaitRaw_, loopOwed_; std::map<uint32_t, std::pair<double, uint64_t>> loopForced_;   // the price in use; the last mean wait measured, as it is
     static constexpr uint32_t kLoopPes = 16384;
     struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; };   // per PE: see loopSettle
     std::unique_ptr<LoopClk[]> loopClk_{new LoopClk[kLoopPes]}; uint64_t loopPaid_ = 0;
@@ -2025,7 +2032,7 @@ private:
         bool bank = false;                               // it has accesses to the banks of its own SRAM/NVM slot (loopBound_)
         uint32_t pe = 0; double iref = 0.0; bool issued = false; uint64_t nAcc = 0, nGrp = 0;   // see loopSettle
         std::deque<LoopRef> wait;                        // recorded, not issued yet, oldest first
-        double forced = 0.0; uint64_t fMem = 0;          // the most an access was issued late because the replay's clock had passed its time; the memory's payments when it was recorded
+        double forced = 0.0, inh = 0.0; uint64_t fMem = 0;   // the most an access was issued late because the replay's clock had passed its time, or by the others' delay it took over (inh: with its first access); the memory's payments when it was recorded
     };
     struct LoopPkt { LoopRef acc; uint8_t reply = 0; gem5::Tick t = 0; uint32_t src = 0, dst = 0; uint8_t ctrl = 0; };
     typedef std::pair<gem5::Tick, std::pair<uint64_t, uint8_t>> LoopKey;   // (tick, (access, 0 request / 1 reply)): a total order
@@ -2158,7 +2165,7 @@ private:
         }
         auto ins = loopPe_.emplace(a.pe, LoopPe());
         LoopPe& P = ins.first->second;
-        if (ins.second) { P.pe = a.pe; P.slip = loopSlip_ + (double)a.dly; }
+        if (ins.second) { P.pe = a.pe; P.slip = loopSlip_ + (double)a.dly; if (loopSlip_ >= 1.0) { P.forced = P.inh = loopSlip_; P.fMem = a.mdly; } }   // (1.14.58): forced
         P.known++; P.nAcc++;
         if (a.local) P.bank = true;
         k->need = 1;   // held until every dependence is in place
@@ -2498,7 +2505,7 @@ private:
                     loopLate_++;
                     const LoopRef& k = loopReady_.begin()->second;
                     if (k->a.rt && loopReady_.begin()->first.second.second == 0) {
-                        auto p = loopPe_.find(k->a.pe); const double f = loopDev_(now) - loopDev_(loopReady_.begin()->first.first);
+                        auto p = loopPe_.find(k->a.pe); const double f = loopDev_(now) - loopDev_(loopReady_.begin()->first.first) + (p != loopPe_.end() ? p->second.inh : 0.0);
                         if (p != loopPe_.end() && f > p->second.forced) { p->second.forced = f; p->second.fMem = k->a.mdly; }
                     }
                 }
@@ -2631,11 +2638,11 @@ private:
         stats_.total_latency += totalLat;
         garnetTick_ = gem5::curTickRef();
         if (flush) {
-            loopOwed_.clear();
+            loopOwed_.clear(); loopForced_.clear();
             for (const auto& kv : loopPe_) {
                 const LoopPe& P = kv.second; double mc = -1.0, md = -1.0;
                 for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                if (md >= 0.0) loopOwed_[kv.first] = md - mc - loopPaidOf_(P);
+                if (md >= 0.0) { loopOwed_[kv.first] = md - mc - loopPaidOf_(P); if (P.forced >= 1.0) loopForced_[kv.first] = std::make_pair(P.forced, P.fMem); }
             }
             loopClear_();
         }

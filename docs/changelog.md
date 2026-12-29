@@ -6,6 +6,24 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.58 -- One wait is charged once, also at the end of the region
+
+**Default results change** for runs with the detailed network and a DRAM device in which an element works in its own bank and first uses the network late: mostly linked list on cores with caches, in runs shorter than ten pricing steps. Most runs do not change.
+- The error: an element's first network access starts with the typical delay of the other elements. That delay was charged on top of what the memory's own settlement charges the element for the same time. The correction at the end of the region (the run time raised by balances no barrier applied) added the two as well.
+- Now such a delay counts only as far as it is longer than what the memory's settlement has charged since the access was recorded, at a barrier and at the end. The log says when this happens at the end ("a wait that both the memory's and the network's settlement held").
+- Test on inputs and element clocks not used to find it (linked list with 640 and 896 objects, and 1,024 in random order; cores with caches at banks, `index_hash: h3`; 7 DRAM types, 7 clocks), default step. In-order cores against steps of 1,000 cycles; out-of-order cores against 1.14.59 at 1,000 cycles, because before 1.14.59 such steps were themselves too short on these cores:
+
+  | runs | number | before (1.14.57) | after | more than 10 % off |
+  |---|---|---|---|---|
+  | 16 in-order cores, changed | 12 | 36.1 % (largest 47 %) | 3.0 % (largest 7 %) | 11, then 0 |
+  | 16 in-order cores, all | 147 | 4.9 % | 2.2 % | 12, then 1 |
+  | 8 and 16 out-of-order cores, changed | 58 | 31.9 % (largest 47 %) | 3.8 % (largest 9 %) | 53, then 0 |
+  | 8 and 16 out-of-order cores, all | 294 | 7.8 % | 2.2 % | 53, then 0 |
+
+- Regular programs: of 1,480 runs with ALUs 14 change (2.5 to 1.2 % from their fine steps), of 516 with cached cores 2.
+- With steps of 1,000 cycles run times move by less than 0.01 % on average.
+- Standard set: none of 541 runs changes, and none of 132 further checks.
+
 ## 1.14.57 -- One wait is charged once
 
 **Default results change** in runs with the detailed network and a DRAM device where an element works in its own bank and uses the network only now and then. Most runs do not change.
