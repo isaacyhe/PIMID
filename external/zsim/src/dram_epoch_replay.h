@@ -364,7 +364,7 @@ class DramEpochReplay {
      * reconcileAtBarrier applies the whole cycles of a positive balance to every core canTake(core) accepts
      * (Core::addDelay); a negative balance (charged more than measured) is refunded: it lowers the core's next
      * charges (chargeLast), never below zero. */
-    void reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake);
+    void reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake, bool whole = false);   // whole (1.14.59): an element's delay moves all it waits for (Core::settleDelay)
     /* 1.12.189: the core enters a message-passing operation: its balance is applied now, from its
      * own thread, so the clock its partners see carries it -- a positive balance as a delay, an over-charge (a
      * negative balance) as a rewind of at most maxRewind cycles (the caller bounds it by the core's last

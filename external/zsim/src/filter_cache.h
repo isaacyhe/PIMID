@@ -214,6 +214,7 @@ class FilterCache : public Cache {
             futex_unlock(&filterLock);
             return dirty;
         }
+        void shiftPending(uint64_t now, uint64_t d) { for (uint32_t i = 0; i < numSets; i++) { const uint64_t t = filterArray[i].availCycle; if (t > now) filterArray[i].availCycle = t + d; } }   // (1.14.59) lines on their way
         /* the end of functional warming (OS mode, roi_start: warm): the lines the warming brought in are kept, but
          * none is still on its way (a warmed line is there at the region's first cycle) */
         void warmSettle() {

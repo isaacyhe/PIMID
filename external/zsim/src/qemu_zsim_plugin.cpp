@@ -3028,7 +3028,7 @@ void EndOfPhaseActions() {
                 const uint32_t st = g_coreRoiState[c].load(std::memory_order_acquire);
                 return st == 0 || (st == 1 && g_spCut);
             };
-            if (foldDram) zinfo->dramReplay->reconcileAtBarrier(canTake);
+            if (foldDram) zinfo->dramReplay->reconcileAtBarrier(canTake, g_spCut && !g_mpi_thread_mode);   // (1.14.59): message-passing ranks also settle at each communication, by the clock alone
             if (foldHostDram && (!foldDram || zinfo->hostDramReplay != zinfo->dramReplay)) zinfo->hostDramReplay->reconcileAtBarrier(canTake);
         }
         if (foldNoc && foldDram && zinfo->garnetNetwork->closedLoop()) zinfo->dramReplay->delaysPaid([](uint32_t c, int64_t t) { zinfo->garnetNetwork->loopMemPaid(c, t); });
@@ -3037,7 +3037,8 @@ void EndOfPhaseActions() {
                 if (c >= MAX_THREADS || c >= zinfo->numCores || !zinfo->cores[c] || g_setFrozen[c].load(std::memory_order_acquire)) return false;
                 const uint32_t st = g_coreRoiState[c].load(std::memory_order_acquire);
                 if (st != 0 && !(st == 1 && g_spCut)) return false;
-                zinfo->cores[c]->addDelay(d); return true;
+                if (g_mpi_thread_mode) zinfo->cores[c]->addDelay(d); else zinfo->cores[c]->settleDelay(d);   // (1.14.59): as reconcileAtBarrier above
+                return true;
             });
     }
 

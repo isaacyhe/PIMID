@@ -3350,7 +3350,7 @@ void DramEpochReplay::capCore(uint32_t core, CoreCL& k) {
     }
 }
 
-void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake) {
+void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake, bool whole) {
     if (!sys_ || !clOn()) return;
     futex_lock(&lock_);
     if (roiMarked_) {
@@ -3375,7 +3375,7 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
             }
             if (owed >= 1.0 && c < zinfo->numCores && zinfo->cores[c] && canTake(c)) {
                 const uint32_t d = (uint32_t)std::min(owed, 4294967295.0);   // whole cycles; the fraction stays
-                zinfo->cores[c]->addDelay(d);
+                if (whole && !k.host) zinfo->cores[c]->settleDelay(d); else zinfo->cores[c]->addDelay(d);   // (1.14.59)
                 k.dlyTot += d; k.pendDly += d;
                 ledAdd(k, ++seqA_[c], -(double)d);   // (1.12.216): in the core's sequence (settleMark)
                 recApplied_ += d; recDelays_++; recAppliedCls_[k.host ? 1 : 0] += d;
@@ -5076,7 +5076,7 @@ void DramEpochReplay::recordAddr(uint64_t, uint64_t, uint64_t, uint32_t, bool, u
 void DramEpochReplay::recTotals(uint64_t (&v)[4]) { for (int i = 0; i < 4; i++) v[i] = 0; }
 DramEpochReplay::~DramEpochReplay() {}
 void DramEpochReplay::record(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, bool, uint32_t, uint32_t, bool, uint32_t, bool) {}
-void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>&) {}
+void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>&, bool) {}
 void DramEpochReplay::dmaBurst(bool) {}
 void DramEpochReplay::noteSync(uint32_t) {}
 void DramEpochReplay::notePumTraffic(bool) {}

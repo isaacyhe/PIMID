@@ -662,6 +662,8 @@ An access is charged at once, and its replay comes at the next phase barrier:
   the typical delay of the others. What the memory's own settlement has charged
   the PE since that access was recorded counts against such a delay, at a phase
   barrier (since 1.14.57) and at the end of the region (since 1.14.58).
+  On an out-of-order core a delay moves everything it still waits for (since
+  1.14.59).
 
 With `noc.model: analytical` no network is replayed, but the banks of an SRAM or
 non-volatile memory are, for elements at banks (since 1.14.45): the same loop, charge and settlement, with

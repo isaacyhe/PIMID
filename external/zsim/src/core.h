@@ -470,6 +470,8 @@ class Core : public GlobAlloc {
         // Used by MPI timing handlers and PE-MC remote access modeling.
         // Default: no-op (overridden by ALUCore, InOrderCore, OOOCore)
         virtual void addDelay(uint32_t /*cycles*/) {}
+        /* (1.14.59) a delay a settlement found: the core's accesses ended that much later than they were charged, so what waits for them moves too */
+        virtual void settleDelay(uint32_t cycles) { addDelay(cycles); }
 
         /* The region's cold start (simulation.roi_start: cold): the core's predictors as built (conditional-branch
          * history and counters, branch target buffer, return stack). Its caches are memory objects (MemObject::

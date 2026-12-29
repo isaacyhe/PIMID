@@ -6,6 +6,27 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.59 -- A settled delay moves the whole out-of-order core
+
+**Default results change** for out-of-order elements in runs of one process with a detailed DRAM or network replay: long linked lists 2 to 7 % longer, pointer chasing 4 to 8 %, breadth-first search 1 % on average (at most 3.2 %), seven other programs 0.0 to 0.3 % on average (at most 1.9 %). ALUs and in-order cores do not change.
+- The error: when a replay finds that an element's accesses took longer than they were charged, the element is delayed at the next phase barrier. On an out-of-order core this moved the clock and the decoder only. Registers, queues and cache lines still waited for kept their old times, so the delay was lost as far as those lay ahead of the clock, and an access that needs the result of a late one started too early. In linked lists up to a quarter of the accesses started before the one they depend on had ended.
+- The shorter the pricing step, the more was lost. Steps of 1,000 cycles gave long linked lists 12 to 21 % too short, the default step 3 to 7 %.
+- Now everything the core still waits for moves with its clock.
+- Test without a reference: the run time should not depend on the length of the step. Steps of 1,000 and 10,000 cycles and one step for the whole run, longest over shortest run time:
+
+  | out-of-order cores | cases | before | after |
+  |---|---|---|---|
+  | linked list, 896 to 4,096 objects | 24 | 23.5 % (median; largest 28.2 %) | 0.7 % (largest 3.7 %) |
+  | eight other programs | 144 | 5.7 % (mean) | 5.2 % |
+
+- The default step against steps of 1,000 cycles of this version, 294 runs of linked list on inputs not used to find any of the three errors: 1.14.56 9.1 %, 1.14.57 7.8 %, 1.14.58 2.2 %, 1.14.59 1.5 %; more than 10 % off: 61, 53, 0 and 0 runs.
+- One mark set beforehand was missed: for sparse matrix times vector the dependence on the step grew by 1.5 points (1 was allowed). It comes from the runs with 1,000-cycle steps; the default results of this program do not change.
+- Not solved: very short runs of programs whose accesses overlap. Sparse matrix times vector and vector add on 16 out-of-order cores at banks (DDR4, HBM3), default step against steps of 1,000 cycles: 22 and 7 % longer when the run takes 1 to 3 default steps, 1 to 3 % apart (mean) with 2 to 16 times the size. The first step has no measured waits to charge, and a delay settled afterwards cannot overlap other work of the core. One step for the whole run is no reference for such programs, for the same reason.
+- Entries of 1.14.53 to 1.14.56 compare cores with caches with steps of 1,000 cycles. For out-of-order cores those distances include this error.
+- Standard set: 16 of 541 runs change, by -1.1 to +1.7 %, all with out-of-order cores; of 82 host-and-device checks 39 change (-0.4 to +4.4 %), of 50 further checks none.
+- Host with a device of 8 out-of-order cores (five programs in two sizes, DDR5 and HBM3, 20 cases): the dependence on the step goes from 5.7 to 5.0 %, for linked list from 9.5 to 3.1 %; for stream triad and vector add it grows by 2.5 and 1.5 points, from the runs with 1,000-cycle steps. Default results move by -0.8 to +3.7 % (mean +1.0 %).
+- Not changed: host cores, and message passing. Tried on 64 message-passing cases with out-of-order cores, the same change made the dependence on the step larger (12.6 to 13.5 %), so ranks keep the old way. That dependence is not explained yet.
+
 ## 1.14.58 -- One wait is charged once, also at the end of the region
 
 **Default results change** for runs with the detailed network and a DRAM device in which an element works in its own bank and first uses the network late: mostly linked list on cores with caches, in runs shorter than ten pricing steps. Most runs do not change.

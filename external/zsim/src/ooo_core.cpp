@@ -1479,6 +1479,21 @@ void OOOCore::addDelay(uint32_t cycles) {   /* 1.11.97 */
     advance(curCycle + cycles);
 }
 
+/* (1.14.59) addDelay moves the clock and the decode cursor only: what the core still waits for (registers, queues, lines on their way) keeps its time, so a
+ * delay is lost as far as that lies ahead of the clock, and an access that waits for a late one started as if it had been in time. Here all of it moves. */
+void OOOCore::settleDelay(uint32_t d) {
+    if (!d) return;
+    const uint64_t now = curCycle;
+    insWindow.shift(curCycle, d); decodeCycle += d;
+    for (uint32_t i = 0; i < MAX_REGISTERS; i++) if (regScoreboard[i] > now) regScoreboard[i] += d;
+    rob.shift(now, d); loadQueue.shift(now, d); storeQueue.shift(now, d); fillBuffers.shift(now, d); uopQueue.shift(now, d);
+    if (lastStoreCommitCycle > now) lastStoreCommitCycle += d;
+    if (lastStoreAddrCommitCycle > now) lastStoreAddrCommitCycle += d;
+    for (uint32_t i = 0; i < FWD_ENTRIES; i++) if (fwdArray[i].storeCycle > now) fwdArray[i].storeCycle += d;
+    if (l1d) l1d->shiftPending(now, d);
+    if (l1i) l1i->shiftPending(now, d);
+}
+
 void OOOCore::cSimStart() {
     uint64_t targetCycle = cRec.cSimStart(curCycle);
     assert(targetCycle >= curCycle);

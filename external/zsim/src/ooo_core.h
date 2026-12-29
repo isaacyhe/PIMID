@@ -303,6 +303,12 @@ class WindowStructure {
             }
         }
 
+        /* (1.14.59) the clock moves by d and everything scheduled with it: the window's places count from the clock, only the far ones are kept by cycle */
+        void shift(uint64_t& curCycle, uint64_t d) {
+            curCycle += d;
+            if (!ubWin.empty()) { UBWin m; for (UBWinIterator it = ubWin.begin(); it != ubWin.end(); ++it) m[it->first + d] = it->second; ubWin.swap(m); }
+        }
+
         // Poisons a range of cycles; used by the LSU to apply backpressure to the IW
         void poisonRange(uint64_t curCycle, uint64_t targetCycle, uint32_t portMask) {
             uint64_t startCycle = curCycle;  // curCycle should not be modified...
@@ -441,6 +447,7 @@ class ReorderBuffer {
             curCycleRetires = 1;
         }
         uint32_t entriesAfter(uint64_t now) const { uint32_t n = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) n++; return n; }
+        void shift(uint64_t now, uint64_t d) { for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) buf[i] += d; if (curRetireCycle > now) curRetireCycle += d; }   // (1.14.59)
         uint64_t latest() const { uint64_t m = curRetireCycle; for (uint32_t i = 0; i < sz; i++) if (buf[i] > m) m = buf[i]; return m; }
 
         inline void markRetire(uint64_t minRetireCycle) {
@@ -492,6 +499,7 @@ class CycleQueue {
         /* (1.14.20) The cold start's empty queue (see ReorderBuffer::clear) */
         void clear() { for (uint32_t i = 0; i < SZ; i++) buf[i] = 0; idx = 0; }
         uint32_t entriesAfter(uint64_t now) const { uint32_t n = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) n++; return n; }
+        void shift(uint64_t now, uint64_t d) { for (uint32_t i = 0; i < sz; i++) if (buf[i] > now) buf[i] += d; }   // (1.14.59)
         uint64_t latest() const { uint64_t m = 0; for (uint32_t i = 0; i < sz; i++) if (buf[i] > m) m = buf[i]; return m; }
 
         inline void markLeave(uint64_t leaveCycle) {
@@ -859,6 +867,7 @@ class OOOCore : public Core {
          * same rebase the weave end performs (advance), so the window and
          * decode cursor move together. Was the empty default. */
         void addDelay(uint32_t cycles) override;
+        void settleDelay(uint32_t cycles) override;   // (1.14.59)
         /* system mode: a TLB miss for the access the plugin hands over next (see tlbLat) */
         void tlbMissNote(uint32_t store, uint32_t lat, bool walk, uint64_t pte, uint32_t walkers) {   // 0 a load, 1 a store, 2 a software prefetch
             if (store == 2 && !swpf) return;
