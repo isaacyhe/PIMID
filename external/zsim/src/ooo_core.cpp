@@ -1486,7 +1486,11 @@ void OOOCore::settleDelay(uint32_t d) {
     const uint64_t now = curCycle;
     insWindow.shift(curCycle, d); decodeCycle += d;
     for (uint32_t i = 0; i < MAX_REGISTERS; i++) if (regScoreboard[i] > now) regScoreboard[i] += d;
-    rob.shift(now, d); loadQueue.shift(now, d); storeQueue.shift(now, d); fillBuffers.shift(now, d); uopQueue.shift(now, d);
+    rob.shift(now, d); loadQueue.shift(now, d); storeQueue.shift(now, d); fillBuffers.shift(now, d);
+    uopQueue.shift(0, d);   // all of its times: they lie behind the clock, but hold back the decode cursor, which lies behind it too
+    for (uint64_t& w : tlbWalkerFree) if (w > now) w += d;   // system mode: page walks and the line fills of a REP string on their way
+    repFills.shift(now, d); if (repCursor > now) repCursor += d;
+    if (regMiss) for (uint32_t i = 0; i < MAX_REGISTERS; i++) if (regMiss[i].done > now) regMiss[i].done += d;
     if (lastStoreCommitCycle > now) lastStoreCommitCycle += d;
     if (lastStoreAddrCommitCycle > now) lastStoreAddrCommitCycle += d;
     for (uint32_t i = 0; i < FWD_ENTRIES; i++) if (fwdArray[i].storeCycle > now) fwdArray[i].storeCycle += d;

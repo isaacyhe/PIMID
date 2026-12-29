@@ -1945,8 +1945,8 @@ public:
             /* (1.14.57) an access recorded behind the replay's clock was issued at that clock: that part of the delay is forced, not the network's. What the
              * memory's settlement has paid this PE since the access was recorded (its accesses to its own bank) is the same stretch of time and counts as paid. */
             if (P.forced >= 1.0) {
-                const uint64_t m = c.mem.load(std::memory_order_relaxed); const double both = std::min({owed, P.forced, m > P.fMem ? (double)(m - P.fMem) : 0.0});
-                if (both >= 1.0) { const uint64_t cr = (uint64_t)both; c.dly.store(c.dly.load(std::memory_order_relaxed) + cr, std::memory_order_relaxed); owed -= (double)cr; }
+                const uint64_t m = c.mem.load(std::memory_order_relaxed), from = std::max(P.fMem, P.used); const double both = std::min({owed, P.forced, m > from ? (double)(m - from) : 0.0});   // used: what counted already for an earlier access
+                if (both >= 1.0) { const uint64_t cr = (uint64_t)both; P.used = from + cr; c.dly.store(c.dly.load(std::memory_order_relaxed) + cr, std::memory_order_relaxed); owed -= (double)cr; }
                 P.forced = P.inh = 0.0;
             }
             if (owed >= 1.0) {
@@ -2032,7 +2032,7 @@ private:
         bool bank = false;                               // it has accesses to the banks of its own SRAM/NVM slot (loopBound_)
         uint32_t pe = 0; double iref = 0.0; bool issued = false; uint64_t nAcc = 0, nGrp = 0;   // see loopSettle
         std::deque<LoopRef> wait;                        // recorded, not issued yet, oldest first
-        double forced = 0.0, inh = 0.0; uint64_t fMem = 0;   // the most an access was issued late because the replay's clock had passed its time, or by the others' delay it took over (inh: with its first access); the memory's payments when it was recorded
+        double forced = 0.0, inh = 0.0; uint64_t used = 0, fMem = 0;   // the most an access was issued late because the replay's clock had passed its time, or by the others' delay it took over (inh: with its first access); the memory's payments when it was recorded
     };
     struct LoopPkt { LoopRef acc; uint8_t reply = 0; gem5::Tick t = 0; uint32_t src = 0, dst = 0; uint8_t ctrl = 0; };
     typedef std::pair<gem5::Tick, std::pair<uint64_t, uint8_t>> LoopKey;   // (tick, (access, 0 request / 1 reply)): a total order
@@ -2148,7 +2148,7 @@ private:
         loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
         loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear();
-        for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); }
+        for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); loopClk_[i].mem.store(0, std::memory_order_relaxed); }
     }
     void loopWake_(const LoopRef& w, double t) {
         w->t0 = std::max(w->t0, t);
@@ -2642,7 +2642,7 @@ private:
             for (const auto& kv : loopPe_) {
                 const LoopPe& P = kv.second; double mc = -1.0, md = -1.0;
                 for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                if (md >= 0.0) { loopOwed_[kv.first] = md - mc - loopPaidOf_(P); if (P.forced >= 1.0) loopForced_[kv.first] = std::make_pair(P.forced, P.fMem); }
+                if (md >= 0.0) { loopOwed_[kv.first] = md - mc - loopPaidOf_(P); if (P.forced >= 1.0) loopForced_[kv.first] = std::make_pair(P.forced, std::max(P.fMem, P.used)); }
             }
             loopClear_();
         }

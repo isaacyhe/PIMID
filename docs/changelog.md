@@ -6,6 +6,13 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.60 -- Gaps left by 1.14.57 and 1.14.59
+
+**Default results did not change in any test**: 368 cases with one process (190 with ALUs, 27 with in-order cores, 151 with out-of-order cores), and the standard set. The gaps were found by reading the code; no tested case reached them.
+- 1.14.57 counts a payment of the memory's settlement against a delay that the replay's clock forced. Two accesses recorded before the same payment could each count it, and a delay of the network was then not charged. A payment now counts once.
+- In a program with several timed regions, a new region started with the payments of the one before, so a wait could be charged twice at its start, as before 1.14.57. It now starts at none.
+- 1.14.59 moves all an out-of-order core waits for with its clock. Four things stayed behind: the times of the micro-op queue, page walks and the line fills of string instructions on their way (OS mode), and the miss a register's value came from.
+
 ## 1.14.59 -- A settled delay moves the whole out-of-order core
 
 **Default results change** for out-of-order elements in runs of one process with a detailed DRAM or network replay: long linked lists 2 to 7 % longer, pointer chasing 4 to 8 %, breadth-first search 1 % on average (at most 3.2 %), seven other programs 0.0 to 0.3 % on average (at most 1.9 %). ALUs and in-order cores do not change.
