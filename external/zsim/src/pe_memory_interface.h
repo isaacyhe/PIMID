@@ -1861,6 +1861,7 @@ public:
                  * carries no message class: there the access stays one data message
                  * (RTT = 2 x its one-way latency), as before. */
                 const bool isWr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
+                const bool loopSt = req.type == GETX && getxIsStore_ && zinfo->dramReplay && gn->closedLoop();   // (1.14.53): the DRAM controller takes a store into its write queue; a cache's writeback (PUTX) holds nobody
                 const bool ctrlMsgs = (sharedNoc() == nullptr);
                 const bool reqCtrl = ctrlMsgs && !isWr;
                 /* (1.14.21): a data message carries what the DRAM's buses gate it on (0 where there are none) */
@@ -2043,7 +2044,7 @@ public:
                                 if (sampled) roiInc(profPairSampled_); else roiInc(profPairFallback_);
                             }
                             if (gn->closedLoop() && !gn->stageMode() && kE >= kNocReadLagEpochs && nF > 0)   // (1.14.27)
-                                loopMem = gn->frozenWait((int64_t)std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1), srcNode);
+                                loopMem = gn->frozenWait((int64_t)std::min<uint64_t>(kE - kNocReadLagEpochs, nF - 1), srcNode, loopSt);
                             garnetLat = legReq;
                         }
                     } else {
@@ -2096,11 +2097,11 @@ public:
                             if (!legReq) legReq = garnetLat;
                             if (!legResp) legResp = garnetLat;
                         }
-                        if (gn->closedLoop()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode) : gn->frozenWait(fe, srcNode);   // (1.14.27)
+                        if (gn->closedLoop()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode, loopSt) : gn->frozenWait(fe, srcNode, loopSt);   // (1.14.27)
                     }
                     if (!legReq) legReq = zinfo->hierarchy.nocAvgOneWayLatency;
                     if (!legResp) legResp = zinfo->hierarchy.nocAvgOneWayLatency;
-                    if (loopRec) loopMem = gn->loopCharge(loopMem, targetUnit);   // (1.14.27): half of the wait beyond the memory's own time; the rest is settled at the barrier
+                    if (loopRec) loopMem = gn->loopCharge(loopMem, targetUnit, loopSt);   // (1.14.27): half of the wait beyond the memory's own time; the rest is settled at the barrier
                     if (loopMem > 1) loopMem -= (int32_t)gn->loopTake(req.srcId, (uint32_t)loopMem - 1);   // (1.14.27): what it was charged too much before
                     if (loopMem < 0) { legResp = (uint32_t)std::max<int64_t>(1, (int64_t)legResp + loopMem - 1); loopMem = 1; }   // (1.14.27): a first price (the tier walk) above what the path takes
                     networkLat = legReq + legResp;   // request leg + response leg (control messages)
@@ -2126,7 +2127,7 @@ public:
                 if (loopRec) {   // (1.14.27) simulation.det_closed_loop
                     const uint32_t own = remoteLat;
                     if (srcNode != dstNode && !byReplay && loopMem > 0) remoteLat = (uint32_t)loopMem;   // a memory without a DRAM replay: the measured wait holds its time too (less the refund, as booked)
-                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq, bankOther_(targetUnit));
+                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq, bankOther_(targetUnit), loopSt);
                     if (bankSvcCycles_ > 0.0 && srcNode != dstNode) bankNote().on = false;
                 } else if (respRec && !postRoi && srcNode != dstNode)
                     gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);

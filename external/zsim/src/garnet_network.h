@@ -987,7 +987,7 @@ public:
         /* (1.14.27) the closed-loop replay: rt 1 = a whole access (request src -> dst, reply back), 2 = one whose reply is not a message of its own;
          * the reply's class and bus tag, the issuing PE, the legs it was charged and the memory's time between them */
         uint8_t rt = 0, rctrl = 0; uint32_t rtag = 0, pe = 0, lq = 0, lr = 0, rem = 0, own = 0, unit = ~0u;   // rem: charged for the memory, its queues included; own: the memory's time alone
-        uint64_t dly = 0, ref = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
+        uint64_t dly = 0, ref = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
    // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
@@ -1880,25 +1880,29 @@ public:
      * charged too little is settled at the next phase barrier (loopSettle). Not charged at all, the PEs' clocks run far ahead of the replay. The half is a
      * chosen value (docs/network.md), not a derived one. */
     static constexpr double kLoopWaitPart = 0.5;
-    int32_t loopCharge(int32_t w, uint32_t unit) {
+    /* (1.14.53) a store holds its PE until the controller has taken it (one cycle, longer only when the write queue is full), a read until its line is there:
+     * the waits of the two are measured and charged apart. No store measured yet: that one cycle. */
+    static uint32_t loopWaitKey_(uint32_t node, bool st) { return st ? node | 0x80000000u : node; }
+    int32_t loopCharge(int32_t w, uint32_t unit, bool st = false) {
         static const double part = []{ const char* d = getenv("PIMID_DEV_LOOP_PART"); return d ? atof(d) : kLoopWaitPart; }();   // dev: another share
         if (part >= 1.0 || w <= 0) return w;
         double s = 0.0, l = -1.0, a = 0.0, b = 0.0;
-        if (!serveFn_ || !serveFn_(unit, s, l, a, b) || l < 0.0) l = 1.0;
+        if (st || !serveFn_ || !serveFn_(unit, s, l, a, b) || l < 0.0) l = 1.0;
         return (double)w <= l ? w : std::max<int32_t>(1, (int32_t)std::lround(l + part * ((double)w - l)));
     }
-    int32_t latestWait(uint32_t node) {
+    int32_t latestWait(uint32_t node, bool st = false) {
         if (!closedLoop_ && !bankLoop()) return 0;
         futex_lock(&epochLock_);
-        auto n = loopWaitNow_.find(node); const int32_t v = n == loopWaitNow_.end() ? 0 : n->second;
+        auto n = loopWaitNow_.find(loopWaitKey_(node, st)); const int32_t v = n == loopWaitNow_.end() ? (st ? 1 : 0) : (st ? std::max(1, n->second) : n->second);
         futex_unlock(&epochLock_);
         return v;
     }
-    int32_t frozenWait(int64_t e, uint32_t node) {
-        if (!closedLoop_ || e < 0) return 0;
+    int32_t frozenWait(int64_t e, uint32_t node, bool st = false) {
+        if (!closedLoop_) return 0;
+        if (e < 0) return st ? 1 : 0;
         futex_lock(&epochLock_);
         int32_t v = 0;
-        auto n = loopWait_.find(node);
+        auto n = loopWait_.find(loopWaitKey_(node, st));
         if (n != loopWait_.end()) {
             auto it = n->second.upper_bound((uint64_t)e);
             if (it != n->second.begin()) {
@@ -1911,7 +1915,7 @@ public:
             }
         }
         futex_unlock(&epochLock_);
-        return v;
+        return st ? std::max(1, v) : v;
     }
     /* (1.14.27) the settlement: a price is a mean measured before, so a PE's clock and its accesses in the replay drift apart (the region's first
      * epochs most of all, which no measurement prices yet). At the phase barrier each PE's clock is set right by what the replay says it owes: the actual
@@ -1973,10 +1977,10 @@ public:
     }
     /* (1.14.27) one access of a PE, for the closed-loop replay: recorded once, when its charges are known */
     void recordRoundTrip(uint32_t pe, uint32_t src, uint32_t dst, uint64_t cycle, bool ctrl, uint32_t busTag,
-                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr) {
+                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr, bool st = false) {   // st: (1.14.53) a store that holds its PE
         BatchAccess a{src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, 1};
         if (bk) a.bk = *bk;
-        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq;
+        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0;
         if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
@@ -2059,7 +2063,7 @@ private:
      * path latencies alone. It holds the queues of links and banks, the bank's service and the wait for a group's LAST access. A PE then runs at the
      * rate its accesses had in the replay. A price per pair of nodes did not do that: most pairs have no access in a given epoch, and a price
      * measured many epochs before stood in for them. The memory's replay neither prices nor reconciles these accesses. */
-    struct LoopRound { std::vector<LoopRef> m; uint32_t node; };
+    struct LoopRound { std::vector<LoopRef> m; uint32_t node; };   // node: loopWaitKey_
     std::vector<LoopRound> loopRounds_;
     std::map<uint32_t, std::map<uint64_t, std::pair<double, uint64_t>>> loopWait_;   // node, epoch (under epochLock_)
     std::map<uint32_t, BankTable> loopTables_;   // (1.14.38): per controller of an SRAM/NVM device
@@ -2164,7 +2168,10 @@ private:
                 for (const auto& j : P.grp) waitDone(j, k->s - maxC);
                 bool own = false; for (const auto& j : P.grp) own = own || j->a.local;
                 if (own) P.grp.erase(std::remove_if(P.grp.begin(), P.grp.end(), [](const LoopRef& j) { return j->a.local != 0; }), P.grp.end());   // the price is the remote accesses'
-                if (!P.grp.empty()) loopRounds_.push_back(LoopRound{std::move(P.grp), a.src});
+                if (!P.grp.empty()) {
+                    bool st = closedLoop_; for (const auto& j : P.grp) st = st && j->a.st;   // (1.14.53)
+                    loopRounds_.push_back(LoopRound{std::move(P.grp), loopWaitKey_(a.src, st)});
+                }
                 P.nGrp++;
                 P.grp.clear();
             } else {

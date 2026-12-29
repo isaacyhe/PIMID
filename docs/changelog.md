@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.53 -- Detailed network: a store is charged what stores hold their element
+
+**Default results change on DRAM devices, mostly to slightly shorter run times (mean -0.9 % over 185 runs of five programs, -0.2 % over 111 runs of three more; single runs -10 to +5 %).** Runs with `noc.model: analytical`, SRAM and non-volatile memories do not change; nor do in-order cores and message-passing runs in the 84 cases tested.
+- Corrected: the detailed network charged a store the mean wait of all accesses of its element, 25 to 70 cycles. The memory controller takes a store into its write queue in about one cycle, and the element goes on. The replay gave the difference back later, but only to the element itself: where the others had waited for it, for instance at the start of a parallel loop, their run time stayed too long. Reads and stores are now measured and charged apart; until a store has been measured, it is charged one cycle.
+- Distance of the default pricing step (10,000 cycles) from steps of 1,000 cycles, medians over 5 element clocks, mean over the cases (7 DRAM types; banks, bank groups, subarrays, chips, ranks, channels; 8 or 16 ALUs):
+
+  | programs | cases | 1.14.52 | 1.14.53 |
+  |---|---|---|---|
+  | vector add, reduction, stencil, sparse matrix-vector, breadth-first search | 185 | 2.4 % | 1.7 % |
+  | of these, stencil | 37 | 4.7 % | 2.3 % |
+  | of these, 16 ALUs at ranks | 35 | 4.0 % | 2.4 % |
+  | triad, gemv, histogram | 111 | 2.2 % | 2.1 % |
+
+- With steps of 1,000 cycles the run times move by 0.3 % on average (-4 % at most). With 8 to 9 times the data at banks (21 cases) they stay within 0.1 %.
+- Standard set: 158 of 541 runs change, by -1.3 to +1.6 %, and triad on DDR4 with 8 ALUs at ranks by -11 to +14 %. That case scatters: its eight runs, equal but for input sizes up to about 1 % apart, differ by 11 to 18 % among themselves in both versions and at every step length. Of 132 further checks 4 change, by -0.5 to +0.1 %.
+- Known limits: 7 of the 296 cases stay more than 10 % off, the largest triad on DDR4 at chips (-17 %), stencil on LPDDR5 at ranks (+15 %) and breadth-first search on GDDR6 and LPDDR5 at ranks (-15 %).
+
 ## 1.14.52 -- Analytical network: at ranks and channels the way to the memory is charged
 
 **Results of runs with `noc.model: analytical` change on DRAM devices with elements at ranks or channels, mostly to longer run times (median +2 to +7 %, single cases -9 to +25 %).** The detailed network, which is the default, does not change; nor do elements at chips and below, MPI runs, SRAM and non-volatile memories.

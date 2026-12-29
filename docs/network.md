@@ -648,6 +648,10 @@ An access is charged at once, and its replay comes at the next phase barrier:
   same path length and class has measured), the memory's own time, and half of
   the wait beyond them that the PE's last replayed accesses met. A wait longer
   than half a phase counts in full only when the one before it was as long.
+  On a DRAM device reads and stores are measured and charged apart (since
+  1.14.53): a read waits for its line, a store only until the controller has
+  taken it into its write queue. That is one cycle, and longer when the queue
+  is full.
 - **The settlement.** At each phase barrier a PE's clock moves by what the
   replay says it is behind: the actual minus the recorded issue time of its
   last access, or, when its accesses still wait in the replay, the replay's
