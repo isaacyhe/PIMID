@@ -3641,13 +3641,22 @@ static std::string yamlString(const YAML::Node& n, const std::string& def, const
     if (n.IsScalar()) return n.Scalar();
     yamlRefuseScalar(path, n, "a word (one YAML scalar)");
 }
-/* (1.14.54) cache.<level>.index_hash of a device's shared cache: none, a line's set is the low bits of its address; h3, a hash of the address */
+/* (1.14.54, 1.14.62) cache.<level>.index_hash of a device's shared cache: auto (h3 if >1 core shares one instance, else none), none (low address bits), or h3 (a hash of the address) */
 static int cacheIndexHash(const YAML::Node& n, const std::string& path) {
-    const std::string w = yamlString(n, "none", path);
+    const std::string w = yamlString(n, "auto", path);
+    if (w == "auto") return -1;
     if (w == "none") return 0;
-    if (w != "h3") { std::cerr << "[config] FATAL: " << path << " is none or h3, not " << w << "." << std::endl; std::exit(2); }
+    if (w != "h3") { std::cerr << "[config] FATAL: " << path << " is auto, none or h3, not " << w << "." << std::endl; std::exit(2); }
     std::cout << "[params] " << path << ": h3: a line's set is a hash of its address, not its low bits" << std::endl;
     return 1;
+}
+/* (1.14.62) decide whether a device cache hashes its set index: -1 auto (h3 if >1 core shares one instance), 0 none, 1 h3 */
+static bool cacheIndexHashOn(int setting, int sharing_cores, const std::string& cache, const std::string& key) {
+    if (setting >= 0) return setting != 0;
+    if (sharing_cores <= 1) return false;
+    std::cout << "[params] " << cache << ": index_hash auto -> h3 (" << sharing_cores
+              << " cores share one instance; set " << key << ": none for low address bits)" << std::endl;
+    return true;
 }
 static std::string yamlStringReq(const YAML::Node& n, const std::string& path) {
     if (n.IsDefined() && n.IsScalar()) return n.Scalar();
@@ -4541,7 +4550,7 @@ struct UnifiedConfig {
     /* 1.11.95: bank counts per level; -1 = the cache
      * record's field (an integer or the slice rule). cache.<level>.banks. */
     int l1d_banks = -1, l1i_banks = -1, l2_banks = -1, l3_banks = -1;
-    int l2_hash = 0, l3_hash = 0;   // (1.14.54) cache.<level>.index_hash: 0 none (the low address bits), 1 h3
+    int l2_hash = -1, l3_hash = -1;   // (1.14.54, 1.14.62) cache.<level>.index_hash: -1 auto (h3 if >1 core shares one instance), 0 none (the low address bits), 1 h3
 
     // Cache timing/energy/power overrides (mirrors MemoryParams pattern)
     struct CacheParams {
@@ -5247,7 +5256,7 @@ struct UnifiedConfig {
         int l2_ways = -1, l3_ways = -1;      // 1.11.95: -1 = the cache record's ways
         int l1d_ways = -1, l1i_ways = -1;
         int l1d_banks = -1, l1i_banks = -1, l2_banks = -1, l3_banks = -1;   // 1.11.95: cache.<level>_banks; -1 = record/slice rule
-        int l2_hash = 0, l3_hash = 0;   // (1.14.54) a DEVICE node: cache.<level>_index_hash
+        int l2_hash = -1, l3_hash = -1;   // (1.14.54, 1.14.62) a DEVICE node: cache.<level>_index_hash (-1 auto, 0 none, 1 h3)
         /* a HOST node whose last-level cache latency is the cache record's measured load-to-use: the host fabric's mean round trip
          * is taken out of the cache's, and the host-path adder of the memory is reduced by that load-to-use (the cache path the
          * caches now time) */
@@ -23424,19 +23433,23 @@ public:
             cfg << "            latency = " << l1i_latency << ";\n";
             cfg << "        };\n";
             if (config_.enable_l2) {
+                const int l2_cnt = std::max(1, config_.l2_count);
+                const int l2_sharers = config_.num_pes > 0 ? (config_.num_pes + l2_cnt - 1) / l2_cnt : 0;
+                const bool l2_h3 = cacheIndexHashOn(config_.l2_hash, l2_sharers, "L2", "cache.l2.index_hash");
                 cfg << "        l2 = {\n";
                 cfg << "            caches = " << config_.l2_count << ";\n";
                 cfg << "            size = " << (config_.l2_size_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l2_ways << (config_.l2_hash ? "; hash = \"H3\"" : "") << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l2_ways << (l2_h3 ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"l1i|l1d\";\n";
                 cfg << "            latency = " << l2_latency << ";\n";
                 cfg << "        };\n";
             }
             if (config_.enable_l3) {
+                const bool l3_h3 = cacheIndexHashOn(config_.l3_hash, config_.num_pes, "L3", "cache.l3.index_hash");
                 cfg << "        l3 = {\n";
                 cfg << "            caches = 1;\n";
                 cfg << "            size = " << (config_.l3_size_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l3_ways << (config_.l3_hash ? "; hash = \"H3\"" : "") << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << config_.l3_ways << (l3_h3 ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"l2\";\n";
                 cfg << "            latency = " << l3_latency << ";\n";
                 cfg << "        };\n";
@@ -24711,10 +24724,12 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 int l2_lat = getCacheLatencyCycles(node.l2_kb, node.l2_ways, config.cache_line_size,
                                                     node_freq, node.tech_node_nm, (node.name + " L2").c_str(), (npre + "l2_latency_ns").c_str(), node.l2_latency_ns, node.l2_banks);
                 l2_lat = std::max(1, l2_lat);
+                const bool l2_h3 = node.role != UnifiedConfig::SystemNode::HOST &&
+                                   cacheIndexHashOn(node.l2_hash, 1, node.name + " L2", npre + "l2_index_hash");
                 cfg << "        " << node.name << "_l2 = {\n";
                 cfg << "            caches = " << node.num_cores << ";\n";
                 cfg << "            size = " << (node.l2_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l2_ways << (node.role != UnifiedConfig::SystemNode::HOST && node.l2_hash ? "; hash = \"H3\"" : "") << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l2_ways << (l2_h3 ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"" << node.name << "_l1i|" << node.name << (l2pf ? "_l2pf" : "_l1d") << "\";\n";
                 cfg << "            latency = " << l2_lat << ";\n";
                 cfg << "        };\n";
@@ -24725,6 +24740,8 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                                                     node_freq, node.tech_node_nm, (node.name + " L3").c_str(), (npre + "l3_latency_ns").c_str(), node.l3_latency_ns, node.l3_banks);
                 l3_lat = std::max(1, l3_lat);
                 std::string parent = (node.l2_kb > 0) ? (node.name + "_l2") : (node.name + "_l1i|" + node.name + "_l1d");
+                const bool l3_h3 = node.role != UnifiedConfig::SystemNode::HOST &&
+                                   cacheIndexHashOn(node.l3_hash, node.num_cores, node.name + " L3", npre + "l3_index_hash");
                 cfg << "        " << node.name << "_l3 = {\n";
                 if (node.role == UnifiedConfig::SystemNode::HOST && node.l3_non_inclusive)
                     cfg << "            type = \"NonInclusive\";\n";   // the L2s' evictions fill it; a snoop filter tracks the L2s' lines
@@ -24732,7 +24749,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                     cfg << "            indexHash = \"h3\";\n";   // (1.14.27) cache.l3_index_hash
                 cfg << "            caches = 1;\n";
                 cfg << "            size = " << (node.l3_kb * 1024) << ";\n";
-                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l3_ways << (node.role != UnifiedConfig::SystemNode::HOST && node.l3_hash ? "; hash = \"H3\"" : "") << "; };\n";
+                cfg << "            array = { type = \"SetAssoc\"; ways = " << node.l3_ways << (l3_h3 ? "; hash = \"H3\"" : "") << "; };\n";
                 cfg << "            children = \"" << parent << "\";\n";
                 cfg << "            latency = " << l3_lat << ";\n";
                 if (node.l3_groups > 1) {   // one array of `size` per group of cores (ninc_cache.h)
@@ -30999,8 +31016,8 @@ int main(int argc, char** argv) {
                         if (!topGives("cache.l1i_banks")) dev->l1i_banks = -1;
                         if (!topGives("cache.l2_banks")) dev->l2_banks = -1;
                         if (!topGives("cache.l3_banks")) dev->l3_banks = -1;
-                        if (!topGives("cache.l2_index_hash")) dev->l2_hash = 0;
-                        if (!topGives("cache.l3_index_hash")) dev->l3_hash = 0;
+                        if (!topGives("cache.l2_index_hash")) dev->l2_hash = -1;
+                        if (!topGives("cache.l3_index_hash")) dev->l3_hash = -1;
                         {   // the YAML energy / leakage overrides are device scope only (refused in a node); a top-level latency is the node's default
                             const double lat[4] = { dev->l1d_params.latency_ns, dev->l1i_params.latency_ns, dev->l2_params.latency_ns, dev->l3_params.latency_ns };
                             dev->l1d_params = UnifiedConfig::CacheParams(); dev->l1i_params = UnifiedConfig::CacheParams();

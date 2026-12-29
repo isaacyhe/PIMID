@@ -878,7 +878,7 @@ cache:
 | `cache.l2.size_kb` | int | `2048` | L2 size in KB (per instance if clustered). |
 | `cache.l2.ways` | int | record (`8`) | L2 associativity. Absent: the cache record's 8 (since 1.11.95; the device-run timing model used to build 16 ways while McPAT priced 8). |
 | `cache.l2.banks` | int | record (slice rule) | As `cache.l1d.banks`, for the L2. |
-| `cache.l2.index_hash` | string | `none` | (1.14.54) How a line's set is picked: `none`, the low bits of its address; `h3`, a hash of the address, as large shared caches of real processors do. With `none`, elements whose data start at the same offset of equally spaced slots share the same few sets, and more elements than ways evict each other's lines. On a node of `system.devices[]` also `cache.l2_index_hash`. |
+| `cache.l2.index_hash` | string | `auto` | (1.14.54) How a line's set is picked: `auto` (default since 1.14.62), `h3` when more than one core shares one instance of the cache and `none` otherwise; `none`, the low bits of its address (the old behaviour); `h3`, a hash of the address, as large shared caches of real processors do. With `none`, elements whose data start at the same offset of equally spaced slots share the same few sets, and more elements than ways evict each other's lines. On a node of `system.devices[]` also `cache.l2_index_hash`. |
 | `cache.l2.count` | int | `1` | Number of L2 instances. `>1` = clustered (independent L2s). |
 | `cache.l2.latency_ns` | double | `-1.0` | Override latency (ns). |
 | `cache.l2.energy_nj` | double | `-1.0` | Override energy (nJ). |
@@ -892,7 +892,7 @@ cache:
 | `cache.l3.size_kb` | int | `4096` | L3 size in KB. |
 | `cache.l3.ways` | int | record (`16`) | L3 associativity. Absent: the cache record's. |
 | `cache.l3.banks` | int | record (slice rule) | As `cache.l1d.banks`, for the L3. |
-| `cache.l3.index_hash` | string | `none` | (1.14.54) How a line's set is picked: `none`, the low bits of its address; `h3`, a hash of the address, as large shared caches of real processors do. With `none`, elements whose data start at the same offset of equally spaced slots share the same few sets, and more elements than ways evict each other's lines. On a node of `system.devices[]` also `cache.l3_index_hash`. |
+| `cache.l3.index_hash` | string | `auto` | (1.14.54) How a line's set is picked: `auto` (default since 1.14.62), `h3` when more than one core shares one instance of the cache and `none` otherwise; `none`, the low bits of its address (the old behaviour); `h3`, a hash of the address, as large shared caches of real processors do. With `none`, elements whose data start at the same offset of equally spaced slots share the same few sets, and more elements than ways evict each other's lines. On a node of `system.devices[]` also `cache.l3_index_hash`. |
 | `cache.l3.latency_ns` | double | `-1.0` | Override latency (ns). |
 | `cache.l3.energy_nj` | double | `-1.0` | Override energy (nJ). |
 | `cache.l3.static_power_mw` | double | `-1.0` | Override leakage (mW). |

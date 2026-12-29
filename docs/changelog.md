@@ -6,6 +6,26 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.62 -- A hashed index is the default for caches that several cores of a device share
+
+**Default results change** for in-order and out-of-order cores of a device that share an L2 or L3, where their data falls into the same few sets. `cache.l2.index_hash` and `cache.l3.index_hash` are now `auto` by default: `h3`, a hash of the address, if more than one core shares the cache, and `none`, the low bits of the address, if a core has it to itself. `none` gives the results of earlier versions, to the cycle.
+- Not concerned: ALUs (no caches), private caches (every L2 of a device in a co-simulation, `cache.l2.count` equal to the number of cores) and the host's caches.
+- Why: with the low address bits, the data of all elements often share the same few sets, because it starts at equal distances. More elements than ways then evict each other's lines although the cache is nearly empty, and how often depends on small shifts in time. Large shared caches of real processors hash the address.
+- Run time with the new default against `none`:
+
+  | | cases | mean | range |
+  |---|---|---|---|
+  | One process, 16 cores, DDR5, GDDR6, HBM2, LPDDR5, banks and ranks | 128 | -16 % | -75 to +2 % |
+  | Message passing, 16 in-order cores, DDR5, GDDR6, HBM2 | 48 | -12 % | |
+  | Data 0.75 and 1.5 times a 512 KB shared L2, 16 cores | 64 | -21 % | -85 to +1 % |
+  | Data 0.75 and 1.5 times a 256 KB shared L2, 4 cores | 64 | -0.3 % | -6 to +0.2 % |
+  | Data 0.75 and 1.5 times a 512 KB shared L3 with 8 ways, 16 cores | 32 | -22 % | -85 to 0 % |
+
+  No case is more than 3 % longer. Histogram, stencil, gemv and triad change most; vector add and reduction do not change.
+- Results depend less on the pricing step. Message passing on in-order cores, steps of 1,000 to 10,000 cycles, longest over shortest run time: 21 % with `none`, 1.4 % now (48 cases). One process, distance of the default step from steps of 1,000 cycles: in-order 5.4 to 1.5 %, out-of-order 6.4 to 4.9 % (64 cases each; the largest is still 35 %).
+- Standard set and checks: 32 of 673 runs change, the 32 with in-order or out-of-order cores (-3.3 to +0.7 %).
+- A run that uses the hash by default says so in one `[params]` line. The hash has no price in power or area.
+
 ## 1.14.61 -- Message passing: the memory replay no longer runs ahead of the ranks
 
 **Default results change** for message passing between elements on DRAM devices with the detailed network: out-of-order cores -9 to +7 % (112 cases, mean -0.2 %), in-order cores up to 0.9 % and ALUs up to 0.4 % in a few cases (24 of 128). Runs of one process do not change.
