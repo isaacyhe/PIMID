@@ -49,6 +49,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "one_line.h"
 
 /* (1.14.26): stack union of [start, end] intervals in completion order.
  * Keeps at most cap segments, dropping the oldest while keeping their length in total; if a
@@ -200,6 +201,8 @@ class DramEpochReplay {
     /* (1.12.189): a PE's scratchpad DMA transfer starts (true) / ends (false) on the calling thread: the lines it records
      * in between are one transfer's */
     static void dmaBurst(bool on);
+    static bool inDmaBurst();
+    static void setLineTag(uint64_t tag);   // (1.14.72): the number of the access being recorded at its element + 1
     /* System mode, the REP-string throttle. setRepThrottle: on for the run (set by the plugin under qemu-system; off in
      * user mode). repStringLine: the out-of-order core sets it on the calling thread around a REP string's line access
      * (OOOCore::repLineAccess), so the records that access makes are marked. A marked access of an out-of-order core
@@ -365,6 +368,12 @@ class DramEpochReplay {
      * (Core::addDelay); a negative balance (charged more than measured) is refunded: it lowers the core's next
      * charges (chargeLast), never below zero. */
     void reconcileAtBarrier(const std::function<bool(uint32_t)>& canTake, bool whole = false);   // whole (1.14.59): an element's delay moves all it waits for (Core::settleDelay)
+    /* (1.14.72) simulation.ooo_replay: core: see one_line.h */
+    bool lineRun() const;                                                                      // this run can use it, and nothing has stopped it
+    bool lineActive(uint32_t core);
+    bool lineEnd(uint32_t core, double& move);
+    void lineNetDone(uint32_t core, uint64_t tag, double meas, double chg);
+    void lineDelayed(uint32_t core, uint32_t d, uint64_t now, bool whole);
     /* 1.12.189: the core enters a message-passing operation: its balance is applied now, from its
      * own thread, so the clock its partners see carries it -- a positive balance as a delay, an over-charge (a
      * negative balance) as a rewind of at most maxRewind cycles (the caller bounds it by the core's last
@@ -480,14 +489,16 @@ class DramEpochReplay {
 
   private:
     struct Rec { uint64_t stamp; uint64_t addr; uint32_t mi; uint8_t wr; uint32_t ch; uint8_t shadow = 0; uint32_t grp = 0;
-                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; uint32_t dmab = 0; uint8_t line = 0; /* a block transfer's line, also where dmab is cleared (join) */ uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; uint32_t fence = 0; uint32_t pum = 0; uint32_t unit = ~0u; uint8_t net = 0, join = 0; uint64_t ns = 0; /* (1.14.27) the access's number in the network stage (0: none) */ uint8_t depOn = 0; uint64_t dep = 0; float depGap = -1.0f, depSlack = 0.0f; /* (1.14.27) see loadNeeds: the miss its address came from (0: none), the time from that miss's reply to this access, the part of the charged time between them that is no work on the address */ };   /* (1.14.27) join: see joinArrive; unit: the target bank's unit (a PE record); pum: the PuM record's id (0: an ordinary access), see recordPum */   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
-    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool line = false; bool pfg = false; uint32_t pfTag = 0; uint64_t bank = ~0ull;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; uint32_t fence = 0; uint32_t unit = ~0u; bool net = false, join = false; uint64_t ns = 0; };   // (1.14.27): unit, net; (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
+                 uint32_t src = ~0u, chg = 0; uint8_t tail = 0; uint32_t core = ~0u, ref = 0; int32_t dly = 0; uint8_t hold = 0, boot = 0; float refT = 0.0f; int64_t ref1024 = 0; uint64_t tag = 0; /* (1.14.72): its number at its element + 1 */ uint8_t ife = 0; /* an instruction fetch */ uint32_t dmab = 0; uint8_t line = 0; /* a block transfer's line, also where dmab is cleared (join) */ uint8_t pf = 0; uint32_t pfTag = 0;   /* pf: issued by a host core's L2 prefetcher (no core waits for it); pfTag: its reconciliation tag (0: none) */ uint8_t sync = 0; uint64_t seq = 0; uint8_t rep = 0; int64_t repDlyAt = 0; uint32_t fence = 0; uint32_t pum = 0; uint32_t unit = ~0u; uint8_t net = 0, join = 0; uint64_t ns = 0; /* (1.14.27) the access's number in the network stage (0: none) */ uint8_t depOn = 0; uint64_t dep = 0; float depGap = -1.0f, depSlack = 0.0f; /* (1.14.27) see loadNeeds: the miss its address came from (0: none), the time from that miss's reply to this access, the part of the charged time between them that is no work on the address */ };   /* (1.14.27) join: see joinArrive; unit: the target bank's unit (a PE record); pum: the PuM record's id (0: an ordinary access), see recordPum */   // rep: a REP string's line access, repDlyAt: the delays its core had received when it was recorded (REP throttle only; see setRepThrottle)   // (1.12.216): seq = its place in its core's sequence (settleMark)   // (1.12.189): sync = the core's first record after a synchronization   // (1.12.189): dmab = the DMA transfer the line belongs to (0: none)   // (1.12.189): core = the core that issued it, ref = the refund its charge took (refT: in the core's time, ref / its overlap), dly = the delay applied to the core before it, hold = the core waits for it, boot = charged by the analytical service; (1.12.181): tail = issued in a co-sim MPI rank's post-ROI tail (outside)   // (1.12.153): src = the host core of a thread-MPI host record (~0u otherwise); chg = the latency charged   // 1.12.18 (drain the lag): ch = the controller channel; shadow = a host lock-step copy past chip 0, grp = its host request
+    struct Inflight { uint32_t remaining; uint64_t issueTick; uint32_t mi; bool wr; bool out; uint64_t epoch; uint32_t grp = 0; uint32_t chg = 0; uint32_t core = ~0u; bool hold = false, boot = false, gated = false; uint32_t ref = 0; bool posted = false; uint32_t dmab = 0; bool line = false; bool pfg = false; uint32_t pfTag = 0; uint64_t bank = ~0ull;   /* pfg: a prefetch counted in its core's superqueue */ bool accp = false; bool pfr = false; uint64_t seq = 0, late = 0; uint32_t fence = 0; uint32_t unit = ~0u; bool net = false, join = false; uint64_t ns = 0; bool own = false, ife = false; uint64_t tag = 0; int64_t ref1024 = 0; /* (1.14.72): own: its element's record holds it */ };   // (1.14.27): unit, net; (1.12.216): seq, late, as its record's   // (1.12.189): pfr = a prefetch's request; accp = priced at its acceptance   // (1.12.189): core, hold, boot, ref, posted (its latency noted at acceptance); gated = counted in its core's in-flight accesses; (1.12.153): chg   // (1.12.145): issueTick = the tick the request reached the controller's door   // 1.12.18: out = stamped after the ROI end; grp
     /* 1.12.18 (drain the lag): a record that finds
      * its controller queue full waits at that queue's door (FIFO per channel
      * and direction) and enters the instant the controller can take it; an
      * epoch's requests stay in flight across the epoch boundary, and its
      * measured service latency is final when its last request completes. */
-    struct Waiting { Rec r; uint64_t epoch; uint64_t target; bool out; uint32_t b; uint64_t id; uint64_t feed = 0; bool gated = false; bool pfg = false; uint64_t late = 0; uint64_t queued = 0; uint64_t doorAt = 0; bool behindHost = false; };   // doorAt, behindHost: (1.14.26) joined a door with a host request ahead, at this tick   // queued: the tick it reached its core's queue (REP throttle only)   // (1.12.216): late = released behind the controller's clock by (ticks; see clRelease)   // (1.12.145): feed = the tick the record reached the door
+    struct Waiting { Rec r; uint64_t epoch; uint64_t target; bool out; uint32_t b; uint64_t id; uint64_t feed = 0; bool gated = false; bool pfg = false; uint64_t late = 0; uint64_t queued = 0; uint64_t doorAt = 0; bool behindHost = false;
+        bool line = false, ife = false; double cyc = 0.0; };   // (1.14.72): line: its element's record holds it; cyc: its arrival, in cycles of the region
+      // doorAt, behindHost: (1.14.26) joined a door with a host request ahead, at this tick   // queued: the tick it reached its core's queue (REP throttle only)   // (1.12.216): late = released behind the controller's clock by (ticks; see clRelease)   // (1.12.145): feed = the tick the record reached the door
     /* (1.12.189): per core, an epoch's accesses it waits for: the sum of their charges and the length of the union of their
      * charged intervals [stamp, stamp + charge] on the core's clock (their overlap) */
     struct RecAcc { double chg = 0.0, uni = 0.0; bool host = false; double rs = 0.0, re = 0.0; bool ropen = false; };   // (1.12.216): rs, re = the interval still open (an epoch fed in parts)
@@ -551,6 +562,11 @@ class DramEpochReplay {
         DramOutUnion outUni;                  // (1.14.26): union of [completion - measured, completion] inside the ROI
         double capDropped = 0.0;              // (1.14.26): cycles dropped by the outstanding-time cap
         uint64_t capDropN = 0;                // (1.14.26): cap events on this core
+        one_line::Line line;                                       // (1.14.72)
+        uint32_t outI = 0, ifeQ = 0;                               // (1.14.72): of out, instruction fetches: they take no fill buffer; those in its queue
+        uint64_t shut0 = 0;                                        // (1.14.72): every fill buffer has been taken since this tick (+ 1); looked at when its queue was, so one that is taken again in the tick it comes free counts as taken
+        uint64_t toldWi = ~0ull, toldRuns = 0;                     // how far its record had been worked off when its queue was last looked at
+        double lineOff = 0.0; bool lineAt = false;                 // the region's clock less the core's, for its accesses; known
     };
     std::map<uint32_t, CoreCL> cl_;
     std::vector<std::pair<uint32_t, uint64_t>> dynClk_; bool dynDirty_ = true; uint64_t dynAt_ = ~0ull;   // (1.14.27): see setClocks
@@ -666,6 +682,26 @@ class DramEpochReplay {
     std::unique_ptr<std::atomic<uint64_t>[]> waitTot_, waitAtRec_;
     std::unique_ptr<std::atomic<uint8_t>[]> syncP_;           // (1.12.189) per core: synchronized since its last record
     bool clOn() const;
+    enum class LineFence { Open, Shut, Late };
+    void lineOff(const char* why);
+    LineFence lineFence(CoreCL& k, bool isHost);
+    bool lineFull(const CoreCL& k) const;
+    one_line::Release lineSend(CoreCL& k, uint64_t seq, uint64_t disp0, uint64_t stamp, one_line::Due* due);
+    bool lineAdvance(CoreCL& k, uint64_t upTo, bool stopAtDram);
+    void lineRelease(CoreCL& k);
+    void linePoll();
+    void serveLineWake();
+    void lineFlushNet();
+    void lineFlushWaiting();
+    void lineHanded(const Rec& r);
+    void lineTickTo(uint64_t tick, uint64_t epoch);
+    void lineWorkOff();
+  public:
+    void lineFresh();   // the region's records begin
+  private:
+    std::set<std::pair<uint64_t, uint32_t>> lineWake_;         // an access of this core goes at this tick
+    uint64_t epochLen_ = 0, lineCut_ = 0, lineEv_ = 0, lineSent_ = 0;        // the cut's epoch length; releases so far; accesses sent before it stopped
+    double lineLeg_ = 0.0; bool linePolling_ = false, lineGone_ = false;   // the longest way to a memory
     CoreCL* clCore(uint32_t core);
     void clRelease(CoreCL& k);
     void clQueue(const Waiting& w, uint64_t tick);

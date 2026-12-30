@@ -32,6 +32,7 @@
 #include <functional>
 #include <limits>
 #include "bank_table.h"
+#include "one_line.h"
 #include "locks.h"
 #include "log.h"
 #include "network.h"
@@ -1005,7 +1006,7 @@ public:
         /* (1.14.27) the closed-loop replay: rt 1 = a whole access (request src -> dst, reply back), 2 = one whose reply is not a message of its own;
          * the reply's class and bus tag, the issuing PE, the legs it was charged and the memory's time between them */
         uint8_t rt = 0, rctrl = 0; uint32_t rtag = 0, pe = 0, lq = 0, lr = 0, rem = 0, own = 0, unit = ~0u;   // rem: charged for the memory, its queues included; own: the memory's time alone
-        uint64_t dly = 0, ref = 0, mdly = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; uint32_t home = ~0u; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
+        uint64_t dly = 0, ref = 0, mdly = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; uint32_t home = ~0u; uint64_t tag = 0; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
    // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
@@ -1882,6 +1883,7 @@ public:
     typedef std::function<bool(uint32_t, double&, uint32_t&, double&, double&, double&)> ServeWrFn;
     struct JoinEnd { uint32_t pe; uint64_t seq; double at; };   // an access the DRAM controller is done with, and when
     void setJoinFn(std::function<bool(uint32_t, uint64_t, double)> arrive, std::function<void(double, std::vector<JoinEnd>&)> run) { joinArrive_ = std::move(arrive); joinRun_ = std::move(run); }
+    void setNetDoneFn(std::function<void(uint32_t, uint64_t, double, double)> fn) { netDoneFn_ = std::move(fn); }
     /* how far the closed loop has come, on the records' axis: nothing it still has to deliver reaches the memory before it. At a phase barrier, after foldByCut */
     double joinNow() { futex_lock(&garnetLock_); const double v = loopOn_ ? joinNow_ : std::numeric_limits<double>::infinity(); futex_unlock(&garnetLock_); return v; }
     void setServeFn(std::function<bool(uint32_t, double&, double&, double&, double&)> f, ServeWrFn w) { serveFn_ = std::move(f); serveWrFn_ = std::move(w); }
@@ -1941,7 +1943,8 @@ public:
      * (apply: false = not now, it stays owed); one that was charged too much gets it back from its next charges (loopTake). A delay is recorded with
      * every later access and is no time of the PE's own (loopAdd_), so the replay does not depend on what was paid. */
     void loopMemPaid(uint32_t pe, int64_t t) { if (pe < kLoopPes) loopClk_[pe].mem.store(t > 0 ? (uint64_t)t : 0, std::memory_order_relaxed); }   // at the barrier: all the memory's settlement has delayed this PE
-    void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply, const std::function<bool(uint32_t)>& outOfOrder) {
+    void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply, const std::function<bool(uint32_t)>& outOfOrder,
+                    const std::function<bool(uint32_t)>& lineOwns = nullptr) {
         if ((!closedLoop_ && !bankLoop()) || roiEndCycle_.load(std::memory_order_acquire) != UINT64_MAX) return;
         futex_lock(&garnetLock_);
         for (auto& kv : loopPe_) {
@@ -1970,6 +1973,13 @@ public:
                 if (both >= 1.0) { const uint64_t cr = (uint64_t)both; P.used = from + cr; c.dly.store(c.dly.load(std::memory_order_relaxed) + cr, std::memory_order_relaxed); owed -= (double)cr; }
                 P.forced = P.inh = 0.0;
             }
+            if (lineOwns && lineOwns(kv.first)) {
+                c.lineBase = owed;
+                c.pool.store(0, std::memory_order_relaxed);
+                c.share.store(1.0, std::memory_order_relaxed);
+                continue;
+            }
+            owed -= c.lineBase;
             if (owed >= 1.0) {
                 const uint32_t d = (uint32_t)std::min(owed, 4294967295.0);
                 if (apply(kv.first, d)) { c.dly.store(c.dly.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); loopPaid_ += d; owed -= (double)d; }
@@ -2008,9 +2018,10 @@ public:
         return t;
     }
     /* (1.14.38) a PE's own access to a bank of its SRAM/NVM slot: no message, but the bank serves it in the order of arrival with the other PEs' */
-    void recordBankLocal(uint32_t pe, uint32_t node, uint64_t cycle, uint32_t charged, const BankUse& bk) {
+    void recordBankLocal(uint32_t pe, uint32_t node, uint64_t cycle, uint32_t charged, const BankUse& bk, uint64_t tag = 0) {
+        if (tag) one_line::Table::get().route(pe, tag - 1, one_line::R_NET, 0, cycle);
         BatchAccess a{node, node, cycle, 0, 0, 1};
-        a.rt = 2; a.local = 1; a.pe = pe; a.rem = charged; a.own = charged; a.bk = bk;
+        a.rt = 2; a.local = 1; a.pe = pe; a.rem = charged; a.own = charged; a.bk = bk; a.tag = tag;
         if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.mdly = c.mem.load(std::memory_order_relaxed); a.ref = c.ref.load(std::memory_order_relaxed); }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
@@ -2018,10 +2029,11 @@ public:
     }
     /* (1.14.27) one access of a PE, for the closed-loop replay: recorded once, when its charges are known */
     void recordRoundTrip(uint32_t pe, uint32_t src, uint32_t dst, uint64_t cycle, bool ctrl, uint32_t busTag,
-                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr, bool st = false, uint32_t home = ~0u) {   // st: (1.14.53) a store that holds its PE
+                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr, bool st = false, uint32_t home = ~0u, uint64_t tag = 0) {   // st: (1.14.53) a store that holds its PE
+        if (tag) one_line::Table::get().route(pe, tag - 1, one_line::R_NET, 0, cycle);
         BatchAccess a{src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, 1};
         if (bk) a.bk = *bk;
-        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0; a.home = home;   // home: the element's node on an analytical run's flat fabric
+        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0; a.home = home; a.tag = tag;   // home: the element's node on an analytical run's flat fabric
         if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.mdly = c.mem.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
@@ -2042,7 +2054,7 @@ private:
      * An access is never issued before the PE's previous one. Times are device cycles on the replay's own axis; "slip" = actual - recorded. */
     std::map<uint32_t, int32_t> loopWaitNow_; std::map<uint32_t, double> loopWaitRaw_, loopOwed_; std::map<uint32_t, std::pair<double, uint64_t>> loopForced_;   // the price in use; the last mean wait measured, as it is
     static constexpr uint32_t kLoopPes = 16384;
-    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; std::atomic<double> share{1.0}, offer{0.0}, last{0.0}; double rem = 0.0; };   // per PE: see loopSettle; share to rem (1.14.66): as DramEpochReplay::RefSh, but no lock: the PE's own thread between barriers (loopTake), loopSettle at the barrier
+    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; std::atomic<double> share{1.0}, offer{0.0}, last{0.0}; double rem = 0.0, lineBase = 0.0; };   // per PE: see loopSettle; share to rem (1.14.66): as DramEpochReplay::RefSh, but no lock: the PE's own thread between barriers (loopTake), loopSettle at the barrier
     std::unique_ptr<LoopClk[]> loopClk_{new LoopClk[kLoopPes]}; uint64_t loopPaid_ = 0;
     struct LoopAcc {
         BatchAccess a; double s = 0.0, c = 0.0;          // recorded issue and completion, without the delays paid at the barriers
@@ -2081,6 +2093,7 @@ private:
     double loopRfc_ = 0.0, loopRefi_ = 0.0;   // all banks refresh together: no service starts in [k tREFI, k tREFI + tRFC), k >= 1
     ServeWrFn serveWrFn_;
     std::function<bool(uint32_t, uint64_t, double)> joinArrive_; std::function<void(double, std::vector<JoinEnd>&)> joinRun_;
+    std::function<void(uint32_t, uint64_t, double, double)> netDoneFn_;
     std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<LoopAcc>> loopAtMem_; std::vector<JoinEnd> joinEnds_; bool joinUsed_ = false; double joinNow_ = 0.0;   // the accesses the controller has
     /* A store holds its PE until the controller has taken it into its write queue (one cycle, longer only when the channel's queue is full). Its bank serves
      * the reads that wait first and the writes in the time left; above the controller's high mark the writes go first, down to the low one. */
@@ -2203,7 +2216,7 @@ private:
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
         loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear(); portIn_.clear(); portOut_.clear(); linkUse_.clear();
         for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); loopClk_[i].mem.store(0, std::memory_order_relaxed);
-            loopClk_[i].share.store(1.0, std::memory_order_relaxed); loopClk_[i].offer.store(0.0, std::memory_order_relaxed); loopClk_[i].last.store(0.0, std::memory_order_relaxed); }
+            loopClk_[i].share.store(1.0, std::memory_order_relaxed); loopClk_[i].offer.store(0.0, std::memory_order_relaxed); loopClk_[i].last.store(0.0, std::memory_order_relaxed); loopClk_[i].lineBase = 0.0; }
     }
     void loopWake_(const LoopRef& w, double t) {
         w->t0 = std::max(w->t0, t);
@@ -2356,8 +2369,14 @@ private:
             futex_lock(&epochLock_);
             for (const auto& kv : stageMin_) l0Of_(kv.first, kv.second);
             for (const auto& kv : stageMin_) pp[kv.first] = std::make_pair((uint64_t)measuredL0_(kv.first), 1u);
+            if (frozenPublish_) {   // a single-process run: published with the epoch at the barrier, as runLoop_ does
+                uint64_t ep = phaseNum / (detEpochPhases_ > 0 ? detEpochPhases_ : 1);
+                if (cutAxis_ && anyPublished_ && ep <= lastPublishedEpoch_) ep = lastPublishedEpoch_ + 1;
+                auto& acc = epochPairAcc_[ep];
+                for (const auto& kv : pp) { auto& q = acc[kv.first]; q.first += kv.second.first; q.second++; }
+            }
             futex_unlock(&epochLock_);
-            foldEpochPairs_(phaseNum, pp);
+            if (!frozenPublish_) foldEpochPairs_(phaseNum, pp);
             stageMin_.clear();
         }
         if (stageDel_) {
@@ -2458,6 +2477,9 @@ public:
     /* set with DramEpochReplay::setRealTime: the DRAM replay runs this network (simulation.det_closed_loop, ranks as threads) */
     void setStageMode(bool on) { stageMode_ = on && closedLoop_; }
     bool stageMode() const { return stageMode_; }
+    void stageRestart() {   // (1.14.72): the network is empty; the next leg starts it at time 0 of its axis
+        futex_lock(&garnetLock_); stageDue_.clear(); stageFly_.clear(); stageAfter_.clear(); stageOn_ = false; futex_unlock(&garnetLock_);
+    }
     size_t stageHeld() { futex_lock(&garnetLock_); const size_t n = stageDue_.size() + stageFly_.size(); futex_unlock(&garnetLock_); return n; }
 private:
     static FILE* loopDump_() {   // debug only: every access of the closed loop: pe, src, dst, recorded issue, charged request / memory / reply, actual issue, memory, completion
@@ -2466,6 +2488,7 @@ private:
     }
     void loopDone_(const LoopRef& k, double t) {
         k->da = t;
+        if (k->a.tag && netDoneFn_) netDoneFn_(k->a.pe, k->a.tag, k->da - k->ia, (double)k->a.lq + (double)k->a.rem + (double)k->a.lr);   // (1.14.72)
         if (FILE* f = loopDump_()) fprintf(f, "%u,%u,%u,%.0f,%u,%u,%u,%.1f,%.1f,%.1f\n", k->a.pe, k->a.src, k->a.dst, k->s + (double)k->a.dly, k->a.lq, k->a.rem, k->a.lr, k->ia, k->mem, k->da);
         loopSum_.n++; loopSum_.charged += (double)k->a.lq + (double)k->a.lr; loopSum_.met += k->da - k->ia - k->mem; loopSum_.mem += k->mem; loopSum_.rem += (double)k->a.rem;
         loopSum_.gap += k->s - k->prevC;
@@ -2704,7 +2727,7 @@ private:
             for (const auto& kv : loopPe_) {
                 const LoopPe& P = kv.second; double mc = -1.0, md = -1.0;
                 for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
-                if (md >= 0.0) { loopOwed_[kv.first] = md - mc - loopPaidOf_(P); if (P.forced >= 1.0) loopForced_[kv.first] = std::make_pair(P.forced, std::max(P.fMem, P.used)); }
+                if (md >= 0.0) { const double lb = kv.first < kLoopPes ? loopClk_[kv.first].lineBase : 0.0; loopOwed_[kv.first] = md - mc - loopPaidOf_(P) - lb; if (P.forced >= 1.0) loopForced_[kv.first] = std::make_pair(P.forced, std::max(P.fMem, P.used)); }
             }
             loopClear_();
         }

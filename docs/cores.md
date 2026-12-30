@@ -992,7 +992,8 @@ uop issued per cycle, no branch prediction. It models a programmable PE with
 no branch predictor; it is not a renamed IPC = 1 bound, since it keeps every
 stall the in-order core models.
 
-`ooo_core` adds out-of-order issue (a 128-entry ROB + reordering on a processing element; the host's window is below), hiding latency
+`ooo_core` adds out-of-order issue (a 128-entry ROB + reordering on a processing element; the host's window is below; the memory
+replay runs an element's micro-ops a second time with the measured latencies, see [memory.md](memory.md)), hiding latency
 the in-order core must stall on, so `ooo <= in_order` holds across the kernel
 suite (typical gaps 2-3.5x, tracking each kernel's ILP/MLP). Use
 `in_order_core` for dependency/issue-accurate in-order timing (scalar or

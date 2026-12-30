@@ -33,6 +33,7 @@
 #include "ltage.h"
 #include "core.h"
 #include "g_std/g_multimap.h"
+#include "uop_line.h"
 #include "memory_hierarchy.h"
 #include "ooo_core_recorder.h"
 #include "pad.h"
@@ -223,6 +224,7 @@ class WindowStructure {
 
     public:
         void setSize(uint32_t n) { wsz = n; }
+        uint32_t size() const { return wsz; }
         WindowStructure() {
             curWin = gm_calloc<WinCycle>(H);
             nextWin = gm_calloc<WinCycle>(H);
@@ -427,6 +429,7 @@ class ReorderBuffer {
         inline uint64_t minAllocCycle() {
             return buf[idx];
         }
+        inline uint32_t size() const { return sz; }
 
         /* (1.14.20) The retirement cycle of the entry allocated last. Entries retire in order, so every earlier
          * entry has retired by then (a fence waits for it). */
@@ -578,6 +581,7 @@ class OOOCore : public Core {
          * the start of its next block (drainPipeline), so no other thread writes the pipeline's structures. */
         std::atomic<bool> drainPending_{false};
         void drainPipeline();
+        void uopStart();
 
         //Record load and store addresses
         Address loadAddrs[256];
@@ -619,7 +623,7 @@ class OOOCore : public Core {
         /* (1.14.71) user mode: the same without the pacing: a line that is fetched holds one of the L1D's fill buffers, as any other
          * access's does. false: they hold nothing, as before. */
         bool repHeld;
-        inline uint64_t repHeldAccess(Address a, uint32_t i, uint64_t dc, bool store);
+        inline uint64_t repHeldAccess(Address a, uint32_t i, uint64_t dc, bool store, uop_line::Recorder* ue);
 
         uint64_t lastStoreCommitCycle;
         uint64_t lastStoreAddrCommitCycle; //tracks last store addr uop, all loads queue behind it
@@ -679,6 +683,7 @@ class OOOCore : public Core {
         uint32_t redirectGap;
         struct MissRef { const void* inst = nullptr; uint64_t seq = 0, done = 0, work = 0; };   // done: its value's cycle; work: the latencies of the uops on the way since
         MissRef* regMiss = nullptr;   // (1.14.27) load_order: dependence: per register the miss its value came from last; nullptr otherwise
+        uop_line::Recorder* urec = nullptr;   // the one timeline: the micro-ops as they were run (uop_line.h); nullptr: not kept
         SwPrefetch* swpf = nullptr;   // (1.14.27): nullptr unless the core models software prefetches
         StoreSkip* sk = nullptr;   // (1.14.27): nullptr unless the core's stores may skip their line's read
         NtStores* nt = nullptr;   // (1.14.27): nullptr unless the core models streaming stores
@@ -901,6 +906,12 @@ class OOOCore : public Core {
         void pimidSetDevClock() override { pimidDevClock = true; cRec.pimidSetOwnClock(); }   // (1.12.288)
         bool pimidDeviceGrid() const override { return pimidDevClock; }   // (1.12.288): core.h
         uint64_t syncToLock(uint64_t t) override;   // ooo_core.cpp
+        void uopJoin(const std::vector<std::pair<uint32_t, uint64_t>>& who, uint64_t own);   // a barrier's release waits for these arrivals
+        void uopJoined();
+        uop_line::Recorder* uopRecord();                                      // (1.14.72): its micro-ops of the region are kept
+        void uopEnd();                                                        // the region ends here
+        uint64_t uopMark();                                                   // this point of the record, ~0: none is kept
+        void uopWait(uint32_t core, uint64_t mark);                           // what comes next waits for that core's mark
         uint64_t syncToWaker(uint64_t t) override;  // 1.12.19, ooo_core.cpp
         void cutHoldWait(uint64_t t) override;   // (1.12.188), ooo_core.cpp
         void heldPhase() override;               // (1.12.216), ooo_core.cpp

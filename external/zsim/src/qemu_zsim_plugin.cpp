@@ -76,6 +76,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #include "store_skip.h"
 #include "mem_ctrls.h"
 #include "dram_epoch_replay.h"   // 1.11.98
+#include "one_line.h"
 #include "pum_model.h"           // (1.14.19): the PuM command model
 #include "pe_memory_interface.h"  // 1.12.18: singleProcCut / cutRoiRel
 #include "mem_ctrls.h"           // 1.12.18 (bug 7): SimpleMemory::flushWriteback
@@ -527,6 +528,40 @@ static void flushHeldWritebacks() {
     info("[roi] %lu coherence-flush writeback(s) of the kernel-entry flush that preceded the ROI baseline sent to the host memory controller at the baseline (inside the ROI) [1.12.18 B3]",
          (unsigned long)h.size());
 }
+/* the network as a stage of the DRAM replay (1.14.27): the replay sends both legs of a remote access and moves the network with its own clock */
+static void netIntoReplay() {
+    zinfo->dramReplay->setNetwork(
+        [](uint64_t id, bool reply, uint32_t s, uint32_t d, bool ctrl, uint32_t tag, double at) { zinfo->garnetNetwork->stageSend(id, reply, s, d, ctrl, tag, at); },
+        [](double until, std::vector<DramEpochReplay::NetEnd>& out) -> double {
+            static std::vector<GarnetNetwork::StageEnd> v; v.clear();   // one caller at a time: the replay's lock is held
+            const double next = zinfo->garnetNetwork->stageRun(until, v);
+            for (const auto& e : v) out.push_back(DramEpochReplay::NetEnd{e.id, e.reply, e.at});
+            return next;
+        });
+    zinfo->garnetNetwork->setStageMode(true);
+}
+static OOOCore* lineCore(uint32_t c) { Core* const co = zinfo->cores[c]; return co && (co->pimidCacheDevice || zinfo->nodeMap.numNodes == 0) ? co->asOOOCore() : nullptr; }   // (1.14.72)
+/* (1.14.72) simulation.ooo_replay: core: a network access leaves when its element's micro-ops start it, as every other access; so the network runs behind the same gate. At
+ * the region's start, once what was recorded before it has been replayed: the network is empty then, and its clock starts with the region's */
+static void lineStageStart() {
+    GarnetNetwork* const g = zinfo->garnetNetwork;
+    if (!g || !g->isCycleAccurate() || !g->closedLoop() || !zinfo->dramReplay || !zinfo->hierarchy.dramEpochReplay || !zinfo->dramReplay->lineRun()) return;
+    bool any = false; for (uint32_t c = 0; c < zinfo->numCores && !any; c++) any = lineCore(c);
+    if (!any) return;
+    if (g->stageMode()) { g->stageRestart(); return; }   // another region
+    netIntoReplay();
+    info("[mem] simulation.ooo_replay: core: the network runs inside the memory replay's closed loop");
+}
+/* the region starts: accesses and micro-ops of the device's out-of-order elements are recorded from here on */
+static void lineRecordStart() {
+    auto& a = uop_line::all(); for (auto* r : a) if (r) r->stop();
+    a.assign(zinfo->numCores, nullptr); uop_line::Online::line().clear(); one_line::Table::get().roiEnd();
+    if (!zinfo->dramReplay || !zinfo->hierarchy.dramEpochReplay || !zinfo->dramReplay->lineRun()) return;
+    std::vector<bool> on(zinfo->numCores, false); uint32_t n = 0;
+    for (uint32_t c = 0; c < zinfo->numCores; c++) if (OOOCore* o = lineCore(c)) { a[c] = o->uopRecord(); on[c] = true; n++; }
+    if (n) one_line::Table::get().roiBegin(on);
+    zinfo->dramReplay->lineFresh();
+}
 
 /* Snapshot every core's ROI baseline cycle (call right after markRoiBegin). */
 static inline void snapshotRoiBaseCyc() {
@@ -650,6 +685,7 @@ static void roiRebaseTrafficCounters(const char* where) {
         if (zinfo->garnetNetwork) zinfo->garnetNetwork->coldReset();
         if (zinfo->systemGarnetNetwork) zinfo->systemGarnetNetwork->coldReset();
     }
+    lineStageStart(); lineRecordStart();   // (1.14.72)
     info("[roi] traffic counters rebased at roi_begin (%s): %u stat groups, "
          "pre-ROI memory-controller accesses dropped: %lu, pre-ROI NoC flits dropped: %lu "
          "(%lu packets; %lu pending pre-ROI records replayed first)",
@@ -1020,24 +1056,29 @@ static void wakeStampPut(uint64_t addr, uint64_t cyc, uint64_t org = 0, uint32_t
  * ALU PEs' stamps and collisions exactly as they were). rel = the waker's
  * ROI-relative clock at the release (single-process cut), the origin the
  * waiter takes with the clock. */
-struct ClkStampSlot { uint64_t addr; uint64_t cyc; uint64_t rel; uint32_t cid; uint32_t gen; };   // (1.12.206): cid, gen
+struct ClkStampSlot { uint64_t addr; uint64_t cyc; uint64_t rel; uint32_t cid; uint32_t gen; uint64_t mk; };   // (1.12.206): cid, gen; (1.14.72): mk
 static ClkStampSlot g_clkStamp[kWakeSlots];
+/* (1.14.72) simulation.ooo_replay: core: a release and an arrival at a barrier are marks in the cores' records (uop_line.h), so that a wait takes the time the other core has in the
+ * replay, not the one it was charged. ~0: no record is kept */
+static OOOCore* uopCore(uint32_t cid) { const auto& a = uop_line::all(); return cid < a.size() && a[cid] ? zinfo->cores[cid]->asOOOCore() : nullptr; }
+static uint64_t uopMarkOf(uint32_t cid) { OOOCore* o = uopCore(cid); return o ? o->uopMark() : ~0ull; }
+static uint64_t g_clkSyncMk[MAX_THREADS];
 static uint32_t g_waitDom[MAX_THREADS];           // the waiter's clock domain (2 = ALU PE table, 1 = clk table)
 static uint64_t g_clkSyncTo[MAX_THREADS], g_clkSyncRel[MAX_THREADS];
 static uint32_t g_clkSyncCid[MAX_THREADS], g_clkSyncGen[MAX_THREADS];   // (1.12.206): the releaser's core and the stamp's generation
-static void clkStampPut(uint64_t addr, uint64_t cyc, uint64_t rel, uint32_t cid = ~0u) {
+static void clkStampPut(uint64_t addr, uint64_t cyc, uint64_t rel, uint32_t cid = ~0u, uint64_t mk = ~0ull) {
     if (!addr) return;
     std::lock_guard<std::mutex> g(g_wakeMu);
     ClkStampSlot& s = g_clkStamp[wakeSlotOf(addr)];
-    s.addr = addr; s.cyc = cyc; s.rel = rel;
+    s.addr = addr; s.cyc = cyc; s.rel = rel; s.mk = mk;
     s.cid = cid; s.gen = g_spOrgGen.load(std::memory_order_relaxed);   // (1.12.206)
     g_wakeStampN.fetch_add(1, std::memory_order_relaxed);
 }
-static bool clkStampGet(uint64_t addr, uint64_t& cyc, uint64_t& rel, uint32_t* cid = nullptr, uint32_t* gen = nullptr) {
+static bool clkStampGet(uint64_t addr, uint64_t& cyc, uint64_t& rel, uint32_t* cid = nullptr, uint32_t* gen = nullptr, uint64_t* mk = nullptr) {
     std::lock_guard<std::mutex> g(g_wakeMu);
     const ClkStampSlot& s = g_clkStamp[wakeSlotOf(addr)];
     if (s.addr != addr) return false;
-    cyc = s.cyc; rel = s.rel;
+    cyc = s.cyc; rel = s.rel; if (mk) *mk = s.mk;
     if (cid) *cid = s.cid;
     if (gen) *gen = s.gen;   // (1.12.206)
     return true;
@@ -1069,9 +1110,11 @@ static bool wakeStampGet(uint64_t addr, uint64_t& cyc, uint64_t* org = nullptr, 
  * A lock's hand-over (wakes one), a condition's broadcast and a lazy initialization (no common counter) are left alone. The atomic
  * instructions have a callback of their own (barAtomicCb): it also sees the OpenMP library's code where that is priced as runtime
  * primitives and not run on the element (simulation.pim_runtime). */
-struct BarArrival { uint32_t cid, dom; uint64_t word, clk, rel; uint32_t gen; };
+struct BarArrival { uint32_t cid, dom; uint64_t word, clk, rel; uint32_t gen; uint64_t mk; };
 static std::unordered_map<uint64_t, std::vector<BarArrival>> g_barArr;   // futex word -> who sleeps on it (g_wakeMu)
 static uint64_t g_rmwWord[MAX_THREADS], g_rmwClk[MAX_THREADS], g_rmwRel[MAX_THREADS]; static uint32_t g_rmwGen[MAX_THREADS];   // the thread's last atomic change: the word, its core's clock, that on the region's axis, the axis (g_spOrgGen)
+static uint64_t g_rmwMk[MAX_THREADS]; static uint32_t g_rmwCid[MAX_THREADS];   // (1.14.72): that point of the core's record; the core
+static inline uint64_t rmwMkOn(uint32_t tid, uint32_t cid) { return g_rmwCid[tid] == cid ? g_rmwMk[tid] : ~0ull; }   // the thread has moved since: no mark
 static inline uint64_t barRelOf(uint32_t cid, uint64_t raw) { return (g_spCut && zinfo->hierarchy.mpiNocBaselined) ? clkRelOf(cid, raw) : raw; }
 static std::atomic<uint64_t> g_barN{0}, g_barCyc{0}; static uint64_t g_roiBarN = 0, g_roiBarCyc = 0;
 static bool barLast() { static const bool on = []{ const char* e = getenv("PIMID_BARRIER_LAST"); return !e || atoi(e) != 0; }(); return on; }
@@ -1080,8 +1123,8 @@ static void barArrive(uint32_t tid, uint32_t cid, uint64_t word) {
     if (!barLast() || !g_rmwWord[tid] || g_rmwWord[tid] == word) return;
     std::lock_guard<std::mutex> g(g_wakeMu);
     auto& v = g_barArr[word];
-    for (BarArrival& a : v) if (a.cid == cid) { a = BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid]}; return; }
-    v.push_back(BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid]});
+    for (BarArrival& a : v) if (a.cid == cid) { a = BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid], rmwMkOn(tid, cid)}; return; }
+    v.push_back(BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid], rmwMkOn(tid, cid)});
 }
 static void barRelease(uint32_t tid, uint32_t cid, uint64_t word, uint64_t val) {
     if (!barLast()) return;
@@ -1092,11 +1135,15 @@ static void barRelease(uint32_t tid, uint32_t cid, uint64_t word, uint64_t val) 
     Core* co = zinfo->cores[cid]; const uint32_t dom = co->lockClockDomain(), gen = g_rmwGen[tid];
     uint64_t lastRaw = 0, lastRel = 0;   // an arrival before this region began (another axis) is not later than one in it
     for (const BarArrival& a : v) if (a.cid != cid && a.word == ctr && a.dom == dom && a.gen == gen) { lastRaw = std::max(lastRaw, a.clk); lastRel = std::max(lastRel, a.rel); }
-    if (lastRel <= g_rmwRel[tid]) return;
-    const uint64_t need = lastRel - g_rmwRel[tid], raw = co->lockClock(), rel = barRelOf(cid, raw) + need;
-    const uint64_t step = dom == 1 ? std::max(pimidDevToHost(need), lastRaw > g_rmwClk[tid] ? lastRaw - g_rmwClk[tid] : 0) : need;   // on the clock's own axis; the sleepers' raw clocks do not lie behind the release
+    OOOCore* const o = uopCore(cid);   // (1.14.72): in the replay another arrival may be the latest, so its record takes them all
+    if (lastRel <= g_rmwRel[tid] && !o) return;
+    const uint64_t need = lastRel > g_rmwRel[tid] ? lastRel - g_rmwRel[tid] : 0, raw = co->lockClock(), rel = barRelOf(cid, raw) + need;
+    const uint64_t step = !need ? 0 : dom == 1 ? std::max(pimidDevToHost(need), lastRaw > g_rmwClk[tid] ? lastRaw - g_rmwClk[tid] : 0) : need;   // on the clock's own axis; the sleepers' raw clocks do not lie behind the release
     const uint64_t to = raw + step;
-    const uint64_t sk = co->syncToWaker(dom == 1 ? co->pimidClkIn(to) : to);
+    if (o) { std::vector<std::pair<uint32_t, uint64_t>> who; for (const BarArrival& a : v) if (a.cid != cid && a.word == ctr && a.dom == dom && a.gen == gen) who.emplace_back(a.cid, a.mk); if (!who.empty()) o->uopJoin(who, rmwMkOn(tid, cid)); }
+    const uint64_t sk = need ? co->syncToWaker(dom == 1 ? co->pimidClkIn(to) : to) : 0;
+    if (o) o->uopJoined();
+    if (!need) return;
     const bool cut = g_spCut && zinfo->hierarchy.mpiNocBaselined;
     if (dom == 1 && cut) PEMemoryInterface::clkAdoptRel(cid, rel);
     noteCoreWait(cid, sk);
@@ -1126,10 +1173,10 @@ static void wakeSyncOnFutexEntry(uint32_t tid, uint32_t cid, uint64_t uaddr, uin
         const uint64_t raw = co->lockClock();
         switch ((uint32_t)(op & 0x7f)) {
             case 1: case 10: case 7:
-                clkStampPut(uaddr, raw, clkRelOf(cid, raw), cid); break;
+                clkStampPut(uaddr, raw, clkRelOf(cid, raw), cid, uopMarkOf(cid)); break;
             case 3: case 4: case 5: case 12:
-                clkStampPut(uaddr, raw, clkRelOf(cid, raw), cid);
-                clkStampPut(uaddr2, raw, clkRelOf(cid, raw), cid); break;
+                { const uint64_t mk = uopMarkOf(cid); clkStampPut(uaddr, raw, clkRelOf(cid, raw), cid, mk);
+                clkStampPut(uaddr2, raw, clkRelOf(cid, raw), cid, mk); } break;
             case 0: case 9: case 6: case 11: case 13:
                 g_waitWord[tid] = uaddr; g_waitDom[tid] = 1; break;
             default: break;
@@ -1157,8 +1204,8 @@ static void wakeSyncOnFutexReturn(uint32_t tid, int64_t ret) {
     g_waitWord[tid] = 0;
     if (ret != 0) return;   // EAGAIN/ETIMEDOUT/EINTR: not woken, nothing to sync to
     if (g_waitDom[tid] == 1) {   // 1.12.21: an in-order / OOO waiter
-        uint64_t c = 0, rel = 0; uint32_t rc = ~0u, rg = 0;
-        if (clkStampGet(w, c, rel, &rc, &rg)) { if (c > g_clkSyncTo[tid]) { g_clkSyncTo[tid] = c; g_clkSyncRel[tid] = rel; g_clkSyncCid[tid] = rc; g_clkSyncGen[tid] = rg; } }
+        uint64_t c = 0, rel = 0, mk = ~0ull; uint32_t rc = ~0u, rg = 0;
+        if (clkStampGet(w, c, rel, &rc, &rg, &mk)) { if (c > g_clkSyncTo[tid]) { g_clkSyncTo[tid] = c; g_clkSyncMk[tid] = mk; g_clkSyncRel[tid] = rel; g_clkSyncCid[tid] = rc; g_clkSyncGen[tid] = rg; } }
         else g_wakeMissN.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1181,6 +1228,7 @@ static void wakeSyncApply(uint32_t tid, uint32_t cid) {
             rel = clkRelOf(g_clkSyncCid[tid], t);   // (1.12.206): released before this ROI: on its axis now
         g_clkSyncTo[tid] = 0;
         if (cid < zinfo->numCores && zinfo->cores[cid] && !zinfo->cores[cid]->wakeStampable() && zinfo->cores[cid]->lockClockDomain() == 1) {
+            if (OOOCore* o = uopCore(cid)) o->uopWait(g_clkSyncCid[tid], g_clkSyncMk[tid]);   // (1.14.72)
             const uint64_t sk = zinfo->cores[cid]->syncToWaker(zinfo->cores[cid]->pimidClkIn(t));   // (1.12.288): a global-axis release (core.h)
             noteCoreWait(cid, sk);
             if (sk) { g_wakeSyncN.fetch_add(1, std::memory_order_relaxed); g_wakeSyncSkip.fetch_add(sk, std::memory_order_relaxed); }
@@ -1237,7 +1285,7 @@ static bool g_lockSync = true;
 static int lock_rmw_tag;   // mem-cb userdata of an atomic read-modify-write instruction
 static const uint32_t kLockSlots = 4096;   // power of two
 static const uint32_t kNoHolder = ~0u;
-struct LockWord { uint64_t addr, freeVal, relVal, relClk, relOrg, relRel; uint32_t holder, relTid, relDom, relCid, relGen; bool relValid; };   // (1.12.206): relCid, relGen   // 1.12.21: relRel = a domain-1 releaser's ROI-relative clock   // 1.12.18: relOrg = the releaser's ROI origin
+struct LockWord { uint64_t addr, freeVal, relVal, relClk, relOrg, relRel, relMk; uint32_t holder, relTid, relDom, relCid, relGen; bool relValid; };   // (1.12.206): relCid, relGen   // 1.12.21: relRel = a domain-1 releaser's ROI-relative clock   // 1.12.18: relOrg = the releaser's ROI origin
 static LockWord g_lockWord[kLockSlots];
 static std::atomic<uint64_t> g_lockKey[kLockSlots];   // lock-free filter for the plain-store path
 static std::atomic<bool> g_lockAny{false};
@@ -1311,7 +1359,7 @@ static void barAtomicCb(unsigned int vcpu_index, qemu_plugin_meminfo_t info, uin
         g_barHave[tid] = false;
         if (lockMemVal(info) == g_barOld[tid]) return;
     } else if (!st) return;
-    if (Core* c = lockCoreOf(tid)) { g_rmwWord[tid] = vaddr; g_rmwClk[tid] = c->lockClock(); g_rmwRel[tid] = barRelOf(cids[tid], g_rmwClk[tid]); g_rmwGen[tid] = g_spOrgGen.load(std::memory_order_relaxed); }
+    if (Core* c = lockCoreOf(tid)) { g_rmwWord[tid] = vaddr; g_rmwClk[tid] = c->lockClock(); g_rmwRel[tid] = barRelOf(cids[tid], g_rmwClk[tid]); g_rmwGen[tid] = g_spOrgGen.load(std::memory_order_relaxed); g_rmwMk[tid] = uopMarkOf(cids[tid]); g_rmwCid[tid] = cids[tid]; }
 }
 /* the R and W halves of a tagged atomic RMW (after the access is timed) */
 static void lockRmw(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
@@ -1323,7 +1371,7 @@ static void lockRmw(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
     Core* c = lockCoreOf(tid);
     if (!c) return;
     const uint32_t dom = c->lockClockDomain();
-    uint64_t syncTo = 0, syncOrg = 0, syncRel = 0;
+    uint64_t syncTo = 0, syncOrg = 0, syncRel = 0, syncMk = ~0ull; uint32_t syncCid = ~0u;
     {
         std::lock_guard<std::mutex> g(g_lockMu);
         const uint32_t s = lockSlotOf(addr);
@@ -1340,12 +1388,13 @@ static void lockRmw(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
             w.relOrg = PEMemoryInterface::spOriginOf(cids[tid]);
             w.relRel = (dom == 1) ? clkRelOf(cids[tid], w.relClk) : 0;   // 1.12.19
             w.relCid = cids[tid]; w.relGen = g_spOrgGen.load(std::memory_order_relaxed);   // (1.12.206)
+            w.relMk = uopMarkOf(cids[tid]);
             w.holder = kNoHolder;
             g_lockRelN.fetch_add(1, std::memory_order_relaxed);
         } else if (oldv == w.freeVal && w.holder != tid) {   // acquire: took the word from its free value
             if (w.holder != kNoHolder) g_lockRaceN.fetch_add(1, std::memory_order_relaxed);   // its release callback is late
             else if (w.relValid && w.relTid != tid && w.relDom == dom && oldv == w.relVal) {
-                syncTo = w.relClk; syncOrg = w.relOrg; syncRel = w.relRel;
+                syncTo = w.relClk; syncOrg = w.relOrg; syncRel = w.relRel; syncMk = w.relMk; syncCid = w.relCid;
                 if (w.relGen != g_spOrgGen.load(std::memory_order_relaxed) && w.relCid < zinfo->numCores) {   // (1.12.206): released before this ROI
                     syncOrg = PEMemoryInterface::spOriginOf(w.relCid);
                     syncRel = (dom == 1) ? clkRelOf(w.relCid, w.relClk) : 0;
@@ -1355,7 +1404,7 @@ static void lockRmw(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
             g_lockAcqN.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (syncTo) lockSyncApply(c, syncTo, cids[tid], syncOrg, syncRel);
+    if (syncTo) { if (OOOCore* o = uopCore(cids[tid])) o->uopWait(syncCid, syncMk); lockSyncApply(c, syncTo, cids[tid], syncOrg, syncRel); }
 }
 /* a plain store: a release if it writes the free value of a word this thread holds */
 static void lockStore(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
@@ -1371,6 +1420,7 @@ static void lockStore(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
     w.relOrg = PEMemoryInterface::spOriginOf(cids[tid]);   // 1.12.18
     w.relRel = (w.relDom == 1) ? clkRelOf(cids[tid], w.relClk) : 0;   // 1.12.19
     w.relCid = cids[tid]; w.relGen = g_spOrgGen.load(std::memory_order_relaxed);   // (1.12.206)
+    w.relMk = uopMarkOf(cids[tid]);
     w.holder = kNoHolder;
     g_lockRelN.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1496,6 +1546,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
         zinfo->roiWall.endStamp += skipCyc;
     }
     zinfo->roiWall.ended = true;
+    one_line::Table::get().roiEnd();   // (1.14.72)
     repRoiMark(1);   // (1.12.289)
     info("[roi] run time: ROI elapsed %lu cycles on the global phase clock (stamps %lu -> %lu, %s) [1.12.18]",
          (unsigned long)zinfo->roiWall.cycles(), (unsigned long)zinfo->roiWall.beginStamp,
@@ -1551,6 +1602,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
                 if (endCore == ~0u || v > mx) { mx = v; endCore = c; }
                 n++;
                 if (c < MAX_THREADS) { g_rtEnd[c] = v; g_rtEndKnown[c] = true; }   // (1.12.189)
+                if (OOOCore* o = uopCore(c)) o->uopEnd();   // (1.14.72)
             }
         }
         uint32_t f = 0;
@@ -2964,15 +3016,7 @@ void EndOfPhaseActions() {
     uint64_t spNocCut = 0; bool spNocFolded = false;   // 1.12.18: for the epoch publish below
     if (g_mpi_thread_mode && foldNoc && foldDram && !zinfo->hierarchy.mpiNocBaselined && zinfo->garnetNetwork->closedLoop() && !zinfo->garnetNetwork->stageMode() &&
         zinfo->dramReplay->closedLoopOn()) {   // (1.14.27): the network as a stage of the DRAM replay, before the first record of the region
-        zinfo->dramReplay->setNetwork(
-            [](uint64_t id, bool reply, uint32_t s, uint32_t d, bool ctrl, uint32_t tag, double at) { zinfo->garnetNetwork->stageSend(id, reply, s, d, ctrl, tag, at); },
-            [](double until, std::vector<DramEpochReplay::NetEnd>& out) -> double {
-                static std::vector<GarnetNetwork::StageEnd> v; v.clear();   // one caller at a time: the replay's lock is held
-                const double next = zinfo->garnetNetwork->stageRun(until, v);
-                for (const auto& e : v) out.push_back(DramEpochReplay::NetEnd{e.id, e.reply, e.at});
-                return next;
-            });
-        zinfo->garnetNetwork->setStageMode(true);
+        netIntoReplay();
         info("[mem] simulation.det_closed_loop: the network runs inside the memory replay's closed loop (MPI ranks as threads) [(1.14.27)]");
     }
     if ((foldNoc || foldDram || foldHostDram) && zinfo->hierarchy.mpiNocBaselined) {
@@ -3117,9 +3161,12 @@ void EndOfPhaseActions() {
                 if (c >= MAX_THREADS || c >= zinfo->numCores || !zinfo->cores[c] || g_setFrozen[c].load(std::memory_order_acquire)) return false;
                 const uint32_t st = g_coreRoiState[c].load(std::memory_order_acquire);
                 if (st != 0 && !(st == 1 && g_spCut)) return false;
+                const uint64_t now = zinfo->cores[c]->pimidRawCycle();
                 if (g_mpi_thread_mode) zinfo->cores[c]->addDelay(d); else zinfo->cores[c]->settleDelay(d);   // (1.14.59): as reconcileAtBarrier above
+                if (zinfo->dramReplay) zinfo->dramReplay->lineDelayed(c, d, now, !g_mpi_thread_mode);   // (1.14.72)
                 return true;
-            }, [](uint32_t c) -> bool { return !g_mpi_thread_mode && c < zinfo->numCores && zinfo->cores[c] && zinfo->cores[c]->asOOOCore() != nullptr && (!g_cosim_mode || zinfo->cores[c]->pimidCacheDevice); });   // (1.14.66): a device element of a single-process run
+            }, [](uint32_t c) -> bool { return !g_mpi_thread_mode && c < zinfo->numCores && zinfo->cores[c] && zinfo->cores[c]->asOOOCore() != nullptr && (!g_cosim_mode || zinfo->cores[c]->pimidCacheDevice); },   // (1.14.66): a device element of a single-process run
+               [](uint32_t c) -> bool { return zinfo->dramReplay && zinfo->dramReplay->lineActive(c); });   // (1.14.72): the DRAM replay settles all of its accesses
     }
 
     /* 1.12.18 (OMP NoC: epoch-frozen): single-process
@@ -3803,16 +3850,17 @@ static void recExtendRunTime() {
              (unsigned long)g_cutDramHeld, (unsigned long)g_cutDramHeldMax);
     DramEpochReplay* reps[2] = { zinfo->dramReplay, (zinfo->hostDramReplay != zinfo->dramReplay) ? zinfo->hostDramReplay : nullptr };
     bool any = false;
+    GarnetNetwork* const loop = (zinfo->garnetNetwork && ((zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop()) || zinfo->garnetNetwork->bankLoop())) ? zinfo->garnetNetwork : nullptr;   // (1.14.27)
     if (zinfo->dramReplay && zinfo->dramReplay->joinOn() && zinfo->garnetNetwork && zinfo->garnetNetwork->closedLoop()) {   // (1.14.27): the loop to its end before the controller is drained
         zinfo->dramReplay->joinFeedAll();
         zinfo->garnetNetwork->drainPendingRecords(true, pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);
-    }
+    } else if (loop && !loop->stageMode() && zinfo->dramReplay && zinfo->dramReplay->lineRun())   // (1.14.72): the elements' records need what the network measured
+        loop->drainPendingRecords(g_mpi_thread_mode || loop->cutAxis(), pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);
     for (DramEpochReplay* r : reps) if (r && r->cutMode()) { r->settleFinal(); any = true; }
-    GarnetNetwork* const loop = (zinfo->garnetNetwork && ((zinfo->garnetNetwork->isCycleAccurate() && zinfo->garnetNetwork->closedLoop()) || zinfo->garnetNetwork->bankLoop())) ? zinfo->garnetNetwork : nullptr;   // (1.14.27)
     if (loop) loop->drainPendingRecords(g_mpi_thread_mode || loop->cutAxis(), pimidEpochPl() > 0 ? pimidEpochPl() : 10000, zinfo->numPhases);   // to its end: what each PE still owes
     if ((!any && !loop) || !zinfo->roiWall.ended || (zinfo->roiWall.source != 2 && zinfo->roiWall.source != 3)) return;
     const uint64_t run = zinfo->roiWall.mpiEnd;
-    uint64_t best = 0; int bestCore = -1; double bestOwed = 0.0; uint32_t n = 0; bool signedEnd = false;
+    uint64_t best = 0; int bestCore = -1; double bestOwed = 0.0; uint32_t n = 0, lineOpen = 0; bool signedEnd = false;
     /* (1.12.220) single-process co-simulation: the device's axis starts at the doorbell, on the clock of the host core
      * that rang it, after its flush and launch. That core waited for its accesses before ringing; their balance,
      * or a waited access completing past the doorbell, delays the doorbell, and so the start and the end of every
@@ -3840,6 +3888,12 @@ static void recExtendRunTime() {
         const double both = std::min({nt, f, std::max(0.0, (double)m->second + std::max(0.0, bal) - (double)fm)});
         onceOff[c] = both; return nt - both;
     };
+    /* (1.14.72) simulation.ooo_replay: core: a core's end moves as its record says; its balance if the record does not reach the end */
+    auto lineOwns = [&](uint32_t c) { return zinfo->dramReplay && zinfo->dramReplay->lineActive(c); };
+    auto lineMove = [&](uint32_t c) -> double {
+        double m = 0.0; if (!zinfo->dramReplay->lineEnd(c, m)) { m = 0.0; for (DramEpochReplay* r : reps) if (r) m += r->owedEnd(c, true); lineOpen++; }
+        return std::max(m, -(double)g_rtEnd[c]);
+    };
     for (uint32_t c = 0; c < zinfo->numCores && c < MAX_THREADS; c++) {
         if (!g_rtEndKnown[c]) continue;
         double owed = 0.0, held = 0.0;
@@ -3855,14 +3909,16 @@ static void recExtendRunTime() {
             if (pe < MAX_THREADS && g_rtEndKnown[pe]) {
                 double o = 0.0, h = 0.0, nt = 0.0;
                 for (DramEpochReplay* r : reps) if (r) { o += r->owedEnd(pe); double hE = 0.0; if (r->heldEnd(pe, g_rtEnd[pe], hE) && hE > h) h = hE; }
-                peOwed = (loop && loop->loopOwedEnd(pe, nt)) ? std::max(0.0, o) + std::max(once(pe, nt, o), -(double)g_rtEnd[pe]) : std::max(0.0, std::max(o, h - (double)g_rtEnd[pe]));
+                peOwed = lineOwns(pe) ? lineMove(pe) : (loop && loop->loopOwedEnd(pe, nt)) ? std::max(0.0, o) + std::max(once(pe, nt, o), -(double)g_rtEnd[pe]) : std::max(0.0, std::max(o, h - (double)g_rtEnd[pe]));
             }
         }
         double add = std::max(0.0, std::max(owed, held - (double)g_rtEnd[c])) + devStart + peOwed;   // (1.12.220): + the move of the device start
         /* (1.14.27) the closed-loop network replay holds this PE's accesses: its end moves by what it still owes there, or is owed (the
          * memory's replay then settles its other accesses only; the times it keeps are not this PE's) */
         double net = 0.0;
-        if (loop && loop->stageMode()) {   // (1.14.27) the network stage: the replay settles all of the rank's accesses; its end moves by its balance either way, not before its last access ended
+        if (lineOwns(c)) {   // (1.14.72)
+            add = devStart + peOwed + lineMove(c); signedEnd = true;
+        } else if (loop && loop->stageMode()) {   // (1.14.27) the network stage: the replay settles all of the rank's accesses; its end moves by its balance either way, not before its last access ended
             double bal = 0.0, at = -1.0;
             for (DramEpochReplay* r : reps) if (r) { bal += r->owedEnd(c, true); double hE = 0.0; if (r->heldEnd(c, g_rtEnd[c], hE)) at = std::max(at, hE); }
             add = at >= 0.0 ? std::max(bal, at - (double)g_rtEnd[c]) : bal; signedEnd = true;
@@ -3874,6 +3930,7 @@ static void recExtendRunTime() {
         if (e > best) { best = e; bestCore = (int)c; bestOwed = add; }
     }
     {
+        if (lineOpen && pimid::debugChecks()) info("[roi] simulation.ooo_replay: the record of %u element(s) does not reach the region's end; their balance moves it", lineOpen);
         uint32_t oc = 0; double ox = 0.0; for (const auto& kv : onceOff) if (kv.second > ox) { ox = kv.second; oc = kv.first; }
         if (ox >= 1.0) info("[roi] %zu PE(s) ended with a wait that both the memory's and the network's settlement held; it is charged once (largest: PE %u, %.0f cycles) [1.14.58]", onceOff.size(), oc, ox);
     }
@@ -12876,6 +12933,8 @@ int qemu_plugin_install(qemu_plugin_id_t id,
     if (g_mpi_thread_mode) {
         info("[ZSim] MPI: emulated ranks in-process (deterministic serial weave)");
     }
+    if (uop_line::lineOn() && zinfo->garnetNetwork && zinfo->dramReplay)   // (1.14.72)
+        zinfo->garnetNetwork->setNetDoneFn([](uint32_t pe, uint64_t tag, double meas, double chg) { zinfo->dramReplay->lineNetDone(pe, tag, meas, chg); });
     /* (1.12.76): a futex wait leaves its core at once. ZSim kept a thread in a
      * syscall on its core ("fake leave") and its watchdog turned the leave into a
      * real one after a stall measured in host time; every shared-memory run had

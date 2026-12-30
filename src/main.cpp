@@ -3924,7 +3924,7 @@ static const char* kSchemaPaths[] = {
     "power.pcie.load_store_ns", "power.link.load_store_ns",   // os: linux: a host load or store over the link to the device's memory node
     "power.link.bandwidth_GBs", "power.link.base_latency_ns", "power.link.coherence_extra_ns", "power.link.duty_cycle", "power.link.enabled", "power.link.header_bytes", "power.link.link_type",
     "power.link.model", "power.link.num_channels", "power.link.num_lanes", "power.link.num_units", "power.link.pj_per_bit_override", "power.link.total_load_perc",
-    "simulation.det_epoch_phases", "simulation.det_closed_loop", "simulation.det_feedback_damping", "simulation.det_load_pricing", "simulation.validity_report", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.cosim_epoch", "simulation.dram_settlement_cap", "simulation.dram_trace_out", "simulation.dram_trace_commit", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
+    "simulation.det_epoch_phases", "simulation.det_closed_loop", "simulation.det_feedback_damping", "simulation.det_load_pricing", "simulation.validity_report", "simulation.device_tables", "simulation.dram_epoch_cycles", "simulation.dram_epoch_phases", "simulation.dram_price_window", "simulation.cosim_epoch", "simulation.ooo_replay", "simulation.dram_settlement_cap", "simulation.dram_trace_out", "simulation.dram_trace_commit", "simulation.fin_pitch", "simulation.lock_sync", "simulation.roi_start", "simulation.pre_roi", "simulation.pre_roi_cpi", "simulation.warm_instructions", "simulation.max_instructions", "simulation.mpi_contention_points", "simulation.parallel", "simulation.phase_length", "simulation.stats_interval",
     /* 1.12.18: PIM runtime primitives */
     "simulation.pim_runtime.enabled", "simulation.pim_runtime.apply_to", "simulation.pim_runtime.cycle_basis", "simulation.pim_runtime.source_clock_mhz",
     "simulation.pim_runtime.omp_launch_cycles", "simulation.pim_runtime.omp_launch_scaling", "simulation.pim_runtime.omp_barrier_cycles", "simulation.pim_runtime.omp_barrier_scaling",
@@ -29401,6 +29401,16 @@ int main(int argc, char** argv) {
                     }
                     config.dram_settlement_cap = sc;
                     setenv("PIMID_DRAM_SETTLEMENT_CAP", sc.c_str(), 1);
+                }
+                if (yaml_cfg["simulation"]["ooo_replay"]) {   // (1.14.72): core (default) | balance
+                    std::string r = yamlString(yaml_cfg["simulation"]["ooo_replay"], "core", "simulation.ooo_replay");
+                    for (auto& ch : r) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (r != "core" && r != "balance") {
+                        std::cerr << "[config] FATAL: simulation.ooo_replay must be core or balance (got " << r << ")" << std::endl;
+                        std::exit(2);
+                    }
+                    setenv("PIMID_OOO_REPLAY", r.c_str(), 1);
+                    if (r == "balance") std::cout << "[config] simulation.ooo_replay: balance: an out-of-order element's accesses are sent at their charged times moved by its balance (the rule before 1.14.72)" << std::endl;
                 }
                 if (yaml_cfg["simulation"]["cosim_epoch"]) {   // (1.14.27): phase (default) | cycles
                     std::string ce = yamlString(yaml_cfg["simulation"]["cosim_epoch"], "phase", "simulation.cosim_epoch");

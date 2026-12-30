@@ -6,6 +6,27 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.72 -- Out-of-order elements: the memory replay runs their own micro-ops again
+
+**Default results change for OpenMP and serial programs on out-of-order elements** (`pe_type: ooo_core` on a device), alone or offloaded by a host. Run times now follow the simulator's own memory model closely. They were compared with exact solutions, in which every access has exactly the latency that the replayed memory gives it:
+
+  | programs | number | 1.14.71, mean error (largest) | 1.14.72, mean error (largest) |
+  |---|---|---|---|
+  | set aside before the work was finished, run once at the end | 87 | 7.5 % (64 %) | 0.4 % (5.1 %) |
+  | used during the work | 146 | 8.2 % (54 %) | 0.6 % (5.2 %) |
+  | special cases: large copies and fills, fences, rare misses, many lines at once | 23 | 7.5 % (26 %) | 0.5 % (2.5 %) |
+  | `stream_triad` with 1,024 elements on x86-64, RV64 and AArch64, serial and OpenMP | 8 | 33 % (57 %) | 0.9 % (2.1 %) |
+
+- The change is not in one direction. Most short programs become shorter (serial `stream_triad` with 1,024 elements by 30 to 37 %). `stream_triad` on DDR4 banks with 262,656 elements and more becomes 16 to 17 % longer (1 % with 262,144; the exact solutions of small sizes show the same step); `gemv` with the same elements changes by less than 1 %.
+- A host with eight out-of-order elements, `stream_triad`: 4 to 16 % longer. Between steps of 500 and 10,000 cycles the run time now moves by at most 0.6 %, before by 12 to 15 %.
+- Not concerned, results equal to 1.14.71: in-order and ALU elements, host cores, message-passing programs, full-system runs. Of the 621 configurations checked for each release, 605 are the same.
+
+- The cause: the DRAM replay kept one number for each element, how late the element is as a whole. For a core that works on while it waits, that number does not say which of its next accesses are late. Independent accesses were held back, and accesses that depend on a late one could go too early.
+- Now the element records its micro-ops, and the replay runs them again next to the memory by the rules of the core model, with the latencies measured so far. See "The DRAM replay" in [memory.md](memory.md).
+- `simulation.ooo_replay: balance` gives the results of 1.14.71.
+- CPU time: -4 to +8 % for programs that go to memory. Programs that mostly compute need more, 24 to 66 % in our tests. Memory use does not change (0.8 GB with eight elements).
+- Known limits: programs that flush cache lines (`clflush`, `clflushopt`, `clwb`) on out-of-order elements are 10 to 22 % too long in our test (5 to 32 % before). Single sparse matrix-vector runs are up to 5 % off. When all elements crowd one bank, single runs scatter by 1 to 5 % around the right mean.
+
 ## 1.14.71 -- out-of-order cores: large memory copies wait for the memory
 
 **Default results change for programs on out-of-order cores that copy or fill more than about 2 KB at a time with `rep movs` or `rep stos`.** Such programs become longer. Eight elements at DRAM banks, each copying or filling memory of its own, detailed network (run time in cycles):

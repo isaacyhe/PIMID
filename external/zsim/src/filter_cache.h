@@ -153,6 +153,8 @@ class FilterCache : public Cache {
         /* the accesses that missed the filter and went to the cache array: a core reads the count before and after an
          * access to tell a line request to the next level from a hit in the filter (a line still on its way included) */
         uint64_t nReplace = 0;
+        uint32_t setOf(Address v) const { return (uint32_t)((v >> lineBits) & setMask); }
+        bool holds(Address v) const { return filterArray[(v >> lineBits) & setMask].rdAddr == (v >> lineBits); }
         uint64_t replaceCount() const { return nReplace; }
         /* (1.14.27) a software prefetch: a load's request, marked so that no core waits for its record */
         uint64_t prefetch(Address vAddr, uint64_t curCycle) {

@@ -33,6 +33,7 @@
 #include "hierarchy_util.h"
 #include "sparse_htree.h"
 #include "dram_epoch_replay.h"   // 1.11.98
+#include "one_line.h"
 #include "pimid_noc_shm.h"
 #include <cstdlib>
 #include "pad.h"
@@ -1729,6 +1730,10 @@ public:
                 return req.cycle + lat;
             }
         }
+        /* (1.14.72) simulation.ooo_replay: core: the access gets its number at its element (one_line.h) */
+        const uint64_t tag = one_line::Table::get().open(req.srcId) && !inTail() && !zinfo->terminationConditionMet && req.type != PUTX && !req.is(MemReq::PF_TRAFFIC) &&
+                             !DramEpochReplay::inDmaBurst() && dmaLine() == 0 ? one_line::Table::get().begin(req.srcId, req.cycle) + 1 : 0;
+        struct LineTag { explicit LineTag(uint64_t t) { DramEpochReplay::setLineTag(t); } ~LineTag() { DramEpochReplay::setLineTag(0); } };   // for the record of its bank access
         wbPostThis_ = isWrite && zinfo->hierarchy.writeBufferEntries && isLocal(targetUnit);   // (1.12.266): booked as a posted write
         const bool caNet = zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate();
         bool wantLocal = (caNet && (zinfo->hierarchy.routeAllAccesses || !zinfo->hierarchy.localBusCycles))
@@ -1748,6 +1753,7 @@ public:
         }
         if (wantLocal) {
             bool byReplay = false;
+            LineTag lt(tag);
             uint32_t lat = (zinfo->hierarchy.routeAllAccesses ? localRouterAccess(req, &byReplay, targetUnit)   // (1.12.258)
                             : zinfo->hierarchy.localBusCycles ? localBusAccess(req, &byReplay)   // (1.12.258): bus and bank composed
                                                             : localAccessLatency(req, &byReplay)) + localLinkLat_;
@@ -1789,7 +1795,7 @@ public:
             const uint32_t blocking = lat;
             if (isWrite && zinfo->hierarchy.writeBufferEntries)
                 lat = postWrite(req, req.cycle, req.cycle + lat) + localLinkLat_ + mcHop;
-            recordOwnBank_(req, blocking, lat, mcHop);
+            recordOwnBank_(req, blocking, lat, mcHop, tag);
             roiInc(profLocalAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             roiInc(profLocalLatency_, lat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
             noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
@@ -1804,7 +1810,8 @@ public:
              * arrived, priced below once the request's leg is known */
             const bool deferBank = zinfo->garnetNetwork && zinfo->garnetNetwork->isCycleAccurate() &&
                                    (zinfo->hierarchy.routeAllAccesses || zinfo->garnetNetwork->closedLoop());   // (1.14.27): the closed loop: always
-            uint32_t remoteLat = deferBank ? 0 : localAccessLatency(req, &byReplay);
+            auto bank = [&](uint64_t at = ~0ull) { LineTag lt(tag); return localAccessLatency(req, &byReplay, at); };
+            uint32_t remoteLat = deferBank ? 0 : bank();
 
             GarnetNetwork* gn = zinfo->garnetNetwork;
             if (gn && gn->isCycleAccurate()) {
@@ -1818,7 +1825,7 @@ public:
                 // dst==src (own unit) = 0 network hops = near-data; nearer = fewer
                 // hops; farther = more.
                 int dstEp = unitToEndpoint(targetUnit);
-                if (dstEp < 0 && deferBank) remoteLat = localAccessLatency(req, &byReplay);
+                if (dstEp < 0 && deferBank) remoteLat = bank();
                 if (dstEp < 0) {
                     // Degenerate: the tree has no PEs (no placement) -> nothing to
                     // route to. Price as plain Ramulator DRAM (no Garnet traversal).
@@ -1947,7 +1954,7 @@ public:
                     // consistent cut (as thread-MPI); before it on the phase grid.
                     respStamp = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined)
                               ? cutRoiRel(req.srcId, req.cycle) : phaseStamp(req.cycle);
-                    if (!gn->closedLoop()) gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true); else loopRec = true;   // (1.14.27): as one round trip, below
+                    if (gn->stageMode()) stage = srcNode != dstNode; else if (!gn->closedLoop()) gn->recordBatchAccess(srcNode, dstNode, respStamp, reqCtrl, tagReq, true); else loopRec = true;   // (1.14.27): as one round trip, below; (1.14.72): stage
                     respRec = ctrlMsgs;
                 }
                 if (sn && zinfo->numPhases > batchLastPhase_) {
@@ -2079,7 +2086,7 @@ public:
                             if (!legReq) legReq = garnetLat;
                             if (!legResp) legResp = garnetLat;
                         }
-                        if (gn->closedLoop()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode, loopSt) : gn->frozenWait(fe, srcNode, loopSt);   // (1.14.27)
+                        if (gn->closedLoop() && !gn->stageMode()) loopMem = (singleProcCut() && zinfo->hierarchy.mpiNocBaselined) ? gn->latestWait(srcNode, loopSt) : gn->frozenWait(fe, srcNode, loopSt);   // (1.14.27)
                     }
                     if (!legReq) legReq = zinfo->hierarchy.nocAvgOneWayLatency;
                     if (!legResp) legResp = zinfo->hierarchy.nocAvgOneWayLatency;
@@ -2096,7 +2103,7 @@ public:
                     DramEpochReplay::NetLeg leg;   // (1.14.27): the network stage
                     if (stage) { leg.src = srcNode; leg.dst = dstNode; leg.tagReq = tagReq; leg.tagResp = tagResp; leg.lq = legReq; leg.lr = legResp;
                                  leg.ctrl = reqCtrl ? 1 : 0; leg.rctrl = (ctrlMsgs && isWr) ? 1 : 0; leg.rmsg = respRec ? 1 : 0; DramEpochReplay::setStage(&leg); }
-                    remoteLat = localAccessLatency(req, &byReplay, req.cycle + legReq);
+                    remoteLat = bank(req.cycle + legReq);
                     if (stage && DramEpochReplay::stageTaken()) { stage = false; respRec = false; }   // the replay sends both legs
                     DramEpochReplay::setStage(nullptr);
                     loopMem_() = 0; loopSeq = DramEpochReplay::joinSeq(); DramEpochReplay::setNet(false);
@@ -2109,7 +2116,7 @@ public:
                 if (loopRec) {   // (1.14.27) simulation.det_closed_loop
                     const uint32_t own = remoteLat;
                     if (srcNode != dstNode && !byReplay && loopMem > 0) remoteLat = (uint32_t)loopMem;   // a memory without a DRAM replay: the measured wait holds its time too (less the refund, as booked)
-                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq, bankOther_(targetUnit), loopSt);
+                    if (srcNode != dstNode) gn->recordRoundTrip(req.srcId, srcNode, dstNode, respStamp, reqCtrl, tagReq, legReq, remoteLat, own, legResp, respRec, ctrlMsgs && isWr, tagResp, targetUnit, isWr && byReplay, loopSeq, bankOther_(targetUnit), loopSt, ~0u, tag);
                     if (bankSvcCycles_ > 0.0 && srcNode != dstNode) bankNote().on = false;
                 } else if (respRec && !postRoi && srcNode != dstNode)
                     gn->recordBatchAccess(dstNode, srcNode, respStamp + legReq + remoteLat, ctrlMsgs && isWr, tagResp);
@@ -2137,7 +2144,7 @@ public:
                 const uint32_t blocking = totalLat;
                 if (deferBank && isWrite && zinfo->hierarchy.writeBufferEntries && isLocal(targetUnit))
                     totalLat = postWrite(req, req.cycle, req.cycle + totalLat) + localLinkLat_ + mcHopR;
-                recordOwnBank_(req, blocking, totalLat, mcHopR);   // its own bank on a named fabric
+                recordOwnBank_(req, blocking, totalLat, mcHopR, tag);   // its own bank on a named fabric
                 noteRowAccess(targetUnit, req.lineAddr);   // 1.11.52 (D003)
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
                 roiInc(profRemoteLatency_, totalLat);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
@@ -2415,7 +2422,7 @@ public:
                     int32_t mem = gn->loopCharge(gn->latestWait((uint32_t)mcId_), targetUnit);   // charged as on the detailed network: half of the measured wait, the rest at the phase barrier
                     if (mem > 1) mem -= (int32_t)gn->loopTake(req.srcId, (uint32_t)mem - 1);
                     if (mem > 0) { remoteLat = (uint32_t)mem; totalLat = path + remoteLat; }
-                    gn->recordRoundTrip(req.srcId, (uint32_t)mcId_, (uint32_t)unitToEndpoint(targetUnit), cutRoiRel(req.srcId, req.cycle), flat && !flatWr, 0, lq, remoteLat, own, lr, flat, flat && flatWr, 0, targetUnit, false, 0, bk, false, flat ? myUnit % gn->getNumNodes() : ~0u);
+                    gn->recordRoundTrip(req.srcId, (uint32_t)mcId_, (uint32_t)unitToEndpoint(targetUnit), cutRoiRel(req.srcId, req.cycle), flat && !flatWr, 0, lq, remoteLat, own, lr, flat, flat && flatWr, 0, targetUnit, false, 0, bk, false, flat ? myUnit % gn->getNumNodes() : ~0u, tag);
                 }
             }
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
@@ -2654,7 +2661,7 @@ protected:
         bankNote().use.ctl = (uint32_t)unitToEndpoint(unit); return &bankNote().use;   // posted only inside the element's own slot
     }
     /* the element's own access to a bank of its slot, on whatever path: no message of its own, `blocking` cycles to a blocking end, charged `lat` */
-    void recordOwnBank_(const MemReq& req, uint32_t blocking, uint32_t lat, uint32_t mcHop) {
+    void recordOwnBank_(const MemReq& req, uint32_t blocking, uint32_t lat, uint32_t mcHop, uint64_t tag) {
         if (bankSvcCycles_ <= 0.0 || !bankNote().on) return;
         BankNote& n = bankNote(); n.on = false;
         if (inTail() || n.at < (double)req.cycle) return;
@@ -2662,7 +2669,7 @@ protected:
         n.use.ctl = mcId_; n.use.toBank = (uint32_t)(n.at - (double)req.cycle); n.use.ack = 1 + localLinkLat_ + mcHop;
         n.use.after = blocking > n.use.toBank + n.mem ? blocking - n.use.toBank - n.mem : 0;
         const uint32_t node = gn->bankLoop() ? (uint32_t)mcId_ : ((gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0) ? representativeUnit() : (uint32_t)mcId_) % gn->getNumNodes();
-        gn->recordBankLocal(req.srcId, node, cutRoiRel(req.srcId, req.cycle), lat, n.use);
+        gn->recordBankLocal(req.srcId, node, cutRoiRel(req.srcId, req.cycle), lat, n.use, tag);
     }
 public:
     static uint8_t& dmaLine() { static thread_local uint8_t d = 0; return d; }   // (1.14.38): the access this thread makes is of a scratchpad DMA block: 1 its first line, 2 a later one

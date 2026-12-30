@@ -116,6 +116,29 @@ its last line). With `simulation.dram_settlement_cap: outstanding`
 (since 1.14.26; default `none`) an out-of-order core's stall credit is bounded by the union of `[completion - measured,
 completion]` over its requests completed in the ROI: overlapping long waits cannot stall it longer than it had requests
 outstanding.
+
+**An out-of-order element's accesses go when its own micro-ops start them** (`simulation.ooo_replay: core`, the default
+since 1.14.72). The balance above is one number per core. For a core that runs other work while it waits, it says how late
+the core is, but not which of its next accesses that delays. So the core records its micro-ops in the timed region, and the
+replay runs them again beside the memory, by the core model's own rules (issue width and ports, scheduling window, reorder
+buffer, load and store queues, fill buffers, store forwarding, fetch, branch redirects), with the latencies the memory and
+the network have measured so far. An access is sent at the start this gives, and what it takes moves everything that
+depends on it, and nothing else. With the same latencies the second run gives the core model's own times, to the cycle; only
+a region that begins with the core at work (`roi_start: warm`, or a second region) differs by what was in the core's
+pipeline then. A wait at a lock, a flag or a barrier takes the other core's time in the replay as well. The core's clock is still settled at the
+phase barriers as below: its balance is how far the second run is behind or ahead, not the overlap estimate. At the region's
+end the core's time is the end of the second run.
+- Used in single-process runs (an OpenMP or serial program on the device, or offloaded by a host) for the device's
+  out-of-order elements with the DRAM replay's closed loop. Host cores, in-order and ALU elements, message-passing programs
+  and full-system runs keep the balance rule.
+- With the detailed network, the network then runs inside the memory replay's loop, as it does for message passing. That holds
+  for all elements of the device, so in-order and ALU elements beside out-of-order ones are settled there too.
+- What the second run has no rule for sends all elements back to the balance rule for the rest of the region, with a warning in
+  the log: a cache flush after the first access, block transfers, prefetches, operations inside the memory, and an access that
+  never ends. Fences and software prefetch instructions have the core's own rules. The line that a flush instruction writes back
+  goes with the access before it, not with the flush: programs that flush in a loop come out too long.
+- `simulation.ooo_replay: balance` is the rule of the releases before.
+
 At the phase barrier a positive balance is added to the core's clock; a negative one is refunded
 from the core's later charges, never below zero. A rank entering a message-passing operation settles its balance
 first: a delay, or its clock moved back as far as it went since its last synchronization (a rank on a device PE
