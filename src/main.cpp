@@ -13703,6 +13703,7 @@ struct GarnetParsedStats {
     std::string level_source;
     uint64_t level_router_traversals[7] = {0,0,0,0,0,0,0};
     uint64_t level_passthrough_traversals[7] = {0,0,0,0,0,0,0};
+    uint32_t cut_flit_bits = 0;   // the width of the flits the network ran and counts its buffers in (0 = one flit per link width)
     double level_vc_depth[7] = {-1,-1,-1,-1,-1,-1,-1};   // (1.12.233): mean credits per VC of the level's router inputs, as sized
     /* (1.12.232): the flits MEASURED by the routers of each level, by their port
      * count (the census's router classes), and the flits through the level's
@@ -13829,6 +13830,7 @@ static GarnetParsedStats parseGarnetStatsFile(const std::string& path) {
             else if (key == "data_msg_bits") stats.data_msg_bits = std::stoul(val);
             else if (key == "control_msg_bits") stats.control_msg_bits = std::stoul(val);
             else if (key == "buffers_per_vc") stats.buffers_per_vc = std::stoul(val);
+            else if (key == "cut_flit_bits") stats.cut_flit_bits = std::stoul(val);
             else if (key == "effective_buffers_per_vc") stats.effective_buffers_per_vc = std::stoul(val);
             else if (key == "buffers_sized") stats.buffers_sized = (val == "1");   // (1.12.233)
             else if (key == "level_source") stats.level_source = (val == "none") ? std::string() : val;
@@ -15341,10 +15343,13 @@ static std::vector<pimid::McPATWrapper::NoCLevelConfig> buildNoCLevelsForMcPAT(
             nc.chip_coverage = chip_cov;
             nc.vc_buffer_entries = built_bufs;   // 1.11.93
             if (garnet.level_vc_depth[lvl] > 0) {   // (1.12.233): each input buffer sized to its link's round trip
-                nc.vc_buffer_entries = std::max(1, static_cast<int>(std::lround(garnet.level_vc_depth[lvl])));
+                /* The network counts a buffer in its own flits (as wide as the narrowest link when a wide link passes
+                 * several per cycle), McPAT in entries of the level's width: the same bits. */
+                const double bits = garnet.level_vc_depth[lvl] * (garnet.cut_flit_bits > 0 ? garnet.cut_flit_bits : W);
+                nc.vc_buffer_entries = std::max(1, static_cast<int>(std::ceil(bits / std::max(1, W) - 1e-9)));
                 pimid::debugStream(std::cout) << "  [NoC] " << lbl << "level " << (lvl - pe_level) << " (" << nc.name
                           << "): input buffers sized to each link's credit round trip, mean "
-                          << garnet.level_vc_depth[lvl] << " entries per VC -> " << nc.vc_buffer_entries
+                          << garnet.level_vc_depth[lvl] << " flits of " << (garnet.cut_flit_bits > 0 ? (int)garnet.cut_flit_bits : W) << " b per VC -> " << nc.vc_buffer_entries << " entries of " << W << " b"
                           << " priced per VC (the network's depth " << built_bufs << ")" << std::endl;
             }
             nc.router_stages = std::max(1, config.noc_router_latency);   // the one router latency the timing fabric runs

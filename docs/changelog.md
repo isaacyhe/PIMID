@@ -6,6 +6,13 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.65 -- Router buffers are priced with the bits they hold
+
+**Default power results change slightly**; run times do not. Not concerned: the analytical network and memory power.
+- The error: the detailed network counts a buffer in its own flits, the power model took the same number as entries of the level's link width. At LPDDR5 ranks a buffer of 5 flits of 128 bits was priced as 5 entries of 16 bits; on DDR4 the system level's 72 flits of 8 bits were priced as 72 entries of 64 bits. Both now count the same bits.
+- 280 runs on 14 memories: logic power -2.2 to +1.3 %, total power -0.5 to +0.9 %; lower on DDR4 at banks, higher at LPDDR5 and GDDR6 ranks; SRAM and the non-volatile memories, at banks, unchanged.
+- Standard set and checks: no run time changes; power moves in 374 of 536 runs (total -0.5 to +0.3 %) and 6 of 41 checks.
+
 ## 1.14.64 -- SRAM and non-volatile memories: the way between mats is no longer priced as an array read
 
 **Default results change** for elements at `MAT`, `SUBBANK` or `SUBARRAY` on SRAM and non-volatile memories, with both networks. Not concerned: elements at banks and all DRAM runs.

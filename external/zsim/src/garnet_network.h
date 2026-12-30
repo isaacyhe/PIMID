@@ -3713,6 +3713,7 @@ public:
                 fprintf(f, "garnet.effective_buffers_per_vc = %u\n",
                         std::max(buffersPerVc_, std::max(df, 1u)));
             if (meanVcDepth_ > 0) fprintf(f, "garnet.buffers_sized = 1\n");   // (1.12.233)
+            if (cutFlitBits_ > 0) fprintf(f, "garnet.cut_flit_bits = %u\n", (uint32_t)cutFlitBits_);   // the flit the depths below are counted in (the narrowest link's width)
         }
         fprintf(f, "garnet.data_msg_bits = %u\n", stats_.data_msg_bits);
         fprintf(f, "garnet.control_msg_bits = %u\n", stats_.control_msg_bits);
