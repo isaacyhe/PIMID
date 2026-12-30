@@ -3039,7 +3039,7 @@ void EndOfPhaseActions() {
                 if (st != 0 && !(st == 1 && g_spCut)) return false;
                 if (g_mpi_thread_mode) zinfo->cores[c]->addDelay(d); else zinfo->cores[c]->settleDelay(d);   // (1.14.59): as reconcileAtBarrier above
                 return true;
-            });
+            }, [](uint32_t c) -> bool { return !g_mpi_thread_mode && c < zinfo->numCores && zinfo->cores[c] && zinfo->cores[c]->asOOOCore() != nullptr && (!g_cosim_mode || zinfo->cores[c]->pimidCacheDevice); });   // (1.14.66): a device element of a single-process run
     }
 
     /* 1.12.18 (OMP NoC: epoch-frozen): single-process

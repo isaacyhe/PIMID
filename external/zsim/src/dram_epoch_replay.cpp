@@ -175,6 +175,7 @@ DramEpochReplay::DramEpochReplay(const std::string& configFile, uint64_t coreFre
       lineBits_(lineBits) {
     futex_init(&lock_);
     pool_.reset(new std::atomic<int64_t>[kRecCores]()); used_.reset(new std::atomic<int64_t>[kRecCores]());   // (1.12.189)
+    refSh_.reset(new RefSh[kRecCores]);
     ovA_.reset(new std::atomic<double>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) ovA_[k].store(1.0);
     waitTot_.reset(new std::atomic<uint64_t>[kRecCores]); waitAtRec_.reset(new std::atomic<uint64_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) { waitTot_[k].store(0); waitAtRec_[k].store(0); }
     syncP_.reset(new std::atomic<uint8_t>[kRecCores]); for (uint32_t k = 0; k < kRecCores; k++) syncP_[k].store(0);   // (1.12.189)
@@ -1331,8 +1332,7 @@ void DramEpochReplay::recordAddr(uint64_t epoch, uint64_t stamp, uint64_t addr, 
         if (k != cl_.end() && k->second.pendDly) { rc.dly = (int32_t)std::max<int64_t>(INT32_MIN, std::min<int64_t>(k->second.pendDly, INT32_MAX)); k->second.pendDly -= rc.dly; }
         if (rc.rep && k != cl_.end()) rc.repDlyAt = k->second.dlyTot;   // REP throttle: the delays its stamp contains
         if (rc.hold && rc.chg) {
-            const int64_t av = pool_[rc.core].load(std::memory_order_relaxed);
-            const uint32_t take = (uint32_t)std::min<int64_t>(av, (int64_t)rc.chg);
+            const uint32_t take = refTake(rc.core, (int64_t)rc.chg);
             if (take) {
                 const double tu = (double)take / ovA_[rc.core].load(std::memory_order_relaxed);
                 pool_[rc.core].fetch_sub(take, std::memory_order_relaxed); used_[rc.core].fetch_add((int64_t)std::llround(tu * 1024.0), std::memory_order_relaxed);
@@ -2336,8 +2336,7 @@ void DramEpochReplay::recordPum(uint64_t epoch, uint64_t stamp, uint32_t unit, u
             k->second.pendDly -= rc.dly;
         }
         if (rc.hold && rc.chg) {
-            const int64_t av = pool_[core].load(std::memory_order_relaxed);
-            const uint32_t take = (uint32_t)std::min<int64_t>(av, (int64_t)rc.chg);
+            const uint32_t take = refTake(core, (int64_t)rc.chg);
             if (take) {
                 const double tu = (double)take / ovA_[core].load(std::memory_order_relaxed);
                 pool_[core].fetch_sub(take, std::memory_order_relaxed);
@@ -3042,6 +3041,7 @@ DramEpochReplay::CoreCL* DramEpochReplay::clCore(uint32_t core) {
         CoreCL k;
         Core* co = zinfo->cores[core];
         k.ooo = co->asOOOCore() != nullptr;
+        k.dev = co->pimidCacheDevice;
         k.on = true;
         k.cap = std::max<uint32_t>(1, co->memMissCapacity());
         k.id = core;
@@ -3302,6 +3302,7 @@ void DramEpochReplay::recDone(std::map<uint64_t, EpochAcc>::iterator a, uint32_t
     ledAdd(k->second, seq, (double)d / ov);   // (1.12.216)
     ledMAdd(k->second, seq, (double)meas / ov);   // (1.14.0): the settlement diagnostic's measured ledger
     k->second.host = host;
+    k->second.dev = !host || zinfo->cores[core]->pimidCacheDevice;   // (1.14.66)
     recCredit_[cls] += (double)d / ov;
 }
 
@@ -3385,6 +3386,7 @@ void DramEpochReplay::reconcileAtBarrier(const std::function<bool(uint32_t)>& ca
             /* an over-charge (a negative balance) is refunded from the core's next charges */
             ovA_[c].store(k.ovC, std::memory_order_relaxed);
             pool_[c].store(owed < 0.0 ? (int64_t)(-owed * k.ovC) : 0, std::memory_order_relaxed);
+            refSetShare(c, k.spread() && !mpiHost_);
         }
     }
     futex_unlock(&lock_);
@@ -3952,8 +3954,7 @@ uint32_t DramEpochReplay::chargeLast(uint32_t lat, bool boot, uint32_t floor) {
         Rec& r = it->second[t_lastIdx];
         r.chg = lat; r.boot = 1;
         if (clOn() && roiMarked_ && r.hold && r.core < kRecCores) {
-            const int64_t av = pool_[r.core].load(std::memory_order_relaxed);
-            const uint32_t take = (uint32_t)std::min<int64_t>(av, (lat > floor) ? (int64_t)(lat - floor) : 0);
+            const uint32_t take = refTake(r.core, (lat > floor) ? (int64_t)(lat - floor) : 0);
             if (take) {
                 const double tu = (double)take / ovA_[r.core].load(std::memory_order_relaxed);
                 pool_[r.core].fetch_sub(take, std::memory_order_relaxed); used_[r.core].fetch_add((int64_t)std::llround(tu * 1024.0), std::memory_order_relaxed);
@@ -4588,7 +4589,7 @@ void DramEpochReplay::markRoi() {
     recCommDelay_ = recCommRewind_ = recComms_ = 0; runEndMarked_ = settled_ = false;
     capDropCycles_ = 0.0; capDropN_ = 0;
     clShiftSum_ = 0.0; clShiftN_ = 0; cl_.clear(); compBin_.clear();
-    for (uint32_t k = 0; k < kRecCores; k++) { pool_[k].store(0, std::memory_order_relaxed); used_[k].store(0, std::memory_order_relaxed); ovA_[k].store(1.0, std::memory_order_relaxed); }
+    for (uint32_t k = 0; k < kRecCores; k++) { pool_[k].store(0, std::memory_order_relaxed); used_[k].store(0, std::memory_order_relaxed); ovA_[k].store(1.0, std::memory_order_relaxed); refSh_[k] = RefSh(); }
     std::fill(perChan_.begin(), perChan_.end(), 0);
     const bool again = roiMarked_;
     roiMarked_ = true;

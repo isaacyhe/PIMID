@@ -1941,13 +1941,16 @@ public:
      * (apply: false = not now, it stays owed); one that was charged too much gets it back from its next charges (loopTake). A delay is recorded with
      * every later access and is no time of the PE's own (loopAdd_), so the replay does not depend on what was paid. */
     void loopMemPaid(uint32_t pe, int64_t t) { if (pe < kLoopPes) loopClk_[pe].mem.store(t > 0 ? (uint64_t)t : 0, std::memory_order_relaxed); }   // at the barrier: all the memory's settlement has delayed this PE
-    void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply) {
+    void loopSettle(const std::function<bool(uint32_t, uint32_t)>& apply, const std::function<bool(uint32_t)>& outOfOrder) {
         if ((!closedLoop_ && !bankLoop()) || roiEndCycle_.load(std::memory_order_acquire) != UINT64_MAX) return;
         futex_lock(&garnetLock_);
         for (auto& kv : loopPe_) {
             LoopPe& P = kv.second;
-            if (kv.first >= kLoopPes || !P.last) continue;
+            if (kv.first >= kLoopPes) continue;
             LoopClk& c = loopClk_[kv.first];
+            const double of = c.offer.load(std::memory_order_relaxed);   // (1.14.66): what its charges offered in this step; a step without one keeps the last sum
+            if (of > 0.0) { c.last.store(of, std::memory_order_relaxed); c.offer.store(0.0, std::memory_order_relaxed); }
+            if (!P.last) continue;
             double sl = P.slip, rf = P.iref; bool any = P.issued;
             if (!P.known && !P.out) {
                 double mc = -1.0, md = -1.0; for (const auto& j : P.grp) { mc = std::max(mc, j->c); md = std::max(md, j->da); }
@@ -1972,6 +1975,8 @@ public:
                 if (apply(kv.first, d)) { c.dly.store(c.dly.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); loopPaid_ += d; owed -= (double)d; }
             }
             c.pool.store(owed < 0.0 ? (int64_t)(-owed * ov) : 0, std::memory_order_relaxed);
+            const double due = c.last.load(std::memory_order_relaxed);
+            c.share.store((ov > 1.0 && due > 0.0 && outOfOrder(kv.first)) ? std::min(1.0, (double)c.pool.load(std::memory_order_relaxed) / due) : 1.0, std::memory_order_relaxed);   // (1.14.66)
         }
         futex_unlock(&garnetLock_);
     }
@@ -1994,8 +1999,11 @@ public:
         if ((!closedLoop_ && !bankLoop()) || pe >= kLoopPes) return 0;
         LoopClk& c = loopClk_[pe];
         const int64_t p = c.pool.load(std::memory_order_relaxed);
+        c.offer.store(c.offer.load(std::memory_order_relaxed) + (double)most, std::memory_order_relaxed);
         if (p <= 0 || !most) return 0;
-        const uint32_t t = (uint32_t)std::min<int64_t>(p, most);
+        uint32_t t = (uint32_t)std::min<int64_t>(p, most);
+        const double sh = c.share.load(std::memory_order_relaxed);
+        if (sh < 1.0) { const double w = (double)most * sh + c.rem; const uint32_t q = (uint32_t)w; c.rem = w - (double)q; t = std::min(t, q); if (!t) return 0; }   // (1.14.66)
         c.pool.store(p - t, std::memory_order_relaxed); c.ref.store(c.ref.load(std::memory_order_relaxed) + t, std::memory_order_relaxed); c.take = t;
         return t;
     }
@@ -2034,7 +2042,7 @@ private:
      * An access is never issued before the PE's previous one. Times are device cycles on the replay's own axis; "slip" = actual - recorded. */
     std::map<uint32_t, int32_t> loopWaitNow_; std::map<uint32_t, double> loopWaitRaw_, loopOwed_; std::map<uint32_t, std::pair<double, uint64_t>> loopForced_;   // the price in use; the last mean wait measured, as it is
     static constexpr uint32_t kLoopPes = 16384;
-    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; };   // per PE: see loopSettle
+    struct LoopClk { std::atomic<uint64_t> dly{0}, ref{0}, mem{0}; std::atomic<int64_t> pool{0}; uint32_t take = 0; std::atomic<double> share{1.0}, offer{0.0}, last{0.0}; double rem = 0.0; };   // per PE: see loopSettle; share to rem (1.14.66): as DramEpochReplay::RefSh, but no lock: the PE's own thread between barriers (loopTake), loopSettle at the barrier
     std::unique_ptr<LoopClk[]> loopClk_{new LoopClk[kLoopPes]}; uint64_t loopPaid_ = 0;
     struct LoopAcc {
         BatchAccess a; double s = 0.0, c = 0.0;          // recorded issue and completion, without the delays paid at the barriers
@@ -2166,7 +2174,8 @@ private:
         loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
         loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear();
-        for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); loopClk_[i].mem.store(0, std::memory_order_relaxed); }
+        for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); loopClk_[i].mem.store(0, std::memory_order_relaxed);
+            loopClk_[i].share.store(1.0, std::memory_order_relaxed); loopClk_[i].offer.store(0.0, std::memory_order_relaxed); loopClk_[i].last.store(0.0, std::memory_order_relaxed); }
     }
     void loopWake_(const LoopRef& w, double t) {
         w->t0 = std::max(w->t0, t);

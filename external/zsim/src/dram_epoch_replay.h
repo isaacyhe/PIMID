@@ -514,6 +514,8 @@ class DramEpochReplay {
     /* (1.12.189): the closed-loop replay and the reconciliation, see reconcileAtBarrier */
     struct CoreCL {
         bool on = false, ooo = false, host = false;
+        bool dev = false;                     // (1.14.66): a device element: marked as one, or its waited-for accesses come from the device's interface
+        bool spread() const { return ooo && dev && ovC > 1.0; }   // (1.14.66): refSetShare
         bool net = false;                     // (1.14.27): its clock is settled by the closed-loop network replay
         bool dmaNet = false;                  // (1.14.27): the open transfer is charged by the closed-loop network replay
         uint32_t cap = 1, out = 0;            // miss-handling capacity; its accesses in flight (holding)
@@ -639,6 +641,25 @@ class DramEpochReplay {
     uint64_t relSeq_ = 0, clHeld_ = 0;
     static constexpr uint32_t kRecCores = 4096;
     std::unique_ptr<std::atomic<int64_t>[]> pool_, used_;   // per core: refund available (charge cycles); refunds taken (its time, 1/1024 cycles)
+    /* (1.14.66) A refund must shorten the time of a core that waits for several accesses at once, so it lowers all of them alike:
+     * each charge gives the share (what is owed) / (what the step before charged). Taking the whole charge of the next access,
+     * then of the one after, saves such a core nothing while the others keep theirs. In-order cores and ALUs wait for one
+     * access at a time: the whole charge, as before; the host's cores and message-passing runs (settled inside a step too) as well. A step without a charge keeps the last known sum. Under lock_. */
+    struct RefSh { double share = 1.0, offer = 0.0, last = 0.0, rem = 0.0; };
+    std::unique_ptr<RefSh[]> refSh_;
+    void refSetShare(uint32_t c, bool spread) {   // at the barrier
+        RefSh& r = refSh_[c];
+        if (r.offer > 0.0) r.last = r.offer;
+        r.offer = 0.0;
+        r.share = (spread && r.last > 0.0) ? std::min(1.0, (double)pool_[c].load(std::memory_order_relaxed) / r.last) : 1.0;
+    }
+    uint32_t refTake(uint32_t c, int64_t most) {   // most: the charge that can be lowered
+        const int64_t av = pool_[c].load(std::memory_order_relaxed);
+        RefSh& r = refSh_[c]; r.offer += (double)most;
+        if (r.share >= 1.0) return (uint32_t)std::min<int64_t>(av, most);
+        const double w = (double)most * r.share + r.rem; const int64_t t = (int64_t)w; r.rem = w - (double)t;
+        return (uint32_t)std::min<int64_t>(std::min<int64_t>(av, most), t);
+    }
     std::unique_ptr<std::atomic<double>[]> ovA_;              // per core: ovC, for the refund at the access
     /* (1.14.37) per core: the cycles it waited for others so far (moved forward to a waker's or a lock's release), and that count at its last access of
      * the region it waited for: a wait after the access takes up its lateness (heldEnd) */

@@ -6,6 +6,16 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.66 -- Out-of-order elements: a refund is spread over the following accesses
+
+**Default results change slightly** for out-of-order cores of a device in single-process programs; results at short simulation steps change more. Not concerned: in-order cores, ALUs, the host's cores, message-passing programs.
+- The error: a core that was charged too much for its accesses gets the difference back from its next charges. The refund cancelled the whole charge of the next access, then of the one after, until it was used up. An out-of-order core waits for two or three accesses at once, so one free access among full ones saved it almost nothing, while the refund counted as paid. The shorter the simulation step, the more corrections and the longer the run. Now the charges of the next step are all lowered by the same share, taken from what the charges of the last step came to.
+- Detailed network, long programs, 8 and 16 elements, 4 memories, 32 cases: distance between 10,000-cycle and 1,000-cycle steps 2.1 % before and 0.7 % after (largest 8.7 and 2.3 %). The default results move by -0.1 % on average (-1.3 to +0.6 %), those at 1,000 cycles by -1.7 %.
+- Short programs (126 cases of one to a few steps) do not gain: 5.3 % before and 5.4 % after. Their first accesses are priced before anything was measured.
+- Analytical network (32 cases): the default results do not move; those at 1,000 cycles move by +0.2 % on average (-0.8 to +6.6 %).
+- A host beside out-of-order elements (one program, 39 settings): -1.0 % at the default step, -2.3 to -6.4 % at steps of 500 to 5,000 cycles.
+- Message-passing programs keep the old rule: with the new one their distance between the two steps grew from 2.3 to 3.0 % (32 cases).
+
 ## 1.14.65 -- Router buffers are priced with the bits they hold
 
 **Default power results change slightly**; run times do not. Not concerned: the analytical network and memory power.
