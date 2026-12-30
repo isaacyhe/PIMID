@@ -48,7 +48,7 @@ void MESIBottomCC::init(const g_vector<MemObject*>& _parents, Network* network, 
     parentRTTs.resize(_parents.size());
     for (uint32_t p = 0; p < parents.size(); p++) {
         parents[p] = _parents[p];
-        parentRTTs[p] = (network)? network->getRTT(name, parents[p]->getName()) : 0;
+        parentRTTs[p] = (network)? network->getLineRTT(name, parents[p]->getName()) : 0;
     }
 }
 
@@ -208,7 +208,7 @@ void MESITopCC::init(const g_vector<BaseCache*>& _children, Network* network, co
     childrenRTTs.resize(_children.size());
     for (uint32_t c = 0; c < children.size(); c++) {
         children[c] = _children[c];
-        childrenRTTs[c] = (network)? network->getRTT(name, children[c]->getName()) : 0;
+        childrenRTTs[c] = (network)? network->getLineRTT(name, children[c]->getName()) : 0;
     }
 }
 

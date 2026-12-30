@@ -706,6 +706,24 @@ public:
         futex_unlock(&garnetLock_);
         return rtt;
     }
+    /* A cache request's round trip: the request is a control message (noc.control_msg_bits), the line a data message, as an
+     * element's own memory access is priced. getRTT prices both ways as a line. */
+    uint32_t getLineRTT(const char* src, const char* dst) override {
+        futex_lock(&garnetLock_);
+        const uint32_t both = getRTTLocked_(src, dst);
+        const uint32_t s = nodeMap_[src], d = nodeMap_[dst];
+        uint32_t req;
+        if (cycleAccurate_) {
+            req = getCycleAccurateLatency(s, d, false, true);
+#ifdef HAVE_GARNET
+            resnapRouterCountersLocked_();
+#endif
+        } else {
+            req = getAnalyticalLatency(s, d, false, true);
+        }
+        futex_unlock(&garnetLock_);
+        return both - both / 2 + req;
+    }
     /* (1.12.234): getRTT for an analytical MPI message of `packets` cache-line
      * packets: the same RTT from the same latency cache (the timing is
      * getRTT's), and every message's packets counted -- getRTT alone counts
@@ -4905,7 +4923,7 @@ private:
 
     // -- Simple model latency (hop count + M/D/1 queuing) -----
 
-    uint32_t getAnalyticalLatency(uint32_t src, uint32_t dst, bool count = true) {
+    uint32_t getAnalyticalLatency(uint32_t src, uint32_t dst, bool count = true, bool ctrl = false) {
         if (src == dst) return 0;
 
         uint32_t hops = getHopCount(src, dst);
@@ -4922,10 +4940,10 @@ private:
             const uint32_t held = topology_ == NoCTopology::FAT_TREE ? 2u
                                 : (topology_ == NoCTopology::CROSSBAR || topology_ == NoCTopology::BUS) ? 1u : 0u;
             const uint32_t between = hops > held ? hops - held : 0u;   // links between routers
-            baseLat = injectionLatency_ + (between + 1) * routerLatency_ + (between + 2) * linkLatency_ + flitsFor_(src, false);
+            baseLat = injectionLatency_ + (between + 1) * routerLatency_ + (between + 2) * linkLatency_ + flitsFor_(src, ctrl);
         }
 
-        if (!cycleAccurate_) { const uint32_t w = tripOneWay_(src, dst); if (w > 0) baseLat = w; }   // the built die tree
+        if (!cycleAccurate_) { const uint32_t w = tripOneWay_(src, dst, ctrl ? stats_.control_msg_bits : 0); if (w > 0) baseLat = w; }   // the built die tree
 
         // M/D/1 queuing: W_q = rho / (2u(1-rho))
         double rho = estimateUtilization();
@@ -4949,7 +4967,7 @@ private:
 
     // -- Cycle-accurate latency (Garnet bridge) -------------
 
-    uint32_t getCycleAccurateLatency(uint32_t src, uint32_t dst, bool count = true) {
+    uint32_t getCycleAccurateLatency(uint32_t src, uint32_t dst, bool count = true, bool ctrl = false) {
 #ifdef HAVE_GARNET
         if (!garnetInitialized_) {
             initGarnetNetwork();
@@ -4957,7 +4975,7 @@ private:
 
         if (src == dst) return 0;
         if (src >= numNodes_ || dst >= numNodes_) {
-            return getAnalyticalLatency(src, dst, count);
+            return getAnalyticalLatency(src, dst, count, ctrl);
         }
 
         // Full network reset before each packet injection.
@@ -4972,7 +4990,7 @@ private:
         auto msg = std::make_shared<gem5::ruby::SimpleMessage>(
             static_cast<uint32_t>(src),
             static_cast<uint32_t>(dst),
-            gem5::ruby::MessageSizeType::Data,
+            ctrl ? gem5::ruby::MessageSizeType::Control : gem5::ruby::MessageSizeType::Data,
             injectTime);
 
         // Inject into source node's toNet queue (vnet 0, 1 cycle delay)
@@ -4996,7 +5014,7 @@ private:
         } else {
             warn("[GarnetNetwork] Drain timeout src=%d dst=%d",
                  src, dst);
-            latCycles = getAnalyticalLatency(src, dst, count);
+            latCycles = getAnalyticalLatency(src, dst, count, ctrl);
         }
 
         // Update stats (1.11.92 F2: true flits and router traversals).
@@ -5009,7 +5027,7 @@ private:
 
         return latCycles;
 #else
-        return getAnalyticalLatency(src, dst, count);
+        return getAnalyticalLatency(src, dst, count, ctrl);
 #endif
     }
 

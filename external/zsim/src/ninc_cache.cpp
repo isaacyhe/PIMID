@@ -57,7 +57,7 @@ void NonInclusiveCache::setParents(uint32_t _childId, const g_vector<MemObject*>
     parentRTTs.resize(_parents.size());
     for (uint32_t p = 0; p < parents.size(); p++) {
         parents[p] = _parents[p];
-        parentRTTs[p] = (network) ? network->getRTT(name.c_str(), parents[p]->getName()) : 0;
+        parentRTTs[p] = (network) ? network->getLineRTT(name.c_str(), parents[p]->getName()) : 0;
     }
 }
 
@@ -71,7 +71,7 @@ void NonInclusiveCache::setChildren(const g_vector<BaseCache*>& _children, Netwo
     childrenRTTs.resize(_children.size());
     for (uint32_t c = 0; c < children.size(); c++) {
         children[c] = _children[c];
-        childrenRTTs[c] = (network) ? network->getRTT(name.c_str(), children[c]->getName()) : 0;
+        childrenRTTs[c] = (network) ? network->getLineRTT(name.c_str(), children[c]->getName()) : 0;
     }
     sfWords = std::max<uint32_t>(1, (children.size() + 63) / 64);
     // the children hold about as many lines as this cache: start at twice its lines (the table grows if they hold more)

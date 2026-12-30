@@ -6,6 +6,23 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.63 -- A cache request crosses the network as a small message
+
+**Default results change** for in-order and out-of-order cores of a device: a miss that crosses the in-memory network to a shared cache or to the memory is served sooner. Not concerned: ALUs (no caches; their accesses were priced this way already) and the host.
+- The error: the round trip of a miss was priced as a full cache line in both directions. Only the answer carries the line; the request is an address, a control message (`noc.control_msg_bits`). On narrow links the request alone took as long as the data. Both networks, detailed and analytical, now send a control message there and a line back.
+- Run time against 1.14.62, 16 cores, 8 programs, medians over 3 clocks:
+
+  | | cases | mean | range |
+  |---|---|---|---|
+  | DDR3, DDR4, DDR5, banks | 48 | -15 % | -27 to +3 % |
+  | GDDR6, HBM2, HBM3, LPDDR5, banks | 64 | -4 % | -13 to +6 % |
+  | The same seven memories, ranks | 112 | -4 % | -15 to +5 % |
+
+  10 of the 224 cases get more than 1 % longer, 9 of them on out-of-order cores: accesses that arrive closer together queue longer.
+- Average power rises by 5 % on average (DDR3, DDR4, HBM3; -4 to +22 %): the same work in less time.
+- Standard set and checks: 32 of 541 runs change (all with in-order or out-of-order cores, -16 to -23 %) and 69 of 132 checks (-19 to +0.3 %).
+- Not changed: the trips of cached cores are still no load on the network for others and are not in its energy.
+
 ## 1.14.62 -- A hashed index is the default for caches that several cores of a device share
 
 **Default results change** for in-order and out-of-order cores of a device that share an L2 or L3, where their data falls into the same few sets. `cache.l2.index_hash` and `cache.l3.index_hash` are now `auto` by default: `h3`, a hash of the address, if more than one core shares the cache, and `none`, the low bits of the address, if a core has it to itself. `none` gives the results of earlier versions, to the cycle.

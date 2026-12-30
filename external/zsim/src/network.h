@@ -51,6 +51,8 @@ class Network {
 
         // Returns round-trip time between src and dst in cycles
         virtual uint32_t getRTT(const char* src, const char* dst);
+        // Round trip of a cache request: a small request there, a cache line back
+        virtual uint32_t getLineRTT(const char* src, const char* dst) { return getRTT(src, dst); }
 };
 
 #endif  // NETWORK_H_
