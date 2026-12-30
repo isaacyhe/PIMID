@@ -264,7 +264,9 @@ interleaving. Each core and PE keeps its own clock from its ROI baseline;
 every NoC record and DRAM request is stamped on that ROI-relative clock; a
 thread woken by another, or taking a lock word another released, moves its
 clock to max(own, the waker's or releaser's time) and takes that core's
-origin; and at each phase barrier the records are folded at the consistent
+origin; the core that opens a barrier first moves to the latest arrival at it
+(since 1.14.70; before, a barrier opened at the clock of the core whose turn
+came last, which need not be the latest one); and at each phase barrier the records are folded at the consistent
 cut (the earliest ROI-relative time over the cores still running or waiting).
 Accesses are priced from frozen epochs (`simulation.det_epoch_phases`, one phase by default): an
 access reads an earlier epoch's per-pair NoC latency and DRAM service latency
@@ -386,7 +388,7 @@ runtime, so applying them unconditionally costs nothing.
 |---|---|---|
 | `OMP_NUM_THREADS` | PE count (`system.hosts[].num_cores` for a `PIMID_COSIM_NO_OFFLOAD` host baseline, where the host runs the kernel) | Without it libgomp sizes its team from `omp_get_num_procs()`, which in SE mode reports the **host machine's** core count. The team would then depend on which machine the job landed on. |
 | `OMP_DYNAMIC` | `FALSE` | Permits the runtime to resize the team at run time. With it enabled the runtime, not the configuration, chooses the team size and therefore the work each thread does. |
-| `OMP_WAIT_POLICY` | `PASSIVE` | Threads sleep at a barrier instead of spinning. A spinning thread executes instructions, and the simulator charges cycles for them -- so the reported time would include spinning whose duration the host kernel decides. |
+| `OMP_WAIT_POLICY` | `PASSIVE` | Threads sleep at a barrier instead of spinning. A spinning thread executes instructions, and the simulator charges cycles for them -- so the reported time would include spinning whose duration the host kernel decides. Barriers are also recognised by their sleeping threads: with spinning ones a barrier opens at the clock of the core that came last in the simulator's order. |
 | `GOMP_SPINCOUNT` | `0` | Removes the residual spin before a thread sleeps, for the same reason. |
 
 An explicit `workload.env` entry overrides any of them; PIMID sets them without

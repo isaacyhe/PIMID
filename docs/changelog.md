@@ -6,6 +6,22 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.70 -- OpenMP programs: a barrier opens when its latest core has arrived
+
+**Default results change for OpenMP programs with barriers.** Programs of many short parallel loops change most: a small stencil (32 x 32 or 48 x 48 points, 3 to 8 iterations) becomes 4 to 12 % longer with in-order or out-of-order cores (x86-64), up to 20 % on AArch64; breadth-first search up to 3 %. Programs whose loops are long against a step of 10,000 cycles change by up to 0.5 %. Not concerned: serial programs, message-passing programs (identical to the cycle) and full-system runs.
+- The error, in all releases so far: the cores' clocks run apart within a step, and the simulator lets them run in turns. The core whose turn brought it to a barrier last opened it, at its own clock, also when another core had arrived later in simulated time. The others then went on before the latest core was there.
+- Now the core that opens a barrier first waits for the latest arrival. The run's log reports it: `[wake-sync] ROI: N barrier releases moved to the latest arrival`.
+- Run time with the default step of 10,000 cycles against the same program with steps of 100 cycles, where the error is small (stencil 32 x 32, 8 iterations, 8 elements, LPDDR5 banks):
+
+  | elements | x86-64, 1.14.69 | x86-64, 1.14.70 | RV64, 1.14.69 | RV64, 1.14.70 | AArch64, 1.14.69 | AArch64, 1.14.70 |
+  |---|---|---|---|---|---|---|
+  | in-order | -10.6 % | -1.4 % | -10.8 % | -0.8 % | -7.8 % | +0.7 % |
+  | out-of-order | -12.0 % | -2.7 % | -19.7 % | -7.9 % | -19.3 % | -3.3 % |
+
+- Against an exact solution of the simulator's own model (out-of-order cores, short programs): programs of several loops 5.3 -> 2.2 % mean error (18 cases, largest 11.8 -> 8.2 %). Two sets of single-loop programs get slightly worse, 7.3 -> 7.4 % (53 cases) and 11.2 -> 12.1 % (23 cases); over all distinct cases 8.0 -> 7.7 % (91). Those runs are too long for another reason, a known limit of short out-of-order runs, and the missing waits had hidden part of it.
+- ALU elements: the moved barriers add 0 to 3 % by themselves, but single runs move by up to 14 % either way, because a barrier before the timed region shifts its start and ALU runs react to that (621 cases, group means -1.3 to +1.6 %).
+- Barriers are recognised when the waiting threads sleep, which is PIMID's default (`OMP_WAIT_POLICY=PASSIVE`). A program that makes its threads spin keeps the old behaviour.
+
 ## 1.14.69 -- Elements at mats and subbanks: first prices and barriers on the network that is built there
 
 **Default results change for elements at the mats or subbanks of an SRAM or a non-volatile memory.** Short runs, up to a few steps of 10,000 cycles, change most: out-of-order cores on FeRAM become 9 % shorter on average (1 to 20 %), on SRAM 4 % (up to 14 %); ALUs and in-order cores change by 0.5 to 2 % on average, single runs by -8 to +7 %. Longer runs change little (below). Average power moves with the run time: -0.4 to +3.5 % on average, single runs up to +10 %. Not concerned: elements at banks and above, DRAM, and message-passing programs on the analytical network.

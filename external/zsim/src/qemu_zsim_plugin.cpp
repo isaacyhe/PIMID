@@ -1055,10 +1055,61 @@ static bool wakeStampGet(uint64_t addr, uint64_t& cyc, uint64_t* org = nullptr, 
     if (gen) *gen = s.gen;   // (1.12.206)
     return true;
 }
+/* (1.14.70) A barrier opens when the last core has arrived in simulated time. The cores' clocks run apart within a phase: the core that
+ * arrives last on the host, and wakes the others, need not be the one with the latest clock. Stamped with its clock, the release let the
+ * others go on before a sleeper had reached the barrier on its own clock (an OpenMP worker left the pool's barrier, and began the next
+ * parallel loop, before the master handed it out).
+ *   arrival: a thread's last change of a word by an atomic instruction (the barrier's counter), kept when it goes to sleep on another
+ *     word;
+ *   release: a wake of all sleepers by a thread whose own last such change was of the same counter: its clock moves on by what the latest
+ *     arrival lies behind its own arrival (as if it had waited at the counter), before it stamps the word.
+ * Arrivals are compared on the region's clock (clkRelOf): the raw clock of an in-order / out-of-order core also holds the jump to the
+ * phase's start at a join. Such a core books the wait as waiting, which its region clock leaves out, so it takes the later region time
+ * over (clkAdoptRel), as a woken core does; an ALU element's region clock moves with its own.
+ * A lock's hand-over (wakes one), a condition's broadcast and a lazy initialization (no common counter) are left alone. The atomic
+ * instructions have a callback of their own (barAtomicCb): it also sees the OpenMP library's code where that is priced as runtime
+ * primitives and not run on the element (simulation.pim_runtime). */
+struct BarArrival { uint32_t cid, dom; uint64_t word, clk, rel; uint32_t gen; };
+static std::unordered_map<uint64_t, std::vector<BarArrival>> g_barArr;   // futex word -> who sleeps on it (g_wakeMu)
+static uint64_t g_rmwWord[MAX_THREADS], g_rmwClk[MAX_THREADS], g_rmwRel[MAX_THREADS]; static uint32_t g_rmwGen[MAX_THREADS];   // the thread's last atomic change: the word, its core's clock, that on the region's axis, the axis (g_spOrgGen)
+static inline uint64_t barRelOf(uint32_t cid, uint64_t raw) { return (g_spCut && zinfo->hierarchy.mpiNocBaselined) ? clkRelOf(cid, raw) : raw; }
+static std::atomic<uint64_t> g_barN{0}, g_barCyc{0}; static uint64_t g_roiBarN = 0, g_roiBarCyc = 0;
+static bool barLast() { static const bool on = []{ const char* e = getenv("PIMID_BARRIER_LAST"); return !e || atoi(e) != 0; }(); return on; }
+static void noteCoreWait(uint32_t cid, uint64_t sk);
+static void barArrive(uint32_t tid, uint32_t cid, uint64_t word) {
+    if (!barLast() || !g_rmwWord[tid] || g_rmwWord[tid] == word) return;
+    std::lock_guard<std::mutex> g(g_wakeMu);
+    auto& v = g_barArr[word];
+    for (BarArrival& a : v) if (a.cid == cid) { a = BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid]}; return; }
+    v.push_back(BarArrival{cid, zinfo->cores[cid]->lockClockDomain(), g_rmwWord[tid], g_rmwClk[tid], g_rmwRel[tid], g_rmwGen[tid]});
+}
+static void barRelease(uint32_t tid, uint32_t cid, uint64_t word, uint64_t val) {
+    if (!barLast()) return;
+    std::vector<BarArrival> v;
+    { std::lock_guard<std::mutex> g(g_wakeMu); auto p = g_barArr.find(word); if (p == g_barArr.end()) return; v.swap(p->second); g_barArr.erase(p); }
+    const uint64_t ctr = g_rmwWord[tid];
+    if ((uint32_t)val <= 1 || !ctr || ctr == word) return;
+    Core* co = zinfo->cores[cid]; const uint32_t dom = co->lockClockDomain(), gen = g_rmwGen[tid];
+    uint64_t lastRaw = 0, lastRel = 0;   // an arrival before this region began (another axis) is not later than one in it
+    for (const BarArrival& a : v) if (a.cid != cid && a.word == ctr && a.dom == dom && a.gen == gen) { lastRaw = std::max(lastRaw, a.clk); lastRel = std::max(lastRel, a.rel); }
+    if (lastRel <= g_rmwRel[tid]) return;
+    const uint64_t need = lastRel - g_rmwRel[tid], raw = co->lockClock(), rel = barRelOf(cid, raw) + need;
+    const uint64_t step = dom == 1 ? std::max(pimidDevToHost(need), lastRaw > g_rmwClk[tid] ? lastRaw - g_rmwClk[tid] : 0) : need;   // on the clock's own axis; the sleepers' raw clocks do not lie behind the release
+    const uint64_t to = raw + step;
+    const uint64_t sk = co->syncToWaker(dom == 1 ? co->pimidClkIn(to) : to);
+    const bool cut = g_spCut && zinfo->hierarchy.mpiNocBaselined;
+    if (dom == 1 && cut) PEMemoryInterface::clkAdoptRel(cid, rel);
+    noteCoreWait(cid, sk);
+    if (sk) { g_barN.fetch_add(1, std::memory_order_relaxed); g_barCyc.fetch_add(need, std::memory_order_relaxed); }
+}
 /* futex op classes (cmd = op & 0x7f: FUTEX_PRIVATE_FLAG 128 and
  * FUTEX_CLOCK_REALTIME 256 masked off) */
-static void wakeSyncOnFutexEntry(uint32_t tid, uint32_t cid, uint64_t uaddr, uint64_t op, uint64_t uaddr2) {
+static void wakeSyncOnFutexEntry(uint32_t tid, uint32_t cid, uint64_t uaddr, uint64_t op, uint64_t uaddr2, uint64_t val) {
     if (g_mpi_thread_mode) return;   // the transport models thread-MPI waits (see above)
+    if (tid < MAX_THREADS && cid < zinfo->numCores && zinfo->cores[cid] && zinfo->cores[cid]->lockClockDomain()) {   // (1.14.70)
+        const uint32_t c7 = (uint32_t)(op & 0x7f);
+        if (c7 == 1 || c7 == 10) barRelease(tid, cid, uaddr, val); else if (c7 == 0 || c7 == 9) barArrive(tid, cid, uaddr);
+    }
     /* 1.12.18: a single-process thread entering a futex
      * WAIT is SLEEPING: its core is QUIESCENT (exempt from the consistent cut)
      * until the thread joins again (Join). */
@@ -1234,6 +1285,34 @@ static void lockSyncApply(Core* c, uint64_t t, uint32_t cid = ~0u, uint64_t org 
         else PEMemoryInterface::spSetOrigin(cid, org);   // 1.12.18: the releaser's origin
     }
 }
+/* (1.14.70) the atomic instructions, for the barriers (barRelease). 2: one instruction reads and writes (QEMU reports both halves: a write that
+ * changes nothing, a fence, does not count); 1: a store-exclusive; 0: none */
+static int barAtomicKind(const uint8_t* b, size_t n) {
+    if (peIsX86()) return isAtomicRmw(b, n) ? 2 : 0;
+    if (n < 4) return 0;
+    uint32_t w; memcpy(&w, b, 4);
+    if (g_peIsa == peisa::ISA_RV64) { if ((w & 0x7f) != 0x2f) return 0; const uint32_t f = w >> 27; return f == 2 ? 0 : f == 3 ? 1 : 2; }   // LR; SC; AMO
+    if (g_peIsa == peisa::ISA_AARCH64) {
+        if ((w & 0x3FE00000) == 0x08000000 || (w & 0xBFE00000) == 0x88200000) return 1;   // STXR, STLXR; STXP, STLXP
+        if ((w & 0x3FA07C00) == 0x08A07C00 || ((w & 0x3B200C00) == 0x38200000 && ((w >> 12) & 0xF) != 0xC)) return 2;   // CAS; LDADD .. SWP (not LDAPR, a load)
+    }
+    return 0;
+}
+static uint32_t getOrAssignTid(unsigned int vcpu_index);
+static uint64_t g_barOld[MAX_THREADS]; static bool g_barHave[MAX_THREADS];
+static void barAtomicCb(unsigned int vcpu_index, qemu_plugin_meminfo_t info, uint64_t vaddr, void* both) {
+    if (!in_roi || g_sysMode || g_mpi_thread_mode || vcpu_index >= MAX_VCPUS || vcpu_is_internal[vcpu_index]) return;
+    const uint32_t tid = getOrAssignTid(vcpu_index);
+    if (tid >= MAX_THREADS) return;
+    const bool st = qemu_plugin_mem_is_store(info);
+    if (both) {
+        if (!st) { g_barOld[tid] = lockMemVal(info); g_barHave[tid] = true; return; }
+        if (!g_barHave[tid]) return;
+        g_barHave[tid] = false;
+        if (lockMemVal(info) == g_barOld[tid]) return;
+    } else if (!st) return;
+    if (Core* c = lockCoreOf(tid)) { g_rmwWord[tid] = vaddr; g_rmwClk[tid] = c->lockClock(); g_rmwRel[tid] = barRelOf(cids[tid], g_rmwClk[tid]); g_rmwGen[tid] = g_spOrgGen.load(std::memory_order_relaxed); }
+}
 /* the R and W halves of a tagged atomic RMW (after the access is timed) */
 static void lockRmw(uint32_t tid, uint64_t addr, qemu_plugin_meminfo_t info) {
     if (!qemu_plugin_mem_is_store(info)) { g_rmwOld[tid] = lockMemVal(info); g_rmwHaveOld[tid] = true; return; }
@@ -1329,7 +1408,7 @@ static void roiWallBegin(uint32_t tid) {   // non-thread-MPI roi_begin (re-opens
     if (tid < MAX_THREADS && thread_initialized[tid] && cids[tid] < zinfo->numCores && zinfo->cores[cids[tid]]) {
         g_roiTlCid = cids[tid]; g_roiTlBegin = zinfo->cores[cids[tid]]->getCycles();
     } else g_roiTlCid = ~0u;
-    g_roiWakeSyncN = g_wakeSyncN.load(); g_roiWakeSyncSkip = g_wakeSyncSkip.load();
+    g_roiBarN = g_barN.load(std::memory_order_relaxed); g_roiBarCyc = g_barCyc.load(std::memory_order_relaxed); g_roiWakeSyncN = g_wakeSyncN.load(); g_roiWakeSyncSkip = g_wakeSyncSkip.load();
     g_roiWakeStampN = g_wakeStampN.load(); g_roiWakeMissN = g_wakeMissN.load();
     g_roiLockSyncN = g_lockSyncN.load(); g_roiLockSyncSkip = g_lockSyncSkip.load();   // 1.12.18 (model the lock word)
     g_roiLockRelN = g_lockRelN.load(); g_roiLockAcqN = g_lockAcqN.load(); g_roiLockRaceN = g_lockRaceN.load();
@@ -1435,6 +1514,7 @@ static void roiWallEnd(uint32_t tid, const char* how) {
              (unsigned long)(g_wakeSyncN.load() - g_roiWakeSyncN), (unsigned long)(g_wakeSyncSkip.load() - g_roiWakeSyncSkip),
              (unsigned long)(g_wakeStampN.load() - g_roiWakeStampN), (unsigned long)(g_wakeMissN.load() - g_roiWakeMissN),
              tlOk ? "" : "(n/a: roi_end on another core) ", (unsigned long)tl);
+        if (g_barN.load() != g_roiBarN) info("[wake-sync] ROI: %lu barrier releases moved to the latest arrival (%lu cycles in all) [1.14.70]", (unsigned long)(g_barN.load() - g_roiBarN), (unsigned long)(g_barCyc.load() - g_roiBarCyc));
         /* 1.12.18 (model the lock word) */
         info("[lock-sync] ROI: %lu lock handoffs synced a core clock to the releaser (%lu cycles skipped), %lu releases, %lu acquires, %lu acquire/release races (%s) [1.12.18]",
              (unsigned long)(g_lockSyncN.load() - g_roiLockSyncN), (unsigned long)(g_lockSyncSkip.load() - g_roiLockSyncSkip),
@@ -10695,6 +10775,8 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata) {
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS,
             QEMU_PLUGIN_MEM_RW, memUd);
+        if (const int at = (!g_sysMode && barLast()) ? barAtomicKind(bytes, insn_sz) : 0)   // (1.14.70)
+            qemu_plugin_register_vcpu_mem_cb(insn, barAtomicCb, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, at == 2 ? (void*)&g_barHave : nullptr);
     }
 
     /* If the TB ends with a mov $imm, %rcx that wasn't consumed by an xchg
@@ -12206,7 +12288,7 @@ static void syscall_cb(unsigned int vcpu_index,
                          *(volatile uint32_t*)(uintptr_t)a1 == (uint32_t)a3) synth_pc = kFutexWaitSynthPc;
             }
             if (tw) synth_pc = (g_tw[tid].kind == TW_FUTEX) ? kFutexWaitSynthPc : kTimedWaitSynthPc;   // (1.12.284): leaves the core at once
-            if (sk == peisa::SYSC_FUTEX) wakeSyncOnFutexEntry(tid, cid, a1, a2, a5);   // 1.12.18 (sync to waker)
+            if (sk == peisa::SYSC_FUTEX) wakeSyncOnFutexEntry(tid, cid, a1, a2, a5, a3);   // 1.12.18 (sync to waker)
             if (g_detOrder) {   // (1.12.123): before a leave, every thread this turn woke, created or moved has joined
                 if (in_roi.load() || tw) {   // (1.12.284): a timed wait at any time: its expiry finds it queued
                     detSettle();
