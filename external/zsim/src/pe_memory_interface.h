@@ -1876,26 +1876,7 @@ public:
                  * this source port's stream. Only a traversing packet (src != dst), only before the
                  * ROI end (as the fabric replay). */
                 auto countWire = [&]() {   // (1.12.258): after the line's read (the bank's access)
-                if (zinfo->nocWire && srcNode != dstNode && !zinfo->terminationConditionMet && !inTail()) {   // (1.12.181): not the tail
-                    const AccessLine& al = accessLine();
-                    const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
-                    /* the line's offset in its window (PIMID's own packet header): a declared device window
-                     * holding the address (system scope), else the device's own address map,
-                     * whose contiguous unit blocks repeat every units x pagesPerUnit pages */
-                    uint64_t off = req.lineAddr % ((uint64_t)std::max(1u, totalUnits_)
-                                                   * std::max(1u, zinfo->hierarchy.pagesPerUnit) * 64ull);
-                    const uint64_t ba = (uint64_t)req.lineAddr << lineBits;
-                    for (uint32_t ni = 0; ni < zinfo->nodeMap.numNodes && ni < 16; ni++)
-                        if (zinfo->nodeMap.nodes[ni].role == 1 && zinfo->nodeMap.nodes[ni].addrEnd > zinfo->nodeMap.nodes[ni].addrStart &&
-                            ba >= zinfo->nodeMap.nodes[ni].addrStart && ba < zinfo->nodeMap.nodes[ni].addrEnd) {
-                            off = (ba - zinfo->nodeMap.nodes[ni].addrStart) >> lineBits;
-                            break;
-                        }
-                    const uint32_t slot = req.srcId % std::max(1u, zinfo->hierarchy.pesPerMC);   // the PE's slot at this port
-                    zinfo->nocWire->countAccess(wireStream_, dstNode, srcNode, wr, off, slot,
-                                                (al.ok && al.lineAddr == req.lineAddr) ? al.b : nullptr, al.n,
-                                                ctrlMsgs);   // + its control message (control messages)
-                }
+                    countWireData_(req, srcNode, dstNode, ctrlMsgs);
                 };
                 if (!deferBank) countWire();
                 uint32_t networkLat;
@@ -2203,7 +2184,13 @@ public:
                     zinfo->hierarchy.banksPerBG, zinfo->hierarchy.bgPerChip,
                     zinfo->hierarchy.chipsPerRank, zinfo->hierarchy.ranksPerChannel);
             if (zinfo->garnetNetwork && !zinfo->terminationConditionMet) {
-                if (myUnit != targetUnit) {
+                GarnetNetwork* const fn = zinfo->garnetNetwork;   // elements at mats, analytical, OpenMP: counted on the flat fabric it is priced on (below)
+                const bool onFlat = !fn->isCycleAccurate() && fn->isFlatTopology() && !zinfo->hierarchy.indieFabric && !mpiThreadDetPricing() &&
+                                    zinfo->hierarchy.connectionMode == 0 && zinfo->hierarchy.placementLevel == 0;
+                if (onFlat) {
+                    fn->countFlatAccess(myUnit % fn->getNumNodes(), targetUnit % fn->getNumNodes(), (req.type == PUTX) || (req.type == GETX && getxIsStore_));
+                    countWireData_(req, myUnit % fn->getNumNodes(), targetUnit % fn->getNumNodes(), true);
+                } else if (myUnit != targetUnit) {
                     zinfo->garnetNetwork->recordTierWalk(perLevel, links, false, tsvDies,
                         fromTree && zinfo->hierarchy.stackChannelsPerDie > 0,   // 1.12.18
                         gridEdges, (int)zinfo->hierarchy.placementLevel,   // (1.12.143)
@@ -2268,6 +2255,12 @@ public:
                 const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
                 const uint32_t go = gt->tripMessage(s, d, !wr), back = gt->tripMessage(d, s, wr);
                 if (go && back) { networkLat = s == d ? 0 : go + back; hierLat = networkLat / 2; }
+                /* On a flat fabric (elements at the mats of an SRAM or non-volatile memory) the nodes are the memory's units, as in the
+                 * detailed network: the two messages cross that fabric, not the tree of banks. */
+                else if (!gt->isCycleAccurate() && gt->isFlatTopology() && zinfo->hierarchy.connectionMode == 0 && zinfo->hierarchy.placementLevel == 0) {
+                    const uint32_t a = myUnit % gt->getNumNodes(), b = targetUnit % gt->getNumNodes();
+                    networkLat = a == b ? 0 : gt->flatMessage(a, b, !wr) + gt->flatMessage(b, a, wr); hierLat = networkLat / 2;
+                }
             }
             if (zinfo->hierarchy.busMask && l0InRoi()) {   // (1.14.24); (1.14.27) with noc.private_paths a line's time on the element's own path
                 const uint64_t F = std::max(1u, zinfo->hierarchy.busFine), pl = zinfo->hierarchy.privPathLine;
@@ -2416,10 +2409,12 @@ public:
                 GarnetNetwork* gn = zinfo->garnetNetwork; bankNote().on = false;
                 if (!inTail() && totalLat >= remoteLat) {
                     const uint32_t path = totalLat - remoteLat, lq = path / 2, lr = path - lq, own = remoteLat;
+                    const bool flat = gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0 && zinfo->hierarchy.placementLevel == 0 && !zinfo->hierarchy.indieFabric;   // its messages meet at the unit's node
+                    const bool flatWr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
                     int32_t mem = gn->loopCharge(gn->latestWait((uint32_t)mcId_), targetUnit);   // charged as on the detailed network: half of the measured wait, the rest at the phase barrier
                     if (mem > 1) mem -= (int32_t)gn->loopTake(req.srcId, (uint32_t)mem - 1);
                     if (mem > 0) { remoteLat = (uint32_t)mem; totalLat = path + remoteLat; }
-                    gn->recordRoundTrip(req.srcId, (uint32_t)mcId_, (uint32_t)unitToEndpoint(targetUnit), cutRoiRel(req.srcId, req.cycle), false, 0, lq, remoteLat, own, lr, false, false, 0, targetUnit, false, 0, bk);
+                    gn->recordRoundTrip(req.srcId, (uint32_t)mcId_, (uint32_t)unitToEndpoint(targetUnit), cutRoiRel(req.srcId, req.cycle), flat && !flatWr, 0, lq, remoteLat, own, lr, flat, flat && flatWr, 0, targetUnit, false, 0, bk, false, flat ? myUnit % gn->getNumNodes() : ~0u);
                 }
             }
             roiInc(profRemoteAccesses_);   // 1.12.18: atomic: PEs sharing one PE-MI (8:1 at RANK/CHANNEL) race in parallel bound phases; inc() lost updates
@@ -3120,6 +3115,29 @@ protected:
     // RTT (core -> MC node -> and back) charged on top of the access. In
     // cycle-accurate mode this routes real packets through Garnet so the MC
     // traffic shows up in network contention; otherwise it is analytical.
+    /* The data of an access's messages on the wires of the network (measured wire activity): from the line this access has read. */
+    void countWireData_(const MemReq& req, uint32_t srcNode, uint32_t dstNode, bool ctrlMsgs) {
+        if (zinfo->nocWire && srcNode != dstNode && !zinfo->terminationConditionMet && !inTail()) {   // (1.12.181): not the tail
+            const AccessLine& al = accessLine();
+            const bool wr = (req.type == PUTX) || (req.type == GETX && getxIsStore_);
+            /* the line's offset in its window (PIMID's own packet header): a declared device window
+             * holding the address (system scope), else the device's own address map,
+             * whose contiguous unit blocks repeat every units x pagesPerUnit pages */
+            uint64_t off = req.lineAddr % ((uint64_t)std::max(1u, totalUnits_)
+                                           * std::max(1u, zinfo->hierarchy.pagesPerUnit) * 64ull);
+            const uint64_t ba = (uint64_t)req.lineAddr << lineBits;
+            for (uint32_t ni = 0; ni < zinfo->nodeMap.numNodes && ni < 16; ni++)
+                if (zinfo->nodeMap.nodes[ni].role == 1 && zinfo->nodeMap.nodes[ni].addrEnd > zinfo->nodeMap.nodes[ni].addrStart &&
+                    ba >= zinfo->nodeMap.nodes[ni].addrStart && ba < zinfo->nodeMap.nodes[ni].addrEnd) {
+                    off = (ba - zinfo->nodeMap.nodes[ni].addrStart) >> lineBits;
+                    break;
+                }
+            const uint32_t slot = req.srcId % std::max(1u, zinfo->hierarchy.pesPerMC);   // the PE's slot at this port
+            zinfo->nocWire->countAccess(wireStream_, dstNode, srcNode, wr, off, slot,
+                                        (al.ok && al.lineAddr == req.lineAddr) ? al.b : nullptr, al.n,
+                                        ctrlMsgs);   // + its control message (control messages)
+        }
+    }
     uint32_t mcHopLatency(uint32_t targetUnit, uint64_t cycle, uint32_t srcId = 0, bool isWr = false) {
         (void)srcId;
         GarnetNetwork* gn = zinfo->garnetNetwork;

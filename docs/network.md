@@ -155,17 +155,20 @@ credit-based flow control, deadlock-free routing.
   priced a different shape (every bank in one group, and rank and channel
   tiers the device does not have). The `MAT` (`SUBBANK`) placement keeps the
   flat fabric.
-- **Elements at mats: the analytical network (1.14.64).** It prices the way between
-  two mats as wire at the device clock: the mat's data width, then the bank and
-  die links at the bank's access width. The array's own time is charged once, by
-  the bank model. Until this release the mat's link was as slow as the array's
-  read, and the levels above it came from a generic table; a detailed run used the
-  same prices for barriers and for accesses whose way it had not measured yet.
-  Limit: the detailed network at this placement is the flat fabric (`MESH_2D` by
-  default, one router per mat), and the analytical one still walks the tree. Two
-  things are missing in it: the longer ways of a mesh with many mats (FERAM has 16
-  per bank) and the queue at one mat's port, where a line is 5 flits of 128 bits.
-  Where all elements read one place, or with FERAM, use `noc.model: detailed`.
+- **Elements at mats: the analytical network (1.14.68).** It works on the fabric
+  the detailed network builds there, the flat one (`MESH_2D` by default, one
+  router per mat or subbank). An access costs its two messages over the routers
+  and links between the two nodes, nothing in the element's own mat. A line is
+  several flits (5 of 128 bits), and messages wait for each other at three
+  places: where a node sends, where a node receives, and on a mesh on every link
+  of the way (columns first, then rows). The messages are counted on the same
+  routers and links, so the power model prices this fabric in both models. The
+  array's own time is charged once, by the bank model.
+  Until this release the analytical model walked the tree of banks here and had
+  no wait at a mat's port. It still does for message-passing programs, and a
+  detailed run uses the tree's prices for barriers and for accesses whose way it
+  has not measured yet. On a torus, ring, crossbar or fat tree only the waits at
+  the nodes are modelled, not those on the links.
 - **`memory.local_path` (1.12.258).** How an SRAM or NVM element reaches the
   banks of its own group, at the `BANK` placement. `bus` (the default) is the
   shared local bus above. `garnet` builds the group as a router instead: every

@@ -6,6 +6,34 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.68 -- Analytical network: elements at mats and subbanks work on the fabric the detailed network builds
+
+**Results of runs with `noc.model: analytical` and elements at the mats or subbanks of an SRAM or a non-volatile memory change: run times, mostly longer, and network power.** Not concerned: the detailed network, which is the default, elements at banks and above, DRAM, and message-passing programs.
+- The error: at this placement the detailed network is a flat mesh with one router per mat. The analytical network walked the tree of banks instead: other distances, no wait where many elements read one mat, and other routers and links in the power result.
+- Now an access costs its two messages on that mesh, and messages wait for each other where a node sends, where it receives, and on every link of the way. They are counted, with their data on the wires, on the same routers and links as in a detailed run.
+- Run time against the detailed network: mean size of the difference over 8 programs, medians over 3 element clocks.
+
+  | memory | elements | ALUs, 1.14.67 | ALUs, 1.14.68 | out-of-order, 1.14.67 | out-of-order, 1.14.68 |
+  |---|---|---|---|---|---|
+  | SRAM, 32 subbanks | 4 | 11.4 % | 0.6 % | 7.4 % | 2.6 % |
+  | SRAM, 32 subbanks | 16 | 12.1 % | 1.5 % | 4.2 % | 3.3 % |
+  | SRAM, 32 subbanks | 32 | 37.6 % | 0.5 % | 3.5 % | 3.1 % |
+  | SRAM, 64 subbanks | 32 | 34.7 % | 1.3 % | 9.6 % | 5.2 % |
+  | SRAM, 64 subbanks | 64 | 62.4 % | 0.6 % | 12.4 % | 5.7 % |
+  | FeRAM, 16 mats per bank | 16 | 29.1 % | 1.6 % | 24.3 % | 9.4 % |
+  | FeRAM, 16 mats per bank | 32 | 31.5 % | 2.6 % | 21.6 % | 12.3 % |
+  | STT-MRAM | 16 | 4.6 % | 1.0 % | 2.5 % | 2.3 % |
+  | STT-MRAM | 32 | 17.2 % | 0.9 % | 1.2 % | 2.4 % |
+  | SOT-MRAM | 16 | 7.2 % | 1.1 % | 2.2 % | 2.0 % |
+  | FeFET | 16 | 2.2 % | 0.4 % | 3.2 % | 3.1 % |
+  | ReRAM | 16 | 1.0 % | 0.3 % | 3.2 % | 3.1 % |
+  | PCM | 16 | 1.1 % | 0.6 % | 0.7 % | 1.3 % |
+
+  In-order cores, 16 elements: SRAM 2.2 to 1.4 %, PCM 1.6 to 1.5 %, FeFET 1.7 to 2.1 %. Largest single differences: ALUs 14 % (stencil on FeRAM, 32 elements), out-of-order cores 29 % (triad on FeRAM, 32 elements).
+- Power against the detailed network (29 groups of these memories and element types, 4 to 32 elements, at 1,000 MHz): the network's dynamic energy was 20 to 95 % too low and is now 1 to 7 % too low; its leakage is 6 to 7 % too low (it was 96 % too low on FeRAM and more than 20 times too high on PCM). The whole chip's power was 49 % too low to 10 % too high and is now within 3.2 % (means over the programs). It changes by -9 to +5 % on most memories, by +9 % on FeFET with ALUs and by +17 to +91 % on FeRAM.
+- Correction to 1.14.67: its limit for ALUs at subbanks was given for 16 elements (12 %). With more elements, and with FeRAM, it was 29 to 62 %, as in the table.
+- Known limits: out-of-order cores at FeRAM mats come out 9 to 12 % too short, single programs up to 29 %. About half of that is the detailed run, whose time falls by 9 to 13 % with shorter simulation steps in these runs of one step. On a torus, ring, crossbar or fat tree the waits on links are not modelled. Message-passing programs still use the tree of banks here.
+
 ## 1.14.67 -- Analytical network: the overlap of an out-of-order core's accesses is counted once
 
 **Results of runs with `noc.model: analytical` and out-of-order cores in a device change**, mostly to longer run times. Not concerned: the detailed network, which is the default, ALUs and in-order cores, runs that give `noc.mlp`, and runs of a host together with a device (compared: 10 cases, identical).

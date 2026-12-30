@@ -1005,7 +1005,7 @@ public:
         /* (1.14.27) the closed-loop replay: rt 1 = a whole access (request src -> dst, reply back), 2 = one whose reply is not a message of its own;
          * the reply's class and bus tag, the issuing PE, the legs it was charged and the memory's time between them */
         uint8_t rt = 0, rctrl = 0; uint32_t rtag = 0, pe = 0, lq = 0, lr = 0, rem = 0, own = 0, unit = ~0u;   // rem: charged for the memory, its queues included; own: the memory's time alone
-        uint64_t dly = 0, ref = 0, mdly = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
+        uint64_t dly = 0, ref = 0, mdly = 0; uint32_t take = 0; uint8_t wr = 0; uint64_t mseq = 0; uint8_t local = 0, st = 0; BankUse bk; uint32_t home = ~0u; };   // local: an element's own access to an SRAM/NVM bank, no message; (1.14.27): mseq: its record in the DRAM controller's replay (0: none); wr: a store into a memory with a write queue;: what its PE had been delayed and refunded before it, and refunded on it (loopSettle)
    // req: the issuing PE's own message (load pricing)   // (1.14.21): busTag, see SimpleMessage::setBusTag
 private:
     std::vector<BatchAccess> phaseBatch_;
@@ -2018,10 +2018,10 @@ public:
     }
     /* (1.14.27) one access of a PE, for the closed-loop replay: recorded once, when its charges are known */
     void recordRoundTrip(uint32_t pe, uint32_t src, uint32_t dst, uint64_t cycle, bool ctrl, uint32_t busTag,
-                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr, bool st = false) {   // st: (1.14.53) a store that holds its PE
+                         uint32_t legReq, uint32_t mem, uint32_t own, uint32_t legResp, bool replyMsg, bool replyCtrl, uint32_t replyTag, uint32_t unit, bool wr, uint64_t mseq, const BankUse* bk = nullptr, bool st = false, uint32_t home = ~0u) {   // st: (1.14.53) a store that holds its PE
         BatchAccess a{src, dst, cycle, (uint8_t)(ctrl ? 1 : 0), busTag, 1};
         if (bk) a.bk = *bk;
-        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0;
+        a.rt = replyMsg ? 1 : 2; a.rctrl = replyCtrl ? 1 : 0; a.rtag = replyTag; a.pe = pe; a.lq = legReq; a.lr = legResp; a.rem = mem; a.own = own; a.unit = unit; a.wr = wr ? 1 : 0; a.mseq = mseq; a.st = st ? 1 : 0; a.home = home;   // home: the element's node on an analytical run's flat fabric
         if (pe < kLoopPes) { const LoopClk& c = loopClk_[pe]; a.dly = c.dly.load(std::memory_order_relaxed); a.mdly = c.mem.load(std::memory_order_relaxed); a.take = c.take; a.ref = c.ref.load(std::memory_order_relaxed) - c.take; loopClk_[pe].take = 0; }
         futex_lock(&batchLock_);
         phaseBatch_.push_back(a);
@@ -2119,6 +2119,34 @@ private:
         const double end = at + k->mem + (double)a.bk.after;
         return a.bk.post ? k->ia + std::floor(loopTable_(a).take(k->ia, end) - k->ia + 1e-6) + (double)a.bk.ack : end;
     }
+    /* An analytical run on a flat fabric (BatchAccess::home given): a node, of an element or of a memory unit, takes in and sends out one flit per
+     * cycle, so messages of one node wait for each other there, however short the array's own time is. */
+    std::map<uint32_t, double> portIn_, portOut_;   // node -> free from
+    static double portBook_(std::map<uint32_t, double>& p, uint32_t node, double t, double flits) { double& f = p[node]; const double s = std::max(t, f); f = s + flits; return s; }
+    /* The links between the routers of a mesh: a message books each link of its XY way (columns first, as the detailed network), one flit per cycle, from the
+     * time its head gets there; it may use a gap other messages left. Returns how long the head waited on the way. t: the message leaves its node. */
+    std::map<uint64_t, std::map<double, double>> linkUse_;   // router and direction -> start, end of the bookings not over yet
+    double loopLinks_(uint32_t src, uint32_t dst, double t, double flits) {
+        if (topology_ != NoCTopology::MESH_2D || numCols_ == 0 || src == dst) return 0.0;
+        const double now = loopDev_(gem5::curTickRef()); double wait = 0.0, at = t + (double)injectionLatency_ + (double)linkLatency_;
+        uint32_t r = src / numCols_, c = src % numCols_; const uint32_t r1 = dst / numCols_, c1 = dst % numCols_;
+        while (r != r1 || c != c1) {
+            const uint32_t dir = c < c1 ? 0u : c > c1 ? 1u : r < r1 ? 2u : 3u;
+            auto& use = linkUse_[(uint64_t)(r * numCols_ + c) * 4 + dir];
+            while (!use.empty() && use.begin()->second <= now) use.erase(use.begin());
+            at += (double)routerLatency_; double s = at;
+            auto it = use.upper_bound(s);
+            if (it != use.begin()) { auto pv = std::prev(it); if (pv->second > s) s = pv->second; }
+            while (it != use.end() && it->first < s + flits) { s = std::max(s, it->second); ++it; }
+            use[s] = s + flits; wait += s - at; at = s + (double)linkLatency_;
+            if (dir == 0) c++; else if (dir == 1) c--; else if (dir == 2) r++; else r--;
+        }
+        return wait;
+    }
+    double loopPort_(const BatchAccess& a, bool reply, bool arrival, double t) {   // the message's port wait at its sender (t: ready to leave) or its receiver (t: its last flit is in)
+        const uint32_t unit = a.unit % numNodes_, node = reply != arrival ? unit : a.home; const double n = flitsFor_(node, reply ? a.rctrl != 0 : a.ctrl != 0);
+        return arrival ? portBook_(portIn_, node, t - n, n) + n - t : portBook_(portOut_, node, t, n) - t;
+    }
     double loopMemTime_(const BatchAccess& a, double arr) {   // the reply leaves the memory
         if (a.bk.occ > 0.0) {
             const double t = arr + loopBankTime_(a, arr);
@@ -2173,7 +2201,7 @@ private:
     void loopClear_() {   // garnetLock_ held
         loopPe_.clear(); loopReady_.clear(); loopFly_.clear(); loopStaged_.clear(); loopQueued_.clear(); loopOn_ = false; loopSlip_ = 0.0;
         if (garnetNet_ && garnetNet_->hasBusPath()) garnetNet_->clearBusPathQueue();   // (1.14.34)
-        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear();
+        loopBank_.clear(); loopQueue_.clear(); loopRounds_.clear(); loopAtMem_.clear(); joinUsed_ = false; loopTables_.clear(); loopArr_.clear(); portIn_.clear(); portOut_.clear(); linkUse_.clear();
         for (uint32_t i = 0; i < kLoopPes; ++i) { loopClk_[i].dly.store(0, std::memory_order_relaxed); loopClk_[i].ref.store(0, std::memory_order_relaxed); loopClk_[i].pool.store(0, std::memory_order_relaxed); loopClk_[i].mem.store(0, std::memory_order_relaxed);
             loopClk_[i].share.store(1.0, std::memory_order_relaxed); loopClk_[i].offer.store(0.0, std::memory_order_relaxed); loopClk_[i].last.store(0.0, std::memory_order_relaxed); }
     }
@@ -2233,7 +2261,13 @@ private:
         loopWake_(k, t);
     }
     void loopEnqueue_(uint32_t src, uint32_t dst, bool ctrl, uint32_t busTag, const LoopRef& acc, uint8_t reply, gem5::Tick& maxTick) {
-        if (bankLoop()) { loopArr_.emplace(std::make_pair(gem5::curTickRef() + loopTick_((double)(reply ? acc->a.lr : acc->a.lq)), std::make_pair(acc->id, reply)), acc); return; }   // (1.14.45)
+        if (bankLoop()) {
+            double q = 0.0;
+            if (acc->a.home != ~0u) {
+                const double t0 = loopDev_(gem5::curTickRef()); const uint32_t unit = acc->a.unit % numNodes_, from = reply ? unit : acc->a.home, to = reply ? acc->a.home : unit;
+                q = loopPort_(acc->a, reply != 0, false, t0); q += loopLinks_(from, to, t0 + q, (double)flitsFor_(from, reply ? acc->a.rctrl != 0 : acc->a.ctrl != 0));
+            }
+            loopArr_.emplace(std::make_pair(gem5::curTickRef() + loopTick_(q + (double)(reply ? acc->a.lr : acc->a.lq)), std::make_pair(acc->id, reply)), acc); return; }   // (1.14.45)
         const uint64_t tag = loopInject_(src, dst, ctrl, busTag, maxTick);
         LoopPkt p; p.acc = acc; p.reply = reply; p.t = gem5::curTickRef(); p.src = src; p.dst = dst; p.ctrl = ctrl ? 1 : 0;
         loopFly_.emplace(tag, std::move(p));
@@ -2568,7 +2602,8 @@ private:
             }
             if (!loopArr_.empty() && loopArr_.begin()->first.first <= now) {   // (1.14.45)
                 const bool reply = loopArr_.begin()->first.second.second != 0; const LoopRef k = loopArr_.begin()->second; loopArr_.erase(loopArr_.begin());
-                arrived(k, reply, loopDev_(now)); continue;
+                double at = loopDev_(now); if (k->a.home != ~0u) at += loopPort_(k->a, reply, true, at);
+                arrived(k, reply, at); continue;
             }
             if (now >= minReady) {
                 minReady = gem5::MaxTick;
@@ -4480,7 +4515,7 @@ private:
                 stats_.stack_layout = true;
                 stats_.tsv_dies_hist[pktDies < 64 ? pktDies : 64]++;
             }
-        } else if (!cycleAccurate_ && msgWalk_(src, dst, flits, &routers, &walkLinks, &linkAttributed)) {
+        } else if (!cycleAccurate_ && !flatCount_ && msgWalk_(src, dst, flits, &routers, &walkLinks, &linkAttributed)) {
             walked = true;    // (1.12.234): priced at the tree levels it crosses; hops stays the latency input
         } else if (topology_ == NoCTopology::BUS || topology_ == NoCTopology::CROSSBAR) {
             routers = 1;      // one arbiter / one crossbar, hop count is 1
@@ -4931,6 +4966,35 @@ public:
     }
 private:
 
+    /* One way of a message over `hops` of an idle flat fabric (see getAnalyticalLatency). */
+    uint32_t flatOneWay_(uint32_t src, uint32_t hops, bool ctrl) const {
+        const uint32_t held = topology_ == NoCTopology::FAT_TREE ? 2u
+                            : (topology_ == NoCTopology::CROSSBAR || topology_ == NoCTopology::BUS) ? 1u : 0u;
+        const uint32_t between = hops > held ? hops - held : 0u;   // links between routers
+        return injectionLatency_ + (between + 1) * routerLatency_ + (between + 2) * linkLatency_ + flitsFor_(src, ctrl);
+    }
+
+public:
+    /* One way of an access's message between two nodes of an analytical run's flat fabric, idle. 0 = not a flat fabric, or the same node. */
+    uint32_t flatMessage(uint32_t src, uint32_t dst, bool ctrl) const {
+        if (cycleAccurate_ || !isFlatTopology() || src == dst || src >= numNodes_ || dst >= numNodes_) return 0;
+        return flatOneWay_(src, getHopCount(src, dst), ctrl);
+    }
+    /* The two messages of such an access, counted on the fabric's routers and links (the power model then prices that fabric, as in a detailed run). */
+    bool countFlatAccess(uint32_t a, uint32_t b, bool wr) {
+        if (cycleAccurate_ || !isFlatTopology() || a == b || a >= numNodes_ || b >= numNodes_) return false;
+        futex_lock(&garnetLock_);
+        flatCount_ = true;
+        stats_.total_packets += 2;
+        countPacket_(a, b, getHopCount(a, b), !wr);
+        countPacket_(b, a, getHopCount(b, a), wr);
+        flatCount_ = false;
+        futex_unlock(&garnetLock_);
+        return true;
+    }
+private:
+    bool flatCount_ = false;   // countFlatAccess is counting: no tree walk for its messages
+
     // -- Simple model latency (hop count + M/D/1 queuing) -----
 
     uint32_t getAnalyticalLatency(uint32_t src, uint32_t dst, bool count = true, bool ctrl = false) {
@@ -4947,10 +5011,7 @@ private:
          * CROSSBAR and BUS holds one of these links already, FAT_TREE's both. The die tree (H_TREE, CUSTOM) keeps the line above,
          * and so does a detailed run (after a time-out, and for a receiving rank in process mode). */
         if (!cycleAccurate_ && topology_ != NoCTopology::H_TREE && topology_ != NoCTopology::CUSTOM) {
-            const uint32_t held = topology_ == NoCTopology::FAT_TREE ? 2u
-                                : (topology_ == NoCTopology::CROSSBAR || topology_ == NoCTopology::BUS) ? 1u : 0u;
-            const uint32_t between = hops > held ? hops - held : 0u;   // links between routers
-            baseLat = injectionLatency_ + (between + 1) * routerLatency_ + (between + 2) * linkLatency_ + flitsFor_(src, ctrl);
+            baseLat = flatOneWay_(src, hops, ctrl);
         }
 
         if (!cycleAccurate_) { const uint32_t w = tripOneWay_(src, dst, ctrl ? stats_.control_msg_bits : 0); if (w > 0) baseLat = w; }   // the built die tree
