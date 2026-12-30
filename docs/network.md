@@ -164,11 +164,15 @@ credit-based flow control, deadlock-free routing.
   of the way (columns first, then rows). The messages are counted on the same
   routers and links, so the power model prices this fabric in both models. The
   array's own time is charged once, by the bank model.
-  Until this release the analytical model walked the tree of banks here and had
-  no wait at a mat's port. It still does for message-passing programs, and a
-  detailed run uses the tree's prices for barriers and for accesses whose way it
-  has not measured yet. On a torus, ring, crossbar or fat tree only the waits at
-  the nodes are modelled, not those on the links.
+  Until 1.14.68 the analytical model walked the tree of banks here and had no
+  wait at a mat's port. It still does for message-passing programs. On a torus,
+  ring, crossbar or fat tree only the waits at the nodes are modelled, not those
+  on the links.
+- **Elements at mats: first prices and barriers (1.14.69).** A detailed run
+  charges an access whose way it has not measured yet what its two messages take
+  on the idle flat fabric. The flags of a barrier or a launch between elements
+  take the same fabric, in both network models. Until 1.14.68 both were priced
+  over the tree of banks, which this placement does not have.
 - **`memory.local_path` (1.12.258).** How an SRAM or NVM element reaches the
   banks of its own group, at the `BANK` placement. `bus` (the default) is the
   shared local bus above. `garnet` builds the group as a router instead: every

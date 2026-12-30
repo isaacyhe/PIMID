@@ -1980,8 +1980,9 @@ public:
                      * narrowest link of the way: what the network measures without load. The tier walk below charges a line's length at every
                      * level, both ways; it stays where no built tree is known. */
                     auto idleLegs = [&]() {
-                        const uint32_t q = legReq ? legReq : gn->tripMessage(srcNode, dstNode, reqCtrl);
-                        const uint32_t p = legResp ? legResp : ctrlMsgs ? gn->tripMessage(dstNode, srcNode, isWr) : q;
+                        const auto idle = [&](uint32_t s, uint32_t d, bool c) { return flatNodes ? gn->flatIdle(s, d, c) : gn->tripMessage(s, d, c); };   // a flat fabric (elements at mats): its own way
+                        const uint32_t q = legReq ? legReq : idle(srcNode, dstNode, reqCtrl);
+                        const uint32_t p = legResp ? legResp : ctrlMsgs ? idle(dstNode, srcNode, isWr) : q;
                         if (q && p) { legReq = q; legResp = p; }
                     };
                     if (mpiThreadDetPricing()) {
@@ -2459,6 +2460,7 @@ public:
     Counter* replayLatCounter() { return &profReplayLat_; }
     DqDataStats& dqData() { return dqStats_; }
     uint32_t replayMi() const { return mcId_; }
+    uint32_t homeUnit() const { return representativeUnit(); }   // the element's own memory unit
     uint32_t localLatency() const { return localLatency_; }   // the PE's local access (a barrier flag's poll)
     void initStats(AggregateStat* parentStat) override {
         AggregateStat* s = new AggregateStat();

@@ -9811,8 +9811,8 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
         hierarchy->applySourcedLadder(w0, bw0);
         for (int lv = 0; lv <= 6; ++lv)
             hierarchy->overrideLevelConfig(lv, -1, -1.0, lv <= 2 ? 1 : 0, "", -1, -1, -1, 0, 0, 0, 0);
-        std::cout << "  [hierarchy] " << tech << " elements at the " << config.l0_name << ": the analytical network, and a detailed run's barriers and accesses whose "
-                     "way is not measured yet, price the way between two of them as wire at the " << deviceCycleClockMHz(config)
+        std::cout << "  [hierarchy] " << tech << " elements at the " << config.l0_name << ": where the way between two of them is priced over the tree of banks "
+                     "(message-passing programs on the analytical network), it is wire at the " << deviceCycleClockMHz(config)
                   << " MHz device clock: " << mat_w << " bits at the " << config.l0_name << ", " << port_w
                   << " bits at the bank and the die; the array's time is charged once, by the bank model"
                   << pimid::provLabel(" (DERIVED)") << std::endl;

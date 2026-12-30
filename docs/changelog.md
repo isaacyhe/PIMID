@@ -6,6 +6,25 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.69 -- Elements at mats and subbanks: first prices and barriers on the network that is built there
+
+**Default results change for elements at the mats or subbanks of an SRAM or a non-volatile memory.** Short runs, up to a few steps of 10,000 cycles, change most: out-of-order cores on FeRAM become 9 % shorter on average (1 to 20 %), on SRAM 4 % (up to 14 %); ALUs and in-order cores change by 0.5 to 2 % on average, single runs by -8 to +7 %. Longer runs change little (below). Average power moves with the run time: -0.4 to +3.5 % on average, single runs up to +10 %. Not concerned: elements at banks and above, DRAM, and message-passing programs on the analytical network.
+- The error: at this placement the detailed network is a flat mesh with one router per mat. An access whose way was not measured yet, so most of the first step, was charged the way over the tree of banks, which is not built there. What was charged too much came back only in part, for out-of-order cores least.
+- Now such an access is charged what its two messages take on the idle mesh. The flags of a barrier or a launch between elements take the mesh too, in both network models; one barrier of 16 elements changes by -30 to +6 cycles (PCM 288 to 258, SRAM 80 to 70, FeRAM 96 to 102).
+- Distance to a reference in which every access is charged its own measured latency (192 short cases: 8 programs, 16 elements, 3 element clocks; first prices only, mean size of the difference):
+
+  | memory | out-of-order, 1.14.68 | out-of-order, 1.14.69 | in-order, 1.14.68 | in-order, 1.14.69 |
+  |---|---|---|---|---|
+  | FeRAM | 11.7 % | 0.7 % | 2.0 % | 0.3 % |
+  | SRAM | 3.7 % | 0.7 % | 1.8 % | 0.6 % |
+  | SOT-MRAM | 2.2 % | 0.9 % | 2.0 % | 0.5 % |
+  | PCM | 3.8 % | 3.2 % | 1.9 % | 2.5 % |
+
+- Longer programs (5 to 280 steps), mean size of the change by the first prices: ALUs 0.1 to 0.2 %, in-order cores 0.2 to 1.1 %, out-of-order cores 0.5 to 1.2 %; largest single one 6 % (bfs on PCM).
+- Message-passing programs on the detailed network: 0.1 to 0.8 % on average, largest 5 % (32 cases). The analytical network changes by the barriers only; its distance to the detailed one at mats is now 0.1 to 1.9 % (nine groups of 8 short programs; with 1.14.68 up to 9 %).
+- Single short programs scatter by themselves: with out-of-order cores the run time can jump between two element clocks 0.5 % apart, by 5 % for triad on FeRAM (1.14.68: 7 %) and by 12 % for gemv on PCM (1.14.68: 2 %). Compare averages, not single short runs.
+- Known limit: a core that finishes early and waits at a barrier of the program is still charged its late memory time after that wait, although the wait would have taken up part of it. In runs of a few steps on slow memories this makes the time up to 12 % too long (sparse matrix on PCM, in-order cores).
+
 ## 1.14.68 -- Analytical network: elements at mats and subbanks work on the fabric the detailed network builds
 
 **Results of runs with `noc.model: analytical` and elements at the mats or subbanks of an SRAM or a non-volatile memory change: run times, mostly longer, and network power.** Not concerned: the detailed network, which is the default, elements at banks and above, DRAM, and message-passing programs.

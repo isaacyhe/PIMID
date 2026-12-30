@@ -4691,7 +4691,7 @@ static inline bool rtApplies(uint32_t tid) {
  * round k participant i writes a one-flit flag to participant (i + 2^k) mod D and
  * spins locally on its own flag for the one from (i - 2^k) mod D. A round costs
  * that flag's one-way NoC latency between the two PEs (the zero-load walk over
- * the built tree, the cost an unsampled remote access is priced at; 0 between
+ * the built network, the cost an unsampled remote access is priced at; 0 between
  * PEs behind one network interface) and the local read that observes it (the
  * PE's local access latency); the barrier ends when the last participant has
  * seen its last flag. A launch is a binomial broadcast of the region from the
@@ -4701,7 +4701,7 @@ static inline bool rtApplies(uint32_t tid) {
  * D = min(P, n) distinct PEs; when P > n, up to ceil(P / n) participants share a
  * PE and that group's part is barrier_table(ceil(P / n)). Static topology only:
  * deterministic; the flags are priced, not injected. */
-struct RtNetPe { uint32_t ep, poll; };
+struct RtNetPe { uint32_t ep, poll, unit; };   // unit: the element's own memory unit, its node on a flat fabric
 static std::vector<RtNetPe> g_rtNetPes;
 static std::once_flag g_rtNetOnce;
 static std::mutex g_rtNetMu;
@@ -4717,13 +4717,19 @@ static void rtNetBuild() {
             for (uint32_t c = 0; c < zinfo->numCores; c++) if (zinfo->cores[c]) pes.push_back(c);
         const uint32_t ppm = std::max(zinfo->hierarchy.pesPerMC, 1u);
         for (uint32_t i = 0; i < pes.size(); i++) {
-            PEMemoryInterface* mi = zinfo->cores[pes[i]]->firstTouchMI();
-            g_rtNetPes.push_back({ mi ? mi->replayMi() : i / ppm, mi ? mi->localLatency() : zinfo->hierarchy.localLatency });
+            PEMemoryInterface* mi = zinfo->cores[pes[i]]->firstTouchMI(); const PEMemoryInterface* const home = mpiHomeMi(pes[i]);
+            g_rtNetPes.push_back({ mi ? mi->replayMi() : i / ppm, mi ? mi->localLatency() : zinfo->hierarchy.localLatency, home ? home->homeUnit() : i });
         }
     });
 }
-static uint32_t rtNetOneWay(uint32_t a, uint32_t b) {
+static uint32_t rtNetOneWay(const RtNetPe& p, const RtNetPe& q) {
+    const uint32_t a = p.ep, b = q.ep;
     if (a == b) return 0;   /* two PEs behind one network interface: no NoC traversal */
+    /* elements at mats: the network is the flat fabric, one router per memory unit, and the flag takes its way there */
+    if (const GarnetNetwork* gn = zinfo->garnetNetwork)
+        if (gn->isFlatTopology() && zinfo->hierarchy.connectionMode == 0 && zinfo->hierarchy.placementLevel == 0 && !zinfo->hierarchy.indieFabric &&
+            (gn->isCycleAccurate() || !g_mpi_thread_mode) && gn->getNumNodes())   // as its accesses: message passing on the analytical network stays on the tree
+            return gn->flatIdle(p.unit % gn->getNumNodes(), q.unit % gn->getNumNodes(), true);
     uint32_t pl[8] = {0}; uint64_t c = 0;
     if (PEMemoryInterface::treeWalk((int)a, (int)b, pl, nullptr, &c)) return (uint32_t)c;
     return zinfo->hierarchy.nocAvgOneWayLatency;   /* no tree below the element (HOST_MC placement) */
@@ -4767,14 +4773,14 @@ static bool rtNetCost(bool launch, uint32_t P, uint64_t* cyc, uint32_t* T) {
         for (uint32_t s = 1; s < D; s <<= 1) {
             for (uint32_t i = 0; i < D; i++) {
                 const uint32_t j = (i + D - s) % D;
-                nt[i] = std::max(t[i], t[j] + rtNetOneWay(g_rtNetPes[j].ep, g_rtNetPes[i].ep)) + g_rtNetPes[i].poll;
+                nt[i] = std::max(t[i], t[j] + rtNetOneWay(g_rtNetPes[j], g_rtNetPes[i])) + g_rtNetPes[i].poll;
             }
             t.swap(nt);
         }
     } else {
         for (uint32_t s = 1; s < D; s <<= 1)
             for (uint32_t i = 0; i < s && i + s < D; i++)
-                t[i + s] = t[i] + rtNetOneWay(g_rtNetPes[i].ep, g_rtNetPes[i + s].ep) + g_rtNetPes[i + s].poll;
+                t[i + s] = t[i] + rtNetOneWay(g_rtNetPes[i], g_rtNetPes[i + s]) + g_rtNetPes[i + s].poll;
     }
     uint64_t m = 0;
     for (uint64_t v : t) m = std::max(m, v);
@@ -5154,7 +5160,7 @@ static void rtInit() {
             for (uint32_t s = 1; s < n; s <<= 1) {
                 r++;
                 for (uint32_t i = 0; i < n; i++) {
-                    const uint32_t ow = rtNetOneWay(g_rtNetPes[(i + n - s) % n].ep, g_rtNetPes[i].ep);
+                    const uint32_t ow = rtNetOneWay(g_rtNetPes[(i + n - s) % n], g_rtNetPes[i]);
                     owLo = std::min(owLo, ow); owHi = std::max(owHi, ow);
                 }
             }

@@ -4980,6 +4980,11 @@ public:
         if (cycleAccurate_ || !isFlatTopology() || src == dst || src >= numNodes_ || dst >= numNodes_) return 0;
         return flatOneWay_(src, getHopCount(src, dst), ctrl);
     }
+    /* The same way for a detailed run's access that has no measurement yet. 0 = not a flat fabric, or the same node. */
+    uint32_t flatIdle(uint32_t src, uint32_t dst, bool ctrl) const {
+        if (!isFlatTopology() || src == dst || src >= numNodes_ || dst >= numNodes_) return 0;
+        return flatOneWay_(src, getHopCount(src, dst), ctrl);
+    }
     /* The two messages of such an access, counted on the fabric's routers and links (the power model then prices that fabric, as in a detailed run). */
     bool countFlatAccess(uint32_t a, uint32_t b, bool wr) {
         if (cycleAccurate_ || !isFlatTopology() || a == b || a >= numNodes_ || b >= numNodes_) return false;
