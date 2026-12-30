@@ -646,6 +646,7 @@ core:
   ooo:
     mispredict_penalty_cycles: 17
     fetch_width_bytes: 16
+    rep_strings_held: 1      # 1 (default since 1.14.71): the lines of a REP string (rep movs, rep stos; large memcpy and memset) hold queue, reorder-buffer and fill-buffer entries in user mode; 0: they hold nothing
 ```
 
 | Key | Type | Default | Description |

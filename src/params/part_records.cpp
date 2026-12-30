@@ -1137,6 +1137,7 @@ bool loadCoreRecord(CoreRecord& out, std::string& error) {
         !coreInt(oo, "ooo", "stlb_entries", 0, 1048576, out.ooo.stlb_entries, out.file, error) ||
         !coreInt(oo, "ooo", "l1d_fill_buffers", 1, 64, out.ooo.l1d_fill_buffers, out.file, error))   // (1.12.189)
         return false;
+    if (oo["rep_strings_held"] && !coreInt(oo, "ooo", "rep_strings_held", 0, 1, out.ooo.rep_strings_held, out.file, error)) return false;   // (1.14.71): a record without it: held
     {
         const int a = out.ooo.tlb_associativity;
         if ((a & (a - 1)) != 0 || a > out.ooo.dtlb_entries || a > out.ooo.itlb_entries) {
@@ -1221,7 +1222,7 @@ std::string describeCoreRecord(const CoreRecord& rec) {
       << "; TLB: ITLB " << rec.ooo.itlb_entries << "+" << rec.ooo.itlb_large_entries
       << ", DTLB " << rec.ooo.dtlb_entries << "+" << rec.ooo.dtlb_large_entries
       << " (4 KB + large), " << rec.ooo.tlb_associativity << "-way, STLB "
-      << rec.ooo.stlb_entries << ", L1D fill buffers " << rec.ooo.l1d_fill_buffers << "; host out-of-order window: ROB " << rec.ooo_host.rob_entries << ", load queue "
+      << rec.ooo.stlb_entries << ", L1D fill buffers " << rec.ooo.l1d_fill_buffers << ", REP string lines " << (rec.ooo.rep_strings_held ? "held" : "not held") << "; host out-of-order window: ROB " << rec.ooo_host.rob_entries << ", load queue "
       << rec.ooo_host.load_queue_entries << ", store queue " << rec.ooo_host.store_queue_entries << ", scheduler "
       << rec.ooo_host.scheduler_entries << ", L1D fill buffers " << rec.ooo_host.l1d_fill_buffers
       << ", stores " << (rec.ooo_host.store_buffer ? "leave the ROB before the write" : "held in the ROB until the write")

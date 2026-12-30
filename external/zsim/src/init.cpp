@@ -2329,6 +2329,7 @@ static void InitSystem(Config& config) {
                         oooSizes.window = config.get<uint32_t>(prefix + "windowEntries", oooSizes.window);
                         oooSizes.fillBuffers = config.get<uint32_t>(prefix + "fillBuffers", oooSizes.fillBuffers);
                         oooSizes.storeBuffer = config.get<bool>(prefix + "storeBuffer", oooSizes.storeBuffer);
+                        oooSizes.repHeld = config.get<bool>(prefix + "repHeld", oooSizes.repHeld);   // (1.14.71)
                         oooSizes.ntStores = config.get<bool>(prefix + "ntStores", false);   // (1.14.27)
                         if (oooSizes.ntStores) g_x86NtStores = 1;
                         oooSizes.depLoads = config.get<bool>(prefix + "depLoads", false);   // (1.14.27)

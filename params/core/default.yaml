@@ -227,6 +227,9 @@ ooo:
   dtlb_large_entries: 32     # DTLB0, large pages (sec. 2.5.4)
   tlb_associativity: 4       # "All entries are 4-way associative" (sec. 2.5.4)
   stlb_entries: 512          # second level, 4 KB pages (sec. 2.5.4); priced (1.12.129): leakage and area, no lookup counted
+  rep_strings_held: 1        # the lines of a REP string (rep movs / rep stos; memcpy above about 2 KB) hold load-, store-queue, reorder-buffer and
+                             # fill-buffer entries until they arrive, as the lines of any other access do (elements and hosts, user mode; full-system runs
+                             # have os_config.rep_strings). 0: they hold nothing, as before 1.14.71. core.ooo.rep_strings_held sets it for a run
   l1d_fill_buffers: 10       # L1D line fill buffers of the Nehalem / Westmere core: 10 (Intel 64 and IA-32 Architectures
                              # Optimization Reference Manual, 248966-025, June 2011, Table 2-7 "L1 Data Cache Components":
                              # line fill buffers 10 entries; sec. 2.3.5: "48 load buffers, 32 store buffers and 10 fill

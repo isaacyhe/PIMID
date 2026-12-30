@@ -55,6 +55,26 @@ inline uint64_t OOOCore::loadL1(Address a, uint64_t cycle) {
 /* (1.14.27) the cores that model streaming stores. Never destroyed: the report at the simulator's exit reads it after the
  * library's static objects are gone. */
 static std::vector<SwPrefetch*>& swPfAll() { static std::vector<SwPrefetch*>* v = new std::vector<SwPrefetch*>(); return *v; }
+/* (1.14.71) One line access of a REP string in user mode, drained at dc: it goes when a load- or store-queue entry and a ROB entry are free, and holds them until the
+ * line arrives (a store's ROB entry until it commits, when the core has a store buffer); a line it fetches holds a fill buffer of the L1D. Returns its completion. */
+inline uint64_t OOOCore::repHeldAccess(Address a, uint32_t i, uint64_t dc, bool store) {
+    dc = MAX(dc, MAX(store ? storeQueue.minAllocCycle() : loadQueue.minAllocCycle(), rob.minAllocCycle()));
+    const uint64_t rc0 = l1d->replaceCount();
+    uint64_t resp = store ? storeL1(a, i, dc) : loadL1(a, dc);
+    if (fillBufferN && l1d->replaceCount() != rc0 && resp > dc + l1d->getHitLatency()) {
+        const uint64_t fb = fillBuffers.minAllocCycle();
+        if (fb > dc) resp += fb - dc;
+        fillBuffers.markLeave(resp);
+    }
+    const uint64_t r = resp + l1d->getHitLatency();
+    cRec.record(curCycle, dc, r);
+    if (store) {
+        storeQueue.markRetire(r); rob.markRetire(storesDrainAfterRetire ? dc + 1 : r);
+        if (r > lastStoreCommitCycle) lastStoreCommitCycle = r;
+    } else { loadQueue.markRetire(r); rob.markRetire(r); }
+    return r;
+}
+
 static std::vector<NtStores*>& ntAll() { static std::vector<NtStores*>* v = new std::vector<NtStores*>(); return *v; }
 
 bool (*OOOCore::wrongPathXlate)(Address vaddr, Address* paddr) = nullptr;
@@ -128,7 +148,7 @@ OOOCore::OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
             panic("%s: isaProfile: %s", _name.c_str(), perr);
     }
     rob.setSize(sizes.rob); loadQueue.setSize(sizes.lq); storeQueue.setSize(sizes.sq); insWindow.setSize(sizes.window);
-    fillBuffers.setSize(sizes.fillBuffers ? sizes.fillBuffers : 1); fillBufferN = sizes.fillBuffers; storesDrainAfterRetire = sizes.storeBuffer;
+    fillBuffers.setSize(sizes.fillBuffers ? sizes.fillBuffers : 1); fillBufferN = sizes.fillBuffers; storesDrainAfterRetire = sizes.storeBuffer; repHeld = sizes.repHeld;
     lqEntries_ = sizes.lq; sqEntries_ = sizes.sq;   // (1.12.189)
     if (sizes.ntStores) {   // (1.14.27)
         if (zinfo->lineSize > 64) panic("%s: nt_stores: model needs cache lines of at most 64 bytes (%u)", _name.c_str(), zinfo->lineSize);
@@ -905,6 +925,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                 const uint64_t dc = (unlikely(tlbNotes) && tlbLat[0][loadIdx - 1]) ? tlbMissStart(0, loadIdx - 1, drainCycle) : drainCycle;   // system mode
                 uint64_t r;
                 if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, false);   // system mode: a REP string's line read
+                else if (repBbl && repHeld) r = repHeldAccess(a, loadIdx - 1, dc, false);
                 else {
                     r = loadL1(a, dc) + l1d->getHitLatency();
                     cRec.record(curCycle, dc, r);
@@ -921,6 +942,7 @@ inline void OOOCore::bbl(Address bblAddr, BblInfo* bblInfo) {
                 uint64_t r;
                 if (unlikely(nt != nullptr) && nt->code[storeIdx - 1]) r = ntStore(a, nt->code[storeIdx - 1], dc);   // (1.14.27)
                 else if (unlikely(repFillsMax) && repBbl) r = repLineAccess(a, dc, true);   // system mode: a REP string's line write
+                else if (repBbl && repHeld) r = repHeldAccess(a, storeIdx - 1, dc, true);
                 else {
                     r = storeL1(a, storeIdx - 1, dc) + l1d->getHitLatency();
                     cRec.record(curCycle, dc, r);

@@ -1324,9 +1324,16 @@ as latencies) is the cache block `l1d_kb: 32`, `l1d_ways: 8`, `l1d_latency_ns: 0
   the line its previous access of the same kind touched is not delivered
   again, so a byte-wise `rep movsb` (glibc's copy above 2112 B) costs about
   one access per line, as the vector copy below the threshold does. The drain is serial only on `in_order_core` (each
-  access waits for the previous response); on `ooo_core` the drained accesses
-  are issued together, cost no issue cycles and only extend the block's
-  completion, which a mispredicted terminator of that block redirects from. The
+  access waits for the previous response); on `ooo_core` they
+  cost no issue cycles, and each one holds what any other load or store holds
+  (since 1.14.71): it goes when a load-queue or store-queue entry and a
+  reorder-buffer entry are free, keeps them until its line has arrived or is
+  written, and a line that comes from beyond the L1D holds a fill buffer. A
+  mispredicted terminator of that block redirects from the last one's
+  completion. Before 1.14.71 these accesses held nothing in user mode, so the
+  core did not wait for the memory during a large copy; `core.ooo.rep_strings_held: 0`
+  gives that rule. Full-system runs have a rule of their own
+  (`os_config.rep_strings`). The
   generic-uop fallback is ~0.0% of dynamic instructions (only serializing ops:
   syscall/cpuid/rdtsc/xsave). Unrecognized instructions' memory accesses are
   absorbed by a tolerant load/store drain, so counts never desync (measured

@@ -616,6 +616,10 @@ class OOOCore : public Core {
         uint32_t repPace;
         uint64_t repCursor;
         bool repThrottleMark;
+        /* (1.14.71) user mode: the same without the pacing: a line that is fetched holds one of the L1D's fill buffers, as any other
+         * access's does. false: they hold nothing, as before. */
+        bool repHeld;
+        inline uint64_t repHeldAccess(Address a, uint32_t i, uint64_t dc, bool store);
 
         uint64_t lastStoreCommitCycle;
         uint64_t lastStoreAddrCommitCycle; //tracks last store addr uop, all loads queue behind it
@@ -826,7 +830,7 @@ class OOOCore : public Core {
          * fillBuffers, storeBuffer): the defaults are the Westmere-class core this model began with (128 / 32 / 32 / 36,
          * no fill-buffer limit, a store held in the ROB until its line is written); a host core is sized from the core
          * record (ooo_host). */
-        struct Sizes { uint32_t rob = 128, lq = 32, sq = 32, window = 36, fillBuffers = 0; bool storeBuffer = false; bool ntStores = false; bool ltage = false; bool depLoads = false; bool swPrefetch = false; double skipFrom = -1.0, skipShare = -1.0; };
+        struct Sizes { uint32_t rob = 128, lq = 32, sq = 32, window = 36, fillBuffers = 0; bool storeBuffer = false; bool repHeld = false; bool ntStores = false; bool ltage = false; bool depLoads = false; bool swPrefetch = false; double skipFrom = -1.0, skipShare = -1.0; };
         OOOCore(FilterCache* _l1i, FilterCache* _l1d, g_string& _name,
                 uint32_t _mispredPenalty, uint32_t _fetchBytesPerCycle, const Sizes& sizes,
                 const char* _isaProfile);

@@ -3847,7 +3847,7 @@ static const char* kSchemaPaths[] = {
     "cache.l1i.banks", "cache.l1i.energy_nj", "cache.l1i.latency_ns", "cache.l1i.size_kb", "cache.l1i.static_power_mw", "cache.l1i.ways",
     "cache.l2.banks", "cache.l2.count", "cache.l2.enabled", "cache.l2.energy_nj", "cache.l2.index_hash", "cache.l2.latency_ns", "cache.l2.size_kb", "cache.l2.static_power_mw", "cache.l2.ways",
     "cache.l3.banks", "cache.l3.enabled", "cache.l3.energy_nj", "cache.l3.index_hash", "cache.l3.latency_ns", "cache.l3.size_kb", "cache.l3.static_power_mw", "cache.l3.ways", "cache.mode", "cache.pg",
-    "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles",
+    "core.in_order.branch_predictor", "core.in_order.mispredict_penalty_cycles", "core.in_order.resteer_penalty_cycles", "core.ooo.fetch_width_bytes", "core.ooo.mispredict_penalty_cycles", "core.ooo.rep_strings_held",
     "description", "method", "name", "scope",
     "host.branch_predictor", "host.cache.l1d_kb", "host.cache.l1i_kb", "host.cache.l2_kb", "host.cache.l3_kb", "host.core_type", "host.frequency_mhz", "host.issue_width", "host.memory.technology", "host.num_cores", "host.tech_node_nm",
     "memory.array_pg", "memory.bank_kb", "memory.capacity_overflow", "memory.page_rows", "memory.sram_cell_type", "memory.nvm_layout", "memory.nvm_write_budget.enabled", "memory.nvm_write_budget.mw", "memory.nvm_write_verify.reram_rounds", "memory.nvm_write_verify.stt_retries", "memory.nvm_write_pump.efficiency", "memory.nvm_write_pulse.fefet_ns", "memory.banks", "memory.dq_turnaround", "memory.latency", "memory.mats_per_bank", "memory.ports_per_bank", "memory.power_down", "memory.power_down_idle_clocks",
@@ -4519,6 +4519,7 @@ struct UnifiedConfig {
     int    core_inorder_resteer_penalty    = -1;   // core.in_order.resteer_penalty_cycles
     int    core_ooo_mispredict_penalty     = -1;   // core.ooo.mispredict_penalty_cycles
     int    core_ooo_fetch_width_bytes      = -1;   // core.ooo.fetch_width_bytes
+    int    core_ooo_rep_strings_held       = -1;   // core.ooo.rep_strings_held (1.14.71)
     int    core_inorder_fetch_width_bytes  = -1;   // core record in_order.fetch_width_bytes (record only; PIMID (1.12.71))
     /* (1.14.16) pim.pe.isa_profile: the run's micro-op profile file (empty:
      * params/isa/<isa>.yaml) and the per-entry overrides, already sorted by
@@ -6506,7 +6507,8 @@ static int applyCoreRecord(UnifiedConfig& config) {
     if (!take(config.core_inorder_mispredict_penalty, io.mispredict_penalty_cycles, 0, 1000, "core.in_order.mispredict_penalty_cycles") ||
         !take(config.core_inorder_resteer_penalty, io.resteer_penalty_cycles, 0, 1000, "core.in_order.resteer_penalty_cycles") ||
         !take(config.core_ooo_mispredict_penalty, oo.mispredict_penalty_cycles, kOooRedirectRefillCycles, 1000, "core.ooo.mispredict_penalty_cycles") ||   // 1.12.0 (#50 b): the floor is the 9-cycle refill the OOO pipeline charges (zsim refuses below it too)
-        !take(config.core_ooo_fetch_width_bytes, oo.fetch_width_bytes, 1, 64, "core.ooo.fetch_width_bytes"))
+        !take(config.core_ooo_fetch_width_bytes, oo.fetch_width_bytes, 1, 64, "core.ooo.fetch_width_bytes") ||
+        !take(config.core_ooo_rep_strings_held, oo.rep_strings_held, 0, 1, "core.ooo.rep_strings_held"))
         return 1;
     if (config.core_inorder_resteer_penalty > config.core_inorder_mispredict_penalty) {
         std::cerr << "[params] FATAL: in-order resteer penalty " << config.core_inorder_resteer_penalty
@@ -6550,7 +6552,7 @@ static int applyCoreRecord(UnifiedConfig& config) {
     std::cout << pimid::params::describeCoreRecord(g_core_rec);
     if (user) std::cout << " [run uses core.* config values: in_order mispredict " << config.core_inorder_mispredict_penalty
                         << " / resteer " << config.core_inorder_resteer_penalty << ", ooo mispredict "
-                        << config.core_ooo_mispredict_penalty << " / fetch " << config.core_ooo_fetch_width_bytes << " B (user's)]";
+                        << config.core_ooo_mispredict_penalty << " / fetch " << config.core_ooo_fetch_width_bytes << " B / REP string lines " << (config.core_ooo_rep_strings_held ? "held" : "not held") << " (user's)]";
     std::cout << std::endl;
     // One fact line per in-order element (1.12.1): the predictor in force and its source.
     auto bpLine = [](const std::string& who, const std::string& v, const std::string& src) {
@@ -23432,6 +23434,7 @@ public:
                 // 1.12.0 (#50 (b)): the penalty is also the TOTAL mispredict redirect cost.
                 cfg << "            mispredPenalty = " << config_.core_ooo_mispredict_penalty << ";\n";
                 cfg << "            fetchBytesPerCycle = " << config_.core_ooo_fetch_width_bytes << ";\n";
+                cfg << "            repHeld = " << (config_.core_ooo_rep_strings_held ? "true" : "false") << ";\n";   // (1.14.71)
                 cfg << "            fillBuffers = " << g_core_rec.ooo.l1d_fill_buffers << ";\n";   // (1.12.189): the PE's L1D fill buffers (core record ooo)
                 cfg << "            isaProfile = \"" << isaProfOoo << "\";\n";   // (1.14.16)
             }
@@ -24634,6 +24637,7 @@ static std::string generateSystemConfig(UnifiedConfig& config) {
                 // 1.12.0 (#50 (b)): the penalty is also the TOTAL mispredict redirect cost.
                 cfg << "            mispredPenalty = " << config.core_ooo_mispredict_penalty << ";\n";
                 cfg << "            fetchBytesPerCycle = " << config.core_ooo_fetch_width_bytes << ";\n";
+                cfg << "            repHeld = " << (config.core_ooo_rep_strings_held ? "true" : "false") << ";\n";   // (1.14.71)
                 if (node.role != UnifiedConfig::SystemNode::HOST)   // (1.12.189): a PE keeps the model's window, with the record's L1D fill buffers
                     cfg << "            fillBuffers = " << g_core_rec.ooo.l1d_fill_buffers << ";\n";
                 if (node.role == UnifiedConfig::SystemNode::HOST) {   // the host core's window (core record ooo_host); a PE keeps the model's own
@@ -26668,6 +26672,7 @@ static int parseDeviceCoreCacheNocBlocks(YAML::Node root, UnifiedConfig& config,
         if (c["ooo"]) {
             config.core_ooo_mispredict_penalty = yamlInt(c["ooo"]["mispredict_penalty_cycles"], config.core_ooo_mispredict_penalty, sc.pfx + "core.ooo.mispredict_penalty_cycles");
             config.core_ooo_fetch_width_bytes = yamlInt(c["ooo"]["fetch_width_bytes"], config.core_ooo_fetch_width_bytes, sc.pfx + "core.ooo.fetch_width_bytes");
+            config.core_ooo_rep_strings_held = yamlInt(c["ooo"]["rep_strings_held"], config.core_ooo_rep_strings_held, sc.pfx + "core.ooo.rep_strings_held");
         }
     }
 
@@ -28666,6 +28671,7 @@ static void adoptSystemDeviceNodes(UnifiedConfig& config, const YAML::Node& yaml
         if (k.count("core.in_order.resteer_penalty_cycles")) config.core_inorder_resteer_penalty = n.dev->core_inorder_resteer_penalty;
         if (k.count("core.ooo.mispredict_penalty_cycles")) config.core_ooo_mispredict_penalty = n.dev->core_ooo_mispredict_penalty;
         if (k.count("core.ooo.fetch_width_bytes")) config.core_ooo_fetch_width_bytes = n.dev->core_ooo_fetch_width_bytes;
+        if (k.count("core.ooo.rep_strings_held")) config.core_ooo_rep_strings_held = n.dev->core_ooo_rep_strings_held;
     }
 }
 

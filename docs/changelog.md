@@ -6,6 +6,39 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.71 -- out-of-order cores: large memory copies wait for the memory
+
+**Default results change for programs on out-of-order cores that copy or fill more than about 2 KB at a time with `rep movs` or `rep stos`.** Such programs become longer. Eight elements at DRAM banks, each copying or filling memory of its own, detailed network (run time in cycles):
+
+  | program | memory | 1.14.70 | 1.14.71 | reference |
+  |---|---|---|---|---|
+  | copy, 32 KB per element | DDR5 | 29,199 | 41,359 | 39,308 |
+  | copy, 32 KB per element | HBM2 | 15,439 | 38,226 | 35,979 |
+  | fill, 32 KB per element | DDR5 | 18,503 | 22,160 | 17,568 |
+  | fill, 32 KB per element | HBM2 | 9,255 | 17,439 | 17,139 |
+  | fill, 256 KB per element | DDR5 | 85,826 | 135,114 | 120,327 |
+  | fill, 256 KB per element | HBM2 | 51,604 | 119,176 | 117,989 |
+
+  The reference is the solution in which every access of the repaired core has exactly the latency that the replayed memory gives it. What is left (up to 26 % too long, for the shortest fill) comes from the way the replay's delays reach the core: with the same core and the delays applied inside a model of its queues, these six programs are within 2 %. On DDR5 the fill of 32 KB lies farther from the reference than before (+5 % in 1.14.70, +26 % now): there the two errors used to cancel.
+
+  Of the shipped kernels only `stencil_2d` makes such copies in its measured region, for rows above 2 KB: -0.1 to +0.4 % with 1,414 x 1,414 points, two iterations and eight elements on DDR5 and HBM2 banks (x86-64). `bfs`, `gemv`, `histogram`, `pointer_chase`, `reduction`, `spmv_csr`, `stream_triad` and `vector_add` keep their results to the cycle (OpenMP and message passing, x86-64).
+
+  A host's out-of-order cores change as well. Eight host cores that run the program themselves, DDR5, default step and steps of 1,000 cycles:
+
+  | program | default step | 1,000 cycles |
+  |---|---|---|
+  | copy, 8 to 64 KB per core | -21 to -10 % | -9 to +1 % |
+  | copy, 128 KB and 1 MB per core | +29 and +32 % | +50 and +51 % |
+  | fill, 32 and 128 KB per core | 0 and -5 % | +15 and +12 % |
+  | fill, 1 MB per core | +22 % | +26 % |
+
+  In 1.14.70 the region of the 1 MB copy ended while up to 184,739 of its memory requests were still waiting; now none or a few are. No reference solution exists for hosts, so the direction is checked, not the size.
+
+- The error, in all releases so far: glibc's `memcpy` and `memset` use a REP string instruction (`rep movsb`, `rep stosb`) above about 2 KB. In user mode the lines of such an instruction held no entry of the out-of-order core: no load-queue or store-queue entry, no reorder-buffer entry, no fill buffer. The core therefore sent all lines of a copy at once and went on with the next instructions, however slow the memory was.
+- Now each line goes when a queue entry and a reorder-buffer entry are free, and holds them until it has arrived or is written. A line from beyond the L1D also holds a fill buffer. This applies to elements and hosts.
+- `core.ooo.rep_strings_held: 0` gives the results of 1.14.70.
+- Not changed: in-order cores (each line already waited for the one before), ALU elements, full-system runs (`os_config.rep_strings`), and programs without such copies in the measured region.
+
 ## 1.14.70 -- OpenMP programs: a barrier opens when its latest core has arrived
 
 **Default results change for OpenMP programs with barriers.** Programs of many short parallel loops change most: a small stencil (32 x 32 or 48 x 48 points, 3 to 8 iterations) becomes 4 to 12 % longer with in-order or out-of-order cores (x86-64), up to 20 % on AArch64; breadth-first search up to 3 %. Programs whose loops are long against a step of 10,000 cycles change by up to 0.5 %. Not concerned: serial programs, message-passing programs (identical to the cycle) and full-system runs.

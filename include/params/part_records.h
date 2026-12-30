@@ -361,6 +361,7 @@ struct CoreTypeRecord {
     int resteer_penalty_cycles = -1;      // BTB/RAS target resteer, decode depth (in_order)
     int fetch_width_bytes = -1;           // fetch bytes per cycle: ooo wrong-path step; both: a PE's instruction-cache read width (1.12.71)
     int retire_width = -1;                // commit width McPAT prices; in_order: -1 = issue width
+    int rep_strings_held = 1;             // (1.14.71) ooo: the lines of a REP string hold queue, reorder-buffer and fill-buffer entries (1), or nothing (0)
     int l1d_fill_buffers = -1;            // (1.12.189) ooo: a processing element's L1D fill buffers (-1: not carried)
     /* 1.12.1: the in-order element's branch predictor, "pag" |
      * "none" (in_order only; ooo always runs its PAg). A config sets it per
