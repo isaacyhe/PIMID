@@ -155,6 +155,17 @@ credit-based flow control, deadlock-free routing.
   priced a different shape (every bank in one group, and rank and channel
   tiers the device does not have). The `MAT` (`SUBBANK`) placement keeps the
   flat fabric.
+- **Elements at mats: the analytical network (1.14.64).** It prices the way between
+  two mats as wire at the device clock: the mat's data width, then the bank and
+  die links at the bank's access width. The array's own time is charged once, by
+  the bank model. Until this release the mat's link was as slow as the array's
+  read, and the levels above it came from a generic table; a detailed run used the
+  same prices for barriers and for accesses whose way it had not measured yet.
+  Limit: the detailed network at this placement is the flat fabric (`MESH_2D` by
+  default, one router per mat), and the analytical one still walks the tree. Two
+  things are missing in it: the longer ways of a mesh with many mats (FERAM has 16
+  per bank) and the queue at one mat's port, where a line is 5 flits of 128 bits.
+  Where all elements read one place, or with FERAM, use `noc.model: detailed`.
 - **`memory.local_path` (1.12.258).** How an SRAM or NVM element reaches the
   banks of its own group, at the `BANK` placement. `bus` (the default) is the
   shared local bus above. `garnet` builds the group as a router instead: every
@@ -666,7 +677,7 @@ An access is charged at once, and its replay comes at the next phase barrier:
   1.14.59).
 
 With `noc.model: analytical` no network is replayed, but the banks of an SRAM or
-non-volatile memory are, for elements at banks (since 1.14.45): the same loop, charge and settlement, with
+non-volatile memory are (at banks since 1.14.45, at mats since 1.14.64): the same loop, charge and settlement, with
 each message arriving after the time the analytical model gives its path.
 
 **Trips between caches.** An element with caches pays one round trip over the

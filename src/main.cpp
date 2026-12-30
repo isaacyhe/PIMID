@@ -9798,7 +9798,26 @@ static void computeHierarchyLatencies(UnifiedConfig& config) {
      * of the bank read bandwidth). The per-technology table's L0 row (128 b
      * / 40 GB/s SRAM, 64 b / 9.6-12 GB/s NVM) was a literal that described
      * no part. Levels 1+ keep the table, as before, and are named so. */
-    if (!ladder_is_dram) {
+    if (!ladder_is_dram && pe_level == 0 && config.l0_width_bits > 0) {
+        /* The array's own time is charged by the bank model when an element reads or writes the mat, so the way between two
+         * mats is wire only: the mat's data width at the device clock, then the links the BANK placement has (the bank's
+         * access width at the device clock), one device cycle per crossing. Before, level 0 was a link as slow as the mat's
+         * share of the bank's read, which charged the read again on both ways, and the levels above came from the
+         * per-technology table, whatever network the run had. */
+        const double dev_ghz = deviceCycleClockMHz(config) / 1000.0;
+        const int port_w = std::max(1, config.cache_line_size) * 8, mat_w = config.l0_width_bits;
+        const double port_bw = port_w / 8.0 * dev_ghz;
+        int    w0[7]  = {mat_w, port_w, port_w, port_w, 0, 0, 0};
+        double bw0[7] = {mat_w / 8.0 * dev_ghz, port_bw, port_bw, port_bw, 0.0, 0.0, 0.0};
+        hierarchy->applySourcedLadder(w0, bw0);
+        for (int lv = 0; lv <= 6; ++lv)
+            hierarchy->overrideLevelConfig(lv, -1, -1.0, lv <= 2 ? 1 : 0, "", -1, -1, -1, 0, 0, 0, 0);
+        std::cout << "  [hierarchy] " << tech << " elements at the " << config.l0_name << ": the analytical network, and a detailed run's barriers and accesses whose "
+                     "way is not measured yet, price the way between two of them as wire at the " << deviceCycleClockMHz(config)
+                  << " MHz device clock: " << mat_w << " bits at the " << config.l0_name << ", " << port_w
+                  << " bits at the bank and the die; the array's time is charged once, by the bank model"
+                  << pimid::provLabel(" (DERIVED)") << std::endl;
+    } else if (!ladder_is_dram) {
         if (config.l0_width_bits > 0 && config.l0_bandwidth_gbs > 0.0) {
             int    w0[7]  = {config.l0_width_bits, 0, 0, 0, 0, 0, 0};
             double bw0[7] = {config.l0_bandwidth_gbs, 0, 0, 0, 0, 0, 0};
@@ -12316,8 +12335,8 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                     out << "        bankServiceCycles = " << sv.str() << ";\n";
                     /* (1.14.38): the closed-loop replay of the detailed network serves a bank that several elements use, in the order of arrival; elsewhere the wait for the others is an estimate */
                     const char* loopOn = getenv("PIMID_DET_CLOSED_LOOP");
-                    /* (1.14.45): with the analytical network too, for elements at banks, unless an element's accesses overlap (its model divides their time) or messages are relayed at a phase's end */
-                    const bool fixedLoop = !config.noc_cycle_accurate && (!config.det_loop_given || (loopOn && atoi(loopOn) != 0)) && !config.relay_on && analyticalOverlapWindow(config) <= 1 && config.num_pes > 1 && config.pe_hierarchy_level == 1;
+                    /* (1.14.45): with the analytical network too, for elements at or inside the banks, unless an element's accesses overlap (its model divides their time) or messages are relayed at a phase's end */
+                    const bool fixedLoop = !config.noc_cycle_accurate && (!config.det_loop_given || (loopOn && atoi(loopOn) != 0)) && !config.relay_on && analyticalOverlapWindow(config) <= 1 && config.num_pes > 1 && config.pe_hierarchy_level <= 1;
                     if (fixedLoop && config.workload_type != "mpi" && !config.nvm_wb_enabled) setenv("PIMID_BANK_LOOP", "1", 1);
                     const bool replay = (fixedLoop || (config.noc_cycle_accurate && loopOn && atoi(loopOn) != 0)) && config.workload_type != "mpi" && !config.nvm_wb_enabled;
                     static bool said = false;
@@ -12326,9 +12345,9 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                         std::cout << "[config] WARNING: " << t << " banks used by several elements: this run estimates how long an element waits for another's access to the same bank ("
                                   << (config.workload_type == "mpi" ? "an MPI program" : config.nvm_wb_enabled ? "memory.nvm_write_budget on" : config.relay_on ? "pim.relay"
                                       : (config.noc_cycle_accurate || (config.det_loop_given && !(loopOn && atoi(loopOn) != 0))) ? "simulation.det_closed_loop off"
-                                      : config.pe_hierarchy_level != 1 ? "noc.model: analytical with elements inside the banks" : "noc.model: analytical with overlapping accesses")
+                                      : config.pe_hierarchy_level > 1 ? "noc.model: analytical with elements above the banks" : "noc.model: analytical with overlapping accesses")
                                   << "). Where elements write to the same bank and writes are slow, the run time can be far off (ReRAM, matrix-vector product: 28 to 38 % too short). "
-                                     "OpenMP programs on elements at banks, one access at a time per element, serve the accesses in their order." << std::endl;
+                                     "OpenMP programs on elements at or inside the banks, one access at a time per element, serve the accesses in their order." << std::endl;
                     }
                     if (config.nvm_wb_enabled) {   // (1.12.114): the device write-power budget, on
                         std::string src;

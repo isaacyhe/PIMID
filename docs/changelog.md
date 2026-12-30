@@ -6,6 +6,28 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.64 -- SRAM and non-volatile memories: the way between mats is no longer priced as an array read
+
+**Default results change** for elements at `MAT`, `SUBBANK` or `SUBARRAY` on SRAM and non-volatile memories, with both networks. Not concerned: elements at banks and all DRAM runs.
+- The error: the way between two mats came from a generic table whose first link was as slow as the array's read, and the bank model charged the read again. The analytical network used this price for every access, the detailed one for barriers and for each access whose way it had not measured yet. Now the way is wire at the device clock and the array is charged once.
+- The banks of these devices are now served access by access with the analytical network too, as for elements at banks since 1.14.45.
+- 16 elements, 8 programs, ALUs and in-order cores, medians over 3 clocks (16 cases per memory):
+
+  | | analytical from detailed, before | after | run time, detailed | average power, detailed |
+  |---|---|---|---|---|
+  | SRAM | 3 % | 6 % | -2 % | 0 % |
+  | STT_MRAM | 42 % | 3 % | -15 % | +10 % |
+  | SOT_MRAM | 47 % | 3 % | -17 % | +12 % |
+  | PCM | 71 % | 1 % | -23 % | +26 % |
+  | RERAM | 23 % | 2 % | -7 % | +3 % |
+  | FEFET | 14 % | 2 % | -9 % | +3 % |
+  | FERAM | 54 % | 20 % | -14 % | +3 % |
+
+  Single cases: detailed -55 to +3 %, analytical -81 to +188 %.
+- Detailed runs now depend far less on the length of the simulation step: 10,000 against 1,000 cycles, 8.5 % apart before and 1.2 % after.
+- Known limit: here the detailed network is a flat mesh by default and the analytical one a tree. With FERAM (16 mats per bank), and where all elements read one place, analytical runs are too short, by up to 54 % in this test. Use `noc.model: detailed` there.
+- Standard set and checks: none of 541 runs and 132 checks changes (they hold no such case).
+
 ## 1.14.63 -- A cache request crosses the network as a small message
 
 **Default results change** for in-order and out-of-order cores of a device: a miss that crosses the in-memory network to a shared cache or to the memory is served sooner. Not concerned: ALUs (no caches; their accesses were priced this way already) and the host.
