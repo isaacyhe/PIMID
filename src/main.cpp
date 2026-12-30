@@ -8765,14 +8765,13 @@ static int analyticalMlpWindow(const UnifiedConfig& config) {
     return 1;
 }
 
-/* (1.14): the analytical overlap's M, the element's structural window on every technology:
- * noc.mlp when given, else the L1D fill buffers for ooo_core and 1 for the blocking cores (alu_core, in_order_core).
+/* The analytical overlap's M: noc.mlp when given, else 1 for every core. A blocking core (alu_core, in_order_core) has one access
+ * outstanding; an ooo_core overlaps its misses itself (L1D fill buffers, load queue, reorder buffer), so its access is
+ * charged in full. Up to 1.14.66 it was also divided by the fill buffers, which counted the overlap twice.
  * Only the analytical model's overlap reads it (sys.hierarchy.nocMlpAnaDegree); analyticalMlpWindow (10 on DRAM)
  * still sizes the packet tag and bounds the shared-bank wait in both models. */
 static int analyticalOverlapWindow(const UnifiedConfig& config) {
-    if (config.noc_mlp_degree > 0) return config.noc_mlp_degree;
-    if (config.pe_type == "ooo_core") return std::max(1, (int)g_core_rec.ooo.l1d_fill_buffers);
-    return 1;
+    return config.noc_mlp_degree > 0 ? config.noc_mlp_degree : 1;
 }
 
 static void reportStatedConstants(const UnifiedConfig& config) {
@@ -8865,7 +8864,7 @@ static void reportStatedConstants(const UnifiedConfig& config) {
                     "flits-per-access on the detailed path"});
     if (!config.noc_cycle_accurate) {
         rows.push_back({"MLP degree M",
-                        std::to_string(analyticalOverlapWindow(config)),   // (1.14.0): the PE's structural window on every technology
+                        std::to_string(analyticalOverlapWindow(config)),   // noc.mlp, else 1: the core model overlaps its own accesses
                         "noc.mlp",
                         "the PE outstanding-access window in the M/D/1 model"});
     }
@@ -12345,7 +12344,7 @@ static void emitZSimHierarchyBlock(std::ostream& out, const UnifiedConfig& confi
                         std::cout << "[config] WARNING: " << t << " banks used by several elements: this run estimates how long an element waits for another's access to the same bank ("
                                   << (config.workload_type == "mpi" ? "an MPI program" : config.nvm_wb_enabled ? "memory.nvm_write_budget on" : config.relay_on ? "pim.relay"
                                       : (config.noc_cycle_accurate || (config.det_loop_given && !(loopOn && atoi(loopOn) != 0))) ? "simulation.det_closed_loop off"
-                                      : config.pe_hierarchy_level > 1 ? "noc.model: analytical with elements above the banks" : "noc.model: analytical with overlapping accesses")
+                                      : config.pe_hierarchy_level > 1 ? "noc.model: analytical with elements above the banks" : "noc.mlp above 1")
                                   << "). Where elements write to the same bank and writes are slow, the run time can be far off (ReRAM, matrix-vector product: 28 to 38 % too short). "
                                      "OpenMP programs on elements at or inside the banks, one access at a time per element, serve the accesses in their order." << std::endl;
                     }

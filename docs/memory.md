@@ -20,8 +20,8 @@ requests spread over its banks overlap while requests to one bank serialise.
 The accesses of all elements to a bank are served one after another in the order in which they arrive, by the closed-loop replay (with the
 detailed network since 1.14.38, with the analytical network since 1.14.45); what an element was charged too little in a phase is settled at the phase
 barrier. With the analytical network a message to a bank and back takes the time that model gives its path. MPI programs, `memory.nvm_write_budget`,
-`pim.relay`, `simulation.det_closed_loop: false` and, with the analytical network, elements whose accesses overlap (`noc.mlp` above 1, out-of-order
-cores) estimate the wait instead, and such a run prints a warning: where elements write to the same bank and writes are slow it can be far off.
+`pim.relay`, `simulation.det_closed_loop: false` and, with the analytical network, `noc.mlp` above 1 (up to 1.14.66 also
+out-of-order cores) estimate the wait instead, and such a run prints a warning: where elements write to the same bank and writes are slow it can be far off.
 There a request waits for the other
 elements' use of its bank, from the latest final epoch: the M/D/1 wait of that use, bounded by the bank's closed
 population (at most the other elements that used the bank in that epoch, each with the PE's in-flight window,

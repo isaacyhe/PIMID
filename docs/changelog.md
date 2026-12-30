@@ -6,6 +6,41 @@ gives the defect fixed, a one-line root cause, and a data-impact note (which
 sweep generations the fix invalidates or corrects). Authoritative source is the
 release commit messages.
 
+## 1.14.67 -- Analytical network: the overlap of an out-of-order core's accesses is counted once
+
+**Results of runs with `noc.model: analytical` and out-of-order cores in a device change**, mostly to longer run times. Not concerned: the detailed network, which is the default, ALUs and in-order cores, runs that give `noc.mlp`, and runs of a host together with a device (compared: 10 cases, identical).
+- The error: an out-of-order core waits for several accesses at once, and its model does that access by access (fill buffers, load queue, reorder buffer). The analytical network divided the time of each access by the number of fill buffers (10) as well, so the overlap counted twice. `noc.mlp` is now 1 by default for every core.
+- Because of that division these cores were also left out when the banks of SRAM and non-volatile memories began to be served access by access (1.14.45). They are served that way now too; before, the wait for a shared bank was an estimate that depended on the simulation step (sparse matrix-vector product on PCM: 4,775 cycles with steps of 10,000 cycles, 43,708 with steps of 1,000; now 13,942, detailed network 13,909).
+- Difference to the detailed network's run time, 8 programs, 8 and 32 elements, medians over 3 element clocks; none of these cases was used to find the error:
+
+  | memory | elements at | cases | 1.14.66 | 1.14.67 | largest, 1.14.67 |
+  |---|---|---|---|---|---|
+  | PCM | banks | 16 | 14.3 % | 0.1 % | 1 % |
+  | FeRAM, FeFET, SOT-MRAM | banks | 48 | 4.7 % | 0.2 % | 1 % |
+  | SRAM | banks | 16 | 2.5 % | 0.4 % | 2 % |
+  | DDR3, DDR5, GDDR6, HBM2 | banks | 64 | 8.7 % | 8.0 % | 169 % |
+  | DDR3, DDR5, GDDR6, HBM2 | ranks | 62 | 24.4 % | 19.1 % | 102 % |
+
+- The cases above are short, one to a few simulation steps; on a DRAM the settlement at the end makes much of their run time. Long programs (vector add, triad, gemv, histogram; DDR3, DDR5, HBM2, GDDR6; 90,000 to 6 million cycles):
+
+  | elements | cases | 1.14.66 | 1.14.67 |
+  |---|---|---|---|
+  | 8 at banks | 16 | 0.6 % (-2 to 0) | 0.5 % (-2 to 0) |
+  | 32 at banks | 16 | 1.9 % (-12 to +1) | 2.0 % (-12 to +1) |
+  | 8 at ranks | 16 | 41.0 % (-63 to -20) | 5.9 % (-24 to +6) |
+  | 32 at ranks | 14 | 12.2 % (-34 to +14) | 15.2 % (-5 to +41) |
+
+- Elements below the bank (16 elements, 8 programs, medians over 3 element clocks):
+
+  | memory | elements at | 1.14.66 | 1.14.67 |
+  |---|---|---|---|
+  | PCM | mats | 22.7 % (-66 to -2) | 0.7 % (-1 to +1) |
+  | FeFET | mats | 9.3 % (-20 to -2) | 3.2 % (-3 to +13) |
+  | SRAM | subbanks | 15.8 % (-33 to -4) | 4.2 % (-8 to +2) |
+
+- Known limit, not new and not changed here: at the subbanks of an SRAM the analytical network is too short for ALUs, by 12 % on average and up to 20 %.
+- Known limit: with 32 out-of-order elements at the ranks the analytical network is still too long, now by up to 41 % (vector add on DDR5); the cause is not found yet. In short runs single cases are more than twice too long, as before (sparse matrix-vector product on DDR5 banks). Use the detailed network there.
+
 ## 1.14.66 -- Out-of-order elements: a refund is spread over the following accesses
 
 **Default results change slightly** for out-of-order cores of a device in single-process programs; results at short simulation steps change more. Not concerned: in-order cores, ALUs, the host's cores, message-passing programs.

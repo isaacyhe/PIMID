@@ -967,10 +967,10 @@ The model, the keys, the placement, the counters, the power pricing and the limi
 ## Memory-level parallelism (MLP)
 
 The analytical NoC model divides per-access latency by an MLP intensity `M`
-(`noc.mlp`). `M` is a property of the core model. On a DRAM device the default is
-calibrated against the cycle-accurate `detailed` model; on an SRAM or NVM device it
-is the PE's own window (1 for the blocking cores, the L1D fill buffers for
-`ooo_core`); `noc.mlp` overrides both.
+(`noc.mlp`), 1 by default for every core model. The blocking cores have one access
+outstanding; `ooo_core` overlaps its misses itself (L1D fill buffers, load queue,
+reorder buffer), so each access is charged in full. Up to 1.14.66 its accesses were
+also divided by the number of its L1D fill buffers, which counted the overlap twice.
 See [network.md](network.md).
 
 ## Fidelity ladder (scalar in-order vs in-order vs out-of-order)
